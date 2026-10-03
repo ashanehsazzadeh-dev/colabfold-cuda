@@ -1310,7 +1310,7 @@ p w/structure_module/fold_iteration/rigid_sidechain/input_projection/weights 491
 m w/structure_module/fold_iteration/rigid_sidechain/input_projection/weights#r 2
 m w/structure_module/fold_iteration/rigid_sidechain/input_projection/weights#0 384
 m w/structure_module/fold_iteration/rigid_sidechain/input_projection/weights#1 128
-p w/structure_module/fold_iteration/rigid_sidechain/input_projection_1/bias 128 v 1 128 0 1 structure_haiku_0017 0 1
+p w/structure_module/fold_iteration/rigid_sidechain/input_projection_1/bias 128 v 1 128 0 1 structure_haiku_0019 0 1
 m w/structure_module/fold_iteration/rigid_sidechain/input_projection_1/bias#r 1
 m w/structure_module/fold_iteration/rigid_sidechain/input_projection_1/bias#0 128
 p w/structure_module/fold_iteration/rigid_sidechain/input_projection_1/weights 49152 v 2 384 128 0 128 1 structure_haiku_0020 0 128 1
