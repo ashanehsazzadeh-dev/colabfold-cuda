@@ -1,8 +1,8 @@
-// The triangle multiplication in output blocks on f16 operands, shared by native/af2 and native/ef2 (each
-// includes it after its own ltGemm): the f32 port of the same scheme is native/af3's triangleBlocked.
+// The triangle multiplication in output blocks on f16 operands, shared by cuda/af2 and cuda/esmfold2 (each
+// includes it after its own ltGemm): the f32 port of the same scheme is cuda/af3's triangleBlocked.
 #pragma once
 // ---------------------------------------------------------------- the triangle multiplication in blocks
-// (native/af3's triangleBlocked, with AlphaFold 2's biases and its projection halves one after the other)
+// (cuda/af3's triangleBlocked, with AlphaFold 2's biases and its projection halves one after the other)
 struct TriRect2 { int i0, I, j0, J; size_t size() const { return (size_t)I * J; } };
 __device__ __forceinline__ size_t rect2Pair(const TriRect2& r, size_t q, int n) {
   size_t i = r.i0 + q / r.J, j = r.j0 + q % r.J;
@@ -70,7 +70,7 @@ __global__ void rect2GatedAddK(float* pair, const float* t1, const half* t2, Tri
 // The driver, on the caller's weights: the LayerNorm in, one [projection | gate] (C, 2C) f16 matrix and its
 // optional 2C bias per operand (side 0 = a), the centre norm, the output projection and the gating linear
 // (f16, optional biases). The fixed operand b is built whole, then per block of OUTPUT rows (outgoing) or
-// columns (incoming) the free operand, the contraction and the output - see native/af3's triangleBlocked
+// columns (incoming) the free operand, the contraction and the output - see cuda/af3's triangleBlocked
 // for why the incoming blocks are columns.
 struct TriBlockedW {
   const float *lnScale, *lnOffset; const half *wA, *wB; const float *bA, *bB;

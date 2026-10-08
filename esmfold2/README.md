@@ -16,22 +16,22 @@ It runs:
 The input is the page's own: `export_input.mjs` calls `featuriseForEsmfold2` and
 `languageModelInput` (shared/esmfold2/featurise.js), and the PDB is the page's writer's records.
 Beside it every fold writes AlphaFold 3's `<stem>_confidences.json` (the expected PAE, `token_plddts`,
-the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as native/af3 does -
-what the CUDA backend (tools/native_worker.py) hands the page. The 300M checkpoint folds through the
+the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as cuda/af3 does -
+what the CUDA backend (cuda/worker.py) hands the page. The 300M checkpoint folds through the
 same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-300m-int3`).
 
 ## Run
 
 ```
-native/ef2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
-native/ef2/fold 1brs.pdb --sequence=<A>:<D>                  # chains joined by ':'
-native/ef2/fold gol.pdb --sequence=<SEQ> --ligands=GOL --modify=SEP@3
-native/ef2/fold dna.pdb --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
-native/ef2/fold lig.pdb --sequence=<SEQ> "--smiles=OCC(O)CO"
-native/ef2/fold kras.pdb --job=tools/fixtures/af3-jobs/kras_g12c_sotorasib.json
+cuda/esmfold2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
+cuda/esmfold2/fold 1brs.pdb --sequence=<A>:<D>                  # chains joined by ':'
+cuda/esmfold2/fold gol.pdb --sequence=<SEQ> --ligands=GOL --modify=SEP@3
+cuda/esmfold2/fold dna.pdb --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
+cuda/esmfold2/fold lig.pdb --sequence=<SEQ> "--smiles=OCC(O)CO"
+cuda/esmfold2/fold kras.pdb --job=tools/fixtures/af3-jobs/kras_g12c_sotorasib.json
 ```
 
-The input options are native/af3's exporter's, resolved the same way:
+The input options are cuda/af3's exporter's, resolved the same way:
 - `--kinds`: one per chain, protein, dna or rna.
 - `--ligands`: CCD codes, fetched from the RCSB.
 - `--smiles`: built by src/chem.
@@ -42,17 +42,17 @@ The input options are native/af3's exporter's, resolved the same way:
 All nine of AlphaFold 3's loadable example jobs fold. On the covalent KRAS/sotorasib job, Cys12 SG to
 the ligand's C25 is 1.73 Å: bonded, through the declared bond.
 
-`fold` builds `ef2` if it is missing and reads the page's own published bundles as they are - the int5
-trunk and the int3 ESM-C, fetched once by `native/fetch_bundles.py` from their Hugging Face remotes, 0.35 GB:
-their codes go to the device and are decoded there (native/af3's `Model::loadBundle`; bit-identical to
+`fold` builds `esmfold2` if it is missing and reads the page's own published bundles as they are - the int5
+trunk and the int3 ESM-C, fetched once by `cuda/fetch_bundles.py` from their Hugging Face remotes, 0.35 GB:
+their codes go to the device and are decoded there (cuda/af3's `Model::loadBundle`; bit-identical to
 decoding them on the host, and the load is 127 against 241 ms for the float32 file).
 
 The quantisation costs accuracy, measured on the gate's cases: 6MRR 0.84 -> 1.42 A (pLDDT 78.3 -> 77.2),
 1BRS 0.53 -> 0.92 A, ligand bonds 0.047 -> 0.115 A rms, nucleic 0.036 -> 0.063, KRAS pLDDT 88.1 -> 83.7
 with the covalent SG-C25 still bonded (1.79 A). The float32 export (`export_weights.mjs`, 2.9 GB, from
-the unpublished float32 bundles) is what the oracle checks below use, through `ef2 --weights=`. It then starts `ef2` while the input is exported. `ef2`
+the unpublished float32 bundles) is what the oracle checks below use, through `esmfold2 --weights=`. It then starts `esmfold2` while the input is exported. `esmfold2`
 uploads the weights and, during the upload, warms up on a synthetic input of up to 96 tokens. It folds
-with `--fast`; flags after `--` go to `ef2` (`--seed=`, `--steps=`, `--inputs-window=`).
+with `--fast`; flags after `--` go to `esmfold2` (`--seed=`, `--steps=`, `--inputs-window=`).
 
 The weights come from two float32 bundles: `model-esmc-600m-f32`, and `model-esmfold2-conf-f32`.
 The second is biohub's trunk plus Synthyra's head:
@@ -62,15 +62,15 @@ python3 tools/export_esmfold2_trunk.py --esmfold2 esmfold2-fast-600m --out model
     --confidence ~/.cache/huggingface/hub/models--Synthyra--ESMFold2-600/snapshots/*/model.safetensors
 ```
 
-`ef2` refuses weights without a head, as the page does.
+`esmfold2` refuses weights without a head, as the page does.
 
 ## The released models: ESMFold2-Fast and ESMFold2
 
 The same binary folds biohub's two released checkpoints, which the page does not ship (their tower is ESM-C 6B):
 
 ```
-native/ef2/fold 6mrr.pdb --model=esmfold2-fast --sequence=GWSTELEKHREEL...
-native/ef2/fold 6mrr.pdb --model=esmfold2 --sequence=GWSTELEKHREEL... --a3m=<one A3M per protein chain>
+cuda/esmfold2/fold 6mrr.pdb --model=esmfold2-fast --sequence=GWSTELEKHREEL...
+cuda/esmfold2/fold 6mrr.pdb --model=esmfold2 --sequence=GWSTELEKHREEL... --a3m=<one A3M per protein chain>
 ```
 
 What they add over the experimental tier:
@@ -139,7 +139,7 @@ and its loader always takes ESM-C in bf16, so neither is a float32 reference. Th
 every seam, then runs Synthyra's head on the fold's own trunk pair and coordinates.
 
 `--float32-attention` neutralises the one bf16 cast the module makes whatever the model's dtype: q, k
-and v of every atom attention. That is the control `ef2 --atom-f32` is held to. 6MRR:
+and v of every atom attention. That is the control `esmfold2 --atom-f32` is held to. 6MRR:
 
 | seam | float32 | `--fast` |
 |---|---:|---:|
@@ -184,14 +184,14 @@ Against the crystals neither wins everywhere:
 
 ## `--fast`
 
-**The 256-channel pair track, on fused kernels of its own** (`src/fused256.cuh`). native/af3's fused kernels hold
+**The 256-channel pair track, on fused kernels of its own** (`src/fused256.cuh`). cuda/af3's fused kernels hold
 a whole 128-wide tile or weight on the chip; at 256 channels that is 255 registers a thread
 or more shared memory than a block gets. Its fused transition measured slower (504 against
 466 ms), so these stream instead:
 
 | kernel | does | 261 tokens, 4 passes |
 |---|---|---:|
-| `triIn256K` | LN, projection and gate, the interleaved a/b split into padded planes, the gating linear | 89 ms (native/af3's `triInK` at 256: 110) |
+| `triIn256K` | LN, projection and gate, the interleaved a/b split into padded planes, the gating linear | 89 ms (cuda/af3's `triInK` at 256: 110) |
 | `triangleOutK` | the centre norm, the output projection (weight streamed 32 columns at a time), the gate and the residual | 79 ms (unfused: ~100) |
 | `transitionUpK` | LN, the [gate, value] widening and SwiGLU: the 2I-wide rows never leave the chip | 93 ms (unfused: ~100) |
 
@@ -227,7 +227,7 @@ across the graph and warm-up arms, the denoiser 3.3e-4 against the oracle under 
 - **One step is captured as a CUDA graph and replayed** (`--no-sampler-graph`): the noise level's
   scalars live on the device, so the graph serves every level.
 - **The pooling walks each token's atoms**, not every atom for every token (5.8 ms at 261).
-- **Every weight starts on 16 bytes on the device** (native/af3's loader lays the file out so, for
+- **Every weight starts on 16 bytes on the device** (cuda/af3's loader lays the file out so, for
   all three ports): cuBLAS was choosing its align1 kernels for most of them, and a batched GEMM,
   which cannot see its pointers, faulted. That alone took the sampler from 54 to 32 ms on 6MRR.
 
@@ -257,7 +257,7 @@ Elsewhere:
 The fold's own compute is 0.09 and 0.40 s of that. The rest:
 - **The CUDA context: 0.20 s.** Created while the input is exported (0.16 s).
 - **The weights, read with `pread` into pinned buffers rather than mapped: 0.24 s for 2.9 GB.**
-  native/af3's loader, so all three ports read this way. A mapping cost page faults to read, and
+  cuda/af3's loader, so all three ports read this way. A mapping cost page faults to read, and
   275 ms to tear down when the process exited, after the PDB was written. A file is mapped now only
   when the host reads one of its entries.
 - **The warm-up runs while the weights are still arriving** (`M.uploadAsync`). Its kernels read a copy
@@ -268,9 +268,9 @@ The fold's own compute is 0.09 and 0.40 s of that. The rest:
   261 tokens cost 0.2 s. The warm-up loads kernel modules and cuBLAS plans, and 96 tokens is already
   in the fused kernels' range.
 
-- **`fold` returns once the PDB is written.** On success `ef2 --detach-output` prints `ef2: done` and
+- **`fold` returns once the PDB is written.** On success `esmfold2 --detach-output` prints `ef2: done` and
   closes stdout, and the driver releases the device after the wrapper has returned (0.14 s), as
-  native/af3's does.
+  cuda/af3's does.
 
 `EF2_STARTUP=1` prints the context and upload times.
 
@@ -278,7 +278,7 @@ The fold's own compute is 0.09 and 0.40 s of that. The rest:
 
 Peak device memory at 783 tokens (5CAJ's chain three times), `--fast`: **15.9 → 6.8 GB**.
 - The ESM-C tower's four matrices a block run on their f16 mirror (`gemmH`), and their f32 device copy
-  is dropped once the mirror is built (native/af3's `compactWeights`): 2.29 GB, the bulk of the 2.9 GB of
+  is dropped once the mirror is built (cuda/af3's `compactWeights`): 2.29 GB, the bulk of the 2.9 GB of
   weights. LM pair 2.4e-4 against the oracle, as under TF32, and slightly faster (783 tokens: 58.9 against
   61.2 ms). `--no-tower16` keeps the f32 copies.
 - From ~350 tokens (a pair over 128 MB) each phase gives its predecessor's scratch back. Below that the
@@ -301,8 +301,8 @@ Peak device memory at 783 tokens (5CAJ's chain three times), `--fast`: **15.9 �
 ## Gate
 
 ```
-python3 native/ef2/gate.py            # folds against gate-baseline.json, oracles against their bounds
-python3 native/ef2/gate.py --write
+python3 cuda/esmfold2/gate.py            # folds against gate-baseline.json, oracles against their bounds
+python3 cuda/esmfold2/gate.py --write
 ```
 
 The folds run on the published bundles (as `fold` does); the oracle checks on the float32 export.
@@ -318,14 +318,14 @@ The folds run on the published bundles (as `fold` does); the oracle checks on th
 | RNA hairpin | nucleic bonds 0.063 | 60.07 | 0.063 |
 | KRAS + sotorasib (AF3's job) | ligand bonds 0.031, SG-C25 1.79 Å | 83.70 | 0.911 |
 
-Bond rms is against CCD ideals, scored by `native/af3/bonds.mjs`; it may move 0.01 Å. The covalent
+Bond rms is against CCD ideals, scored by `cuda/af3/bonds.mjs`; it may move 0.01 Å. The covalent
 distance must stay under 2.2 Å, which is bonded and not merely near.
 
 The gate also checks every `data-*/` that has an `oracle-f32att/`, in both precisions:
 
 ```
-node --js-float16array native/ef2/export_input.mjs native/ef2/data-x --sequence=...
-~/venv_ef2/bin/python native/ef2/oracle.py native/ef2/data-x --out native/ef2/data-x/oracle-f32att --float32-attention
+node --js-float16array cuda/esmfold2/export_input.mjs cuda/esmfold2/data-x --sequence=...
+~/venv_ef2/bin/python cuda/esmfold2/oracle.py cuda/esmfold2/data-x --out cuda/esmfold2/data-x/oracle-f32att --float32-attention
 ```
 
 I tightened its bounds once to confirm it fails.
@@ -344,19 +344,19 @@ I tightened its bounds once to confirm it fails.
 
 ## How large a fold fits (in progress)
 
-"Short of room" is native/af3's free-memory line now (2026-10-07; `shortPair`, common.cuh): 18x the f32 pair
+"Short of room" is cuda/af3's free-memory line now (2026-10-07; `shortPair`, common.cuh): 18x the f32 pair
 against the room this process had at its first ask, where it was a 64th of the card - 790 residues on 40 GB, ~480 on
 a T4. At 1044 residues on the A100 the ordinary paths take the trunk 3424 -> 3197 ms (a cold fold) for a peak of 9.0
 GB against 7.8; under a simulated T4 (all but 14.6 GiB held, its shared-memory limit) 780 residues fold on the
-ordinary paths in ~6.7 GB. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule. (native/af2 keeps the old rule: at 1275
+ordinary paths in ~6.7 GB. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule. (cuda/af2 keeps the old rule: at 1275
 residues its two modes are 9.90 against 9.84 s.)
 
 On a card short of room (`shortPair`): **z_init is streamed** - it is row-local (the language model's pair
 term comes from per-token states through a pair MLP, a block of rows at a time), so each recycle makes it
 a block at a time and adds it into z, in the stored form's block size and order: byte-identical, and
 neither z_init nor the language model's pair (two 256-channel f32 pairs) is kept. The **triangle
-multiplication goes in output blocks** (`triangleBlockedEf2`, on native/af3/src/triblocked.cuh, shared
-with native/af2) where the whole form would not fit with room to spare. `LOCALFOLD_BIG=1` forces both;
+multiplication goes in output blocks** (`triangleBlockedEf2`, on cuda/af3/src/triblocked.cuh, shared
+with cuda/af2) where the whole form would not fit with room to spare. `LOCALFOLD_BIG=1` forces both;
 6MRR 1.422 A either way, and check-native-worker passes under it. A simulated T4 folds 1,600 residues.
 On the same short card the pair transition normalises a chunk of rows at a time (the whole f16 normalised
 pair was 2.95 GB at 2,400), the confidence head's last call normalises the trunk's z in place and parks its

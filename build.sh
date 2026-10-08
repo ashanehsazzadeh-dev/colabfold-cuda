@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Build the native ports for this machine's GPU:
 #
-#   bash native/build.sh [af3] [af2] [ef2]      (all three when none is named)
+#   bash cuda/build.sh [af3] [af2] [esmfold2]      (all three when none is named)
 #
 # Each port is compiled for the card nvidia-smi reports (sm_75 a T4, sm_89 an L4, sm_80 an A100), the three
 # in parallel, each to a temporary file moved into place only when whole - so native/<port>/<port> either
 # does not exist or is a finished binary, and a fold never starts on half of one. While it runs,
-# /tmp/localfold-native-build holds this script's pid (tools/native_worker.py waits on it rather than
+# /tmp/localfold-native-build holds this script's pid (cuda/worker.py waits on it rather than
 # refusing a fold that arrives mid-build); the log is /tmp/localfold-native-build.log. A port already
 # built for this card from these sources is left alone.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-ports=("$@"); [ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
+ports=("$@"); [ ${#ports[@]} -gt 0 ] || ports=(af3 af2 esmfold2)
 cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
 [ -n "$cc" ] || { echo "no NVIDIA GPU (nvidia-smi says nothing)" >&2; exit 1; }
 arch="sm_$cc"
@@ -20,12 +20,12 @@ echo $$ > "$marker"; trap 'rm -f "$marker"' EXIT
 : > "$log"
 pids=()
 for port in "${ports[@]}"; do
-  case "$port" in af3|af2) fast=--use_fast_math ;; ef2) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
+  case "$port" in af3|af2) fast=--use_fast_math ;; esmfold2) fast="" ;; *) echo "unknown port $port" >&2; exit 1 ;; esac
   # AF3 - the page's default model, so usually the first fold - at full priority and the others niced: a
   # Colab VM has two cores and three compiles, and the first fold waits only on its own port's binary
   prio=""; [ "$port" = af3 ] || prio="nice -n 10"
   out="$here/$port/$port"
-  # (the stamp is the card AND the sources - every port includes native/af3/src's shared headers - so a
+  # (the stamp is the card AND the sources - every port includes cuda/af3/src's shared headers - so a
   # checkout that changed a kernel rebuilds rather than keep the last binary)
   stamp="$arch $(cat "$here/$port"/src/*.cu* "$here"/af3/src/*.cuh | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then continue; fi

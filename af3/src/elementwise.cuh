@@ -1,4 +1,4 @@
-// Element-wise and row kernels every port had its own copy of (native/af2, native/ef2, native/af3 - the same
+// Element-wise and row kernels every port had its own copy of (cuda/af2, cuda/esmfold2, cuda/af3 - the same
 // computation under the same name, renamed variables apart), here once. Included by common.cuh.
 #pragma once
 
@@ -103,7 +103,7 @@ __global__ void layerNormVK(const float* __restrict__ x, half* __restrict__ y, s
                             (v[k][u + 1] - mean) * inv * scale[c + u + 1] + offset[c + u + 1]);
   }
 }
-// the outer product mean's permute and residual (native/af2 and native/af3 each had both)
+// the outer product mean's permute and residual (cuda/af2 and cuda/af3 each had both)
 // [(bi, c), (j, e)] -> [(bi, j), (c, e)]
 template <class T>
 __global__ void opmPermuteK(const T* in, T* out, int Bi, int n, int O) {

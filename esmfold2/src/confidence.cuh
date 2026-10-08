@@ -243,7 +243,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   return out;
 }
 
-// AlphaFold 3's confidence files beside the PDB, in native/af3's layout (its sampler.cuh) so one reader
+// AlphaFold 3's confidence files beside the PDB, in cuda/af3's layout (its sampler.cuh) so one reader
 // takes all three ports: <stem>_confidences.json - the expected PAE, token_plddts (the head's own pooling
 // of its atoms), the token layout (chain letters from asym_id, residue numbers from residue_index) - and
 // <stem>_summary_confidences.json (pTM, ipTM for a complex, mean pLDDT). Atom pLDDTs are the PDB's B factors.

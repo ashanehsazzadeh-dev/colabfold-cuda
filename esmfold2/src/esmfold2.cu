@@ -340,7 +340,7 @@ static int foldInput(const Opts& o, bool warm) {
   freeDenoiser(dn); if (tight) releaseScratch();
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
-    fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see native/ef2/README.md)\n");
+    fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see cuda/esmfold2/README.md)\n");
     return 1;
   }
   if (check && M.has("o/conf/plddt_per_atom")) {        // the head on the reference's own coordinates
@@ -373,11 +373,11 @@ static int foldInput(const Opts& o, bool warm) {
 }
 
 // --detach-output: on success the last line is "ef2: done" and stdout closes, so a caller reading it to
-// its end returns while the driver releases this process's device (0.14 s of exit; native/ef2/fold does)
+// its end returns while the driver releases this process's device (0.14 s of exit; cuda/esmfold2/fold does)
 static bool DETACH = false;
 int main(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
-  // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (native/af3's common.cuh,
+  // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (cuda/af3's common.cuh,
   // shortPair); LOCALFOLD_SHORT_PAIR_TIMES=0 is the old 64th-of-the-card rule
   SHORT_PAIR_TIMES = getenv("LOCALFOLD_SHORT_PAIR_TIMES") ? atof(getenv("LOCALFOLD_SHORT_PAIR_TIMES")) : 18;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, profile = false, stepsGiven = false; std::string warmShape, serveDir;
@@ -410,7 +410,7 @@ int main(int argc, char** argv) {
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
   }
   if (weights.empty() == (foldBundle.empty() || esmcBundle.empty())) {
-    fprintf(stderr, "--weights=<dir> (native/ef2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
+    fprintf(stderr, "--weights=<dir> (cuda/esmfold2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
     return 1;
   }
   auto tStart = std::chrono::steady_clock::now();

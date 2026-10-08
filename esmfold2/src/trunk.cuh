@@ -151,7 +151,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   half* t2 = scratch<half>("ftri.t2", plane * C);
   triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
   TP* prod = scratch<TP>("ftri.prod", plane * C);
-  if constexpr (std::is_same_v<TA, __nv_bfloat16>) {   // native/af3's contraction, a cached plan at every size
+  if constexpr (std::is_same_v<TA, __nv_bfloat16>) {   // cuda/af3's contraction, a cached plan at every size
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod, true);
   } else {
   const float one = 1.f, zero = 0.f;
@@ -230,7 +230,7 @@ __global__ void operandInterleavedK(const float* proj, const float* gate, half* 
   int k = (int)(t / (2 * C)), o = (int)(t % (2 * C));
   w[t] = __float2half(o < C ? proj[(size_t)k * 2 * C + 2 * o + side] : gate[(size_t)k * 2 * C + 2 * (o - C) + side]);
 }
-// the triangle multiplication in output blocks (native/af3/src/triblocked.cuh), for a card short of room
+// the triangle multiplication in output blocks (cuda/af3/src/triblocked.cuh), for a card short of room
 inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   static std::map<std::pair<std::string, int>, half*> ops;
   auto opOf = [&](int side) {

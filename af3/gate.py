@@ -3,9 +3,9 @@ AlphaFold 3 on 5CAJ with its crystal as a template and on the barnase-barstar co
 scored against the deposited structure. The signature of every case (CA RMSD, mean pLDDT, pTM)
 is held to gate-baseline.json; a fold that moves past the tolerance fails the gate.
 
-    python3 native/af3/gate.py                    # check against the baseline
-    python3 native/af3/gate.py --write            # re-record it (after a deliberate change)
-    python3 native/af3/gate.py --only=boltz2,af3  # a subset
+    python3 cuda/af3/gate.py                    # check against the baseline
+    python3 cuda/af3/gate.py --write            # re-record it (after a deliberate change)
+    python3 cuda/af3/gate.py --only=boltz2,af3  # a subset
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """

@@ -16,8 +16,8 @@ ranking CSV, and on request the embeddings and the distogram. 6MRR folds in 0.45
 ## Build and run
 
 ```
-native/af3/fold kras.pdb --job=tools/fixtures/af3-jobs/kras_g12c_sotorasib.json -- --samples=5
-native/af3/fold 5caj.pdb --sequence=<SEQ> --a3m=oracle-dumps/5caj-a.a3m
+cuda/af3/fold kras.pdb --job=tools/fixtures/af3-jobs/kras_g12c_sotorasib.json -- --samples=5
+cuda/af3/fold 5caj.pdb --sequence=<SEQ> --a3m=oracle-dumps/5caj-a.a3m
 ```
 
 `--search` gets the protein chains' alignments from the ColabFold MMseqs2 server - the page's own
@@ -30,7 +30,7 @@ alignment moves this target little: chain A by hand gives 1.836, and 0.289 witho
 Both send the sequences to api.colabfold.com, so they are flags, never defaults.
 
 `fold` builds `af3` if it is missing, reads the model's weights as published - **af3-any-model's
-own int8 blob** for all eight (`af3am-<model>/`, fetched once by `native/fetch_bundles.py
+own int8 blob** for all eight (`af3am-<model>/`, fetched once by `cuda/fetch_bundles.py
 --af3-any-model` from huggingface.co/sokrypton/af3-any-model, the files its JAX backend reads), with
 its codes decoded on the device and `maps/<model>.map` naming each tensor's slice of it (below).
 **AlphaFold 3's are Google DeepMind's parameters, hosted for academic, non-commercial use under its
@@ -44,7 +44,7 @@ against 95.20). A job JSON to a PDB is 1.5 s of wall clock (KRAS with sotorasib)
 its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
 
 ```
-cd native/af3
+cd cuda/af3
 nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread --use_fast_math src/af3.cu -lcublas -lcublasLt -lcupti -ldl -o af3
 node --js-float16array export-model.mjs in --no-weights --family=af3 --sequence=<SEQ> [--a3m=...]
 ./af3 in --bundle=../../af3am-af3 --map=maps/af3.map --fold --fast --out=fold.pdb
@@ -55,8 +55,8 @@ node --js-float16array --max-old-space-size=24000 export-model.mjs data   # + ev
 
 The oracles want the float32 weights (`export-model.mjs weights --weights-only
 --bundle=<f32 manifest>`, then `--weights=weights`), which are not published. A map is regenerated
-only when a bundle is re-exported: `node --js-float16array native/make_map.mjs model-<m>-int5
-<that bundle's --weights-only export> native/af3/maps/<m>.map` finds every native tensor in the
+only when a bundle is re-exported: `node --js-float16array cuda/make_map.mjs model-<m>-int5
+<that bundle's --weights-only export> cuda/af3/maps/<m>.map` finds every native tensor in the
 decoded bundle - a slice of one bundle tensor, zeros, ones, or a per-block LayerNorm scale folded
 into its projection as the page's loader folds it - checked bit for bit, and fails on anything
 else. A fold through a map is byte-identical to one from the export it was made from (all seven).
@@ -288,7 +288,7 @@ alone, residues paired by aligning the sequences (a numbering gap in the referen
 
 ## Many inputs
 
-`native/af3/fold --batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`) in one
+`cuda/af3/fold --batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`) in one
 `af3` process (`af3 dir1,dir2,... --out=a.pdb,b.pdb` underneath): the weights load once and every
 fold after the first skips CUDA's start-up, the weight upload and the first fold's warm-up, and
 each input folds as soon as its export lands - three folds in 2.4 s where three commands take 4.4.
@@ -303,14 +303,14 @@ a command, of which the fold is
 
 ## A resident af3
 
-`native/af3/fold --serve` starts one `af3` (`--serve=DIR`) that keeps the weights on the device and
-every kernel and cuBLAS plan warm; until `native/af3/fold --stop`, every ordinary `fold` command
+`cuda/af3/fold --serve` starts one `af3` (`--serve=DIR`) that keeps the weights on the device and
+every kernel and cuBLAS plan warm; until `cuda/af3/fold --stop`, every ordinary `fold` command
 for that model has its input exported by a resident exporter too (`export-model.mjs --serve`,
 node's module loading being most of an export) and hands it to the server as a job (per-job
 `--samples`, `--steps`, `--recycles`, `--seed`) - 6MRR 0.53 s a command, against 1.00 s starting
 both each time. The outputs are byte-identical either way.
 
-What a warm job costs around the fold, measured through tools/native_worker.py (AF3, 5CAJ, its crystal as the
+What a warm job costs around the fold, measured through cuda/worker.py (AF3, 5CAJ, its crystal as the
 template, A100): 732 ms job to result, of which the trunk and the sampler were ~410. Two host costs grew as the
 square of the length and are gone, byte-identical: the template's distogram crosses as each pair's one-hot BIN
 (`template.k.distogramBin`) instead of 39 floats a pair - the export 1.15 -> 0.76 s and 181 -> 30 MiB at 1,020
@@ -328,7 +328,7 @@ row taken from a two-token input and tiled: 38 MB / 0.50 s and 102 MB / 1.78 s; 
 
 ## The gate
 
-`python3 native/af3/gate.py` folds 6MRR from its sequence through all seven models, plus 5CAJ and
+`python3 cuda/af3/gate.py` folds 6MRR from its sequence through all seven models, plus 5CAJ and
 barnase-barstar with their crystals as templates, scores each against the deposited structure and
 holds RMSD and mean pLDDT to `gate-baseline.json` (0.05 A, 0.5 points; `--write` re-records,
 `--only=` takes models or case names). Run it after any kernel change; it takes about three
@@ -388,7 +388,7 @@ tokens, 11.9 -> 8.2 at 524**, every output identical (`--bench-grid` compares th
 not: 0 of 8,786,432 differ), whole folds 3.99 -> 3.73 s and 18.1 -> 17.2. On the A100 it would be 0.245
 against 0.184 ms, so Ampere keeps `cp.async`.
 
-AF2's strided copy of the kernel (native/af2/src/flash2.cuh) takes the same form there. Its fold with 512
+AF2's strided copy of the kernel (cuda/af2/src/flash2.cuh) takes the same form there. Its fold with 512
 alignment rows at 262 residues moved only 3% (12.25 -> 11.84 s, identical), and the profile says why: the
 two flash kernels fell 2.91 -> 1.99 and 2.39 -> 1.69 s while cuBLAS's GEMMs ROSE 2.21 -> 2.94 - **the T4 is
 power-capped (70 W)**, so a kernel that keeps the card busier lowers the clock for everything else. On a
@@ -413,7 +413,7 @@ tokens 8.11 -> 7.87 s. The T4's register-staged form keeps 64 (48 is slower ther
 
 ## Kernels the three ports share
 
-native/af2 and native/ef2 include this directory's headers, and where two ports had written the same kernel
+cuda/af2 and cuda/esmfold2 include this directory's headers, and where two ports had written the same kernel
 it now lives here once:
 
 | kernel | was | now |
@@ -447,7 +447,7 @@ protenix2 (256 channels), OpenDDE (384) and IntelliFold-2 (512) are 2.4x, 4x and
 at 262 tokens - no more than their widths predict (attention heads 8, 12 and 8 x 64 against 4; projections
 by the width squared) - but their unfused path spends about a third of it in LayerNorm, gate, SwiGLU and
 add passes. ESMFold2's port already had fused kernels for a 256-channel track that stream their weights
-in narrow steps (two blocks an SM where native/af3's 128-channel ones would need 255 registers); they now
+in narrow steps (two blocks an SM where cuda/af3's 128-channel ones would need 255 registers); they now
 live in src/fused256.cuh and protenix2 takes them from 80 tokens - triangle in, the f16 contraction,
 triangle out, and the transition's widening ahead of cuBLAS's second GEMM: **trunk 1259 -> 1180 ms (6.4%)
 at 262 tokens**, templated 5CAJ 0.191 A either way (`test:native` holds it). At 384 and 512 channels the
@@ -940,9 +940,9 @@ the first choice and padded the fused kernels' rows for nothing (68 tokens: 96^2
   256 a block), the rest read from whatever memory the buffer landed in - a fold that depended on
   the memory layout, invisible until the layout changed.
 - **What is left at the floor is the weights, twice**: the file's f32 device copy and, on `--fast`,
-  its f16 mirror (3.8 GB in use at "trunk built" with 0.04 of scratch). native/ef2 drops the ESM-C
+  its f16 mirror (3.8 GB in use at "trunk built" with 0.04 of scratch). cuda/esmfold2 drops the ESM-C
   tower's f32 copy after mirroring (`compactWeights`, 2.2 GB) because its tower reads only the mirror.
-  native/af3 cannot do that blind: layer-norm scales, biases and the f32 conditioning GEMMs read the f32
+  cuda/af3 cannot do that blind: layer-norm scales, biases and the f32 conditioning GEMMs read the f32
   copy, and a path a first fold did not take (templates, an alignment, a ligand) may read one later -
   so it wants the set of f32 readers named, as ef2's `towerHalf` names its own.
 
@@ -990,7 +990,7 @@ card spare; fixed then, so a warm fold decides as a cold one does, and a second 
 where a card fraction could not). The ordinary paths peak at 14-15x the f32 pair beyond what is resident by then
 (AlphaFold 3 32.7 GB at 2000 tokens on a 2.05 GB pair, OpenDDE 16.3 GB at 765 on 0.90). On this A100 the room
 reads 32-35 GB, so the line is ~1940 tokens for AlphaFold 3, ~1090 for OpenDDE, ~930 for IntelliFold-2 and ~1360
-at 256 channels. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule; native/af2 and native/ef2 keep it until measured.
+at 256 channels. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule; cuda/af2 and cuda/esmfold2 keep it until measured.
 One fold, 25 steps, single sequence, the two rules (2026-10-07):
 
 | | tokens | old rule | free-memory rule | peak |
@@ -1074,7 +1074,7 @@ Every input converged at the earliest pass the rule allows (0.02 A on the confid
 
 ### 🔴 5,000 tokens on a 40 GB A100
 
-`native/af3/fold` folds a **5,000-token** chain on this A100 at a **35.0 GB** peak in 12.2 minutes (trunk
+`cuda/af3/fold` folds a **5,000-token** chain on this A100 at a **35.0 GB** peak in 12.2 minutes (trunk
 11.0, diffusion at 100 steps 1.0, confidence 0.2), every consecutive CA-CA in band (median 3.913 A).
 4,192 tokens: 34.4 GB, 6.5 minutes. What it took, beyond the stage releases above - each only on a card
 short of room, so a fold that fits runs exactly as before (68, 262 and 1572 tokens byte-identical):

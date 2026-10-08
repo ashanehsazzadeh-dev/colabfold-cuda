@@ -118,7 +118,7 @@ constexpr uint32_t ONES_H2 = 0x3C003C00u;      // half2(1, 1)
 // in a T4's 64 KB. The same arithmetic in the same order: the output is identical.
 // STRIDED: rows and positions at arbitrary strides (elements) - an attention ACROSS a tensor's leading axis
 // (an MSA's columns, the triangle's ending node) read where the tensor lies rather than from a transposed
-// copy; native/af2 runs it. Without it the addressing is the dense [rows][positions][4W] layout's, in the
+// copy; cuda/af2 runs it. Without it the addressing is the dense [rows][positions][4W] layout's, in the
 // same 32-bit arithmetic as always (the strides would cost registers the dense form has none to spare).
 // F16S (unmasked only): the scores accumulated in f16 - the bias tile IS the MMA's accumulator input, the row max
 // and the subtraction packed half2 ops, the subtraction's result already the exponent's packed input - where

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The native AlphaFold 2 in one command:
 #
-#   native/af2/fold <out.pdb> --sequence=<SEQ>[:<SEQ>...] [--a3m=<path>] [--model=model_1_ptm] [-- <af2 flags>]
-#   native/af2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
-#   native/af2/fold 1brs.pdb --sequence=<A>:<B> --model=model_1_multimer_v3
-#   native/af2/fold 5caj.pdb --sequence=<SEQ> --template=5caj.pdb:A       (1brs: --template=1brs.pdb:A+D)
+#   cuda/af2/fold <out.pdb> --sequence=<SEQ>[:<SEQ>...] [--a3m=<path>] [--model=model_1_ptm] [-- <af2 flags>]
+#   cuda/af2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
+#   cuda/af2/fold 1brs.pdb --sequence=<A>:<B> --model=model_1_multimer_v3
+#   cuda/af2/fold 5caj.pdb --sequence=<SEQ> --template=5caj.pdb:A       (1brs: --template=1brs.pdb:A+D)
 #
 # --model is model_1_ptm or model_1_multimer_v3: the two the page publishes whole (its other four of
 # each are deltas against these), read as the page reads them - the bundle (model/, model-multimer/,
-# fetched once by native/fetch_bundles.py) as it is, through maps/<model>.map. Input flags (--sequence, --a3m, --search, --template, --recycles,
+# fetched once by cuda/fetch_bundles.py) as it is, through maps/<model>.map. Input flags (--sequence, --a3m, --search, --template, --recycles,
 # --max-msa, --max-extra, --seed) go to export_input.mjs; flags after -- go to ./af2, which runs --fast.
 set -euo pipefail
 # the GPU's own architecture (sm_80 an A100, sm_75 a T4, ...); sm_80 when nvidia-smi cannot say
@@ -32,7 +32,7 @@ case "$model" in
   model_1_multimer_v3) family=multimer; bundle="$repo/model-multimer" ;;
   *) echo "no published bundle for $model (model_1_ptm, model_1_multimer_v3)" >&2; exit 1 ;;
 esac
-[ -f "$bundle/manifest.json" ] || python3 "$repo/native/fetch_bundles.py" "$family" >&2
+[ -f "$bundle/manifest.json" ] || python3 "$repo/cuda/fetch_bundles.py" "$family" >&2
 wflags=(--bundle="$bundle" --map="$here/maps/$model.map")
 tmp="$(mktemp -d -p /dev/shm 2>/dev/null || mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 # af2 starts first and warms up - the CUDA context, the weights on the device, then the embedder and

@@ -59,7 +59,7 @@ __global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-h
 inline size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked tensor holds, on a card short of room
 // ---------------------------------------------------------------- the pair in bf16 (AF2_P16)
 // Where every update the stacks run has a bf16-pair form (af2Pair16Ok), the pair is held in bf16 from the embedder
-// to the end of the Evoformer: the stacks' pair kernels take it through native/af3's PAIR16 (set around them in
+// to the end of the Evoformer: the stacks' pair kernels take it through cuda/af3's PAIR16 (set around them in
 // evoformerBlock), the embedder and the templates add into it here, and after the stacks it is converted once into
 // the recycled pair (f32), which the structure module, the heads and the next pass's embedder read.
 // LOCALFOLD_PAIR_F32=1 keeps the f32 pair.
@@ -362,7 +362,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
   int L = t.L; size_t pairs = (size_t)L * L, rows = (size_t)rowsN * L;
   std::string R = S + "msa_row_attention_with_pair_bias";
   if (FAST) {
-    // the pair bias straight from the pair: native/af3's lnHeadsK (LN + the projection to 16 columns, H of
+    // the pair bias straight from the pair: cuda/af3's lnHeadsK (LN + the projection to 16 columns, H of
     // them live) in chunks, then laid out with the pair mask - no LN'd copy of the pair, no GEMM
     const half* bias;
     {
@@ -470,7 +470,7 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
 }
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
-  // at 128 channels (the pair stacks) native/af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
+  // at 128 channels (the pair stacks) cuda/af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
   // rows and the widened ones never written
   if (FAST && fusedTransitionRaw<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
@@ -481,7 +481,7 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
     // in row chunks of ~128 MB of the widened rows (the whole widened tensor was 1.26 GB of a pair track
     // at 783 residues; a chunk of 2^15+ rows keeps the GEMMs as fast)
     // (at 256 channels - the MSA stacks - the LayerNorm and the widening as one kernel was measured and is
-    // slower: native/af3's transitionUpK in a ReLU-with-bias form, writing these augmented rows, 182.8 ms
+    // slower: cuda/af3's transitionUpK in a ReLU-with-bias form, writing these augmented rows, 182.8 ms
     // over 5CAJ's 576 calls against 117.8 for the LN plus this GEMM it replaced, and 181.6 at two tiles a
     // warp. At 256 channels its m16-a-warp MMAs read each weight fragment for one MMA; cuBLAS does better.)
     size_t chunk = std::min(rows, std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))));
@@ -682,7 +682,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     }
   }
   // a, b and the contraction's product in bf16 (f32's range at half the bytes - f16's range is what overflows),
-  // as native/af3 has them and as AlphaFold 2's own trunk runs (global_config.bfloat16): the output kernel then
+  // as cuda/af3 has them and as AlphaFold 2's own trunk runs (global_config.bfloat16): the output kernel then
   // stages half the product and takes its persistent form. AF2_TRI_F32=1 keeps the f32 product.
   static const bool triBf16 = !getenv("AF2_TRI_F32");
   if (FAST && FUSED_TRIANGLE && C == 128 && triBf16 && triFusedFits<__nv_bfloat16>()) {
@@ -706,7 +706,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     return;
   }
   if (FAST && FUSED_TRIANGLE && C == 128 && triFusedFits<float>()) {
-    // native/af3's fused kernels (fast.cuh, triFusedWeights): LN, the gated projections and the gating
+    // cuda/af3's fused kernels (fast.cuh, triFusedWeights): LN, the gated projections and the gating
     // linear in one kernel, AF2's contraction, then the centre norm, the output projection and the gate
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
@@ -727,7 +727,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     return;
   }
   // a T4, where neither fused form above fits (the output kernel holds the whole 128 x 128 weight, 71 KB):
-  // native/af3's streaming triangle kernels at 128 channels, biased, the weight 16 columns a stage (~35 KB),
+  // cuda/af3's streaming triangle kernels at 128 channels, biased, the weight 16 columns a stage (~35 KB),
   // the contraction f16 into f32 (no bf16 MMA there)
   if (FAST && FUSED_TRIANGLE && C == 128 && L >= 80 &&
       fitsSmem(std::max(triIn256Smem<half>(128, 8), triangleOutSmem<128, 4, float, 32, float>()))) {
@@ -890,7 +890,7 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
   }
 }
 inline bool FUSED_GRID_AF2 = !getenv("LOCALFOLD_AF2_UNFUSED_GRID");
-// The triangle attention on native/af3's fused grid kernels: LN + q/k/v/gate (+ the gate bias) + the pair
+// The triangle attention on cuda/af3's fused grid kernels: LN + q/k/v/gate (+ the gate bias) + the pair
 // bias projection in one kernel reading the ending node's rows transposed where they lie, the flash
 // kernel, and the output projection (+ its bias) added into the pair - transposed in place for the ending
 // node, so no gather, no scatter and no LN'd copy of the pair. One pass where the q/k/v/gate are a 32nd of

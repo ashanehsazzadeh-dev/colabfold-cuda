@@ -1,17 +1,17 @@
 """The native ESMFold2's regression gate, two arms:
 
-  folds    - real targets through native/ef2/fold (--fast), scored against the deposited structure
-             (native/af3/score.py: CA RMSD after superposition, the chain check). Each case's
+  folds    - real targets through cuda/esmfold2/fold (--fast), scored against the deposited structure
+             (cuda/af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
-  oracles  - every native/ef2/data-*/ that carries an oracle-f32att/ (oracle.py --float32-attention:
+  oracles  - every cuda/esmfold2/data-*/ that carries an oracle-f32att/ (oracle.py --float32-attention:
              biohub's forward with its bf16 atom attention neutralised, Synthyra's confidence head),
              run in float32 (--atom-f32) and in --fast: the last trunk pass, the first denoiser call
              and the per-atom pLDDT held to it - 1e-5 in float32 (they are 1e-7..1e-6), 5e-3 in --fast.
              The data directories are gitignored and built by hand (export_input.mjs + oracle.py).
 
-    python3 native/ef2/gate.py                 # both arms against the baseline
-    python3 native/ef2/gate.py --write         # re-record the fold baseline
-    python3 native/ef2/gate.py --only=folds    # one arm (or a case name)
+    python3 cuda/esmfold2/gate.py                 # both arms against the baseline
+    python3 cuda/esmfold2/gate.py --write         # re-record the fold baseline
+    python3 cuda/esmfold2/gate.py --only=folds    # one arm (or a case name)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -60,7 +60,7 @@ def fold_cases():
         ("5caj", [f"--sequence={chain_sequence(c5caj, 'A')}"], [c5caj, "A"]),
         ("1brs-complex", [f"--sequence={chain_sequence(c1brs, 'A')}:{chain_sequence(c1brs, 'D')}"], [c1brs, "A,D"]),
         # what a plain protein never reaches - a ligand and an atomised modified residue, a DNA duplex, an
-        # RNA hairpin - scored on bond geometry too (native/af3/bonds.mjs: rms against CCD ideals, A)
+        # RNA hairpin - scored on bond geometry too (cuda/af3/bonds.mjs: rms against CCD ideals, A)
         ("6mrr-gol-sep3", [f"--sequence={SEQ_6MRR}", "--ligands=GOL", "--modify=SEP@3"], [c6mrr], "GOL,SEP"),
         ("dna-duplex", ["--sequence=GCGATCGATCGC:GCGATCGATCGC", "--kinds=dna,dna"], None, "DA,DC,DG,DT"),
         ("rna-hairpin", ["--sequence=GGCGCUUCGGCGCC", "--kinds=rna"], None, "A,C,G,U"),
@@ -81,7 +81,7 @@ def run_fold(name, inputs, ref, codes=None):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
     rmsd = None
     if ref:
-        s = subprocess.run([sys.executable, os.path.join(REPO, "native", "af3", "score.py"), pdb, *ref],
+        s = subprocess.run([sys.executable, os.path.join(REPO, "cuda", "af3", "score.py"), pdb, *ref],
                            capture_output=True, text=True)
         r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
         if not r:
@@ -90,7 +90,7 @@ def run_fold(name, inputs, ref, codes=None):
     timing = re.search(r"sampler ([\d.]+) ms", text)
     got = {"rmsd": rmsd, "plddt": float(m.group(1)), "ptm": m.group(2), "ms": float(timing.group(1)) if timing else None}
     if codes:
-        b = subprocess.run(["node", os.path.join(REPO, "native", "af3", "bonds.mjs"), pdb, codes], capture_output=True, text=True).stdout
+        b = subprocess.run(["node", os.path.join(REPO, "cuda", "af3", "bonds.mjs"), pdb, codes], capture_output=True, text=True).stdout
         for cls in ("ligand", "nucleic"):
             v = re.search(cls + r" ([\d.]+)", b)
             if v: got[cls] = float(v.group(1))
@@ -111,7 +111,7 @@ def oracle_cases():
 
 
 def run_oracle(data, fast):
-    cmd = [os.path.join(HERE, "ef2"), data, f"--weights={os.path.join(HERE, 'weights')}",
+    cmd = [os.path.join(HERE, "esmfold2"), data, f"--weights={os.path.join(HERE, 'weights')}",
            f"--oracle={data}/oracle-f32att", "--atom-f32", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr

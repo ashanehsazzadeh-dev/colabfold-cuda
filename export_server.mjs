@@ -1,13 +1,13 @@
 // An exporter kept loaded between requests:
 //
-//   node --js-float16array native/export_server.mjs <exporter.mjs> <dir>
+//   node --js-float16array cuda/export_server.mjs <exporter.mjs> <dir>
 //
 // Loading an exporter's modules is most of a run (~180 ms of AF3's 220 ms export), so this imports the
 // exporter once a request with that request's arguments - `${exporter}?request=N`, a new instance of the
 // exporter's own module while every module it imports stays cached. A request is <dir>/<id>.req (renamed
 // into place), a JSON list of the exporter's arguments; what it printed goes to <id>.log, and it ends with
 // <id>.ok, or <id>.err holding the error's message and stack. A request of ["quit"] stops the server.
-// tools/native_worker.py and native/af3/fold use it.
+// cuda/worker.py and cuda/af3/fold use it.
 import { readFileSync, readdirSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -38,7 +38,7 @@ for (let n = 0; ; ) {
   try {
     await import(`${url}?request=${n++}`);
   } catch (error) {
-    // (an exporter that stops after a first phase on purpose - native/af2/export_input.mjs's --search-out -
+    // (an exporter that stops after a first phase on purpose - cuda/af2/export_input.mjs's --search-out -
     // says so with `phaseDone`: a success)
     failed = error?.phaseDone ? undefined : error;
   }

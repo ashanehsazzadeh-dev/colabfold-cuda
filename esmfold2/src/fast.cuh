@@ -1,9 +1,9 @@
 // --fast: f16 activations into tensor-core GEMMs (f32 accumulation) through cuBLASLt, the triangle's
-// contraction on zero-padded f16 planes, residual streams kept f32 - native/af2's recipe, the bundle's
+// contraction on zero-padded f16 planes, residual streams kept f32 - cuda/af2's recipe, the bundle's
 // own layout (a triangle's a and b interleaved per channel, a transition's widening [gate | value]).
 #pragma once
 #include "ops.cuh"
-#include "../../af3/src/fusedtransition.cuh"     // native/af3's fused kernels, templated on the width
+#include "../../af3/src/fusedtransition.cuh"     // cuda/af3's fused kernels, templated on the width
 
 inline cublasLtHandle_t LT = nullptr;
 // weights re-laid for --fast (one set a block) live for the process: carved out of 64 MiB chunks rather
@@ -88,7 +88,7 @@ inline void layerNormH(const float* x, half* y, size_t rows, int C, const float*
 // a folding-bundle tensor's f16 copy (the file's half mirror)
 inline const half* Fh(const std::string& name) { return Wh("f/" + name); }
 
-inline bool FUSED = true;     // native/af3's fused triangle input (--no-fused: the unfused f16 path)
+inline bool FUSED = true;     // cuda/af3's fused triangle input (--no-fused: the unfused f16 path)
 // ...from 80 tokens only: below, its few row tiles each stream the whole 256 x 1280 weight and leave the
 // card idle - the trunk of 4 passes at 68 tokens is 42.7 ms fused against 38.9 unfused. (From 80 tokens
 // the 256-channel kernels of fused256.cuh take the block, so this one serves --no-fused256.)
@@ -184,11 +184,11 @@ inline void transitionFast(float* pair, size_t P, int C, const std::string& Tn) 
   }
 }
 
-// ---------------------------------------------------------------- native/af3's fused kernels at this width
+// ---------------------------------------------------------------- cuda/af3's fused kernels at this width
 // (fusedTransitionK<256> was tried and is SLOWER here, 504 against 466 ms of trunk at 261 tokens: at 256
 // channels it takes 255 registers a thread and 150 KB of shared memory, four warps an SM)
 // the triangle's input half in one kernel (LN, projection and gate, the interleaved split into padded
-// planes, and the gating linear's raw output t2), native/af3's triInK at this width
+// planes, and the gating linear's raw output t2), cuda/af3's triInK at this width
 template <int WARPS>
 void triInFused(const float* pair, const float* mask, const std::string& Tn, half* a, half* b, half* t2, int n, int np,
                 size_t cs) {

@@ -1,17 +1,17 @@
 """The native AlphaFold 2's regression gate, two arms:
 
-  folds    - real targets through native/af2/fold (--fast), scored against the deposited structure
-             (native/af3/score.py: CA RMSD after superposition, the chain check). Each case's
+  folds    - real targets through cuda/af2/fold (--fast), scored against the deposited structure
+             (cuda/af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
-  oracles  - every native/af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
+  oracles  - every cuda/af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
              the same features), run in float32 and in --fast, its atoms held to the reference:
              relRMS 1e-4 in float32 (it is 1e-7..2e-5), 1e-2 in --fast (1e-4..1.5e-3). The data
              directories are gitignored and built by hand (export_input.mjs + oracle.py), so this arm
              checks what this machine has.
 
-    python3 native/af2/gate.py                 # both arms against the baseline
-    python3 native/af2/gate.py --write         # re-record the fold baseline
-    python3 native/af2/gate.py --only=folds    # one arm (or a case name)
+    python3 cuda/af2/gate.py                 # both arms against the baseline
+    python3 cuda/af2/gate.py --write         # re-record the fold baseline
+    python3 cuda/af2/gate.py --only=folds    # one arm (or a case name)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -81,7 +81,7 @@ def run_fold(name, inputs, ref):
     m = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
-    s = subprocess.run([sys.executable, os.path.join(REPO, "native", "af3", "score.py"), pdb, *ref],
+    s = subprocess.run([sys.executable, os.path.join(REPO, "cuda", "af3", "score.py"), pdb, *ref],
                        capture_output=True, text=True)
     r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
     if not r:

@@ -1,8 +1,8 @@
 """CA RMSD of a predicted PDB against a reference, after Kabsch superposition, plus the chain
 check every fold tool here asserts (consecutive CA about 3.8 A).
 
-    python3 native/af3/score.py <predicted.pdb> [reference.pdb] [reference chain]
-    python3 native/af3/score.py <predicted.pdb> <reference.pdb> A,D    # a complex
+    python3 cuda/af3/score.py <predicted.pdb> [reference.pdb] [reference chain]
+    python3 cuda/af3/score.py <predicted.pdb> <reference.pdb> A,D    # a complex
 
 For a complex the predicted chains A, B, ... pair with the listed reference chains in order, one
 superposition over all of them (two chains can each be right and placed wrongly), each chain

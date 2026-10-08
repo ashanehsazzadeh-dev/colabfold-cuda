@@ -1,6 +1,6 @@
 // The page's template rows, resolved as the page resolves them, for a native fold:
 //
-//   node native/resolve_templates.mjs <request.json> <out dir>
+//   node cuda/resolve_templates.mjs <request.json> <out dir>
 //
 // <request.json> is what the page sends a remote fold ({entities, ...}). Its rows go through the page's own
 // expandEntities (web/entities.js) - one template per chain COPY, numbered over every polymer - and each

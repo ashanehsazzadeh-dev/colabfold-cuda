@@ -1,7 +1,7 @@
 // Bond lengths of a native fold, by class (mainchain, side chain, peptide, nucleic, ligand), with
 // ideals from the reference conformers and - for ligands, nucleotides and modified residues - the
 // CCD's own bond list. tools/gpu/bond-geometry.js does the scoring.
-//   node native/af3/bonds.mjs <fold.pdb> [CODE,CODE...]
+//   node cuda/af3/bonds.mjs <fold.pdb> [CODE,CODE...]
 import { readFileSync } from "node:fs";
 const repo = new URL("../..", import.meta.url).pathname.replace(/\/$/, "");
 const { bondGeometry, bondReport } = await import(`${repo}/tools/gpu/bond-geometry.js`);

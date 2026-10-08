@@ -1,14 +1,14 @@
 """AlphaFold 2's weights for the native CUDA port, as af3-any-model's JAX AF2 loads them.
 
-    ~/.venv-lfjax/bin/python native/af2/export_weights.py --model model_1_ptm \
-        --reference /tmp/claude-1000/ref --out native/af2/weights-model_1_ptm
+    ~/.venv-lfjax/bin/python cuda/af2/export_weights.py --model model_1_ptm \
+        --reference /tmp/claude-1000/ref --out cuda/af2/weights-model_1_ptm
 
 ONE GRAPH: the reference runs every AF2 checkpoint on the MULTIMER network, converting a monomer's
 params at load (alphafold3/af2/convert.py, verified bit-exact against the retired monomer graph), so
 this writes the converted set and the CUDA side implements that one graph. The regime a monomer needs
 on it - position scale 10, the outer product mean after the MSA stack - is written beside the weights.
 
-Writes <out>/model.idx and <out>/model.bin in native/af3's format (raw float32/int32, one index line
+Writes <out>/model.idx and <out>/model.bin in cuda/af3's format (raw float32/int32, one index line
 an entry):  t <name> <offset> <length> | i ... | m <name> <value>.
   t w/<module>/<param>        a weight, haiku's own name less 'alphafold/alphafold_iteration/'
   m w/<module>/<param>#<k>    its k-th dimension (#r: the rank)
@@ -61,7 +61,7 @@ def main():
         "atom37_to_atom14": all_atom.RESTYPE_ATOM37_TO_ATOM14,                 # (21, 37) int
         "atom37_mask": all_atom.RESTYPE_ATOM37_MASK,                           # (21, 37)
         "atom14_to_atom37": all_atom.RESTYPE_ATOM14_TO_ATOM37,                 # (21, 14) int
-        # (the template torsions' chi tables are compiled into native/af2: src/chi_tables.cuh)
+        # (the template torsions' chi tables are compiled into cuda/af2: src/chi_tables.cuh)
     }
     for name, value in tables.items():
         value = np.asarray(value)

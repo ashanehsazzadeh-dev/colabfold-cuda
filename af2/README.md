@@ -14,12 +14,12 @@ recycle. So a difference against the browser is the network's, never the featuri
 ## Run
 
 ```
-native/af2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
-native/af2/fold 5caj.pdb --sequence=<SEQ> --a3m=oracle-dumps/5caj-a.a3m
-native/af2/fold 5caj.pdb --sequence=<SEQ> --template=tools/fixtures/5caj-crystal.pdb:A
-native/af2/fold 1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 \
+cuda/af2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
+cuda/af2/fold 5caj.pdb --sequence=<SEQ> --a3m=oracle-dumps/5caj-a.a3m
+cuda/af2/fold 5caj.pdb --sequence=<SEQ> --template=tools/fixtures/5caj-crystal.pdb:A
+cuda/af2/fold 1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 \
     --template=tools/fixtures/1brs-crystal.pdb:A+D
-native/af2/fold 1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 --search
+cuda/af2/fold 1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 --search
 ```
 
 `--search` gets the alignment from the ColabFold MMseqs2 server through the page's own client
@@ -34,7 +34,7 @@ api.colabfold.com, so it is a flag, never a default.
 (models 2-5 are published as int3 deltas on them: `af2 --bundle=../../model --delta=../../model-mono-3-delta
 --map=maps/model_3_ptm.map` reads one as the page does, bit-exact against shared/bundles/delta-tensor-store.js,
 and `make_map.py --delta` builds its map), and `fold` folds with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
-once by `native/fetch_bundles.py`), read as it is - its codes decoded on the device - through
+once by `cuda/fetch_bundles.py`), read as it is - its codes decoded on the device - through
 `maps/<model>.map`. `make_map.py` builds a map (~/.venv-lfjax): the monomer's parameters are found in
 the decoded bundle by value (within int5's half step, a tie settled by the manifest's names) and the
 multimer's are joined exactly, every checkpoint element's id run through the page's exporter and the
@@ -91,7 +91,7 @@ Every intermediate seam is 1e-8 to 5e-7 in float32 (the monomer template's torsi
 
 - f16 tensor-core GEMMs through cuBLASLt, with bias and ReLU in the epilogue and residual adds as
   beta.
-- native/af3's flash attention for every 16- and 32-wide head; the extra stack's 8-wide heads are
+- cuda/af3's flash attention for every 16- and 32-wide head; the extra stack's 8-wide heads are
   padded to 16.
 - q/k/v/gate as one GEMM straight into the flash layout.
 - A strided copy of the kernel, so column attention and the ending node read their tensor where it
@@ -156,7 +156,7 @@ both fold 6MRR and 5CAJ to within 0.02 A of each other against the crystal.
 `fold`, sequence to PDB in a cold process: 6MRR **0.59 s** (110 ms of it the fold), and 5CAJ with
 its 7907-row alignment 2.47 s. On success `af2 --detach-output` prints `af2: done` and closes stdout,
 so `fold` returns while the driver releases the device (0.16 s). Weights are read with `pread`
-rather than mapped (native/af3's loader).
+rather than mapped (cuda/af3's loader).
 
 ## A deep alignment's featurisation (2026-10-08)
 
@@ -171,9 +171,9 @@ here and **1.58 -> 1.25 s (5CAJ) and 2.0 -> 1.4 s (1TIM) on two CPUs**, a Colab 
 device search (webgpu/input/nearest-centres.js) in CUDA (`--nearest=<out>`, a serve job; the zero-byte count and
 the first-centre tie of the host loop, integers both ways). The exporter plans and writes the searches
 (`--search-out`), the AF2 server assigns them, and the exporter finishes from the assignments (`--assignments`), its
-plan held between the two requests by native/export_server.mjs's one process. Byte-identical; through a warm
+plan held between the two requests by cuda/export_server.mjs's one process. Byte-identical; through a warm
 exporter on two CPUs 5CAJ 0.99 -> 0.82-0.92 s and 1TIM 1.04 -> 0.92-0.99, and with thirty cores ~20 ms slower (the
-round trips), which is why tools/native_worker.py takes it only below as many cores as recycles
+round trips), which is why cuda/worker.py takes it only below as many cores as recycles
 (`sched_getaffinity`, so a VM's or a `taskset`'s limit counts). A shallow alignment never takes it. Exercised end to
 end by the gate's searched AF2 case on two CPUs (`taskset -c 0,1 python3 tools/check-native-worker.py --no-page`).
 
@@ -196,11 +196,11 @@ The chunked GEMMs round differently. A converged fold is unmoved (5CAJ 0.000 Å)
 ## Gate
 
 ```
-python3 native/af2/gate.py            # folds against gate-baseline.json, oracles against their bounds
-python3 native/af2/gate.py --write    # re-record after a deliberate change
+python3 cuda/af2/gate.py            # folds against gate-baseline.json, oracles against their bounds
+python3 cuda/af2/gate.py --write    # re-record after a deliberate change
 ```
 
-Six folds, scored against the deposited structure with native/af3/score.py:
+Six folds, scored against the deposited structure with cuda/af3/score.py:
 
 | case | CA RMSD | pLDDT |
 |---|---:|---:|
@@ -219,10 +219,10 @@ a reordered sum from a defect. Those
 directories are gitignored and built by hand:
 
 ```
-node native/af2/export_input.mjs native/af2/data-x --sequence=... [--template=...] --recycles=0 \
-    --weights=native/af2/weights-model_1_ptm
-~/.venv-lfjax/bin/python native/af2/oracle.py native/af2/data-x --weights native/af2/weights-model_1_ptm \
-    --model model_1_ptm --out native/af2/data-x/oracle
+node cuda/af2/export_input.mjs cuda/af2/data-x --sequence=... [--template=...] --recycles=0 \
+    --weights=cuda/af2/weights-model_1_ptm
+~/.venv-lfjax/bin/python cuda/af2/oracle.py cuda/af2/data-x --weights cuda/af2/weights-model_1_ptm \
+    --model model_1_ptm --out cuda/af2/data-x/oracle
 ```
 
 The oracles compare against af3-any-model on DeepMind's float32 weights, so their arm runs from
@@ -241,18 +241,18 @@ and the fold). The baseline is this machine's.
 - **The side-chain kernel launched 128 threads over a 256-residue grid**, so it computed the first
   128 residues only. It was invisible on every input shorter than that.
 
-## Shared with native/af3: the fused triangle multiplication
+## Shared with cuda/af3: the fused triangle multiplication
 
 AlphaFold 2's triangle multiplication at 128 channels is AlphaFold 3's with biases, and it had its own
 unfused path (LayerNorm, a [C, 5C] GEMM, a gate kernel, the contraction, a centre norm, the output GEMM, a
-gated add). It now runs native/af3's fused kernels (src/fusedtriangle.cuh: `triInK`, `triOutPK`) through
+gated add). It now runs cuda/af3's fused kernels (src/fusedtriangle.cuh: `triInK`, `triOutPK`) through
 their raw-pointer launchers, with a BIAS option those kernels gained (AF3's own instantiations unchanged,
 byte-identical folds) and the weights re-laid once (AF3 interleaves a and b's columns where AF2 stores the
 halves one after the other: `interleaveTriK`). a and b in f16 and the product in f32, as AF2's path had
 them. 262 tokens with 512 alignment rows: 1.80 -> 1.71 s on an A100; every `test:native` AF2 case at its
 previous RMSD. The template stack's 64-channel triangle keeps the unfused path.
 
-...and the pair stacks' transition (128 channels) on native/af3's fused transition, in a ReLU-with-bias form
+...and the pair stacks' transition (128 channels) on cuda/af3's fused transition, in a ReLU-with-bias form
 that kernel gained (`fusedTransitionK<..., RELU>`; AF3's SwiGLU instantiation unchanged): the LayerNorm'd
 and the 512-wide rows never written. 1% on an A100 (1.71 -> 1.69 s at 262 tokens and 512 rows), where the
 GEMMs bind; the bytes it saves are what a T4's or an L4's transition is made of.
@@ -260,7 +260,7 @@ GEMMs bind; the bytes it saves are what a T4's or an L4's transition is made of.
 
 ...and the pair itself in bf16 (`AF2_P16`, evoformer.cuh), on Ampere and later, where every update both stacks
 run has a bf16 form (`af2Pair16Ok`: either fused triangle form or a T4's streaming one, the fused grid attention,
-the fused transition, and not a card short of room): native/af3's pair kernels take it through `PAIR16`, set
+the fused transition, and not a card short of room): cuda/af3's pair kernels take it through `PAIR16`, set
 around a block's pair updates only; the embedder and the templates add into it; the outer product mean's
 folded GEMM goes through an f32 block and an add; the row-direction attention output takes `gridOutK` as the
 column one does (cuBLAS has no f16-in, bf16-out GEMM). After the stacks it is converted once into the recycled
@@ -271,7 +271,7 @@ single sequence 1363 -> 1343 (-1.5%); the gate's AF2 rows move in the third deci
 s, 9.23 -> 9.50): Turing has no f32 -> bf16 conversion instruction, and its biased float-tile triangle output
 went 1237 -> 1520 ms of a 494-residue fold - so it is off below sm_80. Tried and not taken: the outer product
 mean's product in f16 to halve its add (14 ms faster at 494 residues, and 6MRR from a single sequence 1.898 ->
-2.001 A, pLDDT 84.6 -> 81.1). `LOCALFOLD_PAIR_F32=1` keeps the f32 pair. Nor native/af3's cached cuBLASLt plan for the bf16
+2.001 A, pLDDT 84.6 -> 81.1). `LOCALFOLD_PAIR_F32=1` keeps the f32 pair. Nor cuda/af3's cached cuBLASLt plan for the bf16
 contraction (`triContractBf16`, the 128x128 tile from np 200 to 352): 5CAJ 1658 -> 1653 ms, a 494-residue fold
 1342 -> 1360 (outside the window the plan's cuBLASLt pick, with no workspace, is slower than cuBLAS's own).
 
@@ -289,7 +289,7 @@ outlier its time share suggests.
 
 ## How large a fold fits
 
-On a card short of room (`shortPair`) AlphaFold 2 takes native/af3's approach - each stage gives back what
+On a card short of room (`shortPair`) AlphaFold 2 takes cuda/af3's approach - each stage gives back what
 it alone used, and what is read once is taken in chunks of rows rather than held whole - and the levers
 that cost time engage only when the whole form would not fit with an eighth of the card to spare
 (`roomFor`). A fold that fits runs exactly as before (6MRR byte-identical); `LOCALFOLD_BIG=1` forces every
@@ -303,7 +303,7 @@ path at any size, and the whole of `tools/check-native-worker.py` passes under i
   columns, its mask read transposed: the flash kernel's row offset indexes only the mask).
 - **`attentionCore` in chunks of rows** where its buffers would not fit (the MSA row attention's q/k/v/gate
   grow with the alignment's depth), and the row attention's pair bias from the pair in chunks.
-- **the triangle multiplication in output blocks** (native/af3's `triangleBlocked`, with AF2's biases and
+- **the triangle multiplication in output blocks** (cuda/af3's `triangleBlocked`, with AF2's biases and
   its projection halves one after the other).
 - **the structure module's LayerNorm'd pair never stored**: each pair position's mean and inverse (8 bytes)
   and the IPA reads `(pair - mean) * inv * scale + offset` where it needs it - layerNormK's own

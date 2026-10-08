@@ -3,7 +3,7 @@
 // each stage against.
 //
 //   python3 tools/serve.py 8791 &
-//   node --js-float16array --max-old-space-size=24000 native/af3/export-model.mjs native/af3/data
+//   node --js-float16array --max-old-space-size=24000 cuda/af3/export-model.mjs cuda/af3/data
 //
 // Writes <dir>/model.bin (raw little-endian 4-byte elements) and <dir>/model.idx, one line
 // per entry:   t <name> <offset> <length>   float32
@@ -17,10 +17,10 @@
 import { writeFileSync, mkdirSync, readFileSync, openSync, writeSync, closeSync, renameSync } from "node:fs";
 
 const repo = new URL("../..", import.meta.url).pathname.replace(/\/$/, "");
-// (kept loaded between requests by native/export_server.mjs, which imports this file again for each:
+// (kept loaded between requests by cuda/export_server.mjs, which imports this file again for each:
 // what must happen once a process is guarded on a global, as the fetch shim below is)
 const args = process.argv.slice(2);
-const out = args.find((a) => !a.startsWith("--")) ?? `${repo}/native/af3/data`;
+const out = args.find((a) => !a.startsWith("--")) ?? `${repo}/cuda/af3/data`;
 const option = (name, fallback) =>
   args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
 // the bundle: a URL, or a path on disk (the default - no server needed: fetch reads file:// here)

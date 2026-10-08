@@ -1,8 +1,8 @@
 // One AlphaFold 2 input for the native CUDA port: the page's own features (shared/input/a3m-features.js,
-// the function the page and tools/gpu/fold-af2.js fold with), one set a pass, in native/af3's
+// the function the page and tools/gpu/fold-af2.js fold with), one set a pass, in cuda/af3's
 // model.idx/model.bin format.
 //
-//   node native/af2/export_input.mjs <out dir> --sequence=<SEQ> [--a3m=<path>] [--recycles=3]
+//   node cuda/af2/export_input.mjs <out dir> --sequence=<SEQ> [--a3m=<path>] [--recycles=3]
 //        [--max-msa=512] [--max-extra=1024] [--seed=0] (--bundle=<page bundle dir> | --weights=<export dir>)
 //        [--search] [--template=<structure>:<chain>[@<query chain>][+...],...] [--job=<AF3 job.json>]
 //
@@ -11,7 +11,7 @@
 //           i f<k>/extra_msa [E, L]   t f<k>/extra_has_deletion, extra_deletion_value, extra_msa_mask
 //           m meta/tokens, meta/msa_rows, meta/extra_rows, meta/passes
 // The tables the featuriser needs (atom37 maps) are read from the weights: the page's bundle (what
-// native/af2/fold folds with) or export_weights.py's directory (DeepMind's float32, for the oracles).
+// cuda/af2/fold folds with) or export_weights.py's directory (DeepMind's float32, for the oracles).
 import { readFileSync, writeFileSync, mkdirSync, openSync, readSync, writeSync, closeSync, renameSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 import { makeA3mFeatures, planA3mRecycles, paddedCodeWords } from "../../shared/input/a3m-features.js";
@@ -64,8 +64,8 @@ if (bundleDir !== "") {
 }
 
 let sequence = option("sequence", "").trim().toUpperCase();
-// --job=<AF3 job.json>: the page's own reader (web/job-json.js, web/entities.js), as native/af3's and
-// native/ef2's exporters read one. AlphaFold 2 folds protein chains and nothing else, so anything else
+// --job=<AF3 job.json>: the page's own reader (web/job-json.js, web/entities.js), as cuda/af3's and
+// cuda/esmfold2's exporters read one. AlphaFold 2 folds protein chains and nothing else, so anything else
 // in the job is refused by name rather than dropped
 if (option("job", "") !== "") {
   if (sequence !== "") throw new Error("--job and --sequence both name the input");
@@ -94,7 +94,7 @@ const chains = sequence.split(":").filter(Boolean);
 // api.colabfold.com, so it is asked for, never assumed
 let a3m, searchedHits = null;       // (--search's template hits, by chain)
 // --search-out=<file> / --assignments=<file>: the nearest-centre search on the CUDA port's device, in two
-// requests to this exporter (native/export_server.mjs, which keeps one process): the first plans, writes the
+// requests to this exporter (cuda/export_server.mjs, which keeps one process): the first plans, writes the
 // searches (the AF2 server's --nearest job) and stops; the second takes the assignments back and finishes. What
 // the first made - the alignment (a network search's included) and the plan - waits between them here, by output
 // directory. A shallow alignment (below the workers' threshold) finishes in the first, writing no search file.
@@ -179,7 +179,7 @@ if (pending) {
   renameSync(`${searchOut}.tmp`, searchOut);
   globalThis.AF2_PENDING.set(out, { a3m, searchedHits, plans, context });
   console.log(`search: ${plans.length} recycles' nearest-centre searches -> ${searchOut}`);
-  // (the exporter's request ends here, as a success: native/export_server.mjs reads `phaseDone`)
+  // (the exporter's request ends here, as a success: cuda/export_server.mjs reads `phaseDone`)
   throw Object.assign(new Error("the searches are written; finish with --assignments"), { phaseDone: true });
 } else {
   features = deep ? await (async () => {

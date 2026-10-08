@@ -251,7 +251,7 @@ inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, 
   linear<T, float>(X, pair + r0 * C, rows, in, C, w, false, 1.f);
 }
 
-// The 256-channel pair track's fused kernels (fused256.cuh, ESMFold2's): native/af3's at 128 channels hold
+// The 256-channel pair track's fused kernels (fused256.cuh, ESMFold2's): cuda/af3's at 128 channels hold
 // a whole output tile or weight on the chip, which at 256 is past the registers and shared memory a block
 // gets; these stream their weights in narrower steps, two blocks an SM. Below ~80 tokens their tiles leave
 // the device idle (ESMFold2's measurement), and a T4's 64 KB fits none of them.
@@ -914,7 +914,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // was capped at a fixed 32nd of the card, which chunked from ~1,100 tokens on 40 GB with 25 GB free.
       // The chunks only where the memory is short (LOCALFOLD_BIG=1 forces them, roomFor)
       // (the room asked for includes the triangle multiplication's whole form, five planes, which these
-      // buffers would otherwise starve into its blocked form - see native/af2's twin)
+      // buffers would otherwise starve into its blocked form - see cuda/af2's twin)
       size_t triPlane = (size_t)((n + 7) / 8 * 8) * ((n + 7) / 8 * 8);
       if (roomFor(((pairs + 128) * 4 * Wd + pairs * Wd) * 2 + 5 * triPlane * C * 2,
                   {"grid.qkvg", "grid.gathered", "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.abf", "tri.bbf", "tri.pbf", "tri.t2whole"})) {

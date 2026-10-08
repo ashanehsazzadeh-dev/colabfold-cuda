@@ -1,7 +1,7 @@
 // One ESMFold2 input for the native CUDA port: the page's own features (shared/esmfold2/featurise.js,
-// what webgpu/esmfold2/fold.js folds with), in native/af3's model.idx/model.bin format.
+// what webgpu/esmfold2/fold.js folds with), in cuda/af3's model.idx/model.bin format.
 //
-//   node --js-float16array native/ef2/export_input.mjs <out dir> --sequence=<SEQ>[:<SEQ>...] [--kinds=protein,dna]
+//   node --js-float16array cuda/esmfold2/export_input.mjs <out dir> --sequence=<SEQ>[:<SEQ>...] [--kinds=protein,dna]
 //        [--ligands=GOL,ATP] [--smiles=OCC(O)CO|...] [--modify=SEP@3[@chain]]   |   --job=<AF3 job.json>
 //
 // Entries (i int32, t float32):
@@ -26,7 +26,7 @@ if (!out || out.startsWith("--") || (sequence === "" && option("job", "") === ""
   console.error("usage: export_input.mjs <out dir> --sequence=<SEQ>[:<SEQ>...] [--kinds=protein,dna,...]"
     + " [--ligands=GOL,ATP] [--smiles=OCC(O)CO|...] [--modify=SEP@3[@chain]] | --job=<AF3 job.json>"); process.exit(1);
 }
-// what the page folds besides one protein chain, resolved as native/af3's exporter and the page do:
+// what the page folds besides one protein chain, resolved as cuda/af3's exporter and the page do:
 // --kinds (one per ":"-chain: protein, dna, rna), --ligands (CCD codes, from the RCSB), --smiles
 // (built by src/chem), --modify (CODE@position[@chain], chain index from 0), or an AF3 job file read
 // by the page's own reader (web/job-json.js, web/entities.js: its ligands, glycans, modified residues

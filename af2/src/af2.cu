@@ -1,11 +1,11 @@
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
-// checkpoints, as the reference runs them), from native/af2/export_input.mjs's features and
-// native/af2/export_weights.py's weights.
+// checkpoints, as the reference runs them), from cuda/af2/export_input.mjs's features and
+// cuda/af2/export_weights.py's weights.
 //
 //   af2 <input dir> --bundle=<page bundle dir> --map=<maps/<model>.map> [--delta=<dir>] [--out=fold.pdb] [--recycles=N]
 //   af2 <input dir> --weights=<dir> [--oracle=<dir>] ...      (export_weights.py's: DeepMind's float32)
 //
-// With --oracle (native/af2/oracle.py's dump of the reference on this same input), pass 0 is checked
+// With --oracle (cuda/af2/oracle.py's dump of the reference on this same input), pass 0 is checked
 // against it stage by stage.
 #include <sys/stat.h>
 #include <unistd.h>
@@ -131,7 +131,7 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
   FILE* f = fopen((dir + "/model.idx").c_str(), "w"); fputs(idx.c_str(), f); fclose(f);
   return dir;
 }
-// AlphaFold 3's confidence files beside the PDB, as native/af3 writes them (sampler.cuh) and the page's
+// AlphaFold 3's confidence files beside the PDB, as cuda/af3 writes them (sampler.cuh) and the page's
 // archive reads them: <stem>_confidences.json - atom_plddts in the PDB's atom order, the expected PAE
 // (AF2's 64 bins, centres as predictedTm's), contact_probs = P(Cb distance < 8 A) from the distogram
 // where the weights carry its head (the page's multimer bundle does not), the token layout - and
@@ -411,7 +411,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   };
   cudaGraphExec_t graph = nullptr;
   // capturing costs about half a replayed pass and a replay saves a few percent of one (59 residues:
-  // 100 against 107 ms), so only a long recycle run gains - as native/af3's trunk graph rule
+  // 100 against 107 ms), so only a long recycle run gains - as cuda/af3's trunk graph rule
   bool graphs = !warm && !getenv("AF2_NO_GRAPHS") && oracle.empty() && (passes >= 8 || getenv("AF2_GRAPHS"));
   std::vector<float> previous37, seqMask;
   double converged = -1; int ran = passes;
@@ -628,7 +628,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 }
 
 // --detach-output: on success the last line is "af2: done" and stdout closes, so a caller reading it to
-// its end returns while the driver releases this process's device (0.16 s of exit; native/af2/fold does)
+// its end returns while the driver releases this process's device (0.16 s of exit; cuda/af2/fold does)
 static bool DETACH = false;
 // --nearest=<out> (a serve job, with the job's input naming a search file): every recycle's nearest-centre search
 // of an alignment's featurisation on the device - shared/input/a3m-features.js's nearestCentres, the page's

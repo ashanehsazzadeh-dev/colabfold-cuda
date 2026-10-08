@@ -1,6 +1,6 @@
 // The strided grid attention - rows and positions at arbitrary strides, so an attention ACROSS a tensor's
 // leading axis (the MSA's columns, the triangle's ending node) reads the tensor where it lies instead of a
-// transposed copy - is native/af3's flash kernel in its STRIDED form (flash.cuh: flashGridHalf); this file
+// transposed copy - is cuda/af3's flash kernel in its STRIDED form (flash.cuh: flashGridHalf); this file
 // is its launchers. (It was a copy of that kernel until the copy had to take every change twice.)
 #pragma once
 #include "../../af3/src/flash.cuh"

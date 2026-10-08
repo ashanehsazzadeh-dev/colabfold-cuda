@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Fetch published model bundles for the native ports, from the `remote:` URLs the page itself uses.
 
-    python3 native/fetch_bundles.py af3 ef2-fast-600m esmc [--into=<repo>] [--suffix=-remote]
+    python3 cuda/fetch_bundles.py af3 ef2-fast-600m esmc [--into=<repo>] [--suffix=-remote]
 
-    python3 native/fetch_bundles.py --af3-any-model chai1 esm2
+    python3 cuda/fetch_bundles.py --af3-any-model chai1 esm2
 
 --af3-any-model fetches af3-any-model's own published blobs instead (huggingface.co/sokrypton/af3-any-model, int8,
 pinned below), the weights the CUDA ports fold the AF3 lineage with - one *.bin.zst each, into af3am-<name>/,
-which native/af3 reads as published (common.cuh's blob reader). AlphaFold 3's own (af3) are hosted there for
+which cuda/af3 reads as published (common.cuh's blob reader). AlphaFold 3's own (af3) are hosted there for
 academic, non-commercial use under Google DeepMind's AF3 terms, and fetched only once those terms are accepted:
 LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3, or a yes at the prompt.
 

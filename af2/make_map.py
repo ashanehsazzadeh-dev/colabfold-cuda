@@ -1,9 +1,9 @@
 """AlphaFold 2's native weights as a MAP onto the page's published bundle (af2-monomer-int5 /
 af2-multimer-int5), so a machine loads that bundle as it is - its codes decoded on the device by
-native/af3/src/common.cuh's loadBundle - and no float32 file is written.
+cuda/af3/src/common.cuh's loadBundle - and no float32 file is written.
 
-    ~/.venv-lfjax/bin/python native/af2/make_map.py --model model_1_ptm --bundle model \
-        --out native/af2/maps/model_1_ptm.map
+    ~/.venv-lfjax/bin/python cuda/af2/make_map.py --model model_1_ptm --bundle model \
+        --out cuda/af2/maps/model_1_ptm.map
 
 The native weights are export_weights.py's: DeepMind's parameters, a monomer's converted onto the
 multimer graph (alphafold3/af2/convert.py). The bundle holds the same parameters quantised under the
@@ -20,7 +20,7 @@ page's names. So:
      pad (a gathered tensor starts as zeros); the residue tables the structure module reads are the
      bundle's own (geometry*), an integer one as `i`.
 A bundle may leave out what the page's AF2 never runs - the monomer's leaves out the templates' single
-features (the page folds a monomer's template through the pair term alone, and native/af2 then appends
+features (the page folds a monomer's template through the pair term alone, and cuda/af2 then appends
 no template rows) and the two training heads - and only those are passed over where absent.
 A parameter found nowhere, or a native tensor that is not one affine view, is an error.
 """
@@ -303,7 +303,7 @@ def multimer_ids(args, bundle, names):
     return ids
 
 
-# the distogram head: native/af2 reads it only to check against an oracle (which wants DeepMind's float32
+# the distogram head: cuda/af2 reads it only to check against an oracle (which wants DeepMind's float32
 # weights in any case); the page's multimer bundle has none
 ORACLE_ONLY = ("distogram_head/",)
 
@@ -384,7 +384,7 @@ def main():
             key = "w/" + module.removeprefix(prefix) + "/" + pname
             if not np.any(value):
                 if any(f"alphafold_iteration/{x}" in f"{module}/" for x in NOT_IN_PAGE + ORACLE_ONLY):
-                    continue             # (a module this bundle leaves out: native/af2 then does without it)
+                    continue             # (a module this bundle leaves out: cuda/af2 then does without it)
                 # zeros a loader makes (fit_to_multimer_graph's IPA scalar biases): a missing element was
                 # refused above, so an all-pad tensor here is all zeros
                 lines.append(f"z {key} {value.size}")

@@ -1,9 +1,9 @@
 // A native port's weights as a MAP onto a published bundle, so a machine loads the bundle as it is (its
-// codes decoded on the device, native/af3/src/common.cuh's loadBundle) and no float32 file is written.
+// codes decoded on the device, cuda/af3/src/common.cuh's loadBundle) and no float32 file is written.
 //
-//   node --js-float16array native/make_map.mjs <bundle dir> <exported weights dir> <out .map>
+//   node --js-float16array cuda/make_map.mjs <bundle dir> <exported weights dir> <out .map>
 //
-// The exported weights are what the port's exporter wrote from that same bundle (native/af3/export-model.mjs
+// The exported weights are what the port's exporter wrote from that same bundle (cuda/af3/export-model.mjs
 // --weights-only, ...): every tensor of it is found in the decoded bundle as a whole tensor or a contiguous
 // slice of one (a block of a stacked tensor) - or is all zeros (a placeholder the page's loader makes) -
 // and written as

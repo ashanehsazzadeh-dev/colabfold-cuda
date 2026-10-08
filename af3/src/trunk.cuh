@@ -596,7 +596,7 @@ __global__ void biasRowsK(T* x, const float* b, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) x[t] = fromF<T>(toF(x[t]) + b[t % C]);
 }
-// lt [s][i][c] -> [i][c][s], the left operand of the shallow form's contraction (native/af2 has its twin)
+// lt [s][i][c] -> [i][c][s], the left operand of the shallow form's contraction (cuda/af2 has its twin)
 __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * L * O) return;
@@ -628,7 +628,7 @@ void outerProductMean(Trunk& t, const std::string& pre) {
   CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
   // a shallow alignment (a single sequence, a few rows): the output projection folded into the right operand
-  // first, then one contraction with K = O x S - native/af2's outerProductMean has the measurement (whole AF2
+  // first, then one contraction with K = O x S - cuda/af2's outerProductMean has the measurement (whole AF2
   // fold at 500 residues 18% faster on one row, the forms crossing between 128 and 256 rows)
   if constexpr (std::is_same_v<T, half>) {
     if (S <= OPM_SHALLOW) {
@@ -664,7 +664,7 @@ void outerProductMean(Trunk& t, const std::string& pre) {
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &one, R, cudaType<T>(), n * O,
                     L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
-    // (16 bytes a thread where the type and width allow: native/af2's opmPermuteHK)
+    // (16 bytes a thread where the type and width allow: cuda/af2's opmPermuteHK)
     if constexpr (std::is_same_v<T, half>) {
       if (O % 8 == 0) opmPermuteHK<<<blocks((size_t)bi * per / 8), 256, 0, STREAM>>>(P, Pp, bi, n, O);
       else opmPermuteK<T><<<blocks((size_t)bi * per), 256, 0, STREAM>>>(P, Pp, bi, n, O);
