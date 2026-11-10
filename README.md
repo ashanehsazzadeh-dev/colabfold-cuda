@@ -91,6 +91,7 @@ python3 af3/gate.py       # all nine AF3-lineage models, ligands, nucleic acids,
 python3 af2/gate.py
 python3 ef2/gate.py
 python3 bioemu2/gate.py
+python3 rfd4p/gate.py     # forty RFD4-Proteina jobs from the published int8 bundle, and its refusals
 bash grad/run_gates.sh    # the training graph (hours)
 ```
 

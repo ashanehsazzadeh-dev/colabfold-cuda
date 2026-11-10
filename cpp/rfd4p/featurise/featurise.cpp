@@ -15,10 +15,10 @@
 // 2.6% and 7.2% of arguments - so a featuriser built on the system libm cannot be held to bytes,
 // however right its structure.
 //
-// WHAT IS COVERED SO FAR: a pure condition spec - segments of protein, DNA or RNA, fixed or
-// ranged in length, in one chain or several, with secondary-structure and CATH conditioning. An
-// input STRUCTURE (the seven `web/examples/*.cif.zst` presets) still goes through the exporter,
-// because it needs the mmCIF reader, the CCD bond tables and the chirality templates.
+// WHAT IS COVERED: a condition spec - segments of protein, DNA or RNA, fixed or ranged in length,
+// in one chain or several, with its conditioning - and an input STRUCTURE (an mmCIF, binary CIF or
+// .cif.zst, annotated or raw: cif.h, bcif.h, fresh.h, with the CCD bond tables and the chirality
+// templates), so `cf-rfd4p --job=<spec>` needs no JavaScript for any job (rfd4p/gate.py folds forty).
 #include <algorithm>
 #include <array>
 #include <cmath>

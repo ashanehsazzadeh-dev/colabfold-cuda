@@ -949,7 +949,9 @@ int jobMain(int argc, char** argv) {
                                     int8.empty() ? "--weights=" + weights : "--int8=" + int8};
   // A seed given to the fold is the job's seed, and both halves need it.
   for (const std::string& f : keep) {
-    if (!f.compare(0, 7, "--seed=") || !f.compare(0, 9, "--config=")) fargs.push_back(f);
+    // (and which example of a spec holding several - upstream's YAML shape: `--example=<name>`)
+    if (!f.compare(0, 7, "--seed=") || !f.compare(0, 9, "--config=") || !f.compare(0, 10, "--example="))
+      fargs.push_back(f);
   }
   std::vector<char*> fargv;
   for (std::string& f : fargs) fargv.push_back(f.data());
@@ -959,7 +961,7 @@ int jobMain(int argc, char** argv) {
   // `--job --config=` died in silence: the featuriser ran, wrote its directory, and the fold
   // refused with "unknown flag" after the only lines anybody reads. The featuriser-only ones are
   // named here; everything else goes to the fold, so a new fold flag needs no change.
-  static const char* FEATURISER_ONLY[] = {"--config=", "--spec=", "--length=", "--step="};
+  static const char* FEATURISER_ONLY[] = {"--config=", "--spec=", "--length=", "--step=", "--example="};
   std::vector<std::string> own = {argv[0], outDir, "--generate=" + outDir + "-gen"};
   // 🔴 A PARTIAL RUN NEEDS THE ENCODER'S INPUTS, AND ONLY A PARTIAL RUN. The featuriser writes
   // `<work>-enc` for one and says so in the generation's meta; handing `--encoder=` to an ordinary

@@ -8,11 +8,12 @@ this file is how to work here and the traps that cost time more than once.
 - **One binary a model, at the top:** `bash build.sh` writes `./cf-af3`, `./cf-af2`, `./cf-ef2`, `./cf-bioemu2`,
   `./cf-rfd4p`, `./cf-msap`. A folder holds a port's source, its `gate.py` and its README.
 - **No JavaScript; Python only for gates and tools.** The JavaScript a port is compared against is LocalFold's
-  (`tools/native-ref/`, `npm run test:featurise` there), and so are the RFD4-Proteina gates.
+  (`tools/native-ref/`, `npm run test:featurise` there, and RFD4-Proteina's byte-for-byte gate on its
+  `opus-55-opt`); `rfd4p/gate.py` here folds RFD4-Proteina natively.
 - **`cpp/` is shared with colabfold-metal, byte for byte, at the same paths**: the featurisers, the weight fetcher,
   the host headers Metal includes. A change to it is made in both repositories (`diff` the two trees before
-  committing). So are `af2/gate.py`, `ef2/gate.py`, `af3/score.py`, `af3/bonds.py`, `served.py` and
-  `gate_baseline.py`, which Metal runs as they are.
+  committing). So are `af2/gate.py`, `ef2/gate.py`, `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`,
+  `served.py` and `gate_baseline.py`, which Metal runs as they are.
 - **Generated, not edited:** `cpp/featurise/tables.inc`, `dialects.inc`, `bundles.inc` and `crosslinkers.inc` are
   written by LocalFold's `tools/gen-native-featuriser-tables.mjs`, whose staleness gate is there.
 - **Weights:** `~/.cache/localfold`, or `--weights-dir`, for every binary and both backends.
@@ -22,7 +23,9 @@ this file is how to work here and the traps that cost time more than once.
 ## Gates
 
 `python3 <port>/gate.py` for af3, af2, ef2 and bioemu2: every case against its crystal and this A100's baseline,
-and every case again on one resident server (`served`). `bash grad/run_gates.sh` for training (hours).
+and every case again on one resident server (`served`). `python3 rfd4p/gate.py`: forty RFD4-Proteina jobs from the
+published int8 bundle (`--int8=`, else `~/.cache/localfold/model-rfd4p-int8`), each a chain that keeps its motif and
+holds its signature, and twenty-three refusals. `bash grad/run_gates.sh` for training (hours).
 `--write` re-records a baseline after a deliberate change - only then.
 
 ## The traps that repeat

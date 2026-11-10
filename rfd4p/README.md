@@ -38,20 +38,32 @@ small molecule, partial diffusion and inverse folding.
 And the result is a protein rather than a ball of atoms: 54 CA, consecutive CA-CA **median 3.81 A
 with all 53 inside [3.6, 4.0]**, radius of gyration 10.3 A for a 54-mer.
 
-## What runs, and what it is held to
+## The gates
 
 ```
-node rfd4p/export_weights.mjs rfd4p/weights-f32 --include=all   # 4,371 entries, 1.7 GB (trunk, decoder, encoder)
-node rfd4p/export_input.mjs  rfd4p/data --oracle=rfd4p/oracle
 bash build.sh rfd4p
-./cf-rfd4p rfd4p/data --weights=rfd4p/weights-f32 --oracle=rfd4p/oracle
+python3 rfd4p/gate.py          # forty jobs through ./cf-rfd4p --job from the published int8 bundle, natively
+```
+
+`rfd4p/gate.py` needs no JavaScript and no float checkpoint: twenty converged designs (each a chain, each keeping its
+motif, each holding its recorded signature), twenty short jobs that each reach a part of the featuriser, a two-chain
+design in both formats, `--designs=3`, an unindexed motif's token count, and twenty-three refusals by name.
+
+What it does not do is hold the port to the JavaScript. That gate - every trunk stage against the CPU reference
+(`cpu/rfd4p/`), the sampling loops against its trajectory, and the featuriser against `export_input.mjs` byte for byte
+- is LocalFold's, on its `opus-55-opt`, with RFD4-Proteina's JavaScript; the numbers below are that gate's:
+
+```
+node cuda/rfd4p/export_weights.mjs cuda/rfd4p/weights-f32 --include=all   # (LocalFold's opus-55-opt) 1.7 GB
+node cuda/rfd4p/export_input.mjs  cuda/rfd4p/data --oracle=cuda/rfd4p/oracle
+python3 cuda/rfd4p/gate.py                                                 # (there: the byte-for-byte gate)
 ```
 
 On `custom_cath_monomer` (54 tokens, the one preset that needs no structure), against the float32
 checkpoint, all 37 stages — the three init products, the single and pair state after each of the 14
 layers, and the five outputs:
 
-`gate.py` is what re-runs all of it - **30 checks, all green on this A100**: the trunk's stages in
+LocalFold's gate is what re-runs all of it - **30 checks, all green on this A100**: the trunk's stages in
 five arms at one and two recycles, the encoder, FOUR sampling loops against the reference's own
 trajectory (the monomer, partial diffusion, inverse folding and the small molecule's chirality),
 the native featuriser against the JavaScript's bytes, its refusals, the one-process `--job` form,
