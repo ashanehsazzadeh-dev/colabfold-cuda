@@ -1,7 +1,7 @@
 // The four pieces of RFD4-Proteina that cuda/ does not already have: RMSNorm, its adaptive LayerNorm,
 // its output scale, and a SwiGLU whose two halves are the other way round.
 //
-// Everything else is reused - `gemm`/`linear` (cuda/ef2/src/ops.cuh, cuda/af3/src/common.cuh),
+// Everything else is reused - `gemm`/`linear` (ef2/src/ops.cuh, af3/src/common.cuh),
 // `layerNorm` for the pair track's LayerNorms, `flashGrid` for the attention.
 #pragma once
 #include <set>
@@ -203,9 +203,9 @@ inline void rmsNorm(const float* x, TY* y, size_t rows, int C, const float* scal
 // linears of `RMSNorm(cond; norm_cond.weight)` and `cr` is `r` when the conditioning is per token and 0
 // when one row is broadcast over every pair. A masked-off row is left at zero.
 //
-// 🔴 THIS IS NOT AF3's adaLN AND NOT DiT's SIX-WAY SPLIT. AF3 (cuda/af3/src/atom.cuh) packs the scale
+// 🔴 THIS IS NOT AF3's adaLN AND NOT DiT's SIX-WAY SPLIT. AF3 (af3/src/atom.cuh) packs the scale
 // and shift under one `SingleCond*` family and chai-1 uses `(scale + 1) * LN(x)`; ESMFold2
-// (cuda/ef2/src/atoms.cuh) takes one `(C, 6C)` matrix off `silu(c)`. RFD4-Proteina has two separate
+// (ef2/src/atoms.cuh) takes one `(C, 6C)` matrix off `silu(c)`. RFD4-Proteina has two separate
 // matrices, a sigmoid on the scale, no `+1`, and no silu - `rfproteina/nn/modules/adaptive_ln_scale.py`.
 __global__ void adaLnApplyK(const float* __restrict__ normedX, const float* __restrict__ gamma,
                             const float* __restrict__ gammaBias, const float* __restrict__ beta,

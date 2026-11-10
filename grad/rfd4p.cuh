@@ -1,5 +1,5 @@
 // RFD4-Proteina's trunk (`local_latents_transformer`) for training; cpu/rfd4p/reference.js is the specification and
-// cuda/rfd4p/src/trunk.cuh's float32 path what the forward is held to. Torch (out, in) weights throughout.
+// rfd4p/src/trunk.cuh's float32 path what the forward is held to. Torch (out, in) weights throughout.
 //
 //   token layer:  s += adaScale(PairBiasAttention(adaLN(s, c)), c);  s += adaScale(SwiGLU(adaLN(s, c)), c)
 //     adaLN(x, c)   = RMS(x) * sigmoid(RMS(c; w) Wg + bg) + RMS(c; w) Wb          (zero on a masked token)

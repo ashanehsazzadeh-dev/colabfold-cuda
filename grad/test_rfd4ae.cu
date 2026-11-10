@@ -1,11 +1,11 @@
-// RFD4-Proteina's autoencoder for training (cuda/grad/rfd4ae.cuh), two ways:
-//   1. float32: the decoder against cuda/rfd4p's decode() on its exported weights and a real input (data-r2: the CA
+// RFD4-Proteina's autoencoder for training (grad/rfd4ae.cuh), two ways:
+//   1. float32: the decoder against rfd4p's decode() on its exported weights and a real input (data-r2: the CA
 //      positions, a latent and the chosen sequence) - its features, s_init, every layer, the three heads;
 //   2. -DGRAD_F64: the backward against central differences on a small random decoder (two layers, every head), the
 //      feature embeddings and the latent included.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-rfd4ae cuda/grad/test_rfd4ae.cu -lcublas -lcublasLt -ldl -lcurand
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-rfd4ae-f64 cuda/grad/test_rfd4ae.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-rfd4ae grad/test_rfd4ae.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-rfd4ae-f64 grad/test_rfd4ae.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #include "../rfd4p/src/ops.cuh"
 #include "../rfd4p/src/encoder.cuh"
@@ -39,7 +39,7 @@ static const char* DEC = "autoencoder.decoder";
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/rfd4p/weights-f32", input = "cuda/rfd4p/data-r2";
+  std::string weights = "rfd4p/weights-f32", input = "rfd4p/data-r2";
   bool encoder = false;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--encoder")) encoder = true;
@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
   g::STREAM = STREAM;
   g::init();
   M.load(weights);
-  if (encoder) { M.load("cuda/rfd4p/data-pd"); M.load("cuda/rfd4p/data-pd-enc"); }
+  if (encoder) { M.load("rfd4p/data-pd"); M.load("rfd4p/data-pd-enc"); }
   else M.load(input);
   auto cmp = [&](const std::string& what, const g::real* mine, const std::vector<float>& port) {
     double e = g::relRms(g::host(mine, port.size()), port);

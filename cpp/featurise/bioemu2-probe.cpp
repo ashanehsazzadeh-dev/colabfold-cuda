@@ -1,4 +1,4 @@
-// BioEmu2's features from cuda/featurise/bioemu2_features.h, as JSON: every array the JavaScript featuriser
+// BioEmu2's features from cpp/featurise/bioemu2_features.h, as JSON: every array the JavaScript featuriser
 // returns, floats by their bit patterns, so tools/check-native-bioemu2.mjs compares bytes and not decimals.
 //
 //   bioemu2-probe --job=<AF3 job.json> [--mode=structure|equilibrium] [--contacts=<contacts.json>]

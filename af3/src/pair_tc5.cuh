@@ -20,7 +20,7 @@ constexpr int C = 128, NQ = 512, TM = 128;
 
 // the K-major weight copies (Wq is C x NQ row-major), made once a weight
 inline const half* kMajor(const half* w, int K, int N) {
-  // (a derived weight: forgotten with the others - cuda/ef2 warms up on weights still arriving, test/cuda-derived-caches)
+  // (a derived weight: forgotten with the others - ef2 warms up on weights still arriving, test/cuda-derived-caches)
   static LF_TLS std::map<const half*, half*> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, p] : made) CK(cudaFreeAsync(p, STREAM)); made.clear(); }); hooked = true; }

@@ -1,12 +1,12 @@
-// AlphaFold 2's template embedders for training (cuda/grad/af2tmpl.cuh), two ways:
-//   1. float32: the template term against cuda/af2's templateEmbedding (multimer) or templateEmbeddingMonomer on a real
+// AlphaFold 2's template embedders for training (grad/af2tmpl.cuh), two ways:
+//   1. float32: the template term against af2's templateEmbedding (multimer) or templateEmbeddingMonomer on a real
 //      template (data-1brs-t, data-5caj-t), and the template rows against its templateRows;
 //   2. -DGRAD_F64: the backward against central differences on the same weights, the template and a second one (the
 //      same chain moved by noise, so the monomer's softmax over templates is not trivial), a random pair.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-af2tmpl cuda/grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af2tmpl [--weights=cuda/af2/weights-model_1_multimer_v3] [--input=cuda/af2/data-1brs-t]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-af2tmpl-f64 cuda/grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2tmpl grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af2tmpl [--weights=af2/weights-model_1_multimer_v3] [--input=af2/data-1brs-t]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2tmpl-f64 grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af2/src/evoformer.cuh"
 #include "../af2/src/templates.cuh"
 #include "af2tmpl.cuh"
@@ -37,7 +37,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/af2/weights-model_1_multimer_v3", input = "cuda/af2/data-1brs-t";
+  std::string weights = "af2/weights-model_1_multimer_v3", input = "af2/data-1brs-t";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
     std::vector<double> a(mine.begin(), mine.end()), r(pr * 128);
     for (size_t i = 0; i < r.size(); ++i) r[i] = port[i] - pairH[i];
     double e = g::relRms(a, r);
-    printf("  the template term against cuda/af2's %s %.3e\n", multimer ? "templateEmbedding" : "templateEmbeddingMonomer", e);
+    printf("  the template term against af2's %s %.3e\n", multimer ? "templateEmbedding" : "templateEmbeddingMonomer", e);
     if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
     // the rows: the port's own features (its torsion kernels), its rows
     float* rows = dalloc((size_t)T * L * 256); float* rmask = dalloc((size_t)T * L);
@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
     g::af2::rowsForward(rw, feat, ro, (size_t)T * L);
     auto mr = g::host(ro, (size_t)T * L * 256);
     double er = g::relRms(std::vector<double>(mr.begin(), mr.end()), hostD(rows, (size_t)T * L * 256));
-    printf("  the template rows against cuda/af2's templateRows %.3e\n", er);
+    printf("  the template rows against af2's templateRows %.3e\n", er);
     if (!(er < 1e-5)) { printf("  <-- ABOVE 1e-5\n"); ++failed; }
   }
 #else

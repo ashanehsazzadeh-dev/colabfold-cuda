@@ -1,4 +1,4 @@
-// cuda/ef2/export_input.mjs, natively: ESMFold2's input for the CUDA port - the page's own features
+// ef2/export_input.mjs, natively: ESMFold2's input for the CUDA port - the page's own features
 // (shared/esmfold2/featurise.js featuriseForEsmfold2 over AF3's featuriser with ESMFold2's conventions, its
 // language-model input, representative-atoms.js, contacts.js' bin counts), the alignment block as biohub's esm builds
 // it, and pdb.template - the page's PDB records with each atom's index where its coordinates go.
@@ -288,7 +288,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     }
     size_t deepest = 1;
     for (auto& [k, m] : chainMsa) deepest = std::max(deepest, m.rows.size());
-    // (16384 rows, or --max-msa where the page overrides it: cuda/ef2/export_input.mjs)
+    // (16384 rows, or --max-msa where the page overrides it: ef2/export_input.mjs)
     int maxMsa = 16384;
     if (!args.option("max-msa").empty()) {
       double asked = jsNumberOf(args.option("max-msa"));

@@ -1,9 +1,9 @@
-// cuda/grad: the shared reverse-mode core every model's TRAINING path is built on - parameters with gradients,
+// grad: the shared reverse-mode core every model's TRAINING path is built on - parameters with gradients,
 // a per-block activation arena, and the GEMMs a Linear's forward and two backward products need.
 //
-// Kept apart from every inference port on purpose: nothing under cuda/af2, cuda/af3, cuda/ef2 ... includes this,
+// Kept apart from every inference port on purpose: nothing under af2, af3, ef2 ... includes this,
 // so a forward fold compiles and runs exactly as before. A training graph is its own graph, held to the JAX
-// reference's jax.grad (cuda/grad/oracle_*.py) and, through that, to the inference port's forward.
+// reference's jax.grad (grad/oracle_*.py) and, through that, to the inference port's forward.
 //
 // Memory: a stack keeps each block's INPUT only and the backward replays one block's forward (with its saves)
 // immediately before that block's backward - AF2's own use_remat - so what is held is one block's activations plus
@@ -249,7 +249,7 @@ __global__ void sumPartialsK(real* dw, const real* p, int parts, size_t n, real 
   dw[i] = beta == 0 ? alpha * s : beta * dw[i] + alpha * s;
 }
 inline void mmAT(const real* x, const real* dy, real* dw, int M, int K, int N, real beta = 1.f, real alpha = 1.f) {
-  // measured on the A100 (cuda/grad/README.md): only TF32 with a one-tile output gains - 65,536 x 128 x 128 0.42 ms
+  // measured on the A100 (grad/README.md): only TF32 with a one-tile output gains - 65,536 x 128 x 128 0.42 ms
   // -> 0.07 at 32 chunks - while pedantic float32's strided-batched kernels are 10-50x slower than its single GEMM
   // and a larger output already fills the device
   const bool oneTile = K <= 128 && N <= 128 && (size_t)K * N >= 8192;

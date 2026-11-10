@@ -3,7 +3,7 @@
 // with masks that zero some rows and columns. Held by relative rms - the output, the input gradients, and every
 // parameter gradient (all of them as one vector, and the worst single tensor) - because bf16's rounding is ~0.4% of
 // an element and a 1% defect anywhere is 1% of something.
-//   cuda/grad/test-bf16
+//   grad/test-bf16
 #include <cstring>
 #include <curand.h>
 #include "af2.cuh"

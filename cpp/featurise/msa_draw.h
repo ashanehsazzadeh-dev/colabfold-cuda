@@ -1,6 +1,6 @@
 // Which alignment rows a trunk pass reads: AlphaFold 3's per-pass MSA draw. The C++ twin of shared/af3/msa-draw.js,
 // integer for integer - read its header for why (AF3 shuffles and truncates to num_msa inside every trunk pass, and
-// this port drew once for the whole fold) and for the three modes. test/msa-draw.test.js pins the values; cuda/af3
+// this port drew once for the whole fold) and for the three modes. test/msa-draw.test.js pins the values; af3
 // (trunk.cuh drawMsa) and metal/af3 (trunk.mm drawMsa) gather these rows before each pass's MSA embedding.
 #pragma once
 #include <algorithm>

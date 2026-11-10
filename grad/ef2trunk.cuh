@@ -1,7 +1,7 @@
-// ESMFold2's trunk glue for training (cuda/ef2/src/shim.cuh and trunk.cuh are the forward it follows):
+// ESMFold2's trunk glue for training (ef2/src/shim.cuh and trunk.cuh are the forward it follows):
 //
 //   the shim:   single = (sum_k softmax(combine)_k LN(h_k)) @ projection @ downproject + b     (the 37 states of
-//               ESM-C, cuda/grad/plm.cuh's Run; a token the tower never saw takes the state of a zero row)
+//               ESM-C, grad/plm.cuh's Run; a token the tower never saw takes the state of a zero row)
 //               lm_z   = LN(W2 gelu(W1 [s_i * s_j | s_i - s_j] + b1) + b2)
 //   z_init    = zInit1(s_inputs)[i] + zInit2(s_inputs)[j] + onehot(rel) @ relPos + bonds * tokenBonds (+ lm_z)
 //   the recycle, the experimental tier:  z = 0;  loops times:  z = Linear(LN(z)) + z_init;  z = blocks(z)
@@ -94,7 +94,7 @@ __global__ void joinBwdColsK(const real* dj, const real* s, real* ds, int T, int
   }
   ds[t] += acc;
 }
-// the pair MLP's rows a block at a time: 32 MB of join, cuda/ef2's lmPairBlock
+// the pair MLP's rows a block at a time: 32 MB of join, ef2's lmPairBlock
 inline int shimPairBlock(int T, int P) { return std::max(1, std::min(T, (int)(((size_t)32 << 20) / ((size_t)T * 2 * P * sizeof(real))))); }
 struct ShimRows { real *join, *pre, *h, *o; LnSave ln; };
 inline ShimRows shimPairRows(Shim& m, const real* s, int T, int i0, int b, real* out) {
@@ -305,7 +305,7 @@ struct TrunkRun {
   real p = 0;
   uint64_t seed = 0;
 };
-// cuda/ef2's dropout draw (trunk.cuh's uniform01), so a seed drops what the port's drops
+// ef2's dropout draw (trunk.cuh's uniform01), so a seed drops what the port's drops
 __device__ __forceinline__ uint64_t dropMix64(uint64_t z) {
   z += 0x9E3779B97F4A7C15ull; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
   return z ^ (z >> 31);
@@ -481,7 +481,7 @@ inline void distogramBackward(Distogram& d, const real* z, int n, const real* dl
 
 // ---------------------------------------------------------------- the inputs embedder
 // s_inputs [T, Si] = [pool(relu(stack(c0) @ toToken)) | aatype | profile | deletion mean], c0 = LN(features @ linear)
-// (cuda/ef2's inputsEmbedder; the stack is ef2atom.cuh's, windowed as the port's INPUTS_HALF_WINDOW)
+// (ef2's inputsEmbedder; the stack is ef2atom.cuh's, windowed as the port's INPUTS_HALF_WINDOW)
 struct InputsEmbedder {
   Linear lin, toToken;
   LayerNorm norm;
@@ -558,7 +558,7 @@ inline void inputsBackward(InputsEmbedder& e, const InputsBatch& b, const Inputs
 //   m = embed([one-hot(33) * mask | has_deletion | (pi/2) atan(d / 3)]) + projectInputs(s_inputs)[token]
 //   per block:  pair += OPM(m) (Wout(outer) + b over max(count, 1));  (not the last) m += PWA(m, pair), m += T(m);
 //               pair = the pair-only block (pair)
-// Saved: each block's m and pair; a block's forward is replayed before its backward (cuda/ef2's msa.cuh).
+// Saved: each block's m and pair; a block's forward is replayed before its backward (ef2's msa.cuh).
 struct MsaEncoder {
   struct Block { Opm opm; af3::Pwa pwa; af3::GatedTransition tr; af3::Pairformer pair; bool hasPwa = false; };
   Linear project;

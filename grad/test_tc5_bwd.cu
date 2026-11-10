@@ -3,7 +3,7 @@
 // row shares with its float gradient, a key mask a row, dk and dv written in bf16 back into the packed buffer, dQ in float
 // and narrowed into it) - every output compared, the two timed interleaved. B200 only (a binary with sm_100a code):
 //
-//   nvcc -std=c++17 -arch=sm_100a -O2 cuda/grad/test_tc5_bwd.cu -o test-tc5-bwd -lcublas -lcublasLt -lcurand -ldl && ./test-tc5-bwd [nodb]
+//   nvcc -std=c++17 -arch=sm_100a -O2 grad/test_tc5_bwd.cu -o test-tc5-bwd -lcublas -lcublasLt -lcurand -ldl && ./test-tc5-bwd [nodb]
 #include "../af3/src/common.cuh"
 #include "../af3/src/flash.cuh"         // (with its flash_tc5.cuh: tc5a, bwdTc's helpers, as train_of3.cu has them)
 #include "ops.cuh"

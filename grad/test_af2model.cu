@@ -1,14 +1,14 @@
-// AlphaFold 2's whole model for training, composed (cuda/grad/af2io.cuh, af2.cuh, af2sm.cuh): the embedder, the extra
+// AlphaFold 2's whole model for training, composed (grad/af2io.cuh, af2.cuh, af2sm.cuh): the embedder, the extra
 // MSA stack, the main stack, the single, the structure module and every head - one pass, the recycled inputs zero. Two
 // ways:
-//   1. float32, every block: against af3-any-model's JAX itself (cuda/af2/oracle.py's dump of data-test59, pass 0) -
+//   1. float32, every block: against af3-any-model's JAX itself (af2/oracle.py's dump of data-test59, pass 0) -
 //      the pair after the extra stack, the main stack's msa, pair and single, the structure module's trajectory, act and
 //      atom14 positions, the pLDDT, PAE, distogram and masked-MSA logits;
 //   2. -DGRAD_F64: the backward against central differences through the whole composition, each stack one block.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-af2model cuda/grad/test_af2model.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af2model [--weights=cuda/af2/weights-model_1_ptm] [--input=cuda/af2/data-test59]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-af2model-f64 cuda/grad/test_af2model.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2model grad/test_af2model.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af2model [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2model-f64 grad/test_af2model.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af2/src/evoformer.cuh"
 #include "af2.cuh"
 #include "af2io.cuh"
@@ -42,7 +42,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/af2/weights-model_1_ptm", input = "cuda/af2/data-test59";
+  std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;

@@ -1,22 +1,22 @@
 """The native BioEmu2's regression gate, three arms:
 
-  oracles  - every tools/fixtures/bioemu2 job that has a dump in oracle-dumps/bioemu2-<name>.json
+  oracles  - every fixtures/bioemu2 job that has a dump in oracle-dumps/bioemu2-<name>.json
              (tools/oracle/dump_bioemu2.py: af3-any-model's own port, stage by stage) folded with --oracle on the
              float32 blob, in float32 and in --fast: every stage's relRMS (s_inputs, z_init, each trunk pass, the
              distogram, the denoiser's static context, every denoise level and the propagation arm) held to
              1e-5 in float32 (they are 1e-7..5e-6) and 5e-3 in --fast (2e-3..3e-3). A dump that is missing is
              skipped and says so: dumps are gitignored, made by hand.
-  folds    - real targets through cuda/bioemu2/fold (--fast, the int8 blob, 200 steps, 5 samples, seed 0), held
+  folds    - real targets through bioemu2/fold (--fast, the int8 blob, 200 steps, 5 samples, seed 0), held
              to gate-baseline.json: 6MRR's CA RMSD to its crystal (each sample's, the mean and the best), the
-             bond geometry of a ligand, an atomised phosphoserine and two nucleic chains (cuda/af3/bonds.mjs: rms
+             bond geometry of a ligand, an atomised phosphoserine and two nucleic chains (af3/bonds.py: rms
              against the CCD's ideals), the equilibrium mode and a propagation chain from a sample.
-  served   - the fold cases again on one resident server, as the worker runs it (cuda/served.py), each held to
+  served   - the fold cases again on one resident server, as the worker runs it (served.py), each held to
              its own cold fold: what a fresh process cannot see (state one job leaves the next).
 
-    python3 cuda/bioemu2/gate.py                 # both arms against the baseline
-    python3 cuda/bioemu2/gate.py --write         # re-record the fold baseline
-    python3 cuda/bioemu2/gate.py --only=folds    # one arm (or a case name)
-    python3 cuda/bioemu2/gate.py --weights-f32=<dir> --weights=<dir>   # (the oracle's float32 blob; the folds' int8)
+    python3 bioemu2/gate.py                 # both arms against the baseline
+    python3 bioemu2/gate.py --write         # re-record the fold baseline
+    python3 bioemu2/gate.py --only=folds    # one arm (or a case name)
+    python3 bioemu2/gate.py --weights-f32=<dir> --weights=<dir>   # (the oracle's float32 blob; the folds' int8)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -28,8 +28,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
-FIX = os.path.join(REPO, "tools", "fixtures")
+REPO = os.path.dirname(HERE)
+FIX = os.path.join(REPO, "fixtures")
 JOBS = os.path.join(FIX, "bioemu2")
 DUMPS = os.path.join(REPO, "oracle-dumps")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
@@ -66,9 +66,9 @@ def oracle_cases():
 def run_oracle(name, job, dump, export, flags, weights, fast):
     data, odir = os.path.join(TMP, "in-" + name), os.path.join(TMP, "oracle-" + name)
     if not os.path.exists(os.path.join(odir, "model.idx")):
-        subprocess.run(["node", os.path.join(HERE, "oracle_input.mjs"), dump, odir], check=True, capture_output=True)
+        subprocess.run([sys.executable, os.path.join(HERE, "oracle_input.py"), dump, odir], check=True, capture_output=True)
     if not os.path.exists(os.path.join(data, "model.idx")):
-        subprocess.run(["node", os.path.join(HERE, "export_input.mjs"), data, "--job=" + job, *export], check=True,
+        subprocess.run([os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), data, "--job=" + job, *export], check=True,
                        capture_output=True)
     cmd = [os.path.join(HERE, "localfold-bioemu2"), data, f"--weights={weights}", f"--oracle={odir}", "--samples=0",
            *flags] + (["--fast"] if fast else [])
@@ -122,7 +122,7 @@ def fold(name, inputs, flags=()):
 
 
 def bonds(pdb, codes):
-    b = subprocess.run(["node", os.path.join(REPO, "cuda", "af3", "bonds.mjs"), pdb, codes], capture_output=True, text=True).stdout
+    b = subprocess.run([sys.executable, os.path.join(REPO, "af3", "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
     return {cls: float(m.group(1)) for cls in ("ligand", "nucleic") for m in [re.search(cls + r" ([\d.]+)", b)] if m}
 
 
@@ -175,6 +175,11 @@ def main():
             if not os.path.exists(dump):
                 print(f"{name:24s} skipped: no {os.path.relpath(dump, REPO)} (tools/oracle/dump_bioemu2.py)")
                 continue
+            # (the dump's own SMILES conformer, af3-any-model's seeded RDKit draw: only LocalFold's JavaScript
+            # exporter takes one - `--smiles-from`, which the native featuriser does not read)
+            if any(e.startswith("--smiles-from=") for e in export):
+                print(f"{name:24s} skipped: --smiles-from is LocalFold's exporter's (tools/native-ref/bioemu2/export_input.mjs)")
+                continue
             for arm, fast in (("f32", False), ("fast", True)):
                 got, error = run_oracle(name, job, dump, export, flags, weights_f32, fast)
                 if error:
@@ -213,7 +218,7 @@ def main():
 
 def served_arm(weights):
     """The fold cases again on one resident server, as python/localfold/worker.py runs it (--fast), each held to its own
-    cold fold above - its first sample (cuda/served.py; bed641ad, the step conditioning recognised by its buffer's
+    cold fold above - its first sample (served.py; bed641ad, the step conditioning recognised by its buffer's
     address, was this class)."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights as fetched
@@ -221,7 +226,7 @@ def served_arm(weights):
     jobs = []
     for name, (inputs, _, _) in fold_cases(weights).items():
         featurise, fold = split(inputs)
-        jobs.append((name, [os.path.join(REPO, "cuda", "featurise", "bioemu2-featurise"), "{dir}", *featurise],
+        jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), "{dir}", *featurise],
                      fold + ["--samples=5", "--steps=200", "--seed=0"], os.path.join(TMP, name + ".pdb")))
     print("served on one bioemu2 server:", flush=True)
     problems = served("bioemu2", server, jobs, TMP)

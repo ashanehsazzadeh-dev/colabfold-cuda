@@ -1,7 +1,7 @@
 // BioEmu2's denoiser for training: the static context (the pairwise conditioner's pair, the atom features and the
 // windowed atom pair with its tail, every layer's window and token biases, the single conditioner's static half, a's
 // trunk half) and one call D(x, sigma) - 16 dual-stream layers and the readout - on the tape (tape.cuh), into every
-// weight. cuda/bioemu2/src/denoise.cuh's staticContext() and vjp.cuh's graph are what it follows op for op; the
+// weight. bioemu2/src/denoise.cuh's staticContext() and vjp.cuh's graph are what it follows op for op; the
 // forward is held to the port's denoise() (and, through the port's vjp tape, its x gradient to af3-any-model's jax.grad).
 //
 // Not here: the dynamics-conditioned frame (cond_to_q_trans, the lag's time embedding).

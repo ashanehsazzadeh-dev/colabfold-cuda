@@ -700,7 +700,7 @@ inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, 
   linear<T, float>(X, pair + r0 * C, rows, in, C, w, false, 1.f);
 }
 
-// The 256-channel pair track's fused kernels (fused256.cuh, ESMFold2's): cuda/af3's at 128 channels hold
+// The 256-channel pair track's fused kernels (fused256.cuh, ESMFold2's): af3's at 128 channels hold
 // a whole output tile or weight on the chip, which at 256 is past the registers and shared memory a block
 // gets; these stream their weights in narrower steps, two blocks an SM. Below ~80 tokens their tiles leave
 // the device idle (ESMFold2's measurement), and a T4's 64 KB fits none of them.
@@ -728,7 +728,7 @@ inline bool wideFits(int C) {
 // (TRIIN_ROUNDED: a T4 at 256 channels, where 8 warps' rows are 67.6 KB), else 4 warps. A row's
 // arithmetic does not depend on the form, so all three are byte-identical.
 // TRIIN_TWO_TILES (a form's tag, not a warp count): 4 warps of two 16-row tiles each - 8 warps' 128 rows, shared
-// memory and grid, each weight fragment feeding two MMAs (the kernel is shared-memory bound: cuda/ef2/README.md,
+// memory and grid, each weight fragment feeding two MMAs (the kernel is shared-memory bound: ef2/README.md,
 // 742 -> 714 ms of ESMFold2's 988-token fold). Where an SM holds two of its blocks, at 256 channels
 constexpr int TRIIN_ROUNDED = 16, TRIIN_XROUNDS = 8, TRIIN_TWO_TILES = 2;
 constexpr int triInWarpsOf(int form) { return form == TRIIN_TWO_TILES ? 4 : form; }
@@ -751,7 +751,7 @@ inline int wideTriInWarps(int C) {
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
     if ((size_t)perSm >= 2 * (wideTriInSmemW(C, 8) + 1024)) return TRIIN_TWO_TILES;
     // one 8-warp block an SM (~100 KB at 256 channels: an RTX PRO 6000): the rounded form fits two - measured there
-    // through ESMFold2's same kernel, 457 -> 428 ms at 988 tokens and 4490 -> 3882 at 2,964 (cuda/ef2/src/fused256.cuh)
+    // through ESMFold2's same kernel, 457 -> 428 ms at 988 tokens and 4490 -> 3882 at 2,964 (ef2/src/fused256.cuh)
     if (C == 256 && fitsSmem(wideTriInSmemW(C, TRIIN_ROUNDED))) return TRIIN_ROUNDED;
     // a T4 at 128 channels (one 8-warp block an SM): the rounded form's 16 warps, re-measured on a Colab T4 (AF3, 5CAJ
     // 261 tokens, two alternating profiles against the unchanged fused transition): 1.169x -> 1.060x its time, PDB

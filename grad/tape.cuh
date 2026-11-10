@@ -1,6 +1,6 @@
 // A reverse-mode tape for training, on the device, in `real` (float, or double under -DGRAD_F64): every op's backward
 // written beside its forward and replayed in reverse. The weights are Params, whose gradients the backward accumulates
-// (Param.g) - the difference from cuda/bioemu2/src/vjp.cuh's tape, which it follows op for op and which holds the
+// (Param.g) - the difference from bioemu2/src/vjp.cuh's tape, which it follows op for op and which holds the
 // weights constant (edm_fkc asks a denoiser for d/dx alone). Every node is kept; the tape's memory is the arena's.
 //
 // Linear weights are torch's [out, in] (y = x W^T + b), embedding tables [rows, C].

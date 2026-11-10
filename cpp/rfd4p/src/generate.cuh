@@ -7,10 +7,10 @@
 // the same way. Everything else about a step is the conditioning, which depends on t alone and is
 // exported for every step.
 #pragma once
-#include "decoder.cuh"
-#include "sampler.cuh"
-#include "superpose.h"
-#include "assign.h"
+#include "../../../rfd4p/src/decoder.cuh"
+#include "../../../rfd4p/src/sampler.cuh"
+#include "../../../rfd4p/src/superpose.h"
+#include "../../../rfd4p/src/assign.h"
 #include "../featurise/tables.inc"
 #include <array>
 #include <charconv>
@@ -605,7 +605,7 @@ inline std::string chainName(int idx) {
 // ---------------------------------------------------------------- the records
 //
 // `processSampleToAtoms` (shared/rfd4p/output.js) to the letter, so the two writers agree as TEXT
-// - cuda/rfd4p/check-writer.mjs holds this file to the page's on the same sample.
+// - rfd4p/check-writer.mjs holds this file to the page's on the same sample.
 
 struct AtomRecord {
   bool het = false, unindexedInsertion = false;

@@ -1,8 +1,8 @@
 // BioEmu2's building blocks: the weights read straight out of af3-any-model's blob (one scope,
 // diffuser/~/bioemu2, the vendor's PyTorch names and (out, in) layouts - converters/bioemu2.py is a rename), and
-// the kernels every stage shares. float32 throughout on the reference path (cuda/bioemu2/oracle.py); --fast
-// takes TF32 in cuBLAS. Shared infrastructure - the model file, scratch, cuBLAS - is cuda/af3's, and the
-// LayerNorm and SwiGLU kernels are cuda/ef2's.
+// the kernels every stage shares. float32 throughout on the reference path (bioemu2/oracle.py); --fast
+// takes TF32 in cuBLAS. Shared infrastructure - the model file, scratch, cuBLAS - is af3's, and the
+// LayerNorm and SwiGLU kernels are ef2's.
 #pragma once
 #include "../../ef2/src/ops.cuh"
 

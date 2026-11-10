@@ -2,7 +2,7 @@
 // conditioning that is identically zero - so each layer's gammas, betas and output gates are one row each, made from
 // norm_cond's bias and the projections, and those weights train through that row), the decoder's ends (the per-token
 // features with their two embedding tables, the three heads) and the encoder's (the per-atom features with their three
-// embedding tables, the mean / log-scale head). cuda/rfd4p/src/decoder.cuh's decode() and encoder.cuh's encode() (the
+// embedding tables, the mean / log-scale head). rfd4p/src/decoder.cuh's decode() and encoder.cuh's encode() (the
 // deterministic arm) are what they are held to.
 #pragma once
 #include "rfd4p.cuh"

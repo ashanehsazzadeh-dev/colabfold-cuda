@@ -1,13 +1,13 @@
-// BioEmu2's denoiser for training (cuda/grad/bioemu2den.cuh on cuda/grad/tape.cuh), two ways:
-//   1. float32: the static context and one call D(x, sigma) against cuda/bioemu2's staticContext + denoise() (its float32
+// BioEmu2's denoiser for training (grad/bioemu2den.cuh on grad/tape.cuh), two ways:
+//   1. float32: the static context and one call D(x, sigma) against bioemu2's staticContext + denoise() (its float32
 //      arm), and the gradient into x against the port's own vjp tape (denoiseVjp: held to af3-any-model's jax.grad) - on
 //      the float32 blob and a real input's atoms (export_input.mjs), random trunk outputs and noisy atoms;
 //   2. -DGRAD_F64: the backward against central differences on the same denoiser and input - every weight, the static
 //      context's included, and the trunk's three inputs and x.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-bioemu2den cuda/grad/test_bioemu2den.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-bioemu2den [--weights=~/ported/bioemu2] [--input=cuda/grad/data/be2-6mrr] [--sigma=5]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-bioemu2den-f64 cuda/grad/test_bioemu2den.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-bioemu2den grad/test_bioemu2den.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-bioemu2den [--weights=~/ported/bioemu2] [--input=grad/data/be2-6mrr] [--sigma=5]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-bioemu2den-f64 grad/test_bioemu2den.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../bioemu2/src/fasttrunk.cuh"
 #include "../bioemu2/src/vjp.cuh"
 #include "bioemu2den.cuh"
@@ -47,7 +47,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = std::string(getenv("HOME")) + "/ported/bioemu2", input = "cuda/grad/data/be2-6mrr";
+  std::string weights = std::string(getenv("HOME")) + "/ported/bioemu2", input = "grad/data/be2-6mrr";
   double sigma = 5;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
     if (fp) fclose(fp);
   }
   double e = g::relRms(a, p), eg = g::relRms(ga, gp);
-  printf("  against cuda/bioemu2's denoise() (float32): its update %.3e over the real atoms\n", e);
+  printf("  against bioemu2's denoise() (float32): its update %.3e over the real atoms\n", e);
   printf("  d/dx against the port's vjp tape (jax.grad's): the network's part %.3e\n", eg);
 #ifndef GRAD_F64
   if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }

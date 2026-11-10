@@ -255,7 +255,7 @@ constexpr uint32_t ONES_H2 = 0x3C003C00u;      // half2(1, 1)
 // in a T4's 64 KB. The same arithmetic in the same order: the output is identical.
 // STRIDED: rows and positions at arbitrary strides (elements) - an attention ACROSS a tensor's leading axis
 // (an MSA's columns, the triangle's ending node) read where the tensor lies rather than from a transposed
-// copy; cuda/af2 runs it. Without it the addressing is the dense [rows][positions][4W] layout's, in the
+// copy; af2 runs it. Without it the addressing is the dense [rows][positions][4W] layout's, in the
 // same 32-bit arithmetic as always (the strides would cost registers the dense form has none to spare).
 // F16S (unmasked only): the scores accumulated in f16 - the bias tile IS the MMA's accumulator input, the row max
 // and the subtraction packed half2 ops, the subtraction's result already the exponent's packed input - where
@@ -640,7 +640,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
         // P = 2^(S - max), two at a time in f16 (ex2.approx.f16x2: the result is already the packed A
         // fragment the PV product reads, so no pack - but NOT half the SFU work, as this said: on sm_80 it
         // is two scalar MUFU.EX2.F16 in the SASS, 48 a warp's 48-key tile beside its 54 HMMA, each ~8 pipe
-        // cycles, so the SFU is as busy as the tensor pipe, ~40% each; cuda/af2/README.md, the SASS
+        // cycles, so the SFU is as busy as the tensor pipe, ~40% each; af2/README.md, the SASS
         // experiment); its row sums on the tensor cores (P . ones), accumulated in f32 like O
 #pragma unroll
         for (int t = 0; t < BK / 16; ++t) {
@@ -1104,7 +1104,7 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 // ONE: one stage, the next tile held in registers across the tile's compute and stored between two barriers -
 // a T4's form (no cp.async; two stages are 39 KB, one block of 4 warps an SM there, one is three)
 // (an FP8 part runs flash8 below instead, through the pair track: e4m3 MMAs, half of these)
-// OT: the output's type - f16, or bf16 (cuda/af2's bf16 MSA, whose output projection then reads bf16)
+// OT: the output's type - f16, or bf16 (af2's bf16 MSA, whose output projection then reads bf16)
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false>
 __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
@@ -1604,7 +1604,7 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
 // the A100 4-7% faster than 48 at every length measured - 256 to 8,192 tokens, 0.145 against 0.156 ms at 256, 4.59 against
 // 4.93 at 1,024, 69.7 against 73.4 at 8,192 (256 rows, --bench-grid) - where the note above had 48 ahead at 6,000 for an
 // older kernel; a 100 KB-an-SM part (an A6000, an L4, an RTX PRO 6000) would hold one 64-key block where it holds two
-// of 48. (BioIR's sm_80 triangle attention takes 64-key tiles; theirs against ours is cuda/af3/README.md's, 2026-10-12.)
+// of 48. (BioIR's sm_80 triangle attention takes 64-key tiles; theirs against ours is af3/README.md's, 2026-10-12.)
 // LOCALFOLD_FLASH_2R_BK=48|64 forces either
 // ...and its speculative softmax (flashGrid2R's SPEC; BioIR's ClaudeKit kernel's idea): --bench-grid 9.72 -> 9.36 ms at
 // 3,072 tokens, 38.5 -> 37.0 at 6,144 (256 rows); a whole trunk pass at 2,964 tokens its two grid stages 6.85 -> 6.69 s

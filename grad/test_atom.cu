@@ -1,16 +1,16 @@
-// The AF3 lineage's atom transformer for training (cuda/grad/af3diff.cuh's AtomStack), two ways:
-//   1. float32: a whole atom stack (its pair logits and every block) against cuda/af3's atomPairLogits +
+// The AF3 lineage's atom transformer for training (grad/af3diff.cuh's AtomStack), two ways:
+//   1. float32: a whole atom stack (its pair logits and every block) against af3's atomPairLogits +
 //      prepareAtomBlock + crossAttentionBlock on a family's bundle, with a real featurised input's windows
 //      (af3-featurise --no-weights: queriesToKeys and the atom mask), random activations and conditioning;
 //   2. -DGRAD_F64: the backward against central differences on a small random stack under every switch.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-atom cuda/grad/test_atom.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-atom --input=cuda/grad/data/af3-in-af3 [--bundle=model-af3-full-f32] [--family=af3] [--stack=diffusion.encoder]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-atom-f64 cuda/grad/test_atom.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-atom grad/test_atom.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-atom --input=grad/data/af3-in-af3 [--bundle=model-af3-full-f32] [--family=af3] [--stack=diffusion.encoder]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-atom-f64 grad/test_atom.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/atom.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #endif
 #include "af3diff.cuh"
 #include "gradcheck.cuh"
@@ -113,7 +113,7 @@ int main(int argc, char** argv) {
     failed += gc.run(fwd);
   }
 #else
-  std::string bundle = "model-af3-full-f32", family = "af3", input = "cuda/grad/data/af3-in-af3", E = "diffusion.encoder";
+  std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-in-af3", E = "diffusion.encoder";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;
@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
          E.c_str(), nb, C, Cp, Hh, Dd, sh.subsets, sh.queries, sh.keys, st.blocks[0].keyMasked ? ", key-masked" : "",
          st.blocks[0].chained ? ", chained" : "", st.blocks[0].noResidual ? ", noResidual" : "", perBlock ? ", per-block pair norms" : "",
          up ? ", up-gate" : "");
-  printf("  against cuda/af3's crossAttentionBlock: %.3e over the real atoms\n", e);
+  printf("  against af3's crossAttentionBlock: %.3e over the real atoms\n", e);
   if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");

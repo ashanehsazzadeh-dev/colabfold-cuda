@@ -1,15 +1,15 @@
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
-// checkpoints, as the reference runs them), from cuda/af2/export_input.mjs's features and
-// cuda/af2/export_weights.py's weights.
+// checkpoints, as the reference runs them), from af2/export_input.mjs's features and
+// af2/export_weights.py's weights.
 //
 //   af2 <input dir> --bundle=<page bundle dir> [--delta=<dir>] [--out=fold.pdb] [--recycles=N]
 //   af2 <input dir> --weights=<dir> [--oracle=<dir>] ...      (export_weights.py's: DeepMind's float32)
 //
-// With --oracle (cuda/af2/oracle.py's dump of the reference on this same input), pass 0 is checked
+// With --oracle (af2/oracle.py's dump of the reference on this same input), pass 0 is checked
 // against it stage by stage.
 #define LF_TLS thread_local      // every mutable global a thread's own: --multi (see multiMain)
 // ...and its output: stdout, stderr and printf through the thread's job log when --multi's serveJobs has set one
-// (lfio::log, cuda/af3/src/common.cuh), the process's otherwise - every system header that names them first
+// (lfio::log, af3/src/common.cuh), the process's otherwise - every system header that names them first
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,16 +45,16 @@ inline FILE* processErr() { return stderr; }
 #define stdout (::lfio::log ? ::lfio::log : ::lfio::processOut())
 #define stderr (::lfio::log ? ::lfio::log : ::lfio::processErr())
 #define printf(...) std::fprintf(stdout, __VA_ARGS__)
-#include "../../featurise/standalone_api.h"
+#include "../../cpp/featurise/standalone_api.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <thread>
 #include <cerrno>
 #include "templates.cuh"
-#include "../../featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
+#include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 #include "structure.cuh"
 #include "../../af3/src/profile.cuh"
-#include "../../featurise/af2_weights.h"   // the weight walk: the page's bundle read as published, no map
+#include "../../cpp/featurise/af2_weights.h"   // the weight walk: the page's bundle read as published, no map
 // a chain's PDB letter, the page's (shared/af3/structure/pdb.js): upper case, lower case, then digits - it was 'A' + at
 // most 25, so a 27th chain on wrote as Z beside the 26th and every reader merged them (45 copies of 6MRR: 26 chains)
 inline char pdbChain(int k) {
@@ -120,7 +120,7 @@ __global__ void contactPairsK(const float* logits, size_t pairs, float* out) {
   }
   if (lane == 0) out[r] = (float)(near / s);
 }
-// AlphaFold 3's INTERFACE TM term (cuda/featurise/ptm.h), what the chain-level scores are reduced from - the page's
+// AlphaFold 3's INTERFACE TM term (cpp/featurise/ptm.h), what the chain-level scores are reduced from - the page's
 // AF2 reads the same (shared/heads/tm-score.js): each pair's softmax against 1 / (1 + c^2 / d0^2) at d0 of its chain
 // pair's tokens (the chain's own on the diagonal, the two chains' summed off it). logits [rows, 64] the pairs r0 + r of
 // the L x L; chainOf the dense chain index (ptm::Layout), d0s [nc][nc]
@@ -194,7 +194,7 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
   FILE* f = fopen((dir + "/model.idx").c_str(), "w"); fputs(idx.c_str(), f); fclose(f);
   return dir;
 }
-// AlphaFold 3's confidence files beside the PDB, as cuda/af3 writes them (sampler.cuh) and the page's
+// AlphaFold 3's confidence files beside the PDB, as af3 writes them (sampler.cuh) and the page's
 // archive reads them: <stem>_confidences.json - atom_plddts in the PDB's atom order, the expected PAE
 // (AF2's 64 bins, centres as paeTmPairsK's), contact_probs = P(Cb distance < 8 A) from the distogram
 // where the weights carry its head (the page's multimer bundle does not), the token layout - and
@@ -244,7 +244,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   for (int i = 0; i < L; ++i) fprintf(f, "%s%d", i ? ", " : "", ri[i] + 1);
   fprintf(f, "]}\n");
   fclose(f);
-  // the chain-level fields under AlphaFold 3's names and definitions (cuda/featurise/ptm.h), as cuda/af3 and cuda/ef2
+  // the chain-level fields under AlphaFold 3's names and definitions (cpp/featurise/ptm.h), as af3 and ef2
   // write them and the page's AF2 archive does: chain_ptm, chain_iptm (a complex), chain_pair_iptm, chain_pair_pae_min
   // and chain_plddt, each in chain order
   const int nc = chainLayout.nc();
@@ -363,7 +363,7 @@ inline void paeChunked(const float* pair, int L, const std::function<void(const 
 }
 // --raw-confidences: beside the PDB, the confidences at full precision - <stem>_raw_confidences.json (pLDDT a
 // residue, the expected PAE, pTM, ipTM) and <stem>_pae_logits.f32 (the PAE head's 64 logits a pair, L x L x 64) -
-// which upstream's AF2 oracle reduces per chain and per chain pair (cuda/rfd4p/src/oracle.h)
+// which upstream's AF2 oracle reduces per chain and per chain pair (rfd4p/src/oracle.h)
 static LF_TLS bool RAW_CONFIDENCES = false;
 
 // --tolerance=<A>: the page's early stop (shared/af2/model/recycle-convergence.js, ColabFold's compute_tol) -
@@ -859,7 +859,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 }
 
 // --detach-output: on success the last line is "af2: done" and stdout closes, so a caller reading it to
-// its end returns while the driver releases this process's device (0.16 s of exit; cuda/af2/fold does)
+// its end returns while the driver releases this process's device (0.16 s of exit; af2/fold does)
 static LF_TLS bool DETACH = false;
 static LF_TLS bool IN_MULTI = false;     // a thread of --multi: serving ends by returning, not by ending the process
 static int foldMain(int argc, char** argv) {
@@ -888,7 +888,7 @@ static int foldMain(int argc, char** argv) {
   if (weights.empty() == bundleDir.empty()) { fprintf(stderr, "--bundle=<dir> [--delta=<dir>], or --weights=<dir>\n"); return 1; }
   auto t0 = std::chrono::steady_clock::now();
   if (!weights.empty()) M.load(weights);
-  else                    // the page's bundle read as published, through the weight walk (cuda/featurise/af2_weights.h)
+  else                    // the page's bundle read as published, through the weight walk (cpp/featurise/af2_weights.h)
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
       lf::Json manifest = lf::parseJson(lf::weights::readText(bundleDir + "/manifest.json"));
       std::string deltaModel;
@@ -984,7 +984,7 @@ static int foldMain(int argc, char** argv) {
 }
 
 // `af2 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
-// the weights fetched, the input featurised in-process while the device starts, the fold (cuda/featurise/standalone.h);
+// the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `af2 <featurised dir> ...` and `af2 - --serve=<dir>` as before
 // --multi <args> :: <args> :: ...: each group foldMain on a thread of its own, one process - its globals are thread_local,
 // its stream cudaStreamPerThread, so the groups' kernels share the device as one context's streams (several models'

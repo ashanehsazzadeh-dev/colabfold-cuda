@@ -1,12 +1,12 @@
-// BioEmu2's trunk for training (cuda/grad/bioemu2.cuh), two ways:
-//   1. float32: an MSA layer and a PairMixer layer, forward, against cuda/bioemu2's own pairWeightedAveraging,
+// BioEmu2's trunk for training (grad/bioemu2.cuh), two ways:
+//   1. float32: an MSA layer and a PairMixer layer, forward, against bioemu2's own pairWeightedAveraging,
 //      transition, outerProductMean and trimul on the published bundle (model-bioemu2-int5: both sides read the same
 //      decoded weights);
 //   2. -DGRAD_F64: the backward against central differences on small random layers.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-bioemu2 cuda/grad/test_bioemu2.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-bioemu2 [--bundle=<dir with bioemu2.bin.zst: af3-any-model's float32 blob, ~/ported/bioemu2>] [--S=5] [--T=29] [--layer=0]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-bioemu2-f64 cuda/grad/test_bioemu2.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-bioemu2 grad/test_bioemu2.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-bioemu2 [--bundle=<dir with bioemu2.bin.zst: af3-any-model's float32 blob, ~/ported/bioemu2>] [--S=5] [--T=29] [--layer=0]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-bioemu2-f64 grad/test_bioemu2.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #include "../bioemu2/src/layers.cuh"
 #include "../bioemu2/src/trunk.cuh"
@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
     pairTransitionF32(rz, ml + "z_transition/", layer);
     CK(cudaStreamSynchronize(STREAM));
     double em = g::relRms(g::host(mo, R * Cm), g::host(rm, R * Cm)), ez = g::relRms(g::host(zo, P * C), g::host(rz, P * C));
-    printf("BioEmu2 MSA layer %d (%s), S %d T %d: against cuda/bioemu2's float32 path: msa %.3e, pair %.3e\n", layer,
+    printf("BioEmu2 MSA layer %d (%s), S %d T %d: against bioemu2's float32 path: msa %.3e, pair %.3e\n", layer,
            bundle.c_str(), S, T, em, ez);
     if (!(em < 1e-4 && ez < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
   }
@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
     pairTransitionF32(rz, pm + "transition_z/", layer);
     CK(cudaStreamSynchronize(STREAM));
     double ez = g::relRms(g::host(zo, P * C), g::host(rz, P * C));
-    printf("BioEmu2 PairMixer layer %d: against cuda/bioemu2's float32 path: pair %.3e\n", layer, ez);
+    printf("BioEmu2 PairMixer layer %d: against bioemu2's float32 path: pair %.3e\n", layer, ez);
     if (!(ez < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
   }
 #endif

@@ -3,7 +3,7 @@
 #pragma once
 #include <charconv>
 #include "diffusion.cuh"
-#include "rigid.cuh"
+#include "../../cpp/af3/src/rigid.cuh"
 #include "frames.cuh"
 #include <random>
 #include <condition_variable>
@@ -711,7 +711,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   fwrite(j.data(), 1, j.size(), f);
   fclose(f);
 
-  // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cuda/featurise/ptm.h,
+  // the chains, by asym id; chain_pair_iptm, chain_ptm and chain_iptm as AlphaFold 3 defines them (cpp/featurise/ptm.h,
   // every port's): tmTerm the INTERFACE term (confidence.cuh's tmChainK), anchored on the tokens with frames
   const ptm::Layout L = ptm::layout(asym, seq, n);
   const std::vector<int>& chains = L.ids; const std::vector<int>& chainOf = L.of;

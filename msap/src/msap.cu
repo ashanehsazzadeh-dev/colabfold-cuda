@@ -8,7 +8,7 @@
 //   pair += tri out, tri in, transition (256 channels)
 //
 // then a final PWA and transition over the MSA. Everything but the query-biased outer product, the input
-// embeddings and the heads is cuda/ef2's (ESMFold2's MSA encoder is the same module set): its kernels read the
+// embeddings and the heads is ef2's (ESMFold2's MSA encoder is the same module set): its kernels read the
 // weights tools/export_msap.py writes in ESMFold2's names and layouts.
 //
 //   localfold-msap --a3m=<alignment> --out=<dir> ...            contacts, logits, embeddings (USAGE below)
@@ -56,9 +56,9 @@ __global__ void pairInitK(const int* shifted, const float* W, const float* bondW
   z[t] = fromF<PT>(v);
 }
 
-// The pair held in bf16 from its first value to the last layer (--fast, where cuda/ef2 keeps ESMFold2's pair bf16:
+// The pair held in bf16 from its first value to the last layer (--fast, where ef2 keeps ESMFold2's pair bf16:
 // trunk.cuh's EF2_Z16 - every pair-block path then has a bf16 form) - half the pair's bytes, and its stores at AF3's
-// activation precision. The modules here read and write it through PT; cuda/ef2's run under PAIR16
+// activation precision. The modules here read and write it through PT; ef2's run under PAIR16
 inline bool PAIR_BF16 = false;
 // a copy of the pair in f32, for a comparison or the embeddings
 __global__ void pairWidenK(const __nv_bfloat16* in, float* out, size_t n) {
@@ -791,7 +791,7 @@ int main(int argc, char** argv) {
   M.upload(0);
   if (FAST) {
     // the MSA side's matrices are read through their f16 mirror alone under --fast: built now (the first f16 read mirrors
-    // the whole file), their f32 copies dropped - read again, one fails by name. The pair block's stay: cuda/ef2's
+    // the whole file), their f32 copies dropped - read again, one fails by name. The pair block's stay: ef2's
     // blocked triangle builds its operands from the f32 copies
     Fh("msap/msaInit");
     auto drop = [](const std::string& name) {
@@ -827,7 +827,7 @@ int main(int argc, char** argv) {
   }
   for (int b : breaks) if (b <= 0 || b >= L) { fprintf(stderr, "a chain break at %d is outside 1..%d\n", b, L - 1); return 1; }
   const int C = 256, Cm = 464;
-  // (the conditions cuda/ef2 keeps ESMFold2's pair bf16 under; --pair-f32 keeps it f32)
+  // (the conditions ef2 keeps ESMFold2's pair bf16 under; --pair-f32 keeps it f32)
   PAIR_BF16 = !pairF32Flag && FAST && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() && EF2_TRI_BF16 && bf16Mma();
   const int depth = (int)M.meta("meta/depth"), cbLayer = (int)M.meta("meta/contactLayer"), cfLayer = (int)M.meta("meta/confindContactLayer");
   size_t R = (size_t)S * L, P = (size_t)L * L;

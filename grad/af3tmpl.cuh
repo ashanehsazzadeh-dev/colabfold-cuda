@@ -1,4 +1,4 @@
-// The AF3 lineage's template embedder for training (cuda/af3/src/trunk.cuh's templateEmbedding is the forward):
+// The AF3 lineage's template embedder for training (af3/src/trunk.cuh's templateEmbedding is the forward):
 //
 //   query = LN(pair) @ (templatePairEmbedding8 | zProjection)                         the same for every slot
 //   per slot k with a weight:  act = query + features_k

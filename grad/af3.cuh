@@ -1,5 +1,5 @@
 // The AlphaFold 3 lineage's layers for training, forward with saves and backward into every parameter, under the
-// CUDA port's own weight names (cuda/featurise/af3_weights.h's walk: the bundle read as published). The
+// CUDA port's own weight names (cpp/featurise/af3_weights.h's walk: the bundle read as published). The
 // specification is cpu/af3/ (trunk/pairformer.js and its neighbours); the CUDA port, held to af3-any-model's oracles,
 // is what the forward is compared with (test_af3.cu).
 //

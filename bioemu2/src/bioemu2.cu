@@ -1,22 +1,22 @@
 // BioEmu2 (microsoft/bioemu2, checkpoint bioemu2-preview) in CUDA: the windowed atom encoder, the PairMixer trunk
 // (4 MSA layers, 48 triangle-multiplication blocks, 4 passes), the distogram, and the dual-stream denoiser under its
 // EDM sampler - each stage held to af3-any-model's port (network/bioemu2.py, itself held to the vendor at 0.000 A)
-// on the same input (cuda/bioemu2/oracle.py).
+// on the same input (bioemu2/oracle.py).
 //
 //   localfold-bioemu2 <input dir> --weights=<dir with bioemu2*.bin.zst> [--oracle=<dir>] [--out=fold.pdb]
 //       [--samples=5] [--steps=200] [--seed=N] [--fast] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk] [--potentials=<yaml>]
-// <input dir> is cuda/bioemu2/export_input.mjs's; its mode (structure, equilibrium, propagation) is the input's.
+// <input dir> is bioemu2/export_input.mjs's; its mode (structure, equilibrium, propagation) is the input's.
 // --sampler=edm_gd / edm_fk: BioEmu2's steered samplers (src/steer.h, held to shared/bioemu2/sampler.js to the bit on a
 // toy denoiser), every sample a particle through this denoiser, the potentials on the host; --sampler=edm_fkc the
 // Feynman-Kac corrector, which takes the potentials' gradient back THROUGH the denoiser (src/vjp.cuh); the input needs its
 // steering tables (featurised with --steering). --potentials replaces the default potentials, as the vendor's flag.
 //   localfold-bioemu2 --job=<job.json> --out=<pdb> [...]  (any first argument that is a flag): the weights fetched, the
-// input featurised in this process while the device starts, the fold (cuda/featurise/standalone.h)
+// input featurised in this process while the device starts, the fold (cpp/featurise/standalone.h)
 #include "fasttrunk.cuh"
 #include "sampler.cuh"
-#include "potentials_yaml.h"
+#include "../../cpp/bioemu2/src/potentials_yaml.h"
 #include "vjp.cuh"
-#include "../../featurise/standalone_api.h"
+#include "../../cpp/featurise/standalone_api.h"
 #include <thread>
 #include <chrono>
 #include <unistd.h>
@@ -230,7 +230,7 @@ static std::string stemOf(const std::string& pdb) {
 // PAE or pTM, because the checkpoint has no confidence head; they are null, not invented
 static void writeConfidences(const std::string& dir, const std::string& pdb, int T, const std::vector<float>& contacts) {
   std::ifstream in(dir + "/confidence.template.json");
-  if (!in) { fprintf(stderr, "no %s/confidence.template.json (export_input.mjs writes it)\n", dir.c_str()); exit(1); }
+  if (!in) { fprintf(stderr, "no %s/confidence.template.json (cpp/featurise/bioemu2-featurise writes it)\n", dir.c_str()); exit(1); }
   Json j = Json::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
   std::vector<int> order; for (auto& v : j.get("tokens")->arr) order.push_back((int)v.num);
   const int n = (int)order.size();

@@ -26,7 +26,7 @@ namespace rfd4p {
 //
 // 🔴 THE WHOLE STREAM IS NOW BIT-EXACT AGAINST V8, INTEGERS AND GAUSSIANS ALIKE. `seededRng` is
 // xorshift128+ on uint64, which C++ reproduces trivially; Box-Muller then puts that through
-// `Math.log`, `Math.cos` and `Math.sin`, and `cuda/featurise/jsmath.h` carries V8's fdlibm for all
+// `Math.log`, `Math.cos` and `Math.sin`, and `cpp/featurise/jsmath.h` carries V8's fdlibm for all
 // three - 0 of 200,000 arguments apart. glibc is NOT a substitute: its own log and exp differ from
 // V8 on 2.6% and 7.2% of the same arguments, and one ulp in one draw is nothing in a sample and
 // everything in a sixty-step trajectory.

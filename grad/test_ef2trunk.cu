@@ -1,7 +1,7 @@
-// ESMFold2's trunk glue for training (cuda/grad/ef2trunk.cuh), three ways:
-//   1. float32, the experimental tier (cuda/ef2/weights, data-6mrr): the shim from the vendor's 37 hidden states
-//      against its lm_z and the pair MLP against cuda/ef2's lmPairRows; z_init's seams against the vendor's and the
-//      port's zInit; the four recycle passes' in and out against the vendor's; the trunk against cuda/ef2's
+// ESMFold2's trunk glue for training (grad/ef2trunk.cuh), three ways:
+//   1. float32, the experimental tier (ef2/weights, data-6mrr): the shim from the vendor's 37 hidden states
+//      against its lm_z and the pair MLP against ef2's lmPairRows; z_init's seams against the vendor's and the
+//      port's zInit; the four recycle passes' in and out against the vendor's; the trunk against ef2's
 //      foldingTrunk, the distogram against both; the inputs embedder's s_inputs against both. Then a whole backward,
 //      timed;
 //   2. float32, --parcae=<bundle> (ESMFold2-Fast's, ESMFold2's): the parcae recycle - lmEncoder, the decay, the
@@ -13,13 +13,13 @@
 //      ESMFold2's bundle and an input with an alignment) the MSA encoder, a column mask on; --confidence the confidence
 //      head (Synthyra's) on 6MRR's vendor inputs.
 //   --confidence in float32: the head against the vendor's PAE logits and per-atom pLDDT (from its final trunk pair
-//      and coordinates) and against cuda/ef2's confidenceHead.
-//   --msa in float32: the full ESMFold2's MSA encoder against cuda/ef2's msaEncode (EF2_DETERMINISTIC: the first
+//      and coordinates) and against ef2's confidenceHead.
+//   --msa in float32: the full ESMFold2's MSA encoder against ef2's msaEncode (EF2_DETERMINISTIC: the first
 //      1,024 rows, no column mask).
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-ef2trunk cuda/grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-ef2trunk [--weights=cuda/ef2/weights] [--input=cuda/ef2/data-6mrr] [--parcae=model-esmfold2-fast-f32]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-ef2trunk-f64 cuda/grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2trunk grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-ef2trunk [--weights=ef2/weights] [--input=ef2/data-6mrr] [--parcae=model-esmfold2-fast-f32]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-ef2trunk-f64 grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
 #include <chrono>
 #include "../ef2/src/shim.cuh"
 #include "../ef2/src/atoms.cuh"
@@ -89,7 +89,7 @@ struct Loader {
 };
 
 
-// ESMFold2's inputs embedder over the loaded input's atoms (cuda/ef2's prepareAtoms gives the layout and the features)
+// ESMFold2's inputs embedder over the loaded input's atoms (ef2's prepareAtoms gives the layout and the features)
 struct InputsArm {
   g::ef2::InputsEmbedder e;
   g::ef2::InputsBatch b;
@@ -183,7 +183,7 @@ static void confArmFor(ConfArm& r, Loader& L, const std::string& lastPass) {
 }
 
 int main(int argc, char** argv) {
-  std::string weights = "cuda/ef2/weights", input = "cuda/ef2/data-6mrr", parcae;
+  std::string weights = "ef2/weights", input = "ef2/data-6mrr", parcae;
   bool inputsOnly = false, msaArm = false, confArm = false;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--confidence")) confArm = true;
@@ -233,14 +233,14 @@ int main(int argc, char** argv) {
     std::vector<double> a1, r1, r2;
     for (int a = 0; a < ca.A; ++a) if (mk[a] != 0) { a1.push_back(pe[a]); r1.push_back(M.f("o/conf/plddt_per_atom")[a]); r2.push_back(ref.plddtAtom[a]); }
     expect("pLDDT per atom against the vendor's (o/conf/plddt_per_atom)", g::relRms(a1, r1), 1e-5);
-    expect("pLDDT per atom against cuda/ef2's confidenceHead", g::relRms(a1, r2), 1e-5);
+    expect("pLDDT per atom against ef2's confidenceHead", g::relRms(a1, r2), 1e-5);
     expect("PAE logits against the vendor's (o/conf/pae_logits)", g::relRms(hostD(o.pae, P * ca.h.pb),
            std::vector<double>(M.f("o/conf/pae_logits"), M.f("o/conf/pae_logits") + P * ca.h.pb)), 1e-5);
     printf("%s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
   }
   if (msaArm) {
-    // ---------------------------------------------------------------- the MSA encoder, against cuda/ef2's msaEncode
+    // ---------------------------------------------------------------- the MSA encoder, against ef2's msaEncode
     M.load(input);
     MsaArm ma; msaArmFor(ma, L, (int)M.meta("meta/msaMaxDepth"), 0, 0);
     const int T = ma.T; const size_t P = (size_t)T * T * C;
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
     float* zp = devF(ziH);
     msaEncode(zp, devF(sH), T, C, ma.Si, 0);
     CK(cudaStreamSynchronize(STREAM));
-    expect("the encoder's pair against cuda/ef2's msaEncode", g::relRms(hostD(z, P), hostD(zp, P)), 1e-5);
+    expect("the encoder's pair against ef2's msaEncode", g::relRms(hostD(z, P), hostD(zp, P)), 1e-5);
     printf("%s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
   }
@@ -281,7 +281,7 @@ int main(int argc, char** argv) {
     CK(cudaStreamSynchronize(STREAM));
     const double sens = g::relRms(hostD(zs, P), hostD(z, P));
     printf("  (the port against itself, its inputs nudged by 1e-7: %.3e)\n", sens);
-    expect("the trunk's pair against cuda/ef2's foldingTrunk (bar: max(1e-4, 4x that))", g::relRms(hostD(out, P), hostD(z, P)),
+    expect("the trunk's pair against ef2's foldingTrunk (bar: max(1e-4, 4x that))", g::relRms(hostD(out, P), hostD(z, P)),
            std::max(1e-4, 4 * sens));
     printf("%s\n", failed ? "FAIL" : "PASS");
     return failed ? 1 : 0;
@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
     float* sF = devF(sTok);
     for (int i0 = 0, bi = lmPairBlock(T, C); i0 < T; i0 += bi) lmPairRows(sF, T, C, i0, std::min(bi, T - i0), pr + (size_t)i0 * T * C);
     CK(cudaStreamSynchronize(STREAM));
-    expect("its pair MLP against cuda/ef2's lmPairRows", g::relRms(hostD(lmZ, P), hostD(pr, P)), 1e-5);
+    expect("its pair MLP against ef2's lmPairRows", g::relRms(hostD(lmZ, P), hostD(pr, P)), 1e-5);
   }
   // z_init from the vendor's s_inputs and lm_z
   g::ef2::Tokens tok{Idev("residue_index"), Idev("asym_id"), Idev("sym_id"), Idev("entity_id"), Idev("token_index"),
@@ -343,7 +343,7 @@ int main(int argc, char** argv) {
     float* zp = dalloc(P);
     zInit(T, C, devF(std::vector<double>(M.f("o/s_inputs"), M.f("o/s_inputs") + (size_t)T * Si)), Si, devF(std::vector<double>(lo, lo + P)), zp, false);
     CK(cudaStreamSynchronize(STREAM));
-    expect("z_init against cuda/ef2's zInit", g::relRms(hostD(zi, P), hostD(zp, P)), 1e-5);
+    expect("z_init against ef2's zInit", g::relRms(hostD(zi, P), hostD(zp, P)), 1e-5);
   }
   // the trunk, from the vendor's z_init
   g::real* ziO = g::ARENA.get(P);
@@ -373,16 +373,16 @@ int main(int argc, char** argv) {
     float* zp = dalloc(P);
     foldingTrunk(T, C, devF(hostD(ziO, P)), zp, loops, false);
     CK(cudaStreamSynchronize(STREAM));
-    expect("the trunk's pair against cuda/ef2's foldingTrunk", g::relRms(hostD(zt, P), hostD(zp, P)), 1e-4);
+    expect("the trunk's pair against ef2's foldingTrunk", g::relRms(hostD(zt, P), hostD(zp, P)), 1e-4);
     g::real* lg = g::ARENA.get(PT * B);
     g::ef2::distogramForward(dg, zt, T, lg);
     float* lp = dalloc(PT * B);
     distogram(zp, T, C, lp);
     CK(cudaStreamSynchronize(STREAM));
-    expect("the distogram against cuda/ef2's", g::relRms(hostD(lg, PT * B), hostD(lp, PT * B)), 1e-4);
+    expect("the distogram against ef2's", g::relRms(hostD(lg, PT * B), hostD(lp, PT * B)), 1e-4);
     expect("the distogram against the vendor's", g::relRms(hostD(lg, PT * B), std::vector<double>(M.f("o/distogram"), M.f("o/distogram") + PT * B)), 1e-5);
   }
-  // the inputs embedder, against the vendor's s_inputs and cuda/ef2's inputsEmbedder
+  // the inputs embedder, against the vendor's s_inputs and ef2's inputsEmbedder
   {
     InputsArm ia; inputsArm(ia, L);
     const size_t n = (size_t)T * ia.Si;
@@ -391,7 +391,7 @@ int main(int argc, char** argv) {
     float* sp = dalloc(n);
     inputsEmbedder(T, ia.A, sp, ia.Si, false);
     CK(cudaStreamSynchronize(STREAM));
-    expect("s_inputs against cuda/ef2's inputsEmbedder", g::relRms(hostD(si, n), hostD(sp, n)), 1e-5);
+    expect("s_inputs against ef2's inputsEmbedder", g::relRms(hostD(si, n), hostD(sp, n)), 1e-5);
     expect("s_inputs against the vendor's (o/s_inputs)", g::relRms(hostD(si, n), std::vector<double>(M.f("o/s_inputs"), M.f("o/s_inputs") + n)), 1e-5);
   }
   // a whole step, end to end: the states -> the distogram's logits, timed

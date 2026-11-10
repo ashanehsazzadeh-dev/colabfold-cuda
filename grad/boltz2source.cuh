@@ -1,11 +1,11 @@
-// Boltz-2's own parameters behind the port's (cuda/grad/make_boltz2_map.py has why): the parameters train-of3 --source
+// Boltz-2's own parameters behind the port's (grad/make_boltz2_map.py has why): the parameters train-of3 --source
 // steps are Boltz-2's 5,035 tensors, by their Boltz names; the port's tensors - what the training graph
 // reads - are a function of them, rebuilt after every step, and the port's gradients are carried back through it.
 //
 // The function, per element of a port tensor: a constant, k * m[a] (a copy of one Boltz element, k 1, -1 or 0.5),
 // or k * m[a] * m[b] (a LayerNorm scale folded into a projection). It is the converter's map (bundle tensor ->
 // Boltz-2, written by make_boltz2_map.py) composed here with the port's weight walk (port tensor -> bundle tensor,
-// cuda/featurise/af3_weights.h: a slice, zeros, literals, or strided views and products of bundle tensors), and stored
+// cpp/featurise/af3_weights.h: a slice, zeros, literals, or strided views and products of bundle tensors), and stored
 // as 2D runs: a block of rows of consecutive port elements whose sources step by constant strides (a transposed
 // matrix is one run).
 //

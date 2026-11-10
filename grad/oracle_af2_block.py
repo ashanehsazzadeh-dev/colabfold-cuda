@@ -1,15 +1,15 @@
 """One AlphaFold 2 Evoformer block's forward AND its gradient, from af3-any-model's JAX AF2, in float64.
 
-    ~/.venv-lfjax/bin/python cuda/grad/oracle_af2_block.py --out cuda/grad/data/af2-block \
+    ~/.venv-lfjax/bin/python grad/oracle_af2_block.py --out grad/data/af2-block \
         [--extra] [--opm-last] [--L 37 --S 5] [--model model_1_multimer_v3] [--block 0]
 
-The reference every CUDA backward in cuda/grad/af2 is held to. One EvoformerIteration (the main stack's, or with
+The reference every CUDA backward in grad/af2 is held to. One EvoformerIteration (the main stack's, or with
 --extra the extra-MSA stack's, which has global column attention and 64 MSA channels), its parameters sliced out of
 the checkpoint at --block, run in float64 on random inputs with a padded tail (masked residues and a masked MSA
 row), and a loss  sum(msa_out * ct_msa) + sum(pair_out * ct_pair)  with fixed random cotangents. jax.vjp gives the
 gradient of that loss to both inputs and to EVERY parameter, which is what training wants.
 
-Written in cuda/af3's model.idx/model.bin format (float32 on disk; the float64 reference rounds once):
+Written in af3's model.idx/model.bin format (float32 on disk; the float64 reference rounds once):
   p/<module>/<param>        the block's parameters, haiku's names under the block
   in/msa in/pair in/msa_mask in/pair_mask   ct/msa ct/pair   out/msa out/pair
   g/msa g/pair g/p/<module>/<param>

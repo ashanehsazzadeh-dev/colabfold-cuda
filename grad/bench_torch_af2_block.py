@@ -1,10 +1,10 @@
-"""PyTorch's cost for one AlphaFold 2 Evoformer block trained - the baseline cuda/grad's backward is measured against.
+"""PyTorch's cost for one AlphaFold 2 Evoformer block trained - the baseline grad's backward is measured against.
 
-    ~/venv_ef2/bin/python cuda/grad/bench_torch_af2_block.py [--L 256] [--S 128] [--extra] [--tf32] [--sdpa] [--compile]
+    ~/venv_ef2/bin/python grad/bench_torch_af2_block.py [--L 256] [--S 128] [--extra] [--tf32] [--sdpa] [--compile]
 
 The block as OpenFold writes it (multimer order: outer product mean first), float32, random weights at
 bench-af2-block's scale, all masks one, a loss sum(m * ct_m) + sum(z * ct_z). It reports the forward, the backward
-(loss.backward(), which is what cuda/grad's blockBackward is compared with) and the peak memory. Attention is the
+(loss.backward(), which is what grad's blockBackward is compared with) and the peak memory. Attention is the
 plain softmax OpenFold uses; --sdpa routes the biased attentions through F.scaled_dot_product_attention instead,
 and --compile wraps the block in torch.compile - the best PyTorch has to offer is the bar, not the worst.
 """

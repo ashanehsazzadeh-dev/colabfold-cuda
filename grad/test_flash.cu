@@ -1,7 +1,7 @@
 #include <cstring>
 // flash.cuh against the bmm path it replaces: sdpaForward and sdpaBackward on random inputs, every mask and bias form,
 // both precisions (3xTF32 and TF32), shapes that do and do not fill a 64-row tile.
-//   cuda/grad/test-flash
+//   grad/test-flash
 #include <curand.h>
 #include "ops.cuh"
 using namespace grad;

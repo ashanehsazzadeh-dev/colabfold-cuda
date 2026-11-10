@@ -218,7 +218,7 @@ inline void releaseIfShort(int n, int C, std::initializer_list<const char*> name
 // whole b - 1.97 GB a triangle against 0.74 at 2,964 tokens on 8 - and the GEMMs are the one-GPU shape, where the
 // ring's 371-row stages filled cuBLAS's 256-row tiles to 72%. Channels go a group at a time where the planes do not
 // all fit (a rank's own choice: nothing meets between groups).
-// a weight's name from its module's prefix: AlphaFold 3's "pre.leaf"; cuda/ef2 sets its own ("f/pre/leaf") to run
+// a weight's name from its module's prefix: AlphaFold 3's "pre.leaf"; ef2 sets its own ("f/pre/leaf") to run
 // ESMFold2's trunk through triangleOn
 inline std::string (*WNAME)(const std::string&, const char*) = [](const std::string& pre, const char* leaf) {
   return pre + "." + leaf;

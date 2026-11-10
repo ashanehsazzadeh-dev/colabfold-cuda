@@ -4,7 +4,7 @@
 //
 // Reads <data-dir>/model.{idx,bin} (export-model.mjs). Without --fast it runs the precise
 // path (f32 throughout) and checks every seam the oracle recorded; with --fast the f16 path.
-#include "../../featurise/standalone_api.h"
+#include "../../cpp/featurise/standalone_api.h"
 #include <dirent.h>
 #include <future>
 // lnRowsToShared's vector loads down to 2-wide rows (AF3's 128-channel pair: K = 4) only where an SM's shared memory seats
@@ -16,11 +16,11 @@
 #include "atom.cuh"
 #include "diffusion.cuh"
 #include "sampler.cuh"
-#include "scores.cuh"
+#include "../../cpp/af3/src/scores.cuh"
 #include "confidence.cuh"
 #include "structural.cuh"
 #include "benchops.cuh"
-#include "../../featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
+#include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
 
 // Whether the fold's pair stays bf16 PAST the trunk too (af3.cu's TRUNK_PAIR16): on a card short of room, where
@@ -198,7 +198,7 @@ static int foldMain(int argc, char** argv) {
       lf::weights::Shapes S; S.shape = shapes;
       return lf::weights::af3WeightLines(family, S);
     });
-  // (its matrices stay resident as int8 codes and expand a layer at a time: cuda/plm/esm2.cuh)
+  // (its matrices stay resident as int8 codes and expand a layer at a time: plm/esm2.cuh)
   const int esmSeg = (int)M.segs.size();
   if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
   const bool haveWeights = !weightsDir.empty() || !bundleDir.empty();
@@ -1223,7 +1223,7 @@ static int foldMain(int argc, char** argv) {
   };
   // --detach-output: the last line is "af3: done" and stdout closes, so a caller reading it to its
   // end can return while the driver releases this process's device memory (0.25 s, the rest of the
-  // exit); cuda/af3/fold does
+  // exit); af3/fold does
   if (!serveDir.empty()) {
     // the job's flags: --out, --samples, --steps, --sigma-max, --frames, --recycles, --seed, --seeds
     const int steps0 = steps, recycles0 = recycles, samples0 = samples, folds0 = folds;
@@ -1274,7 +1274,7 @@ static int foldMain(int argc, char** argv) {
 }
 
 // `af3 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
-// the weights fetched, the input featurised in-process while the device starts, the fold (cuda/featurise/standalone.h);
+// the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
 int main(int argc, char** argv) {
   {

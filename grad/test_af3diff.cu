@@ -1,17 +1,17 @@
-// The AF3 lineage's diffusion transformer for training (cuda/grad/af3diff.cuh), two ways:
-//   1. float32: the whole token transformer's forward against cuda/af3's prepareTransformer + diffusionTransformer<float>
+// The AF3 lineage's diffusion transformer for training (grad/af3diff.cuh), two ways:
+//   1. float32: the whole token transformer's forward against af3's prepareTransformer + diffusionTransformer<float>
 //      on a family's bundle (read through its weight walk);
 //   2. -DGRAD_F64: the backward against central differences, on small random transformers under every switch
 //      (q/k LayerNorm, Boltz-2's up-gate, rf3's noResidual, chai-1's AdaLN).
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-af3diff cuda/grad/test_af3diff.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af3diff [--bundle=model-af3-full-f32] [--family=af3] [--n=29]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-af3diff-f64 cuda/grad/test_af3diff.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3diff grad/test_af3diff.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af3diff [--bundle=model-af3-full-f32] [--family=af3] [--n=29]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af3diff-f64 grad/test_af3diff.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/atom.cuh"
 #include "../af3/src/diffusion.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #endif
 #include "af3diff.cuh"
 #include "gradcheck.cuh"
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
   printf("%s (%s): %d blocks (%d x %d), C %d, cond %d, pair %d, %dx%d heads, transition x%d%s%s%s%s\n", family.c_str(),
          bundle.c_str(), (int)t.blocks.size(), nSuper, t.perSuper, t.C, t.Cc, t.Cz, t.H, t.D, t.factor, kq ? ", q/k norm" : "",
          up ? ", up-gate" : "", t.noResidual ? ", noResidual" : "", t.chai ? ", chai's AdaLN" : "");
-  printf("  against cuda/af3's diffusionTransformer<float>: %.3e over %d real tokens\n", e, n - pad);
+  printf("  against af3's diffusionTransformer<float>: %.3e over %d real tokens\n", e, n - pad);
   if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");

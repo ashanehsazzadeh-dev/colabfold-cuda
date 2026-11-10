@@ -3,7 +3,7 @@
 // shared-memory descriptors, the tensor-memory allocation, the commit to an mbarrier and the load back, checked against
 // the host. sm_100a only:
 //
-//   nvcc -std=c++17 -arch=sm_100a -O2 cuda/grad/test_tc5.cu -o test-tc5 && ./test-tc5
+//   nvcc -std=c++17 -arch=sm_100a -O2 grad/test_tc5.cu -o test-tc5 && ./test-tc5
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>

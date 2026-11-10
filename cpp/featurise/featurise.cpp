@@ -1,4 +1,4 @@
-// The native featurisers, one binary named four ways - cuda/build.sh links each name to it:
+// The native featurisers, one binary named four ways - build.sh links each name to it:
 //
 //   af3-featurise <out dir> --no-weights --family=<model> (--job=<job.json> | --sequence=...)    (af3_export.h)
 //   af2-featurise <out dir> (--bundle=<dir> | --weights=<dir>) (--job=<job.json> | --sequence=...)   (af2_export.h)
@@ -10,8 +10,8 @@
 //                                                            `ccd`: wwPDB's whole component dictionary
 //   chem-probe < smiles.txt         each SMILES's component, one line, as tools/chem-probe.mjs prints the page's
 //
-// each the JavaScript it replaces (cuda/af3/export-model.mjs --no-weights, cuda/af2/export_input.mjs,
-// cuda/ef2/export_input.mjs, cuda/resolve_templates.mjs), byte for byte - tools/check-native-featuriser.py.
+// each the JavaScript it replaces (af3/export-model.mjs --no-weights, af2/export_input.mjs,
+// ef2/export_input.mjs, resolve_templates.mjs), byte for byte - tools/check-native-featuriser.py.
 // One binary because the four share almost every header: compiled four times they were ~60 s of CPU here and twice
 // that on a two-core Colab runtime, beside the ports' nvcc.
 //

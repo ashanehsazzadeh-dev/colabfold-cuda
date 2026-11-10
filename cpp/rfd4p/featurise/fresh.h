@@ -623,7 +623,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
 /**
  * `ccdBlocksForRawStructure` (ccd.js): every dictionary entry preparing this structure needs - each
  * component outside the generated templates that is not water - from a local CCD when one is
- * given (`--ccd=`), else from RCSB through the shared cache (cuda/featurise/ccd.h). A component
+ * given (`--ccd=`), else from RCSB through the shared cache (cpp/featurise/ccd.h). A component
  * that cannot be had is a refusal, never a structure prepared without it.
  */
 inline vector<cif::Block> ccdBlocksForRawStructure(const string& text, const string& ccdFile) {

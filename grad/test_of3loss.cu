@@ -3,9 +3,9 @@
 // perturbed prediction and random logits: writes the case and its values and gradients for of3_loss_oracle.py, a
 // line-by-line transcription of openfold3/core/loss in torch, to hold them to.
 //
-//   nvcc -O2 -std=c++17 -arch=sm_80 -o cuda/grad/test-of3loss cuda/grad/test_of3loss.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-of3loss --input=<featurised dir> --out=<dir>
-//   python cuda/grad/of3_loss_oracle.py <dir>
+//   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-of3loss grad/test_of3loss.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-of3loss --input=<featurised dir> --out=<dir>
+//   python grad/of3_loss_oracle.py <dir>
 #include <fstream>
 #include <random>
 #include "../af3/src/common.cuh"

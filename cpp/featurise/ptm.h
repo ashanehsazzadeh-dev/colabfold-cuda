@@ -1,4 +1,4 @@
-// The pTM family as AlphaFold 3 defines it - ONE definition for every native port (cuda/af3, cuda/ef2, metal/af3,
+// The pTM family as AlphaFold 3 defines it - ONE definition for every native port (af3, ef2, metal/af3,
 // metal/ef2, ...), so a chain's pTM means the same thing whichever model and backend wrote it. Host C++ over plain
 // arrays: nothing here knows a model, a bundle or a device. shared/heads/tm-score.js is the page's twin.
 //
@@ -59,7 +59,7 @@ inline std::vector<float> tables(const Layout& L, const float* centres, int bins
 }
 
 // the interface term on the host off PAE logits [n x n, bins] (each pair's softmax against its chain pair's table);
-// 0 where either token has no chain. The devices' kernels compute the same (cuda/af3 tmChainK, cuda/ef2 tmInterfaceK)
+// 0 where either token has no chain. The devices' kernels compute the same (af3 tmChainK, ef2 tmInterfaceK)
 inline std::vector<float> interfaceTerm(const float* logits, int n, int bins, const Layout& L, const std::vector<float>& tab) {
   const int nc = L.nc();
   std::vector<float> out((size_t)n * n, 0.f);
@@ -117,7 +117,7 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
 // the pair's ipTM - anchors in either chain over the other), ptm its diagonal (chain_ptm), iptm (chain_iptm,
 // iptm_xchain) the mean of a chain's row off the diagonal; NaN where nothing is selected. Every one is a max over
 // anchors i of the mean of the term over the j it selects, so each anchor's row summed per chain - rowSum [n][nc], in
-// j order - answers them all (a device can hand back just that: cuda/ef2's tmChainRowsK). frame: the anchors (nullptr:
+// j order - answers them all (a device can hand back just that: ef2's tmChainRowsK). frame: the anchors (nullptr:
 // every live token)
 struct Chains { std::vector<double> pair, ptm, iptm; };
 inline Chains reduceRows(const double* rowSum, int n, const Layout& L, const char* frame) {

@@ -1,6 +1,6 @@
 // The AF3 lineage's whole denoiser for training: D(x, sigma) from the trunk's single and pair, target_feat and the
 // noisy atoms, forward with saves and backward into every parameter and into the trunk's outputs - what a structure
-// loss needs. cuda/af3/src/diffusion.cuh's denoise() is what the forward is held to; its pieces, in order:
+// loss needs. af3/src/diffusion.cuh's denoise() is what the forward is held to; its pieces, in order:
 //
 //   conditioning  pair  = T2(T1(LN([trunk pair | relpos one-hot]) W))   (or the split / projected-relpos forms)
 //                 single = T2(T1(LN([trunk single | target_feat]) W + LN(fourier(sigma)) Wn)) (+ a final norm)
@@ -21,7 +21,7 @@
 namespace grad {
 namespace af3 {
 
-// the relative position one-hot (maxIdx 32, maxChain 2: 139 columns), cuda/af3's pairFeaturesK
+// the relative position one-hot (maxIdx 32, maxChain 2: 139 columns), af3's pairFeaturesK
 __global__ void relposK(const int* ri, const int* ti, const int* asym, const int* ent, const int* sym, real* out, int n) {
   const int maxIdx = 32, maxChain = 2, positionBins = 2 * maxIdx + 2, rel = positionBins * 2 + 1 + 2 * maxChain + 2;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -144,7 +144,7 @@ struct CondSave {
   real tr;
   int n;
 };
-// chai-1's structure token-pair columns (cuda/af3's chaiStructurePairK): docking (5: none), the relative chain (6..11),
+// chai-1's structure token-pair columns (af3's chaiStructurePairK): docking (5: none), the relative chain (6..11),
 // entity (12..14), residue (15..81) and token (82..148) separations, and the two masked restraints (155, 162)
 __global__ void chaiStructOneHotK(const int* ri, const int* ti, const int* asym, const int* entRank, const int* symRank, real* out, int n) {
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -481,7 +481,7 @@ __global__ void gatherClampK(const int* idx, const real* m, const real* src, siz
 }
 
 // chai-1's atom-pair term: [one_hot(#(|d|^2 > e^2, e in 0 1 2 3 4 5 6 8 12 16), or 11 across reference spaces; 12) |
-// 1 / (1 + |d|^2) | valid] W + b, plus row, col and the trunk's pair (cuda/af3's chaiAtomPairK); and back
+// 1 / (1 + |d|^2) | valid] W + b, plus row, col and the trunk's pair (af3's chaiAtomPairK); and back
 __device__ inline int chaiPairBin(real sq, bool valid) {
   const real edges[10] = {0, 1, 4, 9, 16, 25, 36, 64, 144, 256};
   int idx = 0;
@@ -520,7 +520,7 @@ __global__ void chaiPairBwdK(const real* d, const real* qPos, const real* kPos, 
   if (valid) atomicAdd(&dWf[(size_t)13 * Cp + c], g);
   if (dtp && tqM[qi] != 0 && tkM[ki] != 0) atomicAdd(&dtp[((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c], g);
 }
-// chai-1's attention mask: both atoms real and in one reference space (cuda/af3's sameRefSpaceMaskK), on the bias
+// chai-1's attention mask: both atoms real and in one reference space (af3's sameRefSpaceMaskK), on the bias
 __global__ void chaiRefMaskK(real* mb, const real* qUid, const real* tqM, const real* kUid, const real* tkM, int subsets, int Q, int K) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)subsets * Q * K) return;

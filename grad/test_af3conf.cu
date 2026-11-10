@@ -1,18 +1,18 @@
-// The AF3 lineage's confidence head for training (cuda/grad/af3conf.cuh), two ways:
-//   1. float32: its PDE, PAE and pLDDT logits - taken to the expectations cuda/af3's confidenceHead() returns - against
+// The AF3 lineage's confidence head for training (grad/af3conf.cuh), two ways:
+//   1. float32: its PDE, PAE and pLDDT logits - taken to the expectations af3's confidenceHead() returns - against
 //      that head on a family's bundle, a real featurised input's target_feat (buildTargetFeat) and random trunk outputs
 //      and pseudo-beta positions;
 //   2. -DGRAD_F64: the backward against central differences on the same head and input.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-af3conf cuda/grad/test_af3conf.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af3conf [--bundle=model-af3-full-f32] [--family=af3] [--input=cuda/grad/data/af3-in-af3]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o cuda/grad/test-af3conf-f64 cuda/grad/test_af3conf.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3conf grad/test_af3conf.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af3conf [--bundle=model-af3-full-f32] [--family=af3] [--input=grad/data/af3-in-af3]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-af3conf-f64 grad/test_af3conf.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
 #include "../af3/src/sampler.cuh"
-#include "../af3/src/scores.cuh"
+#include "../cpp/af3/src/scores.cuh"
 #include "../af3/src/confidence.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #include "af3conf.cuh"
 #include "gradcheck.cuh"
 
@@ -58,7 +58,7 @@ static std::vector<double> expect(const std::vector<double>& lg, size_t rows, in
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string bundle = "model-af3-full-f32", family = "af3", input = "cuda/grad/data/af3-in-af3";
+  std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-in-af3";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;

@@ -1,6 +1,6 @@
-// MSA Pairformer (cuda/msap) and ESMFold2's MSA encoder (cuda/ef2/src/msa.cuh) for training. They share their
+// MSA Pairformer (msap) and ESMFold2's MSA encoder (ef2/src/msa.cuh) for training. They share their
 // module set - the pair-weighted averaging without a key mask, the SwiGLU transition, the pair-only pairformer block
-// (cuda/grad/af3.cuh) - and differ in their outer product:
+// (grad/af3.cuh) - and differ in their outer product:
 //
 //   MSA Pairformer's query-biased OPM (msap.cu's qOpmF32):
 //     nm = LN(m); q = nm[query rows] Wq, k = nm Wk (256 = two halves of 128, each LayerNormed, one scale for both);

@@ -1,5 +1,5 @@
 // ESMFold2's sliding-window atom transformer with 3D RoPE, for training: the atom embedding c0 and the adaLN-Zero SWA
-// block stacks the inputs embedder and the diffusion module's encoder and decoder share. cuda/ef2/src/atoms.cuh's
+// block stacks the inputs embedder and the diffusion module's encoder and decoder share. ef2/src/atoms.cuh's
 // prepareAtoms() and swaStack() are what the forward is held to - in its float32 arm (ATOM_BF16 off: the module
 // narrows q, k, v to bfloat16, which a training graph does not).
 //

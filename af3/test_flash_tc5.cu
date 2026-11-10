@@ -1,6 +1,6 @@
 // flash_tc5.cuh's tcgen05 attention (flashTc) against flash8 (mma.sync) on the same e4m3 inputs, and against a float32
 // reference over a sample of rows: relRMS from the reference for both, and the two kernels' times interleaved.
-//   nvcc -std=c++17 -arch=sm_100a -O2 --default-stream per-thread cuda/af3/test_flash_tc5.cu -o test-flash-tc5 -lcublas -lcublasLt -ldl
+//   nvcc -std=c++17 -arch=sm_100a -O2 --default-stream per-thread af3/test_flash_tc5.cu -o test-flash-tc5 -lcublas -lcublasLt -ldl
 //   ./test-flash-tc5 h [n=512] [rows=5] [reps=20]   (the diffusion's 48-wide form, flashTcH)
 //   ./test-flash-tc5 [n=1024] [rows=256] [reps=20] [skew=1: the bias's spread, which sets how peaked the softmax is] [rows a block=3]
 #include "src/common.cuh"

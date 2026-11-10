@@ -1,4 +1,4 @@
-// ESMFold2's language-model shim over ESM-C's tower (cuda/plm/esmc.cuh): it mixes all 37 hidden states (the
+// ESMFold2's language-model shim over ESM-C's tower (plm/esmc.cuh): it mixes all 37 hidden states (the
 // embedding, 36 blocks, the last one post the final LayerNorm): single = (sum_k softmax(combine)_k LN(h_k) @
 // projection) @ downproject + bias, then the pair [a*b | a-b] -> 512 -> gelu -> 256 -> 256 -> LN.
 #pragma once

@@ -156,7 +156,7 @@ inline void launch(int world) {
   SHM->pid[RANK] = getpid();
   atexit(onExit);
   watchdog();
-  // (the standalone front end reads these: rank 0 alone featurises and fetches, cuda/featurise/standalone.h)
+  // (the standalone front end reads these: rank 0 alone featurises and fetches, cpp/featurise/standalone.h)
   setenv("LOCALFOLD_RANK", std::to_string(RANK).c_str(), 1);
   setenv("LOCALFOLD_MG_ID", runId.c_str(), 1);
   int dev = RANK;

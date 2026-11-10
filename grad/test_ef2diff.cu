@@ -1,11 +1,11 @@
-// ESMFold2's diffusion module for training (cuda/grad/ef2diff.cuh), two ways:
-//   1. float32: one denoiser call against cuda/ef2's makeDenoiser + denoise in their float32 arm (FAST and ATOM_BF16
+// ESMFold2's diffusion module for training (grad/ef2diff.cuh), two ways:
+//   1. float32: one denoiser call against ef2's makeDenoiser + denoise in their float32 arm (FAST and ATOM_BF16
 //      off) on the exported weights and a real input's atoms and tokens, random trunk pair, s_inputs and noisy atoms;
 //   2. -DGRAD_F64: the backward against central differences on the same module and input.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-ef2diff cuda/grad/test_ef2diff.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-ef2diff [--weights=cuda/ef2/weights] [--input=cuda/ef2/data-6mrr] [--t=5]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-ef2diff-f64 cuda/grad/test_ef2diff.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2diff grad/test_ef2diff.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-ef2diff [--weights=ef2/weights] [--input=ef2/data-6mrr] [--t=5]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-ef2diff-f64 grad/test_ef2diff.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../ef2/src/shim.cuh"
 #include "../ef2/src/atoms.cuh"
 #include "../ef2/src/trunk.cuh"
@@ -44,7 +44,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/ef2/weights", input = "cuda/ef2/data-6mrr";
+  std::string weights = "ef2/weights", input = "ef2/data-6mrr";
   double t = 5;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
   std::vector<double> a, r;
   for (int i = 0; i < A; ++i) if (mk[i] != 0) for (int k = 0; k < 3; ++k) { a.push_back(mine[i * 3 + k] - keep * xH[i * 3 + k]); r.push_back(port[i * 3 + k] - keep * xH[i * 3 + k]); }
   double e = g::relRms(a, r);
-  printf("  against cuda/ef2's denoise() (float32 arm): its update %.3e over %zu valid atoms\n", e, a.size() / 3);
+  printf("  against ef2's denoise() (float32 arm): its update %.3e over %zu valid atoms\n", e, a.size() / 3);
   if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
 #else
   auto ctH = gauss((size_t)A * 3, 9, 1);

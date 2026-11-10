@@ -435,7 +435,7 @@ inline void outerProductMean(const float* m, float* z, int l) {
   }
 }
 
-// the pair-track pieces of a pass: the float32 forms here, cuda/ef2's fused ones under --fast (fasttrunk.cuh)
+// the pair-track pieces of a pass: the float32 forms here, ef2's fused ones under --fast (fasttrunk.cuh)
 inline void pairTransitionF32(float* z, const std::string& p, int l) { transition(z, z, (size_t)D_.T * D_.T, 256, p, l); }
 inline void (*TRIMUL)(float*, const std::string&, int, bool) = trimul;
 inline void (*PAIR_TRANSITION)(float*, const std::string&, int) = pairTransitionF32;

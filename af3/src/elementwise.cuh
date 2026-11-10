@@ -1,4 +1,4 @@
-// Element-wise and row kernels every port had its own copy of (cuda/af2, cuda/ef2, cuda/af3 - the same
+// Element-wise and row kernels every port had its own copy of (af2, ef2, af3 - the same
 // computation under the same name, renamed variables apart), here once. Included by common.cuh.
 #pragma once
 
@@ -347,7 +347,7 @@ __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ ou
   }
 }
 
-// TI, TO: the rows' and the output's types (a bf16 MSA in, a bf16 transition input out: cuda/af2's MSA16)
+// TI, TO: the rows' and the output's types (a bf16 MSA in, a bf16 transition input out: af2's MSA16)
 inline unsigned lnVGrid(size_t rows) { return (unsigned)((rows + 7) / 8); }
 template <int C, class TI = float, class TO = half, bool RELU = false>
 __global__ void __launch_bounds__(256, 8)
@@ -417,7 +417,7 @@ layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const flo
     }
   }
 }
-// the outer product mean's permute and residual (cuda/af2 and cuda/af3 each had both)
+// the outer product mean's permute and residual (af2 and af3 each had both)
 // [(bi, c), (j, e)] -> [(bi, j), (c, e)]
 template <class T>
 __global__ void opmPermuteK(const T* __restrict__ in, T* __restrict__ out, int Bi, int n, int O) {

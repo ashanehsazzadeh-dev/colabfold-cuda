@@ -1,5 +1,5 @@
 // A job's pocket and contact constraints on the device: each site's per-pair term as a table of a few rows and each
-// pair's row in it (cuda/featurise/constraints.h, built on the host from the site's own weights and the batch the
+// pair's row in it (cpp/featurise/constraints.h, built on the host from the site's own weights and the batch the
 // featuriser exported), ADDED to a pair - so no existing kernel changes and a fold without constraints is the one it
 // was. boltz2's two sites already add the unspecified constant to every pair; their table is the term MINUS it.
 //   boltz2: trunk.embedder.contact* (the z-init) and confidence.reembed.contact* (the head's rebuilt z)
@@ -11,7 +11,7 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include "../../featurise/constraints.h"
+#include "../../cpp/featurise/constraints.h"
 
 struct ConstraintTable { const float* index = nullptr; const float* table = nullptr; int entries = 0; };
 

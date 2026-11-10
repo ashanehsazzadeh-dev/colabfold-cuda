@@ -9,7 +9,7 @@
 //   1. fetches the model's published weights if they are not on disk (fetch.h: the page's own bytes) - into
 //      --weights-dir=<dir> when given, else the checkout the binary was built in (~/.cache/localfold out of one),
 //   2. featurises the input IN THIS PROCESS on a thread - the page's featuriser, byte for byte (the same code as
-//      cuda/featurise/<port>-featurise, which tools/check-native-featuriser.py holds to the JavaScript) - into a
+//      cpp/featurise/<port>-featurise, which tools/check-native-featuriser.py holds to the JavaScript) - into a
 //      temporary directory, while the port starts CUDA and puts the weights on the device (--wait-input),
 //   3. folds, with the port's own flags, and keeps a searched alignment beside the structure (<out>.a3m).
 //
@@ -37,7 +37,7 @@
 namespace lf {
 
 // ---------------------------------------------------------------- each featuriser's output, written to a directory
-// (shared with cuda/featurise/featurise.cpp, so the standalone fold and the featuriser binary write the same files)
+// (shared with cpp/featurise/featurise.cpp, so the standalone fold and the featuriser binary write the same files)
 
 inline void writeText(const std::string& path, const std::string& text) {
   FILE* f = fopen(path.c_str(), "wb");
@@ -88,7 +88,7 @@ inline void featuriseBioemu2Into(const Args& args, const std::string& dir) {
 
 namespace standalone {
 
-// the flags only a featuriser reads (cuda/featurise/*_export.h's args.option/has), which a port's own parser refuses
+// the flags only a featuriser reads (cpp/featurise/*_export.h's args.option/has), which a port's own parser refuses
 inline const std::set<std::string>& inputFlags() {
   static const std::set<std::string> s = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template",
                                           "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa",
@@ -124,7 +124,7 @@ struct Run {
   }
 };
 
-// several GPUs on one fold (cuda/af3's multigpu.cuh forks a process a GPU before this runs, LOCALFOLD_RANK and
+// several GPUs on one fold (af3's multigpu.cuh forks a process a GPU before this runs, LOCALFOLD_RANK and
 // LOCALFOLD_MG_ID in each one's environment): rank 0 alone featurises - one search, not one a rank - into a directory
 // named by the run, and the others fold from it, waiting for it as --wait-input waits for any featuriser
 inline int mgRank() { const char* r = getenv("LOCALFOLD_RANK"); return r ? atoi(r) : -1; }
@@ -187,7 +187,7 @@ inline int featuriseAndFold(Run& run, const std::function<void(const std::string
   return fold((int)a.size(), argv.data());
 }
 
-// an af2 warm-up shape from the command, as cuda/af2/fold guessed it: L,N,E,T from the sequence, the alignment's
+// an af2 warm-up shape from the command, as af2/fold guessed it: L,N,E,T from the sequence, the alignment's
 // depth and the templates (a wrong guess warms less and never changes the fold; a job's size is unknown: none)
 inline std::string af2WarmShape(const Args& args) {
   std::string seq = args.option("sequence"), a3m = args.option("a3m");

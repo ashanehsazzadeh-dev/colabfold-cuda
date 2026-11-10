@@ -12,7 +12,7 @@
 #include <random>
 #include "diffusion.cuh"
 
-// geometric, exponential, churn: the discretisation options cuda/af3/src/sampler.cuh's DiffusionOptions has (after
+// geometric, exponential, churn: the discretisation options af3/src/sampler.cuh's DiffusionOptions has (after
 // Blitz) - the levels evenly spaced in log sigma (the zero and max_sigma's cap kept), the step
 // x = r^S x_noisy + (1 - r^S) d with r = sigma' / t in place of Euler's, and the noise injection off. The defaults
 // are biohub's own sampler
@@ -50,7 +50,7 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
   return out;
 }
 
-#include "../../af3/src/rigid.cuh"   // rigidAlign, shared with boltz2's sampler
+#include "../../cpp/af3/src/rigid.cuh"   // rigidAlign, shared with boltz2's sampler
 
 inline bool SAMPLER_GRAPH = true;    // --no-sampler-graph: every step launched as it is
 // the whole sampler; returns the final coordinates [A, 3] on the host
@@ -134,7 +134,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
                      const std::vector<float>* bfactor = nullptr) {
   std::ifstream in(templatePath);
-  if (!in) { fprintf(stderr, "no %s (export_input.mjs writes it)\n", templatePath.c_str()); exit(1); }
+  if (!in) { fprintf(stderr, "no %s (cpp/featurise/ef2-featurise writes it)\n", templatePath.c_str()); exit(1); }
   FILE* f = fopen(out.c_str(), "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); exit(1); }
   std::string line;

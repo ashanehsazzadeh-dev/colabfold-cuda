@@ -1,20 +1,20 @@
-// The AF3 lineage's whole denoiser for training (cuda/grad/af3denoise.cuh), two ways:
-//   1. float32: D(x, sigma) against cuda/af3's denoise() on a family's bundle and a real featurised input
+// The AF3 lineage's whole denoiser for training (grad/af3denoise.cuh), two ways:
+//   1. float32: D(x, sigma) against af3's denoise() on a family's bundle and a real featurised input
 //      (af3-featurise --no-weights: the atom layout, the reference features, the relative-position features), with a
 //      random trunk single, trunk pair, target_feat and noisy positions;
 //   2. -DGRAD_F64: the same denoiser on the same input and the same bundle's widths, shrunk - the bundle's weights
 //      perturbed are what the gradcheck differentiates - against central differences. (Its shape is the bundle's, so
 //      it is slow: a handful of tensors are checked, each a few entries.)
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-af3denoise cuda/grad/test_af3denoise.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af3denoise [--bundle=model-af3-full-f32] [--family=af3] [--input=cuda/grad/data/af3-in-af3] [--sigma=5]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o cuda/grad/test-af3denoise-f64 cuda/grad/test_af3denoise.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3denoise grad/test_af3denoise.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af3denoise [--bundle=model-af3-full-f32] [--family=af3] [--input=grad/data/af3-in-af3] [--sigma=5]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-af3denoise-f64 grad/test_af3denoise.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
 #include "../af3/src/sampler.cuh"
-#include "../af3/src/scores.cuh"
+#include "../cpp/af3/src/scores.cuh"
 #include "../af3/src/structural.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #include "af3denoise.cuh"
 #include "gradcheck.cuh"
 
@@ -54,7 +54,7 @@ static g::af3::Gather gatherG(const ::Gather& q) { return g::af3::Gather{q.idx, 
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string bundle = "model-af3-full-f32", family = "af3", input = "cuda/grad/data/af3-in-af3";
+  std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-in-af3";
   double sigma = 5;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
   M.load(input);
   const bool chai = M.flag("trunk.dialect.chaiAtomStack");
   setAdaMode(chai);
-  // OpenDDE's diffusion runs on its structural tokens: the structural batch in place of the residue one (cuda/af3's)
+  // OpenDDE's diffusion runs on its structural tokens: the structural batch in place of the residue one (af3's)
   if (M.flag("trunk.dialect.structuralTokens")) swapBatch();
   AtomShape sh = atomShape();
   const int n = sh.tokens;
@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
     if (fp) fclose(fp);
   }
   double eo = g::relRms(a, bb), eu = g::relRms(ua, ub);
-  printf("  against cuda/af3's denoise(): D %.3e, its update %.3e, over %zu real atoms\n", eo, eu, a.size() / 3);
+  printf("  against af3's denoise(): D %.3e, its update %.3e, over %zu real atoms\n", eo, eu, a.size() / 3);
 #ifdef GRAD_F64
   printf("  (float64: the port's own float32 rounding is what is left)\n");
 #else

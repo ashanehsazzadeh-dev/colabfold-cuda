@@ -20,9 +20,9 @@ ranking CSV, and on request the embeddings and the distogram. 6MRR folds in 0.45
 `--help` prints every option; with no arguments the binary prints a short usage.
 
 ```
-bash cuda/build.sh af3                          # once: the binary for this GPU (and the featuriser it links)
-cuda/af3/localfold-af3 --job=tools/fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
-cuda/af3/localfold-af3 --sequence=GWSTELEKHREEL... --model=boltz2 --search --out=6mrr.pdb
+bash build.sh af3                          # once: the binary for this GPU (and the featuriser it links)
+af3/localfold-af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
+af3/localfold-af3 --sequence=GWSTELEKHREEL... --model=boltz2 --search --out=6mrr.pdb
 ```
 
 One command runs the whole protocol in one process: the model's weights are downloaded the first time, the
@@ -58,7 +58,7 @@ Every set of weights carries its authors' licence; check it before use beyond re
 fullest form: proteins, DNA, RNA, ligands by CCD code or SMILES, ions, glycans (a ligand chain of several
 components), modified residues and bases, declared covalent bonds (`bondedAtomPairs`), alignments and
 templates carried inline, `userCCD`, and `modelSeeds` (every seed is folded). All fourteen of AlphaFold 3's own
-example jobs fold (`tools/fixtures/af3-jobs/`).
+example jobs fold (`fixtures/af3-jobs/`).
 
 **Pocket and contact constraints** - af3-any-model's `constraints` (its docs/input.md), read by the two models trained
 on them, Boltz-2 and chai-1; every other model refuses a job that carries one:
@@ -73,12 +73,12 @@ on them, Boltz-2 and chai-1; every other model refuses a job that carries one:
 A pocket asks the binder chain to sit within `maxDistance` of each listed residue; a contact asks two tokens to
 (a residue, or a ligand's atom - Boltz-2 only). `force` (Boltz's sampler steering) is refused. The features are
 af3-any-model's `_boltz2_constraints` / `_chai1_constraints`, built on the finished batch
-(`cuda/featurise/constraints.h`, the twin of `shared/af3/featurise/constraints.js`): Boltz-2's contact conditioning
+(`cpp/featurise/constraints.h`, the twin of `shared/af3/featurise/constraints.js`): Boltz-2's contact conditioning
 at its trunk and confidence sites, chai-1's two distance restraints at its trunk and diffusion pair. Each site's term
 depends on a pair's class and distance alone, so it is a table of a few rows the host builds from the site's own
-weights, added on the device after the kernels that build the pair (`cuda/af3/src/constraints.cuh`) - a job without
+weights, added on the device after the kernels that build the pair (`af3/src/constraints.cuh`) - a job without
 constraints folds exactly as before. Measured on af3-any-model's four constraint cases
-(`tools/fixtures/constraints/`): the features identical to its own, and each site's term against its own at
+(`fixtures/constraints/`): the features identical to its own, and each site's term against its own at
 1e-7 to 1.3e-6 (the f32 path, `LOCALFOLD_SAVE_SEAMS`). On the page they are the **Pocket** and **Contact** rows
 (`B: A9, A12, A16 @ 6`, `A41 - B1:PG @ 8`).
 
@@ -92,12 +92,12 @@ becomes the crosslinker itself, a ligand covalently bonded to the two residues i
 An NHS-ester end bonds LYS NZ, SER OG, THR OG1, TYR OH or residue 1's N; a diazirine end (the SDA family, a pair's
 second residue) the residue's last side-chain atom. The bridges are built in (`shared/chem/crosslinkers.js`,
 generated from af3-any-model's definitions, which are written from each crosslinker's public structure, not af3x's
-files; `cuda/featurise/crosslinkers.inc` is generated from it), so a job needs no `userCCD`. A residue carries one: a
+files; `cpp/featurise/crosslinkers.inc` is generated from it), so a job needs no `userCCD`. A residue carries one: a
 pair on a residue already crosslinked is dropped, with a note, as af3x's default does. Nothing is model-specific -
 each crosslinker is a ligand plus two `bondedAtomPairs`, appended after the job's own ligands, and featurised byte
 for byte as the page does (`tools/check-native-featuriser.py`, the `crosslinks` cases) and as af3-any-model does
 (the same tokens and bonded token pairs). On the page it is the **Crosslink** row (`DSSO: A27 - B21`).
-Folded (`tools/fixtures/crosslinks/barnase_barstar.json`, Boltz-2, no MSA, one sample): the crosslinked residues'
+Folded (`fixtures/crosslinks/barnase_barstar.json`, Boltz-2, no MSA, one sample): the crosslinked residues'
 CA-CA go from 12.4 / 45.6 / 33.1 A unlinked to 18.5 / 14.9 / 14.6 A, ipTM from 0.09 to 0.22, but only 3 of the 6
 residue-bridge bonds close under 2 A (WebGPU's int5 fold alike, `tools/gpu/fold-crosslinks.js`). A bond is a
 declared feature, not a hard constraint: as af3x notes, crosslinks the model cannot satisfy together get broken -
@@ -168,7 +168,7 @@ can poll the directory.
 ### Weights
 
 Downloaded once into `af3am-<model>/` in the directory `--weights-dir=<dir>` names, else in the checkout the binary was built in (`~/.cache/localfold` for a binary copied out of its checkout). The download is locked, so two folds
-asking at once share one, and an interrupted one leaves nothing that reads as finished. `cuda/featurise/fetch-weights <model>`
+asking at once share one, and an interrupted one leaves nothing that reads as finished. `cpp/featurise/fetch-weights <model>`
 fetches without folding (it takes `--weights-dir` too).
 
 ### Ligand and residue definitions (the CCD)
@@ -176,7 +176,7 @@ fetches without folding (it takes `--weights-dir` too).
 A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By
 default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd` -
 as the website does - so a new component needs the network once. To fold with none:
-- `cuda/featurise/fetch-weights ccd` (`localfold-fetch ccd` from the wheel) downloads the whole dictionary once into
+- `cpp/featurise/fetch-weights ccd` (`localfold-fetch ccd` from the wheel) downloads the whole dictionary once into
   the weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no
   `--ccd` needed;
 - or `--ccd=<components.cif>` names a dictionary you already have (AlphaFold 3 installs carry one; `.gz` works,
@@ -203,8 +203,8 @@ resident (`localfold-af3 - --serve=<dir>`) and streams every trunk pass and diff
 ## The `fold` wrapper, search and templates, in detail
 
 ```
-cuda/af3/fold kras.pdb --job=tools/fixtures/af3-jobs/kras_g12c_sotorasib.json -- --samples=5
-cuda/af3/fold 5caj.pdb --sequence=<SEQ> --a3m=tools/fixtures/5caj-a.a3m
+af3/fold kras.pdb --job=fixtures/af3-jobs/kras_g12c_sotorasib.json -- --samples=5
+af3/fold 5caj.pdb --sequence=<SEQ> --a3m=fixtures/5caj-a.a3m
 ```
 
 
@@ -218,25 +218,25 @@ alignment moves this target little: chain A by hand gives 1.836, and 0.289 witho
 Both send the sequences to api.colabfold.com, so they are flags, never defaults.
 
 `fold` builds `localfold-af3` if it is missing, reads the model's weights as published - **af3-any-model's
-own int8 blob** for all eight (`af3am-<model>/`, fetched once by `cuda/featurise/fetch-weights
+own int8 blob** for all eight (`af3am-<model>/`, fetched once by `cpp/featurise/fetch-weights
 <model>` from huggingface.co/sokrypton/af3-any-model, the files its JAX backend reads), with
 its codes decoded on the device and a weight walk naming each tensor's slice of it (below).
 **AlphaFold 3's are Google DeepMind's parameters, hosted for academic, non-commercial use under its
 [AF3 terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md)**: the
 first fetch asks you to accept them, or `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` says you have (the
 CUDA worker sets it, the page having asked). Then `fold` featurises the input with the **native featuriser**
-(`cuda/featurise/af3-featurise`, below) into a temporary directory (10-200 ms, while `af3` starts) and folds it
+(`cpp/featurise/af3-featurise`, below) into a temporary directory (10-200 ms, while `af3` starts) and folds it
 (`--fold --fast`); everything after `--` goes to `af3`. **No JavaScript runs anywhere on that path.** An alignment keeps a seeded 1024 of its rows, AF3's own `num_msa`
 (`--max-msa=N` to change it: 512 is 3.6% less trunk on 5CAJ's 7907-row search, pLDDT 95.08
 against 95.20). A job JSON to a PDB is 1.5 s of wall clock (KRAS with sotorasib), 6MRR from
 its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
 
 ```
-bash cuda/build.sh af3                       # localfold-af3, the featuriser linked in (cuda/featurise/standalone.o)
-cd cuda/af3
+bash build.sh af3                       # localfold-af3, the featuriser linked in (cpp/featurise/standalone.o)
+cd af3
 ../featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>    # or --sequence=<SEQ> [--a3m=...]
 ./localfold-af3 in --bundle=../../af3am-af3 --family=af3 --fold --fast --out=fold.pdb
-python3 score.py fold.pdb ../../tools/fixtures/5caj-crystal.pdb A
+python3 score.py fold.pdb ../fixtures/5caj-crystal.pdb A
 node --js-float16array --max-old-space-size=24000 export-model.mjs data   # + every oracle
 ./localfold-af3 data                         # f32 path, every stage against AF3
 ```
@@ -244,12 +244,12 @@ node --js-float16array --max-old-space-size=24000 export-model.mjs data   # + ev
 The oracles want the float32 weights (`export-model.mjs weights --weights-only
 --bundle=<f32 manifest>`, then `--weights=weights`), which are not published.
 
-🔴 **NO MAP FILE: THE WEIGHTS ARE WALKED FROM THE BUNDLE** (cuda/featurise/af3_weights.h, the port of
+🔴 **NO MAP FILE: THE WEIGHTS ARE WALKED FROM THE BUNDLE** (cpp/featurise/af3_weights.h, the port of
 shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table generated from
 shared/af3/dialect.js by tools/gen-native-featuriser-tables.mjs). `--family=<m>` names the dialect; the
 walk reads the bundle's tensor names and shapes and says which slice of which tensor each native weight
 is - zeros, ones, or a per-block LayerNorm scale folded into its projection as the page's loader folds
-it - so a re-exported bundle needs nothing regenerated. It replaced `cuda/af3/maps/*.map`, which a
+it - so a re-exported bundle needs nothing regenerated. It replaced `af3/maps/*.map`, which a
 value search over a float32 export had written: the walk is line-for-line those maps but where the
 search took a coincidence (a zero or duplicate tensor matched under the wrong name, values identical or
 within 1e-21) and where dialect flags had gone stale (none read by the binary), and every family's 6MRR
@@ -260,7 +260,7 @@ tensor names the ones LocalFold's bundles were exported under - so the same walk
 all eight: every bundle tensor is in its blob at its shape but chai1's structure-pair three, which
 `tools/add_chai1_structure_to_blob.py` added to af3-any-model's chai1 blobs (commit 28141c7, every other
 record byte-identical), and AlphaFold 3's two Fourier tensors - a constant of its source, frozen from a
-fixed seed, which DeepMind's file does not carry - compiled in as their values (`cuda/featurise/af3_fourier.inc`,
+fixed seed, which DeepMind's file does not carry - compiled in as their values (`cpp/featurise/af3_fourier.inc`,
 a `c` line the walk emits for stock AF3): one walk reads the int5 bundle and the blob alike,
 the bundle's fold byte-identical through it. Decompressed once, through the system's libzstd, into record-aligned shards
 beside it (`<blob>.raw/`, 256 MB each, an int8 tensor and its scales in one) so the upload streams them
@@ -312,7 +312,7 @@ pTM - 100 has_clash, the clash test over polymer chain pairs), and it writes eac
 (`rebuildCterminalOxygens`): af3-any-model's own function moves a written Mol-1 structure by 4.75e-4 A, the mmCIF's
 rounding. Not yet: AF3's frame mask on pTM's anchors (an ion or a two-atom ligand has no frame), in no family here.
 
-**Blob revision 3** (af3-any-model 1f9b3cf; Hugging Face e9da26e6, `cuda/featurise/fetch.h` - a cached blob
+**Blob revision 3** (af3-any-model 1f9b3cf; Hugging Face e9da26e6, `cpp/featurise/fetch.h` - a cached blob
 remembers its commit in `.source`, and r2's is refetched) adds three rows revision 2 left out, read as zero
 where absent: chai's RelativeChain/RelativeEntity (`chai1_chain_entity`, which revision 2's bias held at the
 single-chain classes only), its DX restype (`chai1_token_dx`, on a DNA token reading the unknown nucleotide, 30,
@@ -326,7 +326,7 @@ now either, `dropTerminalAtoms: true`).
 **chai-1's own inputs** (af3-any-model 7cc3165, 1f9b3cf, 9e7446b; ColabFold ebbd90d): its MSA transition reads the MSA
 its weighted averaging does, in parallel; IsPairedMSA marks only the paired block's homolog rows; with an alignment a
 protein chain's profile is chai's uint8 count over its deduplicated rows and every other polymer chain its
-single-sequence context (shared/af3/featurise/chai-msa.js, cuda/featurise/chai_msa.h), and an alignment of nothing but
+single-sequence context (shared/af3/featurise/chai-msa.js, cpp/featurise/chai_msa.h), and an alignment of nothing but
 the query is none; and every standard residue and nucleotide sits on chai-lab's own conformer (`chaiConformers`,
 chai1-conformers.js, Apache-2.0) rather than the CCD's. Every trunk seam is at the float32 floor against
 af3-any-model's with 5K9P's 21,008-row alignment (4e-7 to 5e-6; no chai-1 reference had seen a live alignment before -
@@ -465,7 +465,7 @@ tokens x 5 samples' diffusion 1202 -> 1154 ms); `--samples` batched through the 
 Start-up: model.bin mapped and copied to the device in one transfer; every fused weight
 concatenated on the device. A first fold is within 5-15% of a warm one.
 
-## The input, natively (cuda/featurise)
+## The input, natively (cpp/featurise)
 
 `af3-featurise` is `export-model.mjs --no-weights` in C++ - the page's own featuriser, every convention of every
 family, written to the same `model.idx`/`model.bin`/`template.pdb` **byte for byte**: the job reader (both
@@ -484,7 +484,7 @@ searches). `export-model.mjs` stays as that reference, and as the tool for the w
 ../featurise/af3-featurise data-dna --no-weights --family=af3 --sequence=<SEQ>:GCGATCGC:GCGATCGC --kinds=protein,dna,dna
 ../featurise/af3-featurise data-smi --no-weights --family=af3 --sequence=<SEQ> --smiles='OCC(O)CO'
 ../featurise/af3-featurise data-ab --no-weights --family=af3 --sequence=<A>:<B> --a3m=a.a3m,b.a3m [--paired-a3m=pa.a3m,pb.a3m]
-../featurise/af3-featurise data-job --no-weights --family=af3 --job=../../tools/fixtures/af3-jobs/kras_g12c_sotorasib.json
+../featurise/af3-featurise data-job --no-weights --family=af3 --job=../fixtures/af3-jobs/kras_g12c_sotorasib.json
 node bonds.mjs fold.pdb GOL        # bond lengths by class, ideals from the CCD
 ```
 
@@ -532,7 +532,7 @@ alone, residues paired by aligning the sequences (a numbering gap in the referen
 
 ## Many inputs
 
-`cuda/af3/fold --batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`) in one
+`af3/fold --batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`) in one
 `af3` process (`af3 dir1,dir2,... --out=a.pdb,b.pdb` underneath): the weights load once and every
 fold after the first skips CUDA's start-up, the weight upload and the first fold's warm-up, and
 each input folds as soon as its export lands - three folds in 2.4 s where three commands take 4.4.
@@ -547,8 +547,8 @@ a command, of which the fold is
 
 ## A resident af3
 
-`cuda/af3/fold --serve` starts one `af3` (`--serve=DIR`) that keeps the weights on the device and
-every kernel and cuBLAS plan warm; until `cuda/af3/fold --stop`, every ordinary `fold` command
+`af3/fold --serve` starts one `af3` (`--serve=DIR`) that keeps the weights on the device and
+every kernel and cuBLAS plan warm; until `af3/fold --stop`, every ordinary `fold` command
 for that model featurises its input (the native featuriser starts in milliseconds, where the Node exporter it
 replaced needed a resident process of its own) and hands it to the server as a job (per-job
 `--samples`, `--steps`, `--recycles`, `--seed`) - 6MRR 0.53 s a command, against 1.00 s starting
@@ -572,7 +572,7 @@ row taken from a two-token input and tiled: 38 MB / 0.50 s and 102 MB / 1.78 s; 
 
 ## The gate
 
-`python3 cuda/af3/gate.py` folds 6MRR from its sequence through all seven models, plus 5CAJ and
+`python3 af3/gate.py` folds 6MRR from its sequence through all seven models, plus 5CAJ and
 barnase-barstar with their crystals as templates, scores each against the deposited structure and
 holds RMSD and mean pLDDT to `gate-baseline.json` (0.05 A, 0.5 points; `--write` re-records,
 `--only=` takes models or case names). Run it after any kernel change; it takes about three
@@ -632,7 +632,7 @@ tokens, 11.9 -> 8.2 at 524**, every output identical (`--bench-grid` compares th
 not: 0 of 8,786,432 differ), whole folds 3.99 -> 3.73 s and 18.1 -> 17.2. On the A100 it would be 0.245
 against 0.184 ms, so Ampere keeps `cp.async`.
 
-AF2's strided copy of the kernel (cuda/af2/src/flash2.cuh) takes the same form there. Its fold with 512
+AF2's strided copy of the kernel (af2/src/flash2.cuh) takes the same form there. Its fold with 512
 alignment rows at 262 residues moved only 3% (12.25 -> 11.84 s, identical), and the profile says why: the
 two flash kernels fell 2.91 -> 1.99 and 2.39 -> 1.69 s while cuBLAS's GEMMs ROSE 2.21 -> 2.94 - **the T4 is
 power-capped (70 W)**, so a kernel that keeps the card busier lowers the clock for everything else. On a
@@ -657,7 +657,7 @@ tokens 8.11 -> 7.87 s. The T4's register-staged form keeps 64 (48 is slower ther
 
 ## Kernels the three ports share
 
-cuda/af2 and cuda/ef2 include this directory's headers, and where two ports had written the same kernel
+af2 and ef2 include this directory's headers, and where two ports had written the same kernel
 it now lives here once:
 
 | kernel | was | now |
@@ -691,7 +691,7 @@ protenix2 (256 channels), OpenDDE (384) and IntelliFold-2 (512) are 2.4x, 4x and
 at 262 tokens - no more than their widths predict (attention heads 8, 12 and 8 x 64 against 4; projections
 by the width squared) - but their unfused path spends about a third of it in LayerNorm, gate, SwiGLU and
 add passes. ESMFold2's port already had fused kernels for a 256-channel track that stream their weights
-in narrow steps (two blocks an SM where cuda/af3's 128-channel ones would need 255 registers); they now
+in narrow steps (two blocks an SM where af3's 128-channel ones would need 255 registers); they now
 live in src/fused256.cuh and protenix2 takes them from 80 tokens - triangle in, the f16 contraction,
 triangle out, and the transition's widening ahead of cuBLAS's second GEMM: **trunk 1259 -> 1180 ms (6.4%)
 at 262 tokens**, templated 5CAJ 0.191 A either way (`test:native` holds it). At 384 and 512 channels the
@@ -1233,9 +1233,9 @@ the first choice and padded the fused kernels' rows for nothing (68 tokens: 96^2
   256 a block), the rest read from whatever memory the buffer landed in - a fold that depended on
   the memory layout, invisible until the layout changed.
 - **What is left at the floor is the weights, twice**: the file's f32 device copy and, on `--fast`,
-  its f16 mirror (3.8 GB in use at "trunk built" with 0.04 of scratch). cuda/ef2 drops the ESM-C
+  its f16 mirror (3.8 GB in use at "trunk built" with 0.04 of scratch). ef2 drops the ESM-C
   tower's f32 copy after mirroring (`compactWeights`, 2.2 GB) because its tower reads only the mirror.
-  cuda/af3 cannot do that blind: layer-norm scales, biases and the f32 conditioning GEMMs read the f32
+  af3 cannot do that blind: layer-norm scales, biases and the f32 conditioning GEMMs read the f32
   copy, and a path a first fold did not take (templates, an alignment, a ligand) may read one later -
   so it wants the set of f32 readers named, as ef2's `towerHalf` names its own.
 
@@ -1283,7 +1283,7 @@ card spare; fixed then, so a warm fold decides as a cold one does, and a second 
 where a card fraction could not). The ordinary paths peak at 14-15x the f32 pair beyond what is resident by then
 (AlphaFold 3 32.7 GB at 2000 tokens on a 2.05 GB pair, OpenDDE 16.3 GB at 765 on 0.90). On this A100 the room
 reads 32-35 GB, so the line is ~1940 tokens for AlphaFold 3, ~1090 for OpenDDE, ~930 for IntelliFold-2 and ~1360
-at 256 channels. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule; cuda/af2 and cuda/ef2 keep it until measured.
+at 256 channels. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule; af2 and ef2 keep it until measured.
 One fold, 25 steps, single sequence, the two rules (2026-10-07):
 
 | | tokens | old rule | free-memory rule | peak |
@@ -1367,7 +1367,7 @@ Every input converged at the earliest pass the rule allows (0.02 A on the confid
 
 ### 🔴 5,000 tokens on a 40 GB A100
 
-`cuda/af3/fold` folds a **5,000-token** chain on this A100 at a **35.0 GB** peak in 12.2 minutes (trunk
+`af3/fold` folds a **5,000-token** chain on this A100 at a **35.0 GB** peak in 12.2 minutes (trunk
 11.0, diffusion at 100 steps 1.0, confidence 0.2), every consecutive CA-CA in band (median 3.913 A).
 4,192 tokens: 34.4 GB, 6.5 minutes. What it took, beyond the stage releases above - each only on a card
 short of room, so a fold that fits runs exactly as before (68, 262 and 1572 tokens byte-identical):
@@ -1544,7 +1544,7 @@ latency-bound at 168 registers a thread with the L2 66% busy. At 10,000 tokens a
 
 ### Several GPUs on one fold (in progress, 2026-10-10)
 
-`cuda/af3/localfold-af3 --gpus=N|all ...` (or `LOCALFOLD_GPUS=N`) folds one job across N GPUs: one process a GPU (multigpu.cuh - CUDA IPC
+`af3/localfold-af3 --gpus=N|all ...` (or `LOCALFOLD_GPUS=N`) folds one job across N GPUs: one process a GPU (multigpu.cuh - CUDA IPC
 buffers, a host barrier under /dev/shm, explicit peer copies, so NVLink and plain PCIe boxes both work), each with
 the port's single-device state unchanged. **Phase 1 (this):** every rank holds the whole trunk pair; each pair
 update - both triangle multiplications (their blocked forms), row and column grid attention (their chunked forms)

@@ -241,7 +241,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   TA* a = scratch<TA>("ftri.a", plane * C); TA* b = scratch<TA>("ftri.b", plane * C);
   triIn256<TA>(pair, mask, Tn, a, b, t2, L, Lp, plane);
   TP* prod = scratch<TP>("ftri.prod", plane * C);
-  if constexpr (std::is_same_v<TA, __nv_bfloat16>) {   // cuda/af3's contraction, a cached plan at every size
+  if constexpr (std::is_same_v<TA, __nv_bfloat16>) {   // af3's contraction, a cached plan at every size
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod, true);
   } else {
   const float one = 1.f, zero = 0.f;
@@ -335,7 +335,7 @@ __global__ void operandInterleavedK(const float* proj, const float* gate, half* 
   int k = (int)(t / (2 * C)), o = (int)(t % (2 * C));
   w[t] = __float2half(o < C ? proj[(size_t)k * 2 * C + 2 * o + side] : gate[(size_t)k * 2 * C + 2 * (o - C) + side]);
 }
-// the triangle multiplication in output blocks (cuda/af3/src/triblocked.cuh), for a card short of room
+// the triangle multiplication in output blocks (af3/src/triblocked.cuh), for a card short of room
 inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   static std::map<std::pair<std::string, int>, half*> ops;     // (a derived weight: forgotten with the others)
   static bool hooked = false;
@@ -353,12 +353,12 @@ inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, con
                  Fh(Tn + "gatingLinear"), nullptr };
   triangleBlockedHalf(pair, mask, L, C, w, outgoing, (size_t)64 << 20);
 }
-// the blocks on the whole form's streaming kernels (cuda/af3's triangleBlockedFused): the input kernel over the whole
+// the blocks on the whole form's streaming kernels (af3's triangleBlockedFused): the input kernel over the whole
 // plane for b alone, then over each block's rectangle for a and its gating rows, a bf16 contraction, and the output
 // kernel over the rectangle - where triangleBlockedHalf ran an LN, a GEMM and a transposing gate a chunk and five passes
 // on the way out. 2,470 tokens forced big: the fold's GPU time 43.3 -> 24.3 s (the whole form 20.3); 5CAJ forced big
 // 0.023 A from the whole form (the old blocks 0.025)
-// ...in FP8 where the card has FP8 tensor instructions, both directions in the outgoing GEMM's layout (as cuda/af3's
+// ...in FP8 where the card has FP8 tensor instructions, both directions in the outgoing GEMM's layout (as af3's
 // triangleBlockedTN: the incoming operands read transposed, the plane and blocks padded to 16); LOCALFOLD_TRI_TN=1 the
 // same layouts in bf16
 template <class TQ>

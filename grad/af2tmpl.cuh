@@ -1,4 +1,4 @@
-// AlphaFold 2's template embedders for training (cuda/af2/src/templates.cuh is the forward it follows):
+// AlphaFold 2's template embedders for training (af2/src/templates.cuh is the forward it follows):
 //
 //   the multimer's:  act_t = F_t @ [W0..W7] + sum(b0..b8) + LN(pair) @ W8;  act_t = stack(act_t);
 //                    pair += relu(sum_t LN(act_t) / T) @ Wout + bout
@@ -420,7 +420,7 @@ inline void templatesBackward(Templates& m, const std::vector<const real*>& F, c
 }
 
 // ---------------------------------------------------------------- the template rows
-// feat [rows, F] (the torsion features: cuda/af2's templateTorsionFeatK / templateChiFeatK, inputs) -> out [rows, 256]
+// feat [rows, F] (the torsion features: af2's templateTorsionFeatK / templateChiFeatK, inputs) -> out [rows, 256]
 struct TemplateRows { Linear single, proj; int F = 0; };
 inline void forEachParam(TemplateRows& r, int F, const std::function<void(const std::string&, Param&, size_t)>& f) {
   r.F = F;

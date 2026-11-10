@@ -7,7 +7,7 @@
 // languages can spell it.
 //
 //   assign-probe <seed> <rows> <cols> <n|x> [infEvery]
-#include "../src/assign.h"
+#include "../../../rfd4p/src/assign.h"
 #include <cstdio>
 #include <cstdlib>
 

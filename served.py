@@ -20,12 +20,12 @@ import subprocess
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(HERE)
-FEATURISE = os.path.join(HERE, "featurise")
+REPO = HERE
+FEATURISE = os.path.join(HERE, "cpp", "featurise")
 # a warm fold against its cold one: the atoms' RMS and largest move (A). Measured 0.000-0.0xx where nothing is carried
 # (a resident server's roomFor choices see a different free memory, which may pick another kernel)
 TOL_RMS, TOL_MAX = 0.05, 0.5
-# the flags only a featuriser reads (cuda/featurise/standalone.h, inputFlags; and standalone.cpp's BIOEMU2_INPUT)
+# the flags only a featuriser reads (cpp/featurise/standalone.h, inputFlags; and standalone.cpp's BIOEMU2_INPUT)
 INPUT_FLAGS = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template", "template-search-chains",
                "kinds", "ligands", "smiles", "modify", "max-msa", "max-extra", "msa-mask", "template-pad",
                "no-span-chains", "ccd", "mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"}

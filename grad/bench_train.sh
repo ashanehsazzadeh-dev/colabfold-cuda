@@ -4,11 +4,11 @@
 # kernels from JIT-compiled PTX), then one training step timed at each crop on 1AON (whole, a synthetic 1024-row
 # alignment), 48 diffusion samples, no recycles - the third step's time and the card's peak memory:
 #
-#   bash cuda/grad/bench_train.sh [--dir=<work dir>] [--python=<python3>] [crop ...]   (default crops 256 384 512 640 768)
+#   bash grad/bench_train.sh [--dir=<work dir>] [--python=<python3>] [crop ...]   (default crops 256 384 512 640 768)
 #
 # Needs nvcc, NCCL's header and library (or pip's nvidia-nccl), and a python3 with gemmi and rdkit (make_of3_example.py's
 # imports). The OpenBind-0 weights and
-# wwPDB's component dictionary come by cuda/featurise/fetch-weights; 1AON from the RCSB. --offload-pairs is used only
+# wwPDB's component dictionary come by cpp/featurise/fetch-weights; 1AON from the RCSB. --offload-pairs is used only
 # where a crop does not fit without it (it parks each block's pair in host memory: free over a GH200's C2C link, ~7 GB
 # a step across PCIe at 512 tokens).
 set -uo pipefail
@@ -30,19 +30,19 @@ if [ ! -e /usr/include/nccl.h ]; then
   [ -e "$NCCL/lib/libnccl.so" ] || ln -sf "$(ls "$NCCL"/lib/libnccl.so.* | head -1)" "$NCCL/lib/libnccl.so"
 fi
 echo "building train-of3 for sm_$cc"
-nvcc -std=c++17 -arch=sm_$cc -O2 --default-stream per-thread $NI cuda/grad/train_of3.cu -o "$work/train-of3" -lcublas -lcublasLt -ldl -lcurand $NL -lnccl > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
-bash cuda/build.sh featurise > "$work/build-featurise.log" 2>&1 || { tail -20 "$work/build-featurise.log"; exit 1; }
-bundle=$(cuda/featurise/fetch-weights --weights-dir="$work/weights" openbind0 | sed -n 's/^openbind0: //p' | head -1)
-cuda/featurise/fetch-weights --weights-dir="$work/weights" ccd > /dev/null
+nvcc -std=c++17 -arch=sm_$cc -O2 --default-stream per-thread $NI grad/train_of3.cu -o "$work/train-of3" -lcublas -lcublasLt -ldl -lcurand $NL -lnccl > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
+bash build.sh featurise > "$work/build-featurise.log" 2>&1 || { tail -20 "$work/build-featurise.log"; exit 1; }
+bundle=$(cpp/featurise/fetch-weights --weights-dir="$work/weights" openbind0 | sed -n 's/^openbind0: //p' | head -1)
+cpp/featurise/fetch-weights --weights-dir="$work/weights" ccd > /dev/null
 [ -n "$bundle" ] || { echo "fetching the OpenBind-0 weights failed" >&2; exit 1; }
 mkdir -p ccd && [ -s ccd/components.cif ] || cp "$work/weights/ccd/components.cif" ccd/components.cif
 ex="$work/1aon"
 if [ ! -s "$ex/example.txt" ]; then
   curl -sfL https://files.rcsb.org/download/1AON.cif.gz | gunzip > "$work/1aon.cif"
-  "$py" cuda/grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole | tail -1
-  "$py" cuda/grad/synth_a3m.py "$work/1aon.cif" "$work/a3m" "$ex/job.json"
+  "$py" grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole | tail -1
+  "$py" grad/synth_a3m.py "$work/1aon.cif" "$work/a3m" "$ex/job.json"
   rm -rf "$ex"
-  "$py" cuda/grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole --a3m-dir="$work/a3m" | tail -1
+  "$py" grad/make_of3_example.py "$work/1aon.cif" "$ex" --family=openbind0 --whole --a3m-dir="$work/a3m" | tail -1
 fi
 head -1 "$ex/example.txt" > "$work/big1.txt"
 printf "| tokens | step (s) | peak (GiB) | pairs |\n|---:|---:|---:|---|\n"

@@ -1,4 +1,4 @@
-// BioEmu2's trunk for training (cuda/bioemu2/src/trunk.cuh is the forward it follows: network/bioemu2.py's
+// BioEmu2's trunk for training (bioemu2/src/trunk.cuh is the forward it follows: network/bioemu2.py's
 // input_embedder, trunk_init, trunk_pass and distogram):
 //
 //   s_inputs = [mean_atoms(relu(W q)) | one-hot res_type | profile | deletion_mean | one-hot pocket]   (455)
@@ -165,7 +165,7 @@ inline void forEachParam(Trunk& m, int msaLayers, int mixers, int H, int D, int 
   for (int l = 0; l < mixers; ++l) bioemu2::mixerParams(m.mixers[l], pm, l, C, Izm, f);
   lin("distogram_module/distogram/weight", m.dist, C, m.B, "distogram_module/distogram/bias");
 }
-// z_init's per-pair terms (cuda/bioemu2's zInitTermsK), added to z: the method pair, the bonds, the contact conditioning
+// z_init's per-pair terms (bioemu2's zInitTermsK), added to z: the method pair, the bonds, the contact conditioning
 __global__ void zInitTermsK(real* z, const int* meth, const real* mp, const real* bonds, const real* wb, const int* cls, const real* thr,
                             const real* enc, const real* encB, const real* unspec, const real* unsel, const real* fw, const real* fb, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

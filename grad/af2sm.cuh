@@ -1,7 +1,7 @@
 // AlphaFold 2's structure module for training: the eight shared-weight fold iterations (invariant point attention,
 // the transition, the backbone update) and the side chain of the last, forward with saves and backward into every
 // parameter, the single and pair representations - what FAPE, the side-chain and the torsion losses need.
-// cuda/af2/src/structure.cuh's structureModule() is what the forward is held to (af3-any-model's folding.py:
+// af2/src/structure.cuh's structureModule() is what the forward is held to (af3-any-model's folding.py:
 // FoldIteration, InvariantPointAttention, MultiRigidSidechain). A rigid is 12 numbers: the rotation row-major, then
 // the translation (nanometres inside the module; the outputs scale it by positionScale).
 //

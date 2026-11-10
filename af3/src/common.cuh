@@ -29,7 +29,7 @@
 #include <sstream>
 #include <thread>
 #include <mutex>
-// LF_TLS: thread_local in a binary that runs several folds on threads of one process (cuda/af2's --multi, which
+// LF_TLS: thread_local in a binary that runs several folds on threads of one process (af2's --multi, which
 // defines it before including this), nothing anywhere else - AF3's helper threads read these as the process's
 #ifndef LF_TLS
 #define LF_TLS
@@ -47,7 +47,7 @@
 using half = __half;
 inline LF_TLS cublasHandle_t H;
 inline LF_TLS cudaStream_t STREAM = cudaStreamPerThread;
-// process-wide, NOT thread_local: cuda/af2's --multi folds several models on threads of one process, and a device-wide
+// process-wide, NOT thread_local: af2's --multi folds several models on threads of one process, and a device-wide
 // synchronisation (cudaDeviceSynchronize, cudaFree, cudaMalloc) on one thread while another captures a graph breaks
 // the capture ("operation not permitted when stream is capturing"). A capture holds this; so does every such call
 inline std::recursive_mutex CAPTURE_MU;
@@ -58,7 +58,7 @@ template <class T> inline cudaError_t lfMallocHost(T** p, size_t n) { std::lock_
 inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); return cudaFreeHost(p); }
 // ...and each thread's job log: serveJobs points a job's output at its log by dup2 on the process's stdout and stderr,
 // which threads cannot share; under --multi it sets lfio::log instead, and the AF2 build reads stdout, stderr and
-// printf through it (cuda/af2/src/af2.cu). Elsewhere nothing reads it
+// printf through it (af2/src/af2.cu). Elsewhere nothing reads it
 #ifndef LF_LOG_DECLARED
 namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread = false; }
 #endif
@@ -405,7 +405,7 @@ inline float hostHalf(const unsigned char* p) { __half_raw r; r.x = (unsigned sh
 // pointers, faults). runs: the file's byte ranges and where each lands, in file order.
 struct Run { size_t src, dst, bytes; };
 // data: the file mapped, only once the host reads an entry (f()): a large file goes to the device by
-// pread into pinned buffers - a mapping of the 2.9 GB cuda/ef2 weights cost ~300 ms of page faults to
+// pread into pinned buffers - a mapping of the 2.9 GB ef2 weights cost ~300 ms of page faults to
 // read and 275 ms more to tear down when the process exited, after its PDB was written
 struct Segment { const float* data; size_t bytes; float* device; std::map<std::string, void*> halfMirrors;
                  int fd = -1;
@@ -636,8 +636,8 @@ struct Model {
   }
   // a page bundle (its manifest.json and shards) under `prefix/`: every tensor as `prefix/<name>` with its
   // rank and dims (`#r`, `#k`), and the manifest's trunk/languageModel numbers as `meta/<key>` - the
-  // entries cuda/ef2/export_weights.mjs wrote, from the same bytes
-  // With `lines` (the port's WEIGHT WALK - cuda/featurise/af3_weights.h for the AF3 lineage, af2_weights.h for
+  // entries ef2/export_weights.mjs wrote, from the same bytes
+  // With `lines` (the port's WEIGHT WALK - cpp/featurise/af3_weights.h for the AF3 lineage, af2_weights.h for
   // AlphaFold 2 - handed the bundle's tensor names and shapes), the entries are the walk's instead: each `b` line a
   // slice of a bundle tensor under the port's own name, each `z` zeros, `p` derived (ones, a scale folded into a
   // projection, a strided view), `c` literal values, each `m` metadata as it is. (These lines were once files,
@@ -1712,7 +1712,7 @@ template <class T> T* scratchNamed(const std::string& name, size_t n, bool fatal
 // change of family (but those of a family nested with either side) and require a fold bit-identical to the unshared
 // build - also with every buffer over 64 KB shared, which stands in for a long fold. That instrument, and the bisection
 // of the family list that found every rule below and in each port's main, is 872a136's common.cuh (git show 872a136:
-// cuda/af3/src/common.cuh); it was taken out with its env knobs, so put it back to prove a change.
+// af3/src/common.cuh); it was taken out with its env knobs, so put it back to prove a change.
 // The families are each PORT's (its main sets them, none by default): AF2 and ESMFold2 compile this file and use the
 // same prefixes with other lifetimes, so a port shares only what its own scribbled folds have proved.
 inline LF_TLS std::vector<std::string> SHARED_FAMILIES;
@@ -1873,7 +1873,7 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
     fflush(stderr); _exit(1);    // (_exit: a background upload thread may still be running)
   }
   // 🔴 RAISED, NEVER LOWERED: the attribute is the KERNEL's, process-wide, and two launchers may share one instantiation
-  // with different shared memory, each setting it once behind its own static flag - cuda/af2's lnQkvg64 and cuda/af3's
+  // with different shared memory, each setting it once behind its own static flag - af2's lnQkvg64 and af3's
   // gridInRaw<64> both launch gridInK<64, 256, 8, float, 64>. Set to the last asker's, a warm-up without a template (the
   // extra stack's lnQkvg64 first) then a fold with one (the template stack's grid attention lowering it) left every
   // lnQkvg64 launch failing with "invalid argument", unchecked: the extra stack's q/k/v/gate all zeros, the MSA drifting
@@ -1907,7 +1907,7 @@ inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / 
 // every weight derived from the device copies forgotten - f16 mirrors and copies, weights built on the
 // device - after a warm-up that ran while a copy was still arriving (M.uploadAsync): they are rebuilt
 // from the finished copy on their next use. A port's own caches of derived weights register here.
-// (Not for cuda/af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
+// (Not for af3 as it stands: TCACHE folds its conditioning weights once per process and keeps
 // the names, and OpenDDE's structural.cuh registers VIEWS into a file's copy, which this would free.)
 inline LF_TLS std::vector<std::function<void()>> FORGET_HOOKS;   // (each --multi thread's hooks clear its own caches)
 inline LF_TLS std::map<std::string, float*> WF;
@@ -2241,7 +2241,7 @@ inline LF_TLS std::set<std::string> WH_MIRROR;     // the f16 views into a file'
 // a file's f16 copy, made once per GROUP - the first f16 read of any of its weights converts every
 // float tensor of that group in ONE launch (it was ~800 allocations and conversions, one a weight, in
 // the first fold); each tensor starts on 16 bytes, as its own allocation did, for the vector loads.
-// A group is a name's first '/'-separated part ("" without one): cuda/ef2's file holds the folding
+// A group is a name's first '/'-separated part ("" without one): ef2's file holds the folding
 // bundle (f/) and ESM-C (c/), which reads only its f32 copy - mirroring it too was 1.2 GB never read
 inline std::string halfGroup(const std::string& k) { size_t at = k.find('/'); return at == std::string::npos ? "" : k.substr(0, at); }
 inline LF_TLS std::map<std::string, half*> WH_AT;
@@ -2329,7 +2329,7 @@ __global__ void toBf16WK(const float* __restrict__ in, __nv_bfloat16* __restrict
 }
 // a weight's bf16 copy (a GEMM whose operands and output are bf16: a product accumulated straight into a bf16 pair)
 inline const __nv_bfloat16* Wbf(const std::string& k) {
-  // 🔴 A DERIVED WEIGHT, FORGOTTEN WITH THE OTHERS: cuda/ef2 warms up while its weights are still arriving, and its
+  // 🔴 A DERIVED WEIGHT, FORGOTTEN WITH THE OTHERS: ef2 warms up while its weights are still arriving, and its
   // bf16-pair trunk (every input past 80 tokens) reads each block's transition through this. Kept, a copy made from
   // a half-uploaded block was that block's for good - 1BRS through ESMFold2 at pLDDT 28.6 and 13.2 A where it is 94.1
   // and 0.58, and the 600M model's 5CAJ 90.7 -> 63.6, whenever the upload was slow (a cold page cache)

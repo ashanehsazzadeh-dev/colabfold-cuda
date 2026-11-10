@@ -1,4 +1,4 @@
-// cuda/grad's layers, forward and backward: LayerNorm, gated multi-head attention with a shared (pair) bias,
+// grad's layers, forward and backward: LayerNorm, gated multi-head attention with a shared (pair) bias,
 // AF2's fused triangle multiplication, the outer product mean, a ReLU transition and global attention. Each forward
 // writes its output and the few tensors its backward cannot cheaply recompute into a Save the caller keeps for the
 // block; each backward takes the output's gradient, accumulates every parameter's gradient, and writes (or adds)

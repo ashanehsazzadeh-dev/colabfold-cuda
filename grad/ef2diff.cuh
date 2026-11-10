@@ -1,5 +1,5 @@
 // ESMFold2's diffusion module for training: one denoiser call D(x, t) into every parameter and the trunk's pair and
-// single inputs. cuda/ef2/src/diffusion.cuh's makeDenoiser() + denoise() in their float32 arm (FAST off, ATOM_BF16 off)
+// single inputs. ef2/src/diffusion.cuh's makeDenoiser() + denoise() in their float32 arm (FAST off, ATOM_BF16 off)
 // are what the forward is held to:
 //
 //   pair    = 2 transitions(LN([z_trunk | relpos]) Wz)              ; each token block's bias = LN_b(pair) Wbias_b

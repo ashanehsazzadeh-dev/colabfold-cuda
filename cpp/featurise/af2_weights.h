@@ -1,5 +1,5 @@
-// AlphaFold 2's weights as cuda/af2 reads them, worked out from the page's bundle itself: every parameter of
-// DeepMind's multimer graph (the names cuda/af2 reads, "w/<module>/<parameter>" - a monomer's converted onto that
+// AlphaFold 2's weights as af2 reads them, worked out from the page's bundle itself: every parameter of
+// DeepMind's multimer graph (the names af2 reads, "w/<module>/<parameter>" - a monomer's converted onto that
 // graph as alphafold3/af2/convert.py converts it) as a strided view of the bundle tensor the manifest's own parameter
 // tables name for it. The bundle keeps DeepMind's monomer layout (tools/export_monomer_model.py,
 // export_multimer_model.py), so a view is the identity but for a fixed few:
@@ -11,7 +11,7 @@
 //     multimer checkpoint has no scalar biases, so those are zeros;
 // then the structure module's residue tables (the bundle's geometry*, two of them integer) and three regime flags.
 //
-// 🔴 THIS REPLACED cuda/af2/maps/*.map, which were these lines written to a file by cuda/af2/make_map.py - which
+// 🔴 THIS REPLACED af2/maps/*.map, which were these lines written to a file by af2/make_map.py - which
 // traced element ids through the reference converter and the page's exporter in JAX and Node. The format is the
 // same (common.cuh's loadBundle reads it): `p <name> <length> v|i <rank> <dims> <dst> <dst strides> <bundle tensor>
 // <offset> <strides>`, `z <name> <length>`, `m <name> <value>`, and `D <model>` first for a delta model.
@@ -211,7 +211,7 @@ inline std::vector<std::string> af2WeightLines(const Json& manifest, const Shape
     }
     out.push_back(identity("w/" + key, L.tensor));
   }
-  // the distogram head (cuda/af2 reads it for an oracle; only the monomer's bundle carries it)
+  // the distogram head (af2 reads it for an oracle; only the monomer's bundle carries it)
   if (shapes.has("af2DistogramHalfLogitsWeights")) {
     out.push_back(identity("w/distogram_head/half_logits/weights", "af2DistogramHalfLogitsWeights"));
     out.push_back(identity("w/distogram_head/half_logits/bias", "af2DistogramHalfLogitsBias"));

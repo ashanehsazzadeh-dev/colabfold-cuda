@@ -475,7 +475,7 @@ struct JobTemplate { std::string text; int chain = 0; std::string label; bool ha
 inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr) {
   Json parsed;
   try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
-  if (lifted != nullptr) {          // cuda/af3/export-model.mjs: jobTemplates, then `delete body.templates`
+  if (lifted != nullptr) {          // af3/export-model.mjs: jobTemplates, then `delete body.templates`
     Json* first = parsed.isArray() ? (parsed.a.empty() ? nullptr : &parsed.a[0]) : &parsed;
     Json* seqs = nullptr;
     if (first != nullptr && first->isObject()) for (auto& [k, v] : first->o) if (k == "sequences") seqs = &v;

@@ -1,6 +1,6 @@
 // The AF2 training block's cost at a training shape: forward with saves, backward, and what the arena holds -
-// against a stack's input saves. Random weights and inputs (no oracle: cuda/grad/test_af2_block.cu is the gate).
-//   cuda/grad/bench-af2-block [--L=256] [--S=128] [--extra] [--tf32] [--bf16] [--blocks=48] [--graph]
+// against a stack's input saves. Random weights and inputs (no oracle: grad/test_af2_block.cu is the gate).
+//   grad/bench-af2-block [--L=256] [--S=128] [--extra] [--tf32] [--bf16] [--blocks=48] [--graph]
 //   ... --stack [--keep-mb=N] [--carry] [--no-graphs] [--no-graded] [--bf16-res]   (a whole stack trained, keep tiers off and on)
 #include <cstring>
 #include <curand.h>

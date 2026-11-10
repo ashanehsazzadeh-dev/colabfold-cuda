@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # The native BioEmu2 in one command:
 #
-#   cuda/bioemu2/fold <out.pdb> --job=<job.json> | --sequence=<SEQ>[:<SEQ>...]
+#   bioemu2/fold <out.pdb> --job=<job.json> | --sequence=<SEQ>[:<SEQ>...]
 #       [--mode=structure|equilibrium] [--contacts=<json>] [--propagate-from=<pdb|cif> --lag-ns=1 --propagation-steps=1]
 #       [-- <localfold-bioemu2 flags: --samples=5 --steps=200 --seed=N --weights=<dir> ...>]
 #
-# The input is featurised by cuda/bioemu2/export_input.mjs (shared/bioemu2/featurise.js) into a scratch directory and
+# The input is featurised by cpp/featurise/bioemu2-featurise (LocalFold's shared/bioemu2/featurise.js, natively) into a scratch directory and
 # folded with --fast. The weights are af3-any-model's int8 blob (fetch.h's `bioemu2`), fetched once into
-# <checkout>/af3am-bioemu2 by cuda/featurise/fetch-weights unless --weights=<dir> names another.
+# <checkout>/af3am-bioemu2 by cpp/featurise/fetch-weights unless --weights=<dir> names another.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 [ $# -ge 1 ] || { sed -n '2,11p' "$0"; exit 1; }
@@ -20,14 +20,15 @@ done
 weights=""
 for f in "${flags[@]+"${flags[@]}"}"; do case "$f" in --weights=*) weights="${f#--weights=}" ;; esac; done
 if [ -z "$weights" ]; then
-  weights="$here/../../af3am-bioemu2"
+  weights="$here/../af3am-bioemu2"
   if ! ls "$weights"/*.bin.zst > /dev/null 2>&1; then
-    [ -x "$here/../featurise/fetch-weights" ] || bash "$here/../build.sh" featurise >&2
-    "$here/../featurise/fetch-weights" bioemu2 >&2
+    [ -x "$here/../cpp/featurise/fetch-weights" ] || bash "$here/../build.sh" featurise >&2
+    "$here/../cpp/featurise/fetch-weights" bioemu2 >&2
   fi
   flags+=("--weights=$weights")
 fi
 [ -x "$here/localfold-bioemu2" ] || bash "$here/../build.sh" bioemu2 >&2
 dir="$(mktemp -d)"; trap 'rm -rf "$dir"' EXIT
-node "$here/export_input.mjs" "$dir" "${inputs[@]}"
+[ -x "$here/../cpp/featurise/bioemu2-featurise" ] || bash "$here/../build.sh" featurise >&2
+"$here/../cpp/featurise/bioemu2-featurise" "$dir" "${inputs[@]}" > /dev/null
 "$here/localfold-bioemu2" "$dir" --out="$out" --fast "${flags[@]}"

@@ -1,16 +1,16 @@
-// The AF3 lineage's training layers (cuda/grad/af3.cuh), two ways:
-//   1. float32: a pairformer block's forward against cuda/af3's own pairformerBlockAt<float> - the port's reference
+// The AF3 lineage's training layers (grad/af3.cuh), two ways:
+//   1. float32: a pairformer block's forward against af3's own pairformerBlockAt<float> - the port's reference
 //      arm, held to af3-any-model - on a real bundle read through the port's weight walk, any family;
 //   2. -DGRAD_F64: the backward against central differences of the same forward, on small random blocks under
 //      every dialect switch the block reads (swapTransposedBias, divideByLength, the grid attention's biases, an
 //      extra pair-logit bias).
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-af3 cuda/grad/test_af3.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af3 [--bundle=model-af3-full-f32] [--family=af3] [--block=0] [--n=37]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-af3-f64 cuda/grad/test_af3.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3 grad/test_af3.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af3 [--bundle=model-af3-full-f32] [--family=af3] [--block=0] [--n=37]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af3-f64 grad/test_af3.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #include "../af3/src/trunk.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #endif
 #include "af3.cuh"
 #include "gradcheck.cuh"
@@ -44,7 +44,7 @@ static void masks(int n, int pad, std::vector<double>& seq, std::vector<double>&
 }
 
 #ifndef GRAD_F64
-// the MSA block against cuda/af3's msaBlock<float>, on a Trunk filled by hand
+// the MSA block against af3's msaBlock<float>, on a Trunk filled by hand
 static int msaParity(int blk, int n, const std::string& family, const std::string& bundle) {
   const std::string pre = "trunk.msaBlocks." + std::to_string(blk);
   const int S = 6;
@@ -94,7 +94,7 @@ static int msaParity(int blk, int n, const std::string& family, const std::strin
   printf("%s (%s) %s, n %d, S %d: Cz %d Cm %d, opm %d%s, pwa %dx%d%s%s%s\n", family.c_str(), bundle.c_str(), pre.c_str(), n,
          S, Cz, Cm, O, chai ? " grouped" : "", Ha, Da, b.updateFirst ? ", update first" : "",
          b.opm.biasAfterNorm ? ", bias after the count" : "", b.att.chaiMask ? ", chai's mask" : "");
-  printf("  against cuda/af3's msaBlock<float>: pair %.3e, msa %.3e\n", ep, em);
+  printf("  against af3's msaBlock<float>: pair %.3e, msa %.3e\n", ep, em);
   int failed = !(ep < 1e-4 && em < 1e-4);
   if (failed) printf("  <-- ABOVE 1e-4\n");
   printf("%s\n", failed ? "FAIL" : "PASS");
@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
          d.divideByLength ? ", divideByLength" : "", gridBiases ? ", grid biases" : "");
   if (!hasGrid) printf("  (no triangle attention)\n");
   if (parallel) printf("  (parallel)\n");
-  printf("  against cuda/af3's pairformerBlockAt<float>: pair %.3e, single %.3e\n", ep, es);
+  printf("  against af3's pairformerBlockAt<float>: pair %.3e, single %.3e\n", ep, es);
   if (!(ep < 1e-4 && es < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");

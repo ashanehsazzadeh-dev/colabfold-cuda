@@ -1,5 +1,5 @@
 // Fused kernels for a 256-channel pair track (ESMFold2's, protenix2's), on the f16 tensor cores (mma.sync m16n8k16).
-// cuda/af3's fused kernels hold a whole 256-wide output tile or weight on the chip, which at 256
+// af3's fused kernels hold a whole 256-wide output tile or weight on the chip, which at 256
 // channels is 255 registers a thread or more shared memory than a block gets; these stream instead.
 //
 //   transitionUpK:   gated[r] = SwiGLU(LN(x[r]) W1)            the [P, 2I] widening never leaves the chip
@@ -458,7 +458,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
 }
 
 // ---------------------------------------------------------------- the triangle's input side
-// cuda/af3's triInK, re-laid for 256 channels: at its 32-column steps the weight stages (82 KB) sit
+// af3's triInK, re-laid for 256 channels: at its 32-column steps the weight stages (82 KB) sit
 // beside the LN'd rows (68 KB), one block an SM. Here the steps are 16 columns and the stages take the
 // rows' memory once they are A fragments, so a block is the rows' 68 KB and two fit an SM.
 // Output as triInK's: a, b channel-major padded planes (interleaved split, masked), t2 the gating

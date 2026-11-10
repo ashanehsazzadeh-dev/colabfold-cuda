@@ -1,6 +1,6 @@
 // The exporters' output: <dir>/model.bin (raw little-endian 4-byte elements) and <dir>/model.idx, one line an
 // entry - `t <name> <offset> <length>` float32, `i ...` int32, `m <name> <value>` a number - written in the order
-// cuda/af3/export-model.mjs's walk writes them (its `add`: a typed array always, a plain number array as float32 -
+// af3/export-model.mjs's walk writes them (its `add`: a typed array always, a plain number array as float32 -
 // an EMPTY array of anything as a float32 entry of length 0 - a number with JavaScript's String(), a boolean 0/1,
 // strings skipped, an object's keys in their insertion order). The index goes last and atomically, since a binary
 // may be waiting for it.

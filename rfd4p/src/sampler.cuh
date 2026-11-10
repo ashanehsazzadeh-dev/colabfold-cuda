@@ -5,7 +5,7 @@
 // because x lives on the device between trunk passes.
 #pragma once
 #include "trunk.cuh"
-#include "schedule.h"
+#include "../../cpp/rfd4p/src/schedule.h"
 
 namespace rfd4p {
 

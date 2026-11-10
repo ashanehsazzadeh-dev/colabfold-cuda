@@ -3,7 +3,7 @@
 // assignment probe does: a double through text is a different number in the last place.
 //
 //   superpose-probe <seed> <n> <noise>
-#include "../src/superpose.h"
+#include "../../../rfd4p/src/superpose.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""A training example for cuda/grad/train-of3 from a deposited structure: the AF3 job its chains are, the truth its
+"""A training example for grad/train-of3 from a deposited structure: the AF3 job its chains are, the truth its
 atoms are, and the featurised input the trainer reads.
 
-    ~/venv/bin/python cuda/grad/make_of3_example.py <entry.cif> <out dir> --family=openbind0 [--a3m-dir=<dir>] [--search]
+    ~/venv/bin/python grad/make_of3_example.py <entry.cif> <out dir> --family=openbind0 [--a3m-dir=<dir>] [--search]
 
-Writes <out dir>/job.json, <out dir>/truth.txt and <out dir>/input/ (cuda/featurise/af3-featurise's output), and
+Writes <out dir>/job.json, <out dir>/truth.txt and <out dir>/input/ (cpp/featurise/af3-featurise's output), and
 <out dir>/example.txt - the trainer's lines, `input truth [resolution=X] perms=... set=... preferred=... weight=...`: one
 a chain and one an interface (chains within 5 A), weighted as AF3 SI 2.5.1 weighs them (--whole: one line, none preferred).
 
@@ -33,7 +33,7 @@ from rdkit import Chem, RDLogger
 
 RDLogger.DisableLog("rdApp.*")
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def chain_ids():
@@ -355,7 +355,7 @@ def main():
            "dialect": "alphafold3", "version": 2}
     with open(os.path.join(a.out, "job.json"), "w") as f: json.dump(job, f, indent=1)
     with open(os.path.join(a.out, "truth.txt"), "w") as f: f.write("\n".join(truth) + "\n")
-    cmd = [os.path.join(REPO, "cuda", "featurise", "af3-featurise"), os.path.join(a.out, "input"), "--no-weights",
+    cmd = [os.path.join(REPO, "cpp", "featurise", "af3-featurise"), os.path.join(a.out, "input"), "--no-weights",
            f"--family={a.family}", f"--job={os.path.join(a.out, 'job.json')}"]
     if os.path.exists(a.ccd): cmd.append(f"--ccd={a.ccd}")
     # (the featuriser's ColabFold MMseqs2 search: the protein chains' alignments, and their template hits - every

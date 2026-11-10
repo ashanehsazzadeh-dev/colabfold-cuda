@@ -1,11 +1,11 @@
 // AlphaFold 2's building blocks, in float32: the reference path every stage is checked against
-// af3-any-model's JAX AF2 with (cuda/af2/oracle.py). Shared infrastructure - the exported model
-// file, device weights, scratch, cuBLAS - is cuda/af3's.
+// af3-any-model's JAX AF2 with (af2/oracle.py). Shared infrastructure - the exported model
+// file, device weights, scratch, cuBLAS - is af3's.
 #pragma once
 #include "../../af3/src/common.cuh"
 #include "../../af3/src/flash.cuh"
 
-// --fast: TF32 GEMMs and the f16 tensor-core flash attention (cuda/af3/src/flash.cuh) where a head
+// --fast: TF32 GEMMs and the f16 tensor-core flash attention (af3/src/flash.cuh) where a head
 // is 16 or 32 wide; residual streams and everything else stay f32
 inline LF_TLS bool FAST = false;
 

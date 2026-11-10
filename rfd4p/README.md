@@ -5,7 +5,7 @@ in one process with no JavaScript** - the featuriser, the trunk, the autoencoder
 the flow sampler are all here, and all held to `cpu/rfd4p/` and `shared/rfd4p/` stage by stage.
 
 ```
-./cuda/rfd4p/localfold-rfd4p --job=<job.json> --weights=cuda/rfd4p/weights-f32 --out=design.pdb --fast
+./cuda/rfd4p/localfold-rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb --fast
 generated 53 residues, 265 atoms over 25 steps (52 trunk passes) -> design.pdb
   sampling 0.42 s
 ```
@@ -41,10 +41,10 @@ with all 53 inside [3.6, 4.0]**, radius of gyration 10.3 A for a 54-mer.
 ## What runs, and what it is held to
 
 ```
-node cuda/rfd4p/export_weights.mjs cuda/rfd4p/weights-f32 --include=all   # 4,371 entries, 1.7 GB (trunk, decoder, encoder)
-node cuda/rfd4p/export_input.mjs  cuda/rfd4p/data --oracle=cuda/rfd4p/oracle
-bash cuda/build.sh rfd4p
-./cuda/rfd4p/localfold-rfd4p cuda/rfd4p/data --weights=cuda/rfd4p/weights-f32 --oracle=cuda/rfd4p/oracle
+node rfd4p/export_weights.mjs rfd4p/weights-f32 --include=all   # 4,371 entries, 1.7 GB (trunk, decoder, encoder)
+node rfd4p/export_input.mjs  rfd4p/data --oracle=rfd4p/oracle
+bash build.sh rfd4p
+./cuda/rfd4p/localfold-rfd4p rfd4p/data --weights=rfd4p/weights-f32 --oracle=rfd4p/oracle
 ```
 
 On `custom_cath_monomer` (54 tokens, the one preset that needs no structure), against the float32
@@ -80,9 +80,9 @@ assembly, the sampler and the decode are inside it on both:
 | PyTorch eager | 16.00 s | `inference_experiment=quickstart`, which turns compilation OFF |
 | PyTorch compiled, first design | 10.91 s | about half of it is `torch.compile` |
 | **PyTorch compiled, warm** | **5.34 s** | the second design of a two-replicate run |
-| cuda/rfd4p, exact f32 | 4.80 s | |
-| cuda/rfd4p, `--fast`, first design | 1.43 s | pays cuBLAS's heuristics and the lazy f16 mirrors |
-| **cuda/rfd4p, `--fast`, warm** | **1.24 s** | **4.3x the warm compiled run** |
+| rfd4p, exact f32 | 4.80 s | |
+| rfd4p, `--fast`, first design | 1.43 s | pays cuBLAS's heuristics and the lazy f16 mirrors |
+| **rfd4p, `--fast`, warm** | **1.24 s** | **4.3x the warm compiled run** |
 
 🔴 **4.3x IS THE NUMBER, AND THE OTHER ROWS ARE WHY IT TOOK FIVE RUNS TO GET.** Against the
 preset upstream ships for first runs it is 10.1x, and that preset says in its own header that it
@@ -113,8 +113,8 @@ input and their own 6 cycles, not something built here:
 | PyTorch eager | 265.4 | | | f32 |
 | PyTorch compiled | 158.7 | | | f32 |
 | **PyTorch compiled, its own default precision** | **65.3** | 8.2 | **57.1** | bf16 matmuls |
-| cuda/rfd4p, exact | 156.0 | — | 156.0 | f32 |
-| **cuda/rfd4p, `--fast`** | **40.0** | — | **40.0** | TF32 + f16 |
+| rfd4p, exact | 156.0 | — | 156.0 | f32 |
+| **rfd4p, `--fast`** | **40.0** | — | **40.0** | TF32 + f16 |
 
 🔴 **AND THEIR FORWARD BUILDS ITS OWN FEATURES WHERE THIS ONE IS HANDED THEM** - 8.2 ms of their
 65.3, measured by wrapping `cond_factory`, `init_repr_factory` and `pair_repr_builder`. In the
@@ -205,8 +205,8 @@ again.
 
 ## The four things that were written rather than reused
 
-Most of this port is `cuda/ef2/src/ops.cuh`'s GEMMs and LayerNorm, `cuda/af3/src/flash.cuh`'s
-attention and `cuda/af3/src/common.cuh`'s allocator. Four pieces had to be its own, and each is a
+Most of this port is `ef2/src/ops.cuh`'s GEMMs and LayerNorm, `af3/src/flash.cuh`'s
+attention and `af3/src/common.cuh`'s allocator. Four pieces had to be its own, and each is a
 place where the obvious reading is wrong:
 
 - **RMSNorm.** Nothing in `cuda/` had one. It is `layerNormRegK` with the mean reduction deleted.
@@ -324,12 +324,12 @@ released sampler, so it is declined, not deferred.
 
 ## The featuriser in C++, held to the JavaScript's BYTES
 
-`cuda/rfd4p/featurise/rfd4p-featurise` takes a condition spec and writes the port's input
+`cpp/rfd4p/featurise/rfd4p-featurise` takes a condition spec and writes the port's input
 directory with no JavaScript anywhere on the path:
 
 ```
-cuda/rfd4p/featurise/rfd4p-featurise <out> --weights=cuda/rfd4p/weights-f32 --spec=<job.json>
-cuda/rfd4p/featurise/rfd4p-featurise <out> --weights=cuda/rfd4p/weights-f32 --length=100
+cpp/rfd4p/featurise/rfd4p-featurise <out> --weights=rfd4p/weights-f32 --spec=<job.json>
+cpp/rfd4p/featurise/rfd4p-featurise <out> --weights=rfd4p/weights-f32 --length=100
 ```
 
 **Or in one process**, which is the form to use: the fold binary links the same object and
@@ -337,8 +337,8 @@ featurises before it folds, so a condition spec goes in and a structure comes ou
 else on the path.
 
 ```
-cuda/rfd4p/localfold-rfd4p --job=<job.json> --weights=cuda/rfd4p/weights-f32 --out=design.pdb
-cuda/rfd4p/localfold-rfd4p --job=<job.json> --int8=model-rfd4p-int8 --out=design.pdb
+rfd4p/localfold-rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb
+rfd4p/localfold-rfd4p --job=<job.json> --int8=model-rfd4p-int8 --out=design.pdb
 ```
 
 🔴 **THE SECOND LINE IS A WHOLE DESIGN WITH NO FLOAT CHECKPOINT**, which is the difference between
@@ -360,7 +360,7 @@ produces.
 bytes** - eighteen cases, 0 differing - over seven lengths, the CATH-plus-secondary-structure
 preset, a RANGED contig at four seeds, a THREE-CHAIN one at two, a job with a protein, a DNA
 and an RNA chain in it, two that name an input STRUCTURE (with a contig and without), and one
-with three COORDINATE GROUPS, whose labels are permuted afresh at the top of every step. That bar is `cuda/featurise`'s and it is the only one worth having: a featuriser that
+with three COORDINATE GROUPS, whose labels are permuted afresh at the top of every step. That bar is `cpp/featurise`'s and it is the only one worth having: a featuriser that
 merely agrees closely is a second, slightly different model.
 
 🔴 **AND A SEGMENT'S LENGTH IS DRAWN EVEN WHEN ITS RANGE IS A POINT.** Skipping the draw when
@@ -393,7 +393,7 @@ generation directory, so Box-Muller is held to V8's in the same breath as everyt
 🔴 **IT NEEDED V8's `log` AND `exp`, AND glibc's ARE NOT THEM.** `get_time_embedding` is
 `exp(-log(2000) / (half - 1) * i)` a channel, and glibc's own log and exp differ from V8's on
 **2.6% and 7.2%** of arguments - so a featuriser on the system libm cannot be held to bytes however
-right its structure. `cuda/featurise/jsmath.h` carries both now, 0 of 200,000 apart, which also
+right its structure. `cpp/featurise/jsmath.h` carries both now, 0 of 200,000 apart, which also
 makes the port's own Box-Muller exact.
 
 🔴 **AND THE FIRST VERSION WAS EXACT AT 53 AND 100 RESIDUES AND ONE ULP OUT AT 1, 2, 7 AND 257** -
@@ -649,7 +649,7 @@ alone - and scores the refold: the oracle's confidences (`oracle.overall_plddt`,
 `metrics_tags` (`unconditional_refolding`, `ppi_refolding`, `dna_refolding`, `sm_binder_refolding`,
 `motif_scaffold_refolding`, ...). Upstream runs DeepMind's AlphaFold 3 in a container for that
 (`refolding_oracles/af3.yaml`), or AlphaFold 2 (`af2.yaml`); `localfold-rfd4p --refold` runs ours
-(`cuda/af3/localfold-af3`) and `--refold=af2` ours of the other (`cuda/af2/localfold-af2`), writing
+(`af3/localfold-af3`) and `--refold=af2` ours of the other (`af2/localfold-af2`), writing
 `<design>.refold.json` and, under `<design>_refold/`, the job, the fold's files and the refolded
 structure (`src/oracle.h`).
 
@@ -677,7 +677,7 @@ third decimal. Two things it found on the way:
   array in place when it saves it and hands the same array on; the template is cut from that.
 
 The scores read our AF3's output where upstream reads DeepMind's, so they are numbers about our
-port's refold, which cuda/af3's gates hold to AlphaFold 3; and our AF3 names its output's chains
+port's refold, which af3's gates hold to AlphaFold 3; and our AF3 names its output's chains
 by position where AlphaFold 3 keeps the job's ids, which the oracle reads back through the job's
 own order. Refused, by name, rather than approximated: a covalently attached modifier (upstream
 renames it for AF3), a non-standard polymer residue, two instances of one chain id, a ligand chain
@@ -888,7 +888,7 @@ pinned checkpoint revision) found, and this round fixed:
 - **gzip and BinaryCIF inputs**, which upstream takes ("CIF or BinaryCIF, plain, gzip or Zstandard")
   and both ports refused - `.cif.gz` with a misleading error. `pipeline/inflate.js` is a
   synchronous DEFLATE (the structure path cannot await `DecompressionStream`), native runs `gzip -dc`
-  as `cuda/featurise` does, and `bcif.js`/`bcif.h` read MessagePack and the seven column encodings
+  as `cpp/featurise` does, and `bcif.js`/`bcif.h` read MessagePack and the seven column encodings
   into the same block the text reader returns. RCSB's own BinaryCIF of 6MRR and 7M5W loads exactly as
   atomworks loads it, in both modes, and a BinaryCIF job featurises byte-identically to the same job
   from the mmCIF; the page takes them from its file picker as bytes.
@@ -909,7 +909,7 @@ pinned checkpoint revision) found, and this round fixed:
     file to a 925-atom complex. 🔴 Two rules that are the obvious guess backwards: `label_*` wins
     over `auth_*` (writing it the other way renumbers every residue a contig names), and the
     reader filters to MODEL ONE and the first altloc, without which a twenty-model NMR entry comes
-    through twenty times. Decompression is native now (`cuda/featurise/zstd.h`), so a `.cif.zst`
+    through twenty times. Decompression is native now (`cpp/featurise/zstd.h`), so a `.cif.zst`
     goes straight in; the four MAGIC BYTES decide, never the file extension, or a decompressed
     copy under its original name would be refused and a renamed plain file accepted.
   - ~~the chemistry `parseCifToAtomArray` derives from those columns~~ **done**: the charge
@@ -956,7 +956,7 @@ pinned checkpoint revision) found, and this round fixed:
     gate synthesises, because the shipped seven could not reach most of it (see the three
     findings below the table) - nine of the twenty built this session purely to make the mmCIF READER's own filters and fallbacks reachable, four of those chosen by gcov. `convertToProteinaBatch` (1175-1606) is ported too, so a
     structure now reaches the batch the model reads - 46 keys held to the reference over all
-    twenty-nine cases. Zstandard is native too (`cuda/featurise/zstd.h`,
+    twenty-nine cases. Zstandard is native too (`cpp/featurise/zstd.h`,
     dlopen'd like `common.cuh`'s blob reader), so the page's own `.cif.zst` goes straight into
     the binary and the gate drives all seven that way as well as decompressed. `applyContig` takes PRESERVED segments now
     (`featurise/contig.h`), so a contig against a real structure assembles natively - five
@@ -1205,13 +1205,13 @@ pinned checkpoint revision) found, and this round fixed:
     contig and conditions applied. The port implemented the second as the default and gave 116
     tokens where the exporter gives 183; the featuriser gate now drives both.
 
-    🔴 **AND `cuda/build.sh` WITH NO ARGUMENTS DOES NOT BUILD rfd4p** (`ports=(af3 af2 ef2)`),
-    while the featuriser-binary block sits OUTSIDE the port loop - so every `bash cuda/build.sh`
+    🔴 **AND `build.sh` WITH NO ARGUMENTS DOES NOT BUILD rfd4p** (`ports=(af3 af2 ef2)`),
+    while the featuriser-binary block sits OUTSIDE the port loop - so every `bash build.sh`
     in this campaign rebuilt `rfd4p-featurise` and left `localfold-rfd4p` alone. A structure job
     featurised correctly through the standalone binary and refused through the fold one, with
     nothing in the diff to explain it; the fold binary was eight hours old. **And the fold
-    binary's own stamp hashed `cuda/featurise` while rfd4p LINKS
-    `cuda/rfd4p/featurise/featurise.o`**, so even naming the port would have relinked the
+    binary's own stamp hashed `cpp/featurise` while rfd4p LINKS
+    `cpp/rfd4p/featurise/featurise.o`**, so even naming the port would have relinked the
     previous object. Both fixed - the SECOND stamp in this port to name fewer files than it
     depends on, after the one that hashed five while the structure path lived in three more.
 
@@ -1455,7 +1455,7 @@ pinned checkpoint revision) found, and this round fixed:
   features are handled rather than refused - a chirality frame recomputed on the device, a
   coordinate group's labels permuted from a replayed stream.
 - **A padded input**, so the masking paths are written and unexercised.
-- **The C++ random source.** Box-Muller runs through V8's `Math.log`, and `cuda/featurise/jsmath.h`
+- **The C++ random source.** Box-Muller runs through V8's `Math.log`, and `cpp/featurise/jsmath.h`
   carries sin and cos but no log, so the noise is REPLAYED from the exporter rather than redrawn:
   one ulp in one draw diverges a sixty-step trajectory. The draw ORDER is a function of the schedule
   alone, so the exporter reproduces the stream without running the model - the same thing
@@ -1463,6 +1463,6 @@ pinned checkpoint revision) found, and this round fixed:
   `jsmath.h` is ~40 lines and would make the port's own sampler exact.
 
 🔴 **AND TWO BRANCHES ONLY RUN PAST 40,000 PAIRS, WHICH NO ORACLE CASE REACHES.** `LOCALFOLD_BIG`
-forces the long form at any size - as `cuda/af3`'s big-input paths are forced - and the gate runs
+forces the long form at any size - as `af3`'s big-input paths are forced - and the gate runs
 every oracle case both ways for exactly that reason. An untested branch that fires only on inputs
 nobody gates is how a port grows a second, wrong implementation.

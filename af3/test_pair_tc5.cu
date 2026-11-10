@@ -1,6 +1,6 @@
 // pair_tc5.cuh's gridInTc against gridInK (mma.sync) on the same pair: q and gate (f16), k and v (e4m3), the bias heads -
 // both rows and columns (tr), with the bias and without, and a row window; then the two timed, interleaved.
-//   nvcc -std=c++17 -arch=sm_100a -O2 --default-stream per-thread cuda/af3/test_pair_tc5.cu -o test-pair-tc5 -lcublas -lcublasLt -ldl
+//   nvcc -std=c++17 -arch=sm_100a -O2 --default-stream per-thread af3/test_pair_tc5.cu -o test-pair-tc5 -lcublas -lcublasLt -ldl
 //   ./test-pair-tc5 [n=512] [reps=20]
 #include "src/common.cuh"
 #include "src/fusedtransition.cuh"

@@ -1,6 +1,6 @@
 // MSA Pairformer's whole model for training: the MSA's embedding (a table row a token), the pair's initial value (the
 // relative-position rows and the bond), the layers (msap.cuh), the two contact heads at their layers and the LM head on
-// the query row. cuda/msap/src/msap.cu's msaEmbedK, pairInitK, contacts() and lmHead() are what the new pieces are held
+// the query row. msap/src/msap.cu's msaEmbedK, pairInitK, contacts() and lmHead() are what the new pieces are held
 // to; the layers are test_msap's.
 #pragma once
 #include "msap.cuh"

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The same folds on any GPU, to hold one machine's native ports against another's:
 #
-#   cuda/crosscheck.sh <out dir>
+#   crosscheck.sh <out dir>
 #
-# Each input is featurised here by the native featurisers (cuda/featurise, deterministic and byte for byte the
-# page's), each port built for this GPU (cuda/build.sh), and every fold's log line and PDB kept in <out>: compare two machines' <out> dirs with
-# cuda/af3/score.py (CA RMSD between the two PDBs of a case) and the pLDDT/pTM lines. Every port reads
+# Each input is featurised here by the native featurisers (cpp/featurise, deterministic and byte for byte the
+# page's), each port built for this GPU (build.sh), and every fold's log line and PDB kept in <out>: compare two machines' <out> dirs with
+# af3/score.py (CA RMSD between the two PDBs of a case) and the pLDDT/pTM lines. Every port reads
 # the page's published bundles as they are; a port whose bundle is not on disk is skipped.
 set -uo pipefail
-repo="$(cd "$(dirname "$0")/.." && pwd)"; N="$repo/cuda"; F="$N/featurise"
+repo="$(cd "$(dirname "$0")" && pwd)"; N="$repo"; F="$N/cpp/featurise"
 bash "$N/build.sh" featurise || exit 1
 out="$1"; shift; mkdir -p "$out"
 arch="sm_$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '. ')"
@@ -31,7 +31,7 @@ for l in open(sys.argv[1]):
 print(s)
 EOF
 }
-FX="$repo/tools/fixtures"; S5=$(seqof "$FX/5caj-crystal.pdb" A); SA=$(seqof "$FX/1brs-crystal.pdb" A); SD=$(seqof "$FX/1brs-crystal.pdb" D)
+FX="$repo/fixtures"; S5=$(seqof "$FX/5caj-crystal.pdb" A); SA=$(seqof "$FX/1brs-crystal.pdb" A); SD=$(seqof "$FX/1brs-crystal.pdb" D)
 in="$out/inputs"; mkdir -p "$in"
 
 EF=(--fold-bundle="$repo/model-esmfold2-int5" --esmc-bundle="$repo/model-esmc-600m-int3")    # (the bundles as they are)

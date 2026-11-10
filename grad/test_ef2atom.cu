@@ -1,13 +1,13 @@
-// ESMFold2's sliding-window atom stack for training (cuda/grad/ef2atom.cuh), two ways:
-//   1. float32: c0 and every block of the inputs embedder's stack against cuda/ef2's prepareAtoms + swaBlock in their
+// ESMFold2's sliding-window atom stack for training (grad/ef2atom.cuh), two ways:
+//   1. float32: c0 and every block of the inputs embedder's stack against ef2's prepareAtoms + swaBlock in their
 //      float32 arm (ATOM_BF16 off), and against the vendor's own dump in that arm (oracle.py --float32-attention:
 //      data-*/oracle-f32att's o/atom/norm, o/atom/block<b>), on the exported weights and a real input;
 //   2. -DGRAD_F64: the backward against central differences on the same stack, input and layout (the stack's real
 //      window, the real valid atoms and rotary table).
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-ef2atom cuda/grad/test_ef2atom.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-ef2atom [--weights=cuda/ef2/weights] [--input=cuda/ef2/data-6mrr]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-ef2atom-f64 cuda/grad/test_ef2atom.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2atom grad/test_ef2atom.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-ef2atom [--weights=ef2/weights] [--input=ef2/data-6mrr]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-ef2atom-f64 grad/test_ef2atom.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../ef2/src/atoms.cuh"
 #include "ef2atom.cuh"
 #include "gradcheck.cuh"
@@ -41,7 +41,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/ef2/weights", input = "cuda/ef2/data-6mrr";
+  std::string weights = "ef2/weights", input = "ef2/data-6mrr";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;

@@ -12,7 +12,7 @@ The model is 22 layers, 111.4 M parameters:
 - the pair is updated by a query-biased outer product (sequences weighted by a differential attention against the query row), then the two triangle multiplications and a transition;
 - there is no triangle attention.
 
-Every module but the outer product, the input embeddings and the heads is one ESMFold2's MSA encoder already has. This port runs cuda/ef2's kernels unchanged. `tools/export_msap.py` writes the checkpoint in ESMFold2's names and layouts:
+Every module but the outer product, the input embeddings and the heads is one ESMFold2's MSA encoder already has. This port runs ef2's kernels unchanged. `tools/export_msap.py` writes the checkpoint in ESMFold2's names and layouts:
 - linears input-major;
 - each SwiGLU's halves swapped (MSA Pairformer gates the second half);
 - the triangle projections interleaved;
@@ -21,10 +21,10 @@ Every module but the outer product, the input embeddings and the heads is one ES
 ## Use
 
 ```
-bash cuda/build.sh msap                                  # cuda/msap/localfold-msap
-~/venv_msap/bin/python tools/export_msap.py              # cuda/msap/weights (needs torch; the checkpoint is fetched
+bash build.sh msap                                  # msap/localfold-msap
+~/venv_msap/bin/python tools/export_msap.py              # msap/weights (needs torch; the checkpoint is fetched
                                                          #   by MSAPairformer.from_pretrained(weights_dir=~/msap/weights))
-cuda/msap/localfold-msap --a3m=x.a3m --out=x/            # x/cb_contacts.npy, confind_contacts.npy [L][L],
+msap/localfold-msap --a3m=x.a3m --out=x/            # x/cb_contacts.npy, confind_contacts.npy [L][L],
                                                          #   logits.npy [L][26], subsample.a3m
 ```
 
@@ -134,7 +134,7 @@ The reference is run in bf16 with cuEquivariance, its README's settings. The tim
 With all but 15 GiB of the card held by another process (a T4's room, though a T4 itself keeps the pair f32), 512 × 3,069 runs in 16.1 s.
 
 What the `--fast` path does (each step's numbers are in its commit message):
-- **The pair is bf16** from its first value to the last layer, as cuda/ef2 keeps ESMFold2's (`--pair-f32` keeps it f32). Contacts on 5CAJ move 7.8e-4 -> 3.2e-3 from the float32 reference, still inside the reference's own bf16 (5.3e-3).
+- **The pair is bf16** from its first value to the last layer, as ef2 keeps ESMFold2's (`--pair-f32` keeps it f32). Contacts on 5CAJ move 7.8e-4 -> 3.2e-3 from the float32 reference, still inside the reference's own bf16 (5.3e-3).
 - **The MSA transition's SwiGLU is fused into its up-projection** (`swiglu.cuh`). It is a GEMM shaped as cuBLAS's own kernel for this product, the gate applied in registers; the 3,712-wide intermediate never reaches memory. 133,632 rows: 2.61 ms against cuBLASLt plus the SwiGLU pass's 3.61.
 - **The pair-weighted averaging's per-head sum is one GEMM a head** (`pwaHeadK`). It reads the values in place and gates them on the way out, at 149 TFLOPS where cuBLAS's per-(sequence, head) form ran 35. Values and gates come from one GEMM.
 - **The query-biased outer product:**
@@ -146,7 +146,7 @@ What the `--fast` path does (each step's numbers are in its commit message):
 - **Scratch:** the MSA side's scratch is given back before a short card's pair block, whose blocked triangle wants a whole operand plane (13.4 GB at 5,115).
 - **Tried and not taken:** the transition in chunks small enough to stay in L2 (the GEMMs lose more than the cache gains).
 
-The pair block (two triangle multiplications and a transition) is cuda/ef2's, unchanged. It is 21% of a 261-residue pass and 44% at 1,023.
+The pair block (two triangle multiplications and a transition) is ef2's, unchanged. It is 21% of a 261-residue pass and 44% at 1,023.
 
 ## License
 

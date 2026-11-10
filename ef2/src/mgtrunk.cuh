@@ -1,5 +1,5 @@
 #pragma once
-// ESMFold2's trunk across several GPUs (--gpus=N): cuda/af3's ranks and shared buffers (multigpu.cuh) and its sharded
+// ESMFold2's trunk across several GPUs (--gpus=N): af3's ranks and shared buffers (multigpu.cuh) and its sharded
 // triangle (sharded.cuh's triangleOn, ESMFold2's weight names through sh::WNAME). A trunk block is two triangle
 // multiplications and a transition - no attention - so each rank holds its rows of the pair (bf16, as EF2_Z16 holds it
 // whole), the recycle and the streamed z_init are row-local, the transition runs on the rank's own rows, and only the

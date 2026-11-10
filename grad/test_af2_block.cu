@@ -1,8 +1,8 @@
-// One AF2 Evoformer block's forward and backward against af3-any-model's jax.vjp (cuda/grad/oracle_af2_block.py):
+// One AF2 Evoformer block's forward and backward against af3-any-model's jax.vjp (grad/oracle_af2_block.py):
 // the outputs, the gradients to both inputs, and every parameter's gradient, as relative RMS.
 //
-//   nvcc -O2 -std=c++17 -arch=sm_80 -o cuda/grad/test-af2-block cuda/grad/test_af2_block.cu -lcublas
-//   cuda/grad/test-af2-block cuda/grad/data/af2-block [--bar=1e-4] [--tf32]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-af2-block grad/test_af2_block.cu -lcublas
+//   grad/test-af2-block grad/data/af2-block [--bar=1e-4] [--tf32]
 //
 // Exit 1 when any figure is above the bar. The parameter gradients start as NaN, so one the backward never writes
 // fails rather than reading as zero.

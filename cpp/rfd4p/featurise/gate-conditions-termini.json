@@ -1,4 +1,4 @@
-{"input": "../../../tools/fixtures/rcsb/1prw.cif.zst",
+{"input": "../../../fixtures/rcsb/1prw.cif.zst",
  "contig": "A10-40, 6-9, A50-75, /0, B377",
  "conditions": {
    "C_CRD": {"true": [{"select": "sel('A/*/[10-40,50-75]') or sel('B')"}]},

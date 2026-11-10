@@ -1,4 +1,4 @@
-// BioEmu2's trunk for training (cuda/bioemu2/src/trunk.cuh is the reading: network/bioemu2.py's trunk_pass): Boltz's
+// BioEmu2's trunk for training (bioemu2/src/trunk.cuh is the reading: network/bioemu2.py's trunk_pass): Boltz's
 // modules on the vendor's PyTorch layouts ((out, in), stacked [layers, ...] - a parameter here is one layer's slice,
 // named "<tensor>@<layer>"):
 //

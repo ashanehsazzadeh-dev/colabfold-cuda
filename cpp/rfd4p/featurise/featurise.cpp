@@ -1,13 +1,13 @@
 // The RFD4-Proteina featuriser in C++: a condition spec in, the port's input directory out, with
 // no JavaScript anywhere on the path.
 //
-//     cuda/rfd4p/featurise/rfd4p-featurise <out dir> --spec=<job.json> --weights=<dir>
+//     cpp/rfd4p/featurise/rfd4p-featurise <out dir> --spec=<job.json> --weights=<dir>
 //                                          [--seed=N] [--step=N] [--length=N] [--generate]
 //
 // 🔴 IT IS HELD TO THE SAME BYTES AS `export_input.mjs`, NOT TO A TOLERANCE. The JavaScript
 // exporter drives the page's own `shared/rfd4p/` and stays as the reference; this writes the same
 // `model.idx` and `model.bin`, entry by entry, and `gate.py`'s `featurise` arm fails on a single
-// differing float. That bar is `cuda/featurise`'s and it is the only one worth having: a
+// differing float. That bar is `cpp/featurise`'s and it is the only one worth having: a
 // featuriser that merely agrees closely is a second, slightly different model.
 //
 // 🔴 AND THAT BAR IS WHY `jsmath.h` CARRIES V8's log AND exp. `get_time_embedding` is
@@ -1218,7 +1218,7 @@ inline void packDouble(double v, vector<int>& into) {
  * 🔴 THE NATIVE WRITER HAD NONE OF THIS. It wrote a ligand atom as `UNK CA`, element C, `ATOM`,
  * and every atom with B nan, occupancy 1, no charge and entity 0, where the page writes what the
  * input file said - and it named a nucleotide's atoms by the PROTEIN layout. Nothing compared the
- * two writers until cuda/rfd4p/check-writer.mjs, which requires the same text.
+ * two writers until rfd4p/check-writer.mjs, which requires the same text.
  */
 inline std::map<string, vector<int>> outputTables(const rfd4p::atoms::AtomArray& a,
                                                    const vector<int>& starts, const Batch& b) {

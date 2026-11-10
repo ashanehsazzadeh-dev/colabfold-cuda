@@ -3,7 +3,7 @@
 // buffer, a pair bias [H, n, n] every row shares, a key mask a row) - every output: o, the gate's sigmoid written
 // back over it, o g, and the log-sum-exp pair. B200 only (a binary with sm_100a code):
 //
-//   nvcc -std=c++17 -arch=sm_100a -O2 cuda/grad/test_tc5_attn.cu -o test-tc5-attn -lcublas -lcublasLt -lcurand && ./test-tc5-attn
+//   nvcc -std=c++17 -arch=sm_100a -O2 grad/test_tc5_attn.cu -o test-tc5-attn -lcublas -lcublasLt -lcurand && ./test-tc5-attn
 #include "ops.cuh"
 #include <curand.h>
 using namespace grad;

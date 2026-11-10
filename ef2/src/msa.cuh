@@ -10,7 +10,7 @@
 // Its input pair is z_init and its answer REPLACES the injection every pass (msa_encoder_overwrite) - and
 // since neither the alignment nor z_init changes between passes (the subsample and the column mask are drawn
 // once a fold here, where biohub draws the column mask once a fold and the subsample every pass), it runs ONCE
-// a fold, in place over z_init. Layout [row][token][channel] (cuda/af3's), which no einsum here minds.
+// a fold, in place over z_init. Layout [row][token][channel] (af3's), which no einsum here minds.
 #pragma once
 #include "trunk.cuh"
 #include <random>

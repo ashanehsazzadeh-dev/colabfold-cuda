@@ -9,7 +9,7 @@
 //   int8      `elements` codes at `byteOffset`, and a float16 SCALE a
 //             block of 64 at `scaleOffset`; value = code * scale      - the other 537
 //
-// 🔴 AND IT USES af3/src/common.cuh's OWN `Json`, not cuda/featurise/json.h's. Both are called
+// 🔴 AND IT USES af3/src/common.cuh's OWN `Json`, not cpp/featurise/json.h's. Both are called
 // `Json` at a scope this file can see, and including the second one makes every use ambiguous.
 //
 // 🔴 THE SMALL TENSORS ARE NOT QUANTISED AND THAT IS NOT AN OVERSIGHT. Every bias, every norm

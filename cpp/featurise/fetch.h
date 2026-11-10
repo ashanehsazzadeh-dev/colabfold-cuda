@@ -5,7 +5,7 @@
 //   lf::fetch::bundle(root, "af3")      a registry bundle (shared/bundles/manifests/index.js, generated into
 //                                       bundles.inc): its manifest.json and every shard it names, into root/<directory>
 //   lf::fetch::blob(root, "boltz2")     af3-any-model's own int8 blob (huggingface.co/sokrypton/af3-any-model, pinned
-//                                       below) into root/af3am-<name>/ - the weights cuda/af3 folds the AF3 lineage with
+//                                       below) into root/af3am-<name>/ - the weights af3 folds the AF3 lineage with
 //
 // `root` is the weights directory: a command's --weights-dir, else home() below.
 // Each prints "  <name>: <file> (k/n)" as a piece lands and "<name> -> <dir>" when whole (python/localfold/worker.py turns the
@@ -57,7 +57,7 @@ inline const std::vector<BlobEntry>& blobTable() {
   static const std::string r2 = AF3_ANY_MODEL_R2, r3 = "e9da26e648c80d7127d4fe31cd41deb288eb2c3a",
                            boltzDn = "ba282d31e471ec044458e8653dcbbe22150ff346",
                            // chai1 with the trunk half of its restraint columns, for a job's pocket and contact
-                           // constraints (af3-any-model PR #11; every r3 tensor unchanged, cuda/af3/src/constraints.cuh)
+                           // constraints (af3-any-model PR #11; every r3 tensor unchanged, af3/src/constraints.cuh)
                            chaiRestraints = "409646dfb573f2b008a2c96537cf2d5aca82908a",
                            rf3Absent = "535beb5f1c0f3849d23dcdc9c28a3d2338173266";
   static const std::vector<BlobEntry> t = {
@@ -72,7 +72,7 @@ inline const std::vector<BlobEntry>& blobTable() {
     // Mol-1 (Molence Bio, Apache-2.0): int8 at the commit that published it
     {"mol1", "mol1/mol1.int8.bin.zst", "1b41e3337b861081c321420c3f4a40ff9e2a6044"},
     {"esm2", "lm/esm2.bin.zst", r2},                // (chai-1's ESM2 3B: int8 as published, its only form)
-    // BioEmu2 (microsoft/bioemu2-preview, MIT; cuda/bioemu2): int8 at the commit that published it
+    // BioEmu2 (microsoft/bioemu2-preview, MIT; bioemu2): int8 at the commit that published it
     {"bioemu2", "bioemu2/bioemu2.int8.bin.zst", "cd1c01aa9a963a5e4e45782f456680b299c63fcb"},
   };
   return t;
@@ -91,17 +91,18 @@ inline void makeDirs(const std::string& dir) {
 }
 
 // Where the weights live by default (a command's --weights-dir names another): the checkout this binary was built in
-// (it sits at <checkout>/cuda/<port>/localfold-<port> or <checkout>/cuda/featurise/<tool>), where every wrapper and the worker
-// keep them; ~/.cache/localfold for a binary copied out of its checkout
+// (it sits at <checkout>/<port>/localfold-<port> or <checkout>/cpp/featurise/<tool>, and a checkout is the directory
+// holding cpp/featurise), where every wrapper and gate keep them; ~/.cache/localfold for a binary copied out of its
+// checkout. (LocalFold's worker passes its own --weights-dir.)
 inline std::string home() {
   char self[4096];
   ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
   if (n > 0) {
-    std::string exe(self, (size_t)n);
-    std::string dir = exe.substr(0, exe.rfind('/'));          // <checkout>/cuda/<port>
-    std::string cuda = dir.substr(0, dir.rfind('/'));         // <checkout>/cuda
-    if (cuda.size() > 5 && cuda.substr(cuda.size() - 5) == "/cuda" && exists(cuda + "/featurise"))
-      return cuda.substr(0, cuda.size() - 5);
+    std::string dir(self, (size_t)n);
+    for (int up = 0; up < 3 && dir.rfind('/') != std::string::npos; ++up) {
+      dir = dir.substr(0, dir.rfind('/'));                     // <exe's dir>, then its parents
+      if (!dir.empty() && exists(dir + "/cpp/featurise/fetch.h")) return dir;
+    }
   }
   const char* user = std::getenv("HOME");
   if (!user || !*user) throw std::runtime_error("no HOME to keep the weights under: name a directory with --weights-dir");
@@ -192,7 +193,7 @@ inline std::string blob(const std::string& root, const std::string& name) {
   if (current()) return dest;
   if (exists(path)) {
     printf("  %s: af3-any-model's blob has a newer revision; fetching it afresh\n", name.c_str()); fflush(stdout);
-    // (and the old one's decompressed shards go with it: cuda/af3 reads <blob>.raw/ once it has a `done`)
+    // (and the old one's decompressed shards go with it: af3 reads <blob>.raw/ once it has a `done`)
     std::string raw = path + ".raw";
     if (DIR* d = opendir(raw.c_str())) {
       while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n != "." && n != "..") std::remove((raw + "/" + n).c_str()); }
@@ -291,7 +292,7 @@ inline std::string bundle(const std::string& root, const std::string& key) {
 // ---------------------------------------------------------------- the CCD, whole
 // wwPDB's chemical component dictionary (every component, 51,000-odd, updated weekly), stored UNCOMPRESSED in
 // <root>/ccd/components.cif: a lookup in the plain file is ~0.1 s, where inflating the 114 MB .gz is ~3 s a run. A
-// binary given no --ccd reads this one when it is there (cuda/featurise/standalone.h), and the RCSB a component at
+// binary given no --ccd reads this one when it is there (cpp/featurise/standalone.h), and the RCSB a component at
 // a time when it is not.
 inline const std::string CCD_URL = "https://files.wwpdb.org/pub/pdb/data/monomers/components.cif.gz";
 inline std::string ccdPath(const std::string& root) { return root + "/ccd/components.cif"; }
@@ -359,7 +360,7 @@ inline ModelWeights model(const std::string& root, const std::string& name) {
     ModelWeights w{"ef2", {root + "/model-" + std::string(name == "ef2" ? "esmfold2" : "esmfold2-fast") + "-f32",
                            root + "/model-esmc-6b-int8"}};
     for (auto& d : w.dirs)
-      if (!exists(d + "/manifest.json")) throw std::runtime_error("no " + d + ": export it first (cuda/ef2/README.md, \"The released models\")");
+      if (!exists(d + "/manifest.json")) throw std::runtime_error("no " + d + ": export it first (ef2/README.md, \"The released models\")");
     return w;
   }
   throw std::runtime_error("no model " + name + ": " + modelNames());

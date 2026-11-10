@@ -1,4 +1,4 @@
-// ESMFold2's confidence head for training (Synthyra's, which biohub ships without; cuda/ef2/src/confidence.cuh is the
+// ESMFold2's confidence head for training (Synthyra's, which biohub ships without; ef2/src/confidence.cuh is the
 // forward it follows):
 //   s = LN(s_inputs);  z = LN(z_trunk) + rel_pos + bonds + sToZ(s)_i + sToZ^T(s)_j + prodOut(in1(s)_i * in2(s)_j)
 //                        + distance_embed[#(|x_rep_i - x_rep_j| > boundaries)]

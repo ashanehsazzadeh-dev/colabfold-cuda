@@ -29,8 +29,8 @@ Written to <out>/model.idx + model.bin (the trainer's loader format):
   bundle tensors, then the sources' Boltz keys. (Tied keys - Boltz-2's one parameter under two names - and the buffers
   are not sources; aliases.txt lists the tied ones.)
 
-  ~/.venv-lfjax/bin/python cuda/grad/make_boltz2_map.py --ckpt ~/.boltz/boltz2_conf.ckpt \
-      --af3am ~/beta/af3am-src --bundle model-boltz2-f32 --out cuda/grad/data/boltz2-map
+  ~/.venv-lfjax/bin/python grad/make_boltz2_map.py --ckpt ~/.boltz/boltz2_conf.ckpt \
+      --af3am ~/beta/af3am-src --bundle model-boltz2-f32 --out grad/data/boltz2-map
 (--af3am: a checkout of sokrypton/alphafold3, whose converters/boltz2.py made the bundle - checked first: the
 converter on the real checkpoint must reproduce every bundle tensor exactly.)
 """
@@ -233,7 +233,7 @@ def main():
     # not give back its factors)
     for r in runs:
         if r[3] == 2: covered[r[4]] = covered[r[7]] = False
-    # ...and the weight walk (cuda/featurise/af3_weights.h) folds the token transformer's pair LayerNorm scales into its
+    # ...and the weight walk (cpp/featurise/af3_weights.h) folds the token transformer's pair LayerNorm scales into its
     # pair-logit projections the same way, a step this script does not see: those two bundle tensors' sources carried
     # too (the trainer refuses to start if a source is still set by nothing)
     for r in runs:

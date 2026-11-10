@@ -4,8 +4,8 @@
 //
 //   ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]
 //   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> ...   (the page's bundles, read as they are)
-#include "../../featurise/standalone_api.h"
-#include "shim.cuh"         // (ESM-C's tower is cuda/plm/esmc.cuh)
+#include "../../cpp/featurise/standalone_api.h"
+#include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "atoms.cuh"
 #include "trunk.cuh"
 #include "msa.cuh"
@@ -131,7 +131,7 @@ static int foldInput(const Opts& o, bool warm) {
   if (mg::WORLD > 1 && warm) return 0;          // (no warm-up fold: the ranks meet at every collective of the real one)
   if (mg::WORLD > 1) {
     // several GPUs: the trunk sharded by rows (mgtrunk.cuh) - with the streamed z_init, and one room for every rank's
-    // short-of-room choices (cuda/af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph)
+    // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph)
     SAMPLER_GRAPH = false;
     if (hasMsaEncoder() || check) {
       fprintf(stderr, "several GPUs fold ESMFold2's single-sequence models and ESMFold2-Fast (not the alignment encoder's ESMFold2, not an oracle check) yet\n");
@@ -414,7 +414,7 @@ static int foldInput(const Opts& o, bool warm) {
   if (mg::WORLD > 1) mg::release({ "ef2.tok.oh" }, mg::FREE);
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
-    fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see cuda/ef2/README.md)\n");
+    fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see ef2/README.md)\n");
     return 1;
   }
   if (check && M.has("o/conf/plddt_per_atom")) {        // the head on the reference's own coordinates
@@ -458,11 +458,11 @@ static int foldInput(const Opts& o, bool warm) {
 }
 
 // --detach-output: on success the last line is "ef2: done" and stdout closes, so a caller reading it to
-// its end returns while the driver releases this process's device (0.14 s of exit; cuda/ef2/fold does)
+// its end returns while the driver releases this process's device (0.14 s of exit; ef2/fold does)
 static bool DETACH = false;
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
-  // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (cuda/af3's common.cuh,
+  // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh,
   // shortPair); LOCALFOLD_SHORT_PAIR_TIMES=0 is the old 64th-of-the-card rule
   SHORT_PAIR_TIMES = getenv("LOCALFOLD_SHORT_PAIR_TIMES") ? atof(getenv("LOCALFOLD_SHORT_PAIR_TIMES")) : 18;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir;
@@ -497,7 +497,7 @@ static int foldMain(int argc, char** argv) {
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
   }
   if (weights.empty() == (foldBundle.empty() || esmcBundle.empty())) {
-    fprintf(stderr, "--weights=<dir> (cuda/ef2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
+    fprintf(stderr, "--weights=<dir> (LocalFold's tools/native-ref/ef2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
     return 1;
   }
   auto tStart = std::chrono::steady_clock::now();
@@ -602,7 +602,7 @@ static int foldMain(int argc, char** argv) {
 }
 
 // `esmfold2 --job=<job.json> --out=<pdb>` (any first argument that is a flag): the whole protocol in this one process -
-// the weights fetched, the input featurised in-process while the device starts, the fold (cuda/featurise/standalone.h);
+// the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
 int main(int argc, char** argv) {
   {

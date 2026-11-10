@@ -1,7 +1,7 @@
 """OpenFold3's own losses on test-of3loss's case: openfold3/core/loss (aqlaboratory/openfold-3) imported and called -
-not a transcription - with autograd for every gradient, against cuda/grad/of3loss.h's values and gradients.
+not a transcription - with autograd for every gradient, against grad/of3loss.h's values and gradients.
 
-    PYTHONPATH=<openfold-3 checkout> ~/venv_protenix/bin/python cuda/grad/of3_loss_reference.py <case dir>
+    PYTHONPATH=<openfold-3 checkout> ~/venv_protenix/bin/python grad/of3_loss_reference.py <case dir>
 
 The case is in the trainer's dense layout; OpenFold3 reads a flat one whose atoms within a standard token are in its
 canonical order (token_atom_constants.TOKEN_NAME_TO_ATOM_NAMES), which its restype-indexed offsets assume. So each

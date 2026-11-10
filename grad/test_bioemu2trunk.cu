@@ -1,13 +1,13 @@
-// BioEmu2's trunk for training (cuda/grad/bioemu2trunk.cuh), two ways:
-//   1. float32: s_inputs, s_init, z_init, each pass's single and pair and the distogram against cuda/bioemu2's
+// BioEmu2's trunk for training (grad/bioemu2trunk.cuh), two ways:
+//   1. float32: s_inputs, s_init, z_init, each pass's single and pair and the distogram against bioemu2's
 //      inputEmbedder, trunkInit, trunkPass and distogram (their float32 arm), on the float32 blob and a real input
 //      (6MRR, export_input.mjs: 68 tokens, 576 atoms);
 //   2. -DGRAD_F64: the backward against central differences end to end (atoms -> s_inputs -> two passes -> the distogram
 //      and the single), the MSA module one layer and the PairMixer two, a contact class on some pairs.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-bioemu2trunk cuda/grad/test_bioemu2trunk.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-bioemu2trunk [--weights=~/ported/bioemu2] [--input=cuda/grad/data/be2-6mrr] [--passes=2]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-bioemu2trunk-f64 cuda/grad/test_bioemu2trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-bioemu2trunk grad/test_bioemu2trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-bioemu2trunk [--weights=~/ported/bioemu2] [--input=grad/data/be2-6mrr] [--passes=2]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-bioemu2trunk-f64 grad/test_bioemu2trunk.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../bioemu2/src/fasttrunk.cuh"
 #include "../bioemu2/src/vjp.cuh"
 #include "bioemu2trunk.cuh"
@@ -45,7 +45,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = std::string(getenv("HOME")) + "/ported/bioemu2", input = "cuda/grad/data/be2-6mrr";
+  std::string weights = std::string(getenv("HOME")) + "/ported/bioemu2", input = "grad/data/be2-6mrr";
   int passes = 2;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;

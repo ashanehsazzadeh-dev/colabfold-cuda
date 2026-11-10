@@ -1,8 +1,8 @@
 """CA RMSD of a predicted PDB against a reference, after Kabsch superposition, plus the chain
 check every fold tool here asserts (consecutive CA about 3.8 A).
 
-    python3 cuda/af3/score.py <predicted.pdb> [reference.pdb] [reference chain]
-    python3 cuda/af3/score.py <predicted.pdb> <reference.pdb> A,D    # a complex
+    python3 af3/score.py <predicted.pdb> [reference.pdb] [reference chain]
+    python3 af3/score.py <predicted.pdb> <reference.pdb> A,D    # a complex
 
 For a complex the predicted chains A, B, ... pair with the listed reference chains in order, one
 superposition over all of them (two chains can each be right and placed wrongly), each chain
@@ -19,7 +19,7 @@ import sys
 # fold rather than an absent scorer. The arrays here are a few hundred alpha carbons; the only real work is a
 # 3 x 3 SVD, and Kabsch needs its singular VALUES alone (the rotation never appears in the RMSD), which are the
 # square roots of the eigenvalues of a symmetric 3 x 3 - closed form. Same precedent as
-# `cuda/featurise/jsnum.h`'s `__APPLE__` branch for `to_chars`.
+# `cpp/featurise/jsnum.h`'s `__APPLE__` branch for `to_chars`.
 try:
     import numpy as np
 except ModuleNotFoundError:
@@ -128,7 +128,7 @@ if len(refChains) > 1:
     print(f"complex CA RMSD {kabsch_rmsd(cat(ps), cat(rs)):.3f} A over "
           f"{sum(len(x) for x in ps)}; alone: " + ", ".join(alone))
     sys.exit(0)
-p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "tools/fixtures/6mrr-crystal.pdb",
+p, r, chainOrder = paired(ca(sys.argv[1]), ca(sys.argv[2] if len(sys.argv) > 2 else "fixtures/6mrr-crystal.pdb",
                                               refChains[0]))
 steps = _steps(chainOrder)
 print(f"CA RMSD {kabsch_rmsd(p, r):.3f} A over {len(p)}   "

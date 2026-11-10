@@ -1,6 +1,6 @@
-"""PyTorch's cost for one AlphaFold 3 pairformer block trained - the baseline for cuda/grad/bench_af3_block.cu.
+"""PyTorch's cost for one AlphaFold 3 pairformer block trained - the baseline for grad/bench_af3_block.cu.
 
-    ~/venv_ef2/bin/python cuda/grad/bench_torch_af3_block.py [--n 384] [--tf32] [--compile]
+    ~/venv_ef2/bin/python grad/bench_torch_af3_block.py [--n 384] [--tf32] [--compile]
 
 AF3's block at its widths (Cz 128, Cs 384; triangle attention 4 heads of 32; single attention 16 heads of 24 with a
 pair bias; SwiGLU transitions x4), no biases where AF3 has none, float32, random weights at the CUDA bench's scale,

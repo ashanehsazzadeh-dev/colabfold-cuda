@@ -1,7 +1,7 @@
 // The AF3 lineage's input embedder and distogram head for training: target_feat (its atom encoder, af3denoise.cuh's
 // DiffEncoder under targetFeat.encoder / targetFeat.reference, and the concatenation), z_init and s_init (the left and
 // right single projections' outer sum, the recycled pair and single through their LayerNorms and projections, the
-// relative encoding, the bond terms) and the MSA's embedding; the distogram head. cuda/af3/src/atom.cuh's
+// relative encoding, the bond terms) and the MSA's embedding; the distogram head. af3/src/atom.cuh's
 // buildTargetFeat() and trunk.cuh's embed() (up to the template term) and distogram() are what the forward is held to.
 //
 // The generic path: AF3, boltz2's bond-type table, OpenDDE's pair from s_init (pairInitFromSingle), the paired-query
@@ -28,7 +28,7 @@ __global__ void targetFeatAtomBwdK(const real* d, real* datom, int n, int P) {
   if (t >= (size_t)n * P) return;
   datom[t] = d[(t / P) * (63 + P) + 63 + t % P];
 }
-// boltz2's atom-only target_feat: the encoder's 384 columns plus six summed token terms (cuda/af3's targetFeatSumK) -
+// boltz2's atom-only target_feat: the encoder's 384 columns plus six summed token terms (af3's targetFeatSumK) -
 // the residue type, the profile and mean deletion, the molecule type, the method (x-ray), the modified flag, and Boltz's
 // DNA unknown (DN) rows where the bundle has them
 struct AtomSum {
@@ -254,7 +254,7 @@ struct EmbedBatch {
   bool firstPass = true;
 };
 // chai-1's relative encoding one-hots: [n n, 134] (the residue offset 0..66, the token offset 67..133) and [n n, 9]
-// (the chain 0..5, the entity 6..8) - cuda/af3's chaiRelativeEncodingK
+// (the chain 0..5, the entity 6..8) - af3's chaiRelativeEncodingK
 __global__ void chaiRelOneHotK(const int* ri, const int* ti, const int* asym, const int* ent, const int* sym, real* pos,
                                real* ce, int n) {
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -272,7 +272,7 @@ __global__ void chaiRelOneHotK(const int* ri, const int* ti, const int* asym, co
   for (int k = 0; k < 9; ++k) ce[ij * 9 + k] = (k == rchain || k == 6 + rent) ? (real)1 : 0;
 }
 // chai-1's MSA's 41 columns: paired | source one-hot (5) | atan(d/3) 2/pi | clip(d) | the residue class one-hot (32)
-// (cuda/af3's chaiMsaEmbedK, its weights' rows in order) - an input, built once from the alignment
+// (af3's chaiMsaEmbedK, its weights' rows in order) - an input, built once from the alignment
 __global__ void chaiMsaFeatK(const int* rows, const float* deletion, const float* msaMask, const int* asymId, const int* chainHit,
                              int chains, int pairedRows, const int* isLigand, const int* source, real* F, size_t count, int n) {
   size_t row = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -410,7 +410,7 @@ inline EmbedSave trunkEmbedForward(TrunkEmbedder& e, const EmbedBatch& b, const 
   if (e.fromSingle) { s.sInit = ARENA.get((size_t)n * e.Cs); e.single.forward(tf, s.sInit, n); s.src = s.sInit; }
   s.l = ARENA.get((size_t)n * e.C); e.left.forward(s.src, s.l, n);
   s.r = ARENA.get((size_t)n * e.C); e.right.forward(s.src, s.r, n);
-  // (the bond term only where the batch has a bond matrix: a plain polymer has none, as cuda/af3's embed() asks)
+  // (the bond term only where the batch has a bond matrix: a plain polymer has none, as af3's embed() asks)
   outerSumBondK<<<blocks(nn * e.C), 256, 0, STREAM>>>(s.l, s.r, b.bonds, e.hasBond && b.bonds ? e.bondW.w : nullptr, b.bondOrders,
       e.hasBondType ? e.bondTypeTable.w : nullptr, e.hasBondType ? e.unspecified.w : nullptr, pair, n, e.C);
   s.ppn = ARENA.get(nn * e.C); s.lpp = lnForward(e.prevPairLn, prevPair, s.ppn, nn);

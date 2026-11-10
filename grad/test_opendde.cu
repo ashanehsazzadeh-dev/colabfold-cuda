@@ -1,20 +1,20 @@
-// OpenDDE's structural-token stage for training (cuda/grad/opendde.cuh), two ways:
-//   1. float32: the expander and the refiner against cuda/af3's expandStructural (the refined single and pair, the
+// OpenDDE's structural-token stage for training (grad/opendde.cuh), two ways:
+//   1. float32: the expander and the refiner against af3's expandStructural (the refined single and pair, the
 //      expanded s_inputs, the attention bias), the confidence head against its ddeConfidence (PAE, PDE, pLDDT
 //      expectations) - on OpenDDE's bundle, a real input's structural layout (6MRR: 68 residues, 130 subtokens) and
 //      random trunk outputs and coordinates;
 //   2. -DGRAD_F64: the backward against central differences through all three, the refiner and the head one block
 //      each.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-opendde cuda/grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-opendde [--bundle=model-opendde-full-f32] [--input=cuda/grad/data/af3-in-opendde]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o cuda/grad/test-opendde-f64 cuda/grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-opendde grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-opendde [--bundle=model-opendde-full-f32] [--input=grad/data/af3-in-opendde]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-opendde-f64 grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
 #include "../af3/src/sampler.cuh"
-#include "../af3/src/scores.cuh"
+#include "../cpp/af3/src/scores.cuh"
 #include "../af3/src/structural.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #include "opendde.cuh"
 #include "gradcheck.cuh"
 
@@ -58,7 +58,7 @@ static std::vector<double> expect(const std::vector<double>& l, size_t rows, int
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string bundle = "model-opendde-full-f32", input = "cuda/grad/data/af3-in-opendde";
+  std::string bundle = "model-opendde-full-f32", input = "grad/data/af3-in-opendde";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;

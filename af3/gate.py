@@ -2,11 +2,11 @@
 AlphaFold 3 on 5CAJ with its crystal as a template and on the barnase-barstar complex, each
 scored against the deposited structure. The signature of every case (CA RMSD, mean pLDDT, pTM)
 is held to gate-baseline.json; a fold that moves past the tolerance fails the gate. The `served` arm folds every
-case again on one resident server a model, as the worker does, and holds each to its own cold fold (cuda/served.py).
+case again on one resident server a model, as the worker does, and holds each to its own cold fold (served.py).
 
-    python3 cuda/af3/gate.py                    # check against the baseline
-    python3 cuda/af3/gate.py --write            # re-record it (after a deliberate change)
-    python3 cuda/af3/gate.py --only=boltz2,af3  # a subset
+    python3 af3/gate.py                    # check against the baseline
+    python3 af3/gate.py --write            # re-record it (after a deliberate change)
+    python3 af3/gate.py --only=boltz2,af3  # a subset
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -17,8 +17,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
-FIX = os.path.join(REPO, "tools", "fixtures")
+REPO = os.path.dirname(HERE)
+FIX = os.path.join(REPO, "fixtures")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
 TMP = os.environ.get("GATE_TMP", "/tmp/af3-gate")
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
@@ -50,7 +50,7 @@ def cases():
         out.append((f"{model}-6mrr", model, [f"--sequence={SEQ_6MRR}"], [],
                     [os.path.join(FIX, "6mrr-crystal.pdb")]))
     # the paths a plain protein never reaches: a ligand and an atomised modified residue, and a DNA
-    # duplex - scored on bond geometry too (bonds.mjs: rms against CCD ideals, A)
+    # duplex - scored on bond geometry too (bonds.py: rms against CCD ideals, A)
     out.append(("af3-6mrr-gol-sep3", "af3", [f"--sequence={SEQ_6MRR}", "--ligands=GOL", "--modify=SEP@3"], [],
                 [os.path.join(FIX, "6mrr-crystal.pdb"), "A"], "GOL,SEP"))
     out.append(("af3-dna-duplex", "af3", ["--sequence=GCGATCGATCGC:GCGATCGATCGC", "--kinds=dna,dna"], [], None, "DA,DC,DG,DT"))
@@ -104,7 +104,7 @@ def run(name, model, inputs, fold, ref, codes=None):
     got = {"rmsd": float(r.group(1)) if r else None, "plddt": float(m.group(1)), "ptm": m.group(2),
            "ms": float(timing.group(1)) if timing else None}
     if codes is not None:
-        b = subprocess.run(["node", os.path.join(HERE, "bonds.mjs"), pdb, codes], capture_output=True, text=True).stdout
+        b = subprocess.run([sys.executable, os.path.join(HERE, "bonds.py"), pdb, codes], capture_output=True, text=True).stdout
         for cls in ("ligand", "nucleic"):
             v = re.search(cls + r" ([\d.]+)", b)
             if v: got[cls] = float(v.group(1))
@@ -139,7 +139,7 @@ def served_seeds():
 
 def served_arm():
     """The cases again on one resident server a model, as python/localfold/worker.py runs it (--fold --fast), each
-    held to its own cold fold above (cuda/served.py) - a model's server folds everything of that model in the gate's
+    held to its own cold fold above (served.py) - a model's server folds everything of that model in the gate's
     order, then its first case again."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights
@@ -154,7 +154,7 @@ def served_arm():
         jobs = []
         for name, _, inputs, fold, *_ in group:
             featurise, more = split(inputs)
-            jobs.append((name, [os.path.join(REPO, "cuda", "featurise", "af3-featurise"), "{dir}", "--no-weights",
+            jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "af3-featurise"), "{dir}", "--no-weights",
                                 f"--family={model}", *featurise], more + list(fold), os.path.join(TMP, name + ".pdb")))
         print(f"served on one {model} server:", flush=True)
         problems += served("af3", server, jobs, TMP)

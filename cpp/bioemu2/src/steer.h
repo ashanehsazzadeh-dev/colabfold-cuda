@@ -6,7 +6,7 @@
 // CUDA: the denoiser is the caller's (bioemu2.cu's on the device, the probe's toy), and so is every random draw.
 //
 // The tables are shared/bioemu2/steering-tables.js's, written into the input by the featuriser (`--steering`:
-// export_input.mjs, cuda/featurise's bioemu2-featurise) and read here; hostTables is applied for the potentials in use.
+// export_input.mjs, cpp/featurise's bioemu2-featurise) and read here; hostTables is applied for the potentials in use.
 // ...and fkcSample (edm_fkc: weight_update 'guidance', reheat 'sigma', ess 0.9), generic over a denoiser that also
 // returns the vector-Jacobian product of the potentials through it (src/vjp.cuh on the device).
 #pragma once

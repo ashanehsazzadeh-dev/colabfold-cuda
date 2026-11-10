@@ -2,7 +2,7 @@
 // dropout on is still a function its gradient is the gradient of. Float64: central differences (gradcheck.cuh) on
 // every parameter and both inputs, on random weights. Any build: dropout moves the output, and the same seed is the
 // same block (the remat replay depends on it).
-//   cuda/grad/test-dropout(-f64)
+//   grad/test-dropout(-f64)
 #include <cstring>
 #include <random>
 #include "af2.cuh"

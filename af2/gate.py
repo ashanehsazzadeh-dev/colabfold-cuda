@@ -1,19 +1,19 @@
 """The native AlphaFold 2's regression gate, three arms:
 
-  folds    - real targets through cuda/af2/fold (--fast), scored against the deposited structure
-             (cuda/af3/score.py: CA RMSD after superposition, the chain check). Each case's
+  folds    - real targets through af2/fold (--fast), scored against the deposited structure
+             (af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
-  oracles  - every cuda/af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
+  oracles  - every af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
              the same features), run in float32 and in --fast, its atoms held to the reference:
              relRMS 1e-4 in float32 (it is 1e-7..2e-5), 1e-2 in --fast (1e-4..1.5e-3). The data
              directories are gitignored and built by hand (export_input.mjs + oracle.py), so this arm
              checks what this machine has.
-  served   - the fold cases again on one resident server a model, as the worker runs it (cuda/served.py), each
+  served   - the fold cases again on one resident server a model, as the worker runs it (served.py), each
              held to its own cold fold: what a fresh process cannot see (state one job leaves the next).
 
-    python3 cuda/af2/gate.py                 # both arms against the baseline
-    python3 cuda/af2/gate.py --write         # re-record the fold baseline
-    python3 cuda/af2/gate.py --only=folds    # one arm (or a case name)
+    python3 af2/gate.py                 # both arms against the baseline
+    python3 af2/gate.py --write         # re-record the fold baseline
+    python3 af2/gate.py --only=folds    # one arm (or a case name)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -24,8 +24,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.dirname(os.path.dirname(HERE))
-FIX = os.path.join(REPO, "tools", "fixtures")
+REPO = os.path.dirname(HERE)
+FIX = os.path.join(REPO, "fixtures")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
 TMP = os.environ.get("GATE_TMP", "/tmp/af2-gate")
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
@@ -91,7 +91,7 @@ def run_fold(name, inputs, ref):
     m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text, re.M)
     if p.returncode or not m or not os.path.exists(pdb):
         return {"error": text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"}
-    s = subprocess.run([sys.executable, os.path.join(REPO, "cuda", "af3", "score.py"), pdb, *ref],
+    s = subprocess.run([sys.executable, os.path.join(REPO, "af3", "score.py"), pdb, *ref],
                        capture_output=True, text=True)
     r = re.search(r"CA RMSD ([\d.]+) A", s.stdout)
     if not r:
@@ -172,7 +172,7 @@ def main():
 
 def served_arm():
     """The fold cases again on one resident server a model, as python/localfold/worker.py runs it (--fast, the
-    --warm=64,8,8,0 warm-up), each held to its own cold fold above (cuda/served.py). This is the arm that sees a
+    --warm=64,8,8,0 warm-up), each held to its own cold fold above (served.py). This is the arm that sees a
     warm-up then a template fold (1a3b313b: pTM 0.0000)."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights
@@ -189,7 +189,7 @@ def served_arm():
         for name, inputs in cases:
             featurise, fold = split(inputs)
             # (--recycles both reads; --seed is the alignment's, the featuriser's alone: standalone.cpp's af2)
-            jobs.append((name, [os.path.join(REPO, "cuda", "featurise", "af2-featurise"), "{dir}",
+            jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "af2-featurise"), "{dir}",
                                 f"--bundle={dirs[0]}", *featurise],
                          [f for f in fold if not f.startswith("--seed=")], os.path.join(TMP, name + ".pdb")))
         print(f"served on one {model} server:", flush=True)
@@ -205,7 +205,7 @@ def read_model(data):
     for line in open(os.path.join(data, "model.idx")):
         if line.startswith("m meta/model "):
             return line.split()[2]
-    sys.exit(f"{data}: no meta/model - re-export it with export_input.mjs")
+    sys.exit(f"{data}: no meta/model - re-export it with cpp/featurise/af2-featurise")
 
 
 if __name__ == "__main__":

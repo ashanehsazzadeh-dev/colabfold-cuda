@@ -4,7 +4,7 @@
 // product mean before the MSA track (multimer) or after it (a converted monomer). Fused triangle multiplication
 // projections, as both regimes use.
 //
-// Held to cuda/grad/oracle_af2_block.py (jax.vjp in float64) by cuda/grad/test_af2_block.cu.
+// Held to grad/oracle_af2_block.py (jax.vjp in float64) by grad/test_af2_block.cu.
 #pragma once
 #include <functional>
 #include <type_traits>

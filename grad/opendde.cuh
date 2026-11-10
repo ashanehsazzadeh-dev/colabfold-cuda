@@ -1,4 +1,4 @@
-// OpenDDE's structural-token stage for training (cuda/af3/src/structural.cuh is the forward it follows): after the
+// OpenDDE's structural-token stage for training (af3/src/structural.cuh is the forward it follows): after the
 // trunk each standard residue becomes a backbone and a sidechain token, and
 //   the expander:  s_inputs' = tf[parent] + roleIn[role];  single = ps + split2(silu(split1(LN(ps)))) + role[role],
 //                  ps = trunkSingle[parent];  pair_ij = g + g W_{role_i, role_j} + the five pair-feature embeddings,

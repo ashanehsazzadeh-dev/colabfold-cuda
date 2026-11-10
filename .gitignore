@@ -1,0 +1,25 @@
+# the native featurisers (build.sh: one binary and the names linked to it)
+cpp/featurise/featurise
+cpp/featurise/*-featurise
+cpp/featurise/chem-probe
+cpp/featurise/resolve-templates
+cpp/featurise/fetch-weights
+cpp/featurise/msa-search
+cpp/featurise/standalone.o
+cpp/featurise/*.stamp
+cpp/featurise/*.building
+
+# what a checkout keeps beside the code (fetch-weights' default directory is the checkout):
+# the published bundles, af3-any-model's blobs, wwPDB's dictionary, oracle dumps
+model-*
+/model
+/af3am-*
+/ccd
+/oracle-dumps
+/.rfd4p-gate/
+.localfold-fetch.lock
+/.fetch.lock
+
+__pycache__/
+.ipynb_checkpoints/
+*.o

@@ -13,14 +13,14 @@ It runs:
 - the distogram, the diffusion module and its EDM sampler (11 steps);
 - the confidence head: pLDDT, PAE, pTM and ipTM.
 
-The input is the page's own, built natively: `cuda/featurise/ef2-featurise` is `export_input.mjs` in C++ -
+The input is the page's own, built natively: `cpp/featurise/ef2-featurise` is `export_input.mjs` in C++ -
 `featuriseForEsmfold2` and `languageModelInput` (shared/esmfold2/featurise.js) over the AF3 featuriser, its
 ligands, SMILES and modified residues included - writing the same files byte for byte
 (`tools/check-native-featuriser.py`), and the PDB is the page's writer's records. No JavaScript runs on a fold.
 Beside it every fold writes AlphaFold 3's `<stem>_confidences.json` (the expected PAE, `token_plddts`,
-the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as cuda/af3 does -
+the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as af3 does -
 what the CUDA backend (python/localfold/worker.py) hands the page. The 300M checkpoint folds through the
-same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-300m-int3`; `cuda/ef2/fold
+same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-300m-int3`; `ef2/fold
 x.pdb --model=ef2-fast-300m --job=<job.json>`).
 
 ## Guide
@@ -30,9 +30,9 @@ x.pdb --model=ef2-fast-300m --job=<job.json>`).
 `--help` prints every option; with no arguments the binary prints a short usage.
 
 ```
-bash cuda/build.sh esmfold2                     # once: the binary for this GPU (and the featuriser it links)
-cuda/ef2/localfold-ef2 --sequence=GWSTELEKHREEL... --out=6mrr.pdb
-cuda/ef2/localfold-ef2 --job=tools/fixtures/af3-jobs/calmodulin_4calcium.json --out=cam.pdb
+bash build.sh esmfold2                     # once: the binary for this GPU (and the featuriser it links)
+ef2/localfold-ef2 --sequence=GWSTELEKHREEL... --out=6mrr.pdb
+ef2/localfold-ef2 --job=fixtures/af3-jobs/calmodulin_4calcium.json --out=cam.pdb
 ```
 
 ESMFold2 folds from the sequence alone - its language model (ESM-C) stands in for the alignment - so there is no
@@ -95,7 +95,7 @@ step (step SSSS of NNNN). Files land complete, so a viewer can poll the director
 
 Downloaded once into `model-esmfold2-int5/` and `model-esmc-600m-int3/` (300M: `model-ef2-fast-300m-int5/`,
 `model-esmc-300m-int3/`) in the directory `--weights-dir=<dir>` names, else in the checkout the binary was built in
-(`~/.cache/localfold` for a binary copied out of its checkout). `cuda/featurise/fetch-weights ef2-fast-600m`
+(`~/.cache/localfold` for a binary copied out of its checkout). `cpp/featurise/fetch-weights ef2-fast-600m`
 fetches without folding (it takes `--weights-dir` too).
 
 ### Ligand and residue definitions (the CCD)
@@ -103,7 +103,7 @@ fetches without folding (it takes `--weights-dir` too).
 A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By
 default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd` -
 as the website does - so a new component needs the network once. To fold with none:
-- `cuda/featurise/fetch-weights ccd` (`localfold-fetch ccd` from the wheel) downloads the whole dictionary once into
+- `cpp/featurise/fetch-weights ccd` (`localfold-fetch ccd` from the wheel) downloads the whole dictionary once into
   the weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no
   `--ccd` needed;
 - or `--ccd=<components.cif>` names a dictionary you already have (AlphaFold 3 installs carry one; `.gz` works,
@@ -129,16 +129,16 @@ and streams the trunk's contacts and every sampler frame to the page. See docs/W
 ## Run, in detail
 
 ```
-cuda/ef2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
-cuda/ef2/fold 1brs.pdb --sequence=<A>:<D>                  # chains joined by ':'
-cuda/ef2/fold gol.pdb --sequence=<SEQ> --ligands=GOL --modify=SEP@3
-cuda/ef2/fold dna.pdb --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
-cuda/ef2/fold lig.pdb --sequence=<SEQ> "--smiles=OCC(O)CO"
-cuda/ef2/fold kras.pdb --job=tools/fixtures/af3-jobs/kras_g12c_sotorasib.json
+ef2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
+ef2/fold 1brs.pdb --sequence=<A>:<D>                  # chains joined by ':'
+ef2/fold gol.pdb --sequence=<SEQ> --ligands=GOL --modify=SEP@3
+ef2/fold dna.pdb --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
+ef2/fold lig.pdb --sequence=<SEQ> "--smiles=OCC(O)CO"
+ef2/fold kras.pdb --job=fixtures/af3-jobs/kras_g12c_sotorasib.json
 ```
 
 
-The input options are cuda/af3's exporter's, resolved the same way:
+The input options are af3's exporter's, resolved the same way:
 - `--kinds`: one per chain, protein, dna or rna.
 - `--ligands`: CCD codes, fetched from the RCSB.
 - `--smiles`: built by shared/chem.
@@ -150,8 +150,8 @@ All nine of AlphaFold 3's loadable example jobs fold. On the covalent KRAS/sotor
 the ligand's C25 is 1.73 Å: bonded, through the declared bond.
 
 `fold` builds `localfold-ef2` if it is missing and reads the page's own published bundles as they are - the int5
-trunk and the int3 ESM-C, fetched once by `cuda/featurise/fetch-weights` from their Hugging Face remotes, 0.35 GB:
-their codes go to the device and are decoded there (cuda/af3's `Model::loadBundle`; bit-identical to
+trunk and the int3 ESM-C, fetched once by `cpp/featurise/fetch-weights` from their Hugging Face remotes, 0.35 GB:
+their codes go to the device and are decoded there (af3's `Model::loadBundle`; bit-identical to
 decoding them on the host, and the load is 127 against 241 ms for the float32 file).
 
 The quantisation costs accuracy, measured on the gate's cases: 6MRR 0.84 -> 1.42 A (pLDDT 78.3 -> 77.2),
@@ -176,8 +176,8 @@ python3 tools/export_esmfold2_trunk.py --esmfold2 esmfold2-fast-600m --out model
 The same binary folds biohub's two released checkpoints, which the page does not ship (their tower is ESM-C 6B):
 
 ```
-cuda/ef2/fold 6mrr.pdb --model=ef2-fast --sequence=GWSTELEKHREEL...
-cuda/ef2/fold 6mrr.pdb --model=ef2 --sequence=GWSTELEKHREEL... --a3m=<one A3M per protein chain>
+ef2/fold 6mrr.pdb --model=ef2-fast --sequence=GWSTELEKHREEL...
+ef2/fold 6mrr.pdb --model=ef2 --sequence=GWSTELEKHREEL... --a3m=<one A3M per protein chain>
 ```
 
 What they add over the experimental tier:
@@ -291,14 +291,14 @@ Against the crystals neither wins everywhere:
 
 ## `--fast`
 
-**The 256-channel pair track, on fused kernels of its own** (`src/fused256.cuh`). cuda/af3's fused kernels hold
+**The 256-channel pair track, on fused kernels of its own** (`src/fused256.cuh`). af3's fused kernels hold
 a whole 128-wide tile or weight on the chip; at 256 channels that is 255 registers a thread
 or more shared memory than a block gets. Its fused transition measured slower (504 against
 466 ms), so these stream instead:
 
 | kernel | does | 261 tokens, 4 passes |
 |---|---|---:|
-| `triIn256K` | LN, projection and gate, the interleaved a/b split into padded planes, the gating linear | 89 ms (cuda/af3's `triInK` at 256: 110) |
+| `triIn256K` | LN, projection and gate, the interleaved a/b split into padded planes, the gating linear | 89 ms (af3's `triInK` at 256: 110) |
 | `triangleOutK` | the centre norm, the output projection (weight streamed 32 columns at a time), the gate and the residual | 79 ms (unfused: ~100) |
 | `transitionUpK` | LN, the [gate, value] widening and SwiGLU: the 2I-wide rows never leave the chip | 93 ms (unfused: ~100) |
 
@@ -330,7 +330,7 @@ What made them pay, each measured:
   wave-sized chunking assumes it - but it had grown to 160 registers, so the REGISTERS held it to one
   (Nsight Compute: occupancy 12.5%, the tensor pipe 48%), and nothing said so. `__launch_bounds__(256, 2)`
   holds it to 128 with no spills: **680 → 603 ms of a 988-token fold**, 168 → 148 at 494, 46.0 → 41.9 at
-  261, byte-identical - and protenix2's (the same kernel through cuda/af3) 1,510 → 1,318, 373 → 323 and
+  261, byte-identical - and protenix2's (the same kernel through af3) 1,510 → 1,318, 373 → 323 and
   99.5 → 90.5. The 16-column form, which needs fewer registers, was slower either way (712-724).
 - **Two row tiles a warp (2026-10-08).** Nsight Compute had `triIn256K` bound on shared memory at 988
   tokens (the shared wavefronts 68% of peak, the tensor pipe 57%), because each weight fragment it reads
@@ -369,7 +369,7 @@ across the graph and warm-up arms, the denoiser 3.3e-4 against the oracle under 
 - **One step is captured as a CUDA graph and replayed** (`--no-sampler-graph`): the noise level's
   scalars live on the device, so the graph serves every level.
 - **The pooling walks each token's atoms**, not every atom for every token (5.8 ms at 261).
-- **Every weight starts on 16 bytes on the device** (cuda/af3's loader lays the file out so, for
+- **Every weight starts on 16 bytes on the device** (af3's loader lays the file out so, for
   all three ports): cuBLAS was choosing its align1 kernels for most of them, and a batched GEMM,
   which cannot see its pointers, faulted. That alone took the sampler from 54 to 32 ms on 6MRR.
 
@@ -399,7 +399,7 @@ Elsewhere:
 The fold's own compute is 0.09 and 0.40 s of that. The rest:
 - **The CUDA context: 0.20 s.** Created while the input is exported (0.16 s).
 - **The weights, read with `pread` into pinned buffers rather than mapped: 0.24 s for 2.9 GB.**
-  cuda/af3's loader, so all three ports read this way. A mapping cost page faults to read, and
+  af3's loader, so all three ports read this way. A mapping cost page faults to read, and
   275 ms to tear down when the process exited, after the PDB was written. A file is mapped now only
   when the host reads one of its entries.
 - **The warm-up runs while the weights are still arriving** (`M.uploadAsync`). Its kernels read a copy
@@ -412,7 +412,7 @@ The fold's own compute is 0.09 and 0.40 s of that. The rest:
 
 - **`fold` returns once the PDB is written.** On success `localfold-ef2 --detach-output` prints `ef2: done` and
   closes stdout, and the driver releases the device after the wrapper has returned (0.14 s), as
-  cuda/af3's does.
+  af3's does.
 
 `EF2_STARTUP=1` prints the context and upload times.
 
@@ -420,7 +420,7 @@ The fold's own compute is 0.09 and 0.40 s of that. The rest:
 
 Peak device memory at 783 tokens (5CAJ's chain three times), `--fast`: **15.9 → 6.8 GB**.
 - The ESM-C tower's four matrices a block run on their f16 mirror (`gemmH`), and their f32 device copy
-  is dropped once the mirror is built (cuda/af3's `compactWeights`): 2.29 GB, the bulk of the 2.9 GB of
+  is dropped once the mirror is built (af3's `compactWeights`): 2.29 GB, the bulk of the 2.9 GB of
   weights. LM pair 2.4e-4 against the oracle, as under TF32, and slightly faster (783 tokens: 58.9 against
   61.2 ms). `--no-tower16` keeps the f32 copies.
 - From ~350 tokens (a pair over 128 MB) each phase gives its predecessor's scratch back. Below that the
@@ -443,8 +443,8 @@ Peak device memory at 783 tokens (5CAJ's chain three times), `--fast`: **15.9 �
 ## Gate
 
 ```
-python3 cuda/ef2/gate.py            # folds against gate-baseline.json, oracles against their bounds
-python3 cuda/ef2/gate.py --write
+python3 ef2/gate.py            # folds against gate-baseline.json, oracles against their bounds
+python3 ef2/gate.py --write
 ```
 
 The folds run on the published bundles (as `fold` does); the oracle checks on the float32 export.
@@ -460,14 +460,14 @@ The folds run on the published bundles (as `fold` does); the oracle checks on th
 | RNA hairpin | nucleic bonds 0.063 | 60.07 | 0.063 |
 | KRAS + sotorasib (AF3's job) | ligand bonds 0.031, SG-C25 1.79 Å | 83.70 | 0.911 |
 
-Bond rms is against CCD ideals, scored by `cuda/af3/bonds.mjs`; it may move 0.01 Å. The covalent
+Bond rms is against CCD ideals, scored by `af3/bonds.mjs`; it may move 0.01 Å. The covalent
 distance must stay under 2.2 Å, which is bonded and not merely near.
 
 The gate also checks every `data-*/` that has an `oracle-f32att/`, in both precisions:
 
 ```
-cuda/featurise/ef2-featurise cuda/ef2/data-x --sequence=...
-~/venv_ef2/bin/python cuda/ef2/oracle.py cuda/ef2/data-x --out cuda/ef2/data-x/oracle-f32att --float32-attention
+cpp/featurise/ef2-featurise ef2/data-x --sequence=...
+~/venv_ef2/bin/python ef2/oracle.py ef2/data-x --out ef2/data-x/oracle-f32att --float32-attention
 ```
 
 I tightened its bounds once to confirm it fails.
@@ -496,19 +496,19 @@ I tightened its bounds once to confirm it fails.
 
 ## How large a fold fits (in progress)
 
-"Short of room" is cuda/af3's free-memory line now (2026-10-07; `shortPair`, common.cuh): 18x the f32 pair
+"Short of room" is af3's free-memory line now (2026-10-07; `shortPair`, common.cuh): 18x the f32 pair
 against the room this process had at its first ask, where it was a 64th of the card - 790 residues on 40 GB, ~480 on
 a T4. At 1044 residues on the A100 the ordinary paths take the trunk 3424 -> 3197 ms (a cold fold) for a peak of 9.0
 GB against 7.8; under a simulated T4 (all but 14.6 GiB held, its shared-memory limit) 780 residues fold on the
-ordinary paths in ~6.7 GB. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule. (cuda/af2 keeps the old rule: at 1275
+ordinary paths in ~6.7 GB. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule. (af2 keeps the old rule: at 1275
 residues its two modes are 9.90 against 9.84 s.)
 
 On a card short of room (`shortPair`): **z_init is streamed** - it is row-local (the language model's pair
 term comes from per-token states through a pair MLP, a block of rows at a time), so each recycle makes it
 a block at a time and adds it into z, in the stored form's block size and order: byte-identical, and
 neither z_init nor the language model's pair (two 256-channel f32 pairs) is kept. The **triangle
-multiplication goes in output blocks** (`triangleBlockedEf2`, on cuda/af3/src/triblocked.cuh, shared
-with cuda/af2) where the whole form would not fit with room to spare. `LOCALFOLD_BIG=1` forces both;
+multiplication goes in output blocks** (`triangleBlockedEf2`, on af3/src/triblocked.cuh, shared
+with af2) where the whole form would not fit with room to spare. `LOCALFOLD_BIG=1` forces both;
 6MRR 1.422 A either way, and check-native-worker passes under it. A simulated T4 folds 1,600 residues.
 On the same short card the pair transition normalises a chunk of rows at a time (the whole f16 normalised
 pair was 2.95 GB at 2,400), the confidence head's last call normalises the trunk's z in place and parks its

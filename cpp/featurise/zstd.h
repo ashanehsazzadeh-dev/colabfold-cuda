@@ -1,6 +1,6 @@
 // Zstandard decompression, in memory, through the system's libzstd.
 //
-// 🔴 `dlopen`, NOT A LINK-TIME DEPENDENCY. `cuda/af3/src/common.cuh` already reads af3-any-model's
+// 🔴 `dlopen`, NOT A LINK-TIME DEPENDENCY. `af3/src/common.cuh` already reads af3-any-model's
 // published blobs this way and for the same reason: libzstd is on every machine that matters and
 // on none of their build images, so linking it would make the featuriser unbuildable where it is
 // merely unused. A caller that never meets a compressed file never loads the library.

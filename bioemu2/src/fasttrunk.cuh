@@ -1,4 +1,4 @@
-// --fast: BioEmu2's pair track on cuda/ef2's fused 256-channel kernels (cuda/af3's fused256.cuh, tricontract.cuh -
+// --fast: BioEmu2's pair track on ef2's fused 256-channel kernels (af3's fused256.cuh, tricontract.cuh -
 // the f16/bf16 forms ESMFold2's trunk runs, through ef2's triangle256 / transition256 / triangleFast /
 // transitionFast). Boltz-2's TriangleMultiplicationFull and ESMFold2's trunk triangle are one computation in two
 // layouts, so each block's weights are re-laid once, as derived device weights under "f/be2/<block>/...":

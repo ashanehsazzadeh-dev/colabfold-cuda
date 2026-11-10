@@ -1,13 +1,13 @@
-// AlphaFold 2's embedder and heads for training (cuda/grad/af2io.cuh), two ways:
-//   1. float32: against af3-any-model's JAX itself - cuda/af2/oracle.py's dump of data-test59 (pass 0, the recycled
+// AlphaFold 2's embedder and heads for training (grad/af2io.cuh), two ways:
+//   1. float32: against af3-any-model's JAX itself - af2/oracle.py's dump of data-test59 (pass 0, the recycled
 //      inputs zero): the embedded msa and pair; the heads from the reference's own evoformer and structure-module
 //      outputs (single, pLDDT, PAE, distogram, masked MSA logits); the extra MSA's embedding against the port's kernel;
 //   2. -DGRAD_F64: the backward against central differences, small random tables, a recycled position that lands in
 //      the distogram's bins, both relative encodings.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-af2io cuda/grad/test_af2io.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af2io [--weights=cuda/af2/weights-model_1_ptm] [--input=cuda/af2/data-test59]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-af2io-f64 cuda/grad/test_af2io.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2io grad/test_af2io.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af2io [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2io-f64 grad/test_af2io.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af2/src/evoformer.cuh"
 #include "af2io.cuh"
 #include "gradcheck.cuh"
@@ -44,7 +44,7 @@ static int* devInt(const std::vector<int>& h) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/af2/weights-model_1_ptm", input = "cuda/af2/data-test59";
+  std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;

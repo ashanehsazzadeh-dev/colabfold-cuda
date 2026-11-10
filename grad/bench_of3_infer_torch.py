@@ -1,9 +1,9 @@
-"""OpenFold3's own inference in PyTorch, timed - what cuda/af3's localfold-af3 --model=openbind0 is compared against:
+"""OpenFold3's own inference in PyTorch, timed - what af3's localfold-af3 --model=openbind0 is compared against:
 the full OpenFold3AllAtom model (48 pairformer blocks) from an openfold-3 checkout in eval mode, no gradients, on
 random_of3_features (OpenFold3's test batch, its eval form), with OpenFold3's inference settings: 1 + 3 recycles, a full
 rollout of 200 diffusion steps for 5 samples, the confidence heads.
 
-    PYTHONPATH=<openfold-3 checkout> python cuda/grad/bench_of3_infer_torch.py [--tokens=384] [--msa=1024]
+    PYTHONPATH=<openfold-3 checkout> python grad/bench_of3_infer_torch.py [--tokens=384] [--msa=1024]
         [--templates=0] [--precision=bf16|fp32] [--runs=3] [--recycles=3] [--samples=5] [--steps=200]
 
 bf16: torch.autocast bfloat16 over the forward, the parameters float32 (OpenFold3's bf16-mixed). The eval memory

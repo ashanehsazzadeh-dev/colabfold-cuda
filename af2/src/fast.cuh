@@ -494,7 +494,7 @@ __global__ void triGateTK(const half* pg, const float* mask, half* a, half* b, s
     }
   }
 }
-// ...and at 128 channels cuda/af3's FUSED triangle (fusedtriangle.cuh: triInK, triOutPK - the LayerNorm'd
+// ...and at 128 channels af3's FUSED triangle (fusedtriangle.cuh: triInK, triOutPK - the LayerNorm'd
 // rows, the 4C projection and the centred rows never written), the same computation as AlphaFold 3's with
 // biases: AF3's kernels interleave a and b (column 2ch is a's channel ch, 2ch+1 b's) where AF2 stores the
 // halves one after the other, so the weights are re-laid once, and the biases ride along (BIAS)

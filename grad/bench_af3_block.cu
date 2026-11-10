@@ -1,7 +1,7 @@
 // The AF3 training pairformer block's cost at a training shape (384 tokens, AF3's widths: Cz 128, Cs 384, pair
 // attention 4 x 32, single attention 16 x 24): forward, the replay with saves, the backward. Random weights and
-// inputs, all masks one (cuda/grad/test_af3.cu is the gate). bench_torch_af3_block.py is the same block in PyTorch.
-//   cuda/grad/bench-af3-block [--n=384] [--tf32] [--bf16] [--drop=0.25]
+// inputs, all masks one (grad/test_af3.cu is the gate). bench_torch_af3_block.py is the same block in PyTorch.
+//   grad/bench-af3-block [--n=384] [--tf32] [--bf16] [--drop=0.25]
 #include <cstring>
 #include <curand.h>
 #include <cuda_profiler_api.h>

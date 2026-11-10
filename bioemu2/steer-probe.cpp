@@ -1,4 +1,4 @@
-// cuda/bioemu2/src/steer.h on the host, as JSON, for tools/check-native-bioemu2-steering.mjs to hold to
+// bioemu2/src/steer.h on the host, as JSON, for tools/check-native-bioemu2-steering.mjs to hold to
 // shared/bioemu2/potentials.js and sampler.js (and to af3-any-model's recorded run):
 //
 //   steer-probe potentials <topology dump>                 every default potential's energy and gradient, one-hot
@@ -14,8 +14,8 @@
 #include <iostream>
 #include <random>
 
-#include "../featurise/json.h"
-#include "src/potentials_yaml.h"
+#include "../cpp/featurise/json.h"
+#include "../cpp/bioemu2/src/potentials_yaml.h"
 
 using namespace be2steer;
 

@@ -346,7 +346,7 @@ inline void globalAttentionFused(float* msa, const float* msaMask, int L, int N,
 }
 
 // The extra stack's row attention, its two projections fused the same way (C = 64, 8 heads of 8, unpadded):
-//   lnQkvg64:   LN(msa row) and its q/k/v/gate projection in one pass - cuda/af3's gridInK at 64 channels and 256
+//   lnQkvg64:   LN(msa row) and its q/k/v/gate projection in one pass - af3's gridInK at 64 channels and 256
 //               columns, the gate's bias in its epilogue - where a LayerNorm pass and cuBLAS's GEMM wrote and read
 //               the LN'd rows (0.38 + 0.81 ms a call at 261 residues)
 //   projAdd64K: y[r] += x[r] Wo + bo, the attention's output projection added into the f32 MSA in one pass, where

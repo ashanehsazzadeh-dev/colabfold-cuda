@@ -1,4 +1,4 @@
-// The triangle multiplication's bf16 contraction (cuda/af3's pair track and ESMFold2's 256-channel one)
+// The triangle multiplication's bf16 contraction (af3's pair track and ESMFold2's 256-channel one)
 #pragma once
 #include "common.cuh"
 

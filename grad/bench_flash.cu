@@ -1,5 +1,5 @@
 // sdpaForward / sdpaBackward at AF2's training shapes (L 256, 128 MSA rows): the flash kernels against the bmm path.
-//   cuda/grad/bench-flash [--tf32]
+//   grad/bench-flash [--tf32]
 #include <cstring>
 #include <curand.h>
 #include "ops.cuh"

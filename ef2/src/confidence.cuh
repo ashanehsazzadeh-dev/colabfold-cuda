@@ -9,7 +9,7 @@
 //   PAE = E[bin] over [0, 32] of z @ pae;  pTM / ipTM from the PAE logits (d0 from the live token count)
 #pragma once
 #include "trunk.cuh"
-#include "../../featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
+#include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 
 __global__ void confZK(float* z, RelIdx rel, Bonds bonds, const float* wBond, const float* rows,
                        const float* cols, int T, int C) {
@@ -304,7 +304,7 @@ __global__ void tmRowsK(const float* tm, const int* asym, double* rows, int T) {
   }
   if (threadIdx.x == 0) { rows[2 * i] = s[0][0] / (T + 1e-8); rows[2 * i + 1] = s[1][0] / (c[0] + 1e-8); }
 }
-// AlphaFold 3's INTERFACE TM term (cuda/featurise/ptm.h), what the chain-level scores are reduced from: each pair's
+// AlphaFold 3's INTERFACE TM term (cpp/featurise/ptm.h), what the chain-level scores are reduced from: each pair's
 // softmax against its chain pair's table (ptm::tables, d0 from the pair's own chains). logits [rows, bins] the pairs
 // r0 + r of the T x T; chainOf the dense chain index (ptm::Layout). ESMFold2's own pTM / ipTM stay on the global term
 __global__ void tmInterfaceK(const float* logits, float* out, size_t rows, size_t r0, int T, int bins, const int* chainOf,
@@ -583,7 +583,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   return out;
 }
 
-// AlphaFold 3's confidence files beside the PDB, in cuda/af3's layout (its sampler.cuh) so one reader
+// AlphaFold 3's confidence files beside the PDB, in af3's layout (its sampler.cuh) so one reader
 // takes all three ports: <stem>_confidences.json - the expected PAE, token_plddts (the head's own pooling
 // of its atoms), the token layout (chain letters from asym_id, residue numbers from residue_index) - and
 // <stem>_summary_confidences.json (pTM, ipTM for a complex, mean pLDDT). Atom pLDDTs are the PDB's B factors.
@@ -613,7 +613,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   for (int i = 0; i < T; ++i) fprintf(f, "%s%d", i ? ", " : "", res[i] + 1);
   fprintf(f, "]}\n");
   fclose(f);
-  // 🔴 THE CHAIN-LEVEL FIELDS, AS ALPHAFOLD 3 DEFINES THEM (cuda/featurise/ptm.h, every port's): chain_pair_iptm off
+  // 🔴 THE CHAIN-LEVEL FIELDS, AS ALPHAFOLD 3 DEFINES THEM (cpp/featurise/ptm.h, every port's): chain_pair_iptm off
   // its INTERFACE term (d0 from the pair's own chains, tmInterfaceK - summed per chain on the device), anchored on the
   // tokens with frames; chain_ptm its diagonal; chain_iptm the mean of a chain's row (iptm_xchain). ESM's own reference
   // has none of these (its pair_chains_iptm is directional and on the global term), so the AF3-named fields mean

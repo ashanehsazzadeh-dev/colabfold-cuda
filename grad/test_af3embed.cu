@@ -1,16 +1,16 @@
-// The AF3 lineage's input embedder and distogram head for training (cuda/grad/af3embed.cuh), two ways:
-//   1. float32: target_feat against cuda/af3's buildTargetFeat(); z_init (before the template term), the single and
+// The AF3 lineage's input embedder and distogram head for training (grad/af3embed.cuh), two ways:
+//   1. float32: target_feat against af3's buildTargetFeat(); z_init (before the template term), the single and
 //      the MSA against its embed<float>() on pass 0, on the same MSA rows; the distogram against its distogramHalf +
 //      symmetrise - on a family's bundle and a real featurised input;
 //   2. -DGRAD_F64: the backward against central differences, the same input and bundle, random recycled pair and
 //      single (so their LayerNorms are not at the zero input pass 0 has).
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-af3embed cuda/grad/test_af3embed.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af3embed [--bundle=model-af3-full-f32] [--family=af3] [--input=cuda/grad/data/af3-in-af3]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o cuda/grad/test-af3embed-f64 cuda/grad/test_af3embed.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3embed grad/test_af3embed.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af3embed [--bundle=model-af3-full-f32] [--family=af3] [--input=grad/data/af3-in-af3]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-af3embed-f64 grad/test_af3embed.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #include "af3embed.cuh"
 #include "gradcheck.cuh"
 
@@ -44,7 +44,7 @@ static g::af3::Gather gatherG(const ::Gather& q) { return g::af3::Gather{q.idx, 
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string bundle = "model-af3-full-f32", family = "af3", input = "cuda/grad/data/af3-in-af3", esmBundle = "af3am-esm2";
+  std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-in-af3", esmBundle = "af3am-esm2";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--esm-bundle=", 13)) esmBundle = argv[i] + 13;     // (chai-1's ESM2 3B)
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;

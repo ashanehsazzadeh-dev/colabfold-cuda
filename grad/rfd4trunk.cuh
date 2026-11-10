@@ -1,7 +1,7 @@
 // RFD4-Proteina's whole trunk for training, one cycle: the conditioning (cond_factory and its two SwiGLU transitions),
 // s_init, z_init (the pair factory's RMS-normed projection adaLN-conditioned on the pair condition), the token layers and
 // pair updates (rfd4p.cuh), and the four heads - the CA coordinates, the local latents, the sequence logits and the
-// insertion head's q k^T / sqrt(D). cuda/rfd4p/src/trunk.cuh's forward() is what it is held to.
+// insertion head's q k^T / sqrt(D). rfd4p/src/trunk.cuh's forward() is what it is held to.
 //
 // One cycle: what a flow-matching step trains. (A recycled state is the previous cycle's stopped output, and on the
 // first cycle the recycled terms are a zero row's projection - zero - so this is the first cycle exactly.)

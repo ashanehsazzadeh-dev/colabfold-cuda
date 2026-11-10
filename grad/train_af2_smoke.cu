@@ -1,8 +1,8 @@
-// End to end: the rematerialised AF2 stack, AdamW, a loss. The weights of a dump (cuda/grad/oracle_af2_block.py)
+// End to end: the rematerialised AF2 stack, AdamW, a loss. The weights of a dump (grad/oracle_af2_block.py)
 // are perturbed by 10% and trained back to reproduce the unperturbed stack's outputs on the dump's input
 // (0.5 mean squared error over msa and pair). The loss must fall; it is the whole loop - forward, replayed
 // backward into every parameter, clip, update - and not a gradient check (test_af2_block.cu is that).
-//   cuda/grad/train-af2-smoke cuda/grad/data/af2-stack3 [--steps=60] [--lr=3e-4] [--tf32]
+//   grad/train-af2-smoke grad/data/af2-stack3 [--steps=60] [--lr=3e-4] [--tf32]
 #include <cstring>
 #include <curand.h>
 #include <fstream>

@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(SG_NTH, 2) swigluUpK(const half* __restrict__ 
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       const int r = wm * 64 + mt * 16 + g, c = wn * 32 + nt * 8 + tig * 2;
-      auto gate = [&](int e) { float x = acc[mt][nt][0][e]; return x * sigmH(x) * acc[mt][nt][1][e]; };   // (sigmH: tanh.approx, as cuda/ef2's transitions)
+      auto gate = [&](int e) { float x = acc[mt][nt][0][e]; return x * sigmH(x) * acc[mt][nt][1][e]; };   // (sigmH: tanh.approx, as ef2's transitions)
       *reinterpret_cast<uint32_t*>(out + r * LDO + c) = pack2(gate(0), gate(1));
       *reinterpret_cast<uint32_t*>(out + (r + 8) * LDO + c) = pack2(gate(2), gate(3));
     }

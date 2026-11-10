@@ -245,7 +245,7 @@ inline cif::Block parseStructure(const string& bytes) {
 
 /**
  * A structure file's bytes, plain or unwrapped from Zstandard or gzip - upstream takes all three.
- * gzip through a `gzip -dc` child, as cuda/featurise does (no library).
+ * gzip through a `gzip -dc` child, as cpp/featurise does (no library).
  */
 inline string readStructureFile(const string& path, bool* ok) {
   FILE* f = fopen(path.c_str(), "rb");

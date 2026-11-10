@@ -1,11 +1,11 @@
 // ESMFold2's pair trunk for training: its block is the AF3 lineage's pairformer without triangle attention and
-// without a single track (cuda/grad/af3.cuh's Pairformer, hasGrid and hasSingle off, the bundle's '/' names).
-//   float32: a block's forward against cuda/ef2's own trunkBlock (its float32 path) on the ESMFold2 bundle, for each
+// without a single track (grad/af3.cuh's Pairformer, hasGrid and hasSingle off, the bundle's '/' names).
+//   float32: a block's forward against ef2's own trunkBlock (its float32 path) on the ESMFold2 bundle, for each
 //            stack that runs that block - the folding trunk, the coda, the language-model and MSA encoders;
 //   the backward is the pairformer's, held to differences under that switch by test_af3.cu's float64 build.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-ef2 cuda/grad/test_ef2.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-ef2 [--bundle=model-esmfold2-f32] [--n=37]
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2 grad/test_ef2.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-ef2 [--bundle=model-esmfold2-f32] [--n=37]
 #include "../ef2/src/shim.cuh"
 #include "../ef2/src/atoms.cuh"
 #include "../ef2/src/trunk.cuh"
@@ -74,7 +74,7 @@ int main(int argc, char** argv) {
       size_t q = ((size_t)i * n + j) * Cz + c; a.push_back(ours[q]); r.push_back(theirs[q]);
     }
     double e = g::relRms(a, r);
-    printf("ESMFold2 %s block 0: Cz %d, transition x%d: against cuda/ef2's trunkBlock %.3e\n", prefix.c_str(), Cz, pf, e);
+    printf("ESMFold2 %s block 0: Cz %d, transition x%d: against ef2's trunkBlock %.3e\n", prefix.c_str(), Cz, pf, e);
     if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
   }
   printf("%s\n", failed ? "FAIL" : "PASS");

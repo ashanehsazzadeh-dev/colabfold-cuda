@@ -1,6 +1,6 @@
 // The AF3 lineage's confidence head for training: the pair from the trunk's plus target_feat's left/right projections
 // and the pseudo-beta distogram (the coordinates detached, as AF3 trains it), its pairformer blocks (af3.cuh), and the
-// PDE, PAE and per-atom pLDDT logits - the logits being what a confidence loss reads. cuda/af3/src/confidence.cuh's
+// PDE, PAE and per-atom pLDDT logits - the logits being what a confidence loss reads. af3/src/confidence.cuh's
 // confidenceHead() is what the forward is held to (through the expectations it returns).
 //
 // The generic path, with protenix2's clamped-and-normalised single and pre-symmetrised PDE (LN(z + z^T) W where AF3
@@ -19,7 +19,7 @@ namespace af3 {
 
 // the pseudo-beta distance's bin (AF3's 39 from 3.25 to 50.75 A, squared-distance bounds) and squared distance;
 // mode 1 rf3's (how many of bins - 1 even bounds the distance is past), 2 chai-1's (16, from 3.375 by 18 / 14), 3
-// boltz2's re-embedding (64 over 2..22 A) - each as cuda/af3's confidenceBinK / reembedBinK takes it
+// boltz2's re-embedding (64 over 2..22 A) - each as af3's confidenceBinK / reembedBinK takes it
 enum { BIN_AF3 = 0, BIN_CA = 1, BIN_CHAI = 2, BIN_REEMBED = 3 };
 __global__ void confBinK(const real* beta, int n, int bins, real dmin, real dmax, int* binOut, real* sqOut, int mode = BIN_AF3) {
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

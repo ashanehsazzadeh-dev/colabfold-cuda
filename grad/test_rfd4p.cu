@@ -1,12 +1,12 @@
-// RFD4-Proteina's trunk for training (cuda/grad/rfd4p.cuh), two ways:
-//   1. float32: a token layer and a pair update, forward, against cuda/rfd4p's tokenLayer<float> and
-//      pairReprUpdate<float> on its exported weights (cuda/rfd4p/weights-f32), over the valid tokens and pairs (the
+// RFD4-Proteina's trunk for training (grad/rfd4p.cuh), two ways:
+//   1. float32: a token layer and a pair update, forward, against rfd4p's tokenLayer<float> and
+//      pairReprUpdate<float> on its exported weights (rfd4p/weights-f32), over the valid tokens and pairs (the
 //      reference zeroes a masked pair, the port leaves it; neither is read);
 //   2. -DGRAD_F64: the backward against central differences on a small random token layer and pair update.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-rfd4p cuda/grad/test_rfd4p.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-rfd4p [--weights=cuda/rfd4p/weights-f32] [--n=37] [--layer=0]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-rfd4p-f64 cuda/grad/test_rfd4p.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-rfd4p grad/test_rfd4p.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-rfd4p [--weights=rfd4p/weights-f32] [--n=37] [--layer=0]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-rfd4p-f64 grad/test_rfd4p.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #include "../rfd4p/src/ops.cuh"
 #include "../rfd4p/src/trunk.cuh"
@@ -41,7 +41,7 @@ static void masks(int n, int pad, std::vector<double>& m, std::vector<double>& p
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/rfd4p/weights-f32";
+  std::string weights = "rfd4p/weights-f32";
   int n = 37, layer = 0;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
@@ -159,7 +159,7 @@ int main(int argc, char** argv) {
   double es = g::relRms(a, r), ez = g::relRms(a2, r2);
   printf("RFD4-Proteina token layer %d + pair update %d (%s), n %d: D %d, P %d, cond %d, tri %d, %d heads\n", layer, layer,
          weights.c_str(), n, d.D, d.P, d.C, d.TRI, d.H);
-  printf("  against cuda/rfd4p's tokenLayer<float> + pairReprUpdate<float>: single %.3e, pair %.3e\n", es, ez);
+  printf("  against rfd4p's tokenLayer<float> + pairReprUpdate<float>: single %.3e, pair %.3e\n", es, ez);
   if (!(es < 1e-4 && ez < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
 #endif
   printf("%s\n", failed ? "FAIL" : "PASS");

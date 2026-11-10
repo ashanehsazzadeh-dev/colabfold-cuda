@@ -449,7 +449,7 @@ __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size
   int h = (int)(t % Hh); size_t p = p0 + t / Hh; int i = (int)(p / T), j = (int)(p % T);
   out[((size_t)h * (rows < 0 ? T : rows) + (i - rlo)) * stride + j] = __float2half(pb[t] * 1.4426950408889634f);
 }
-// several GPUs (cuda/ef2/src/mgtrunk.cuh): this rank's query rows of the token attention [EF2_QLO, EF2_QLO + EF2_QROWS) -
+// several GPUs (ef2/src/mgtrunk.cuh): this rank's query rows of the token attention [EF2_QLO, EF2_QLO + EF2_QROWS) -
 // its biases those rows alone, made from its rows of the pair; the attention's output rows all-gathered after each
 // block. 0: every query (one GPU)
 inline int EF2_QLO = 0, EF2_QROWS = 0;
@@ -521,9 +521,9 @@ struct Denoiser {
   // per token block, [H, T, T] (the pair itself is not kept): f16 under --fast, f32 otherwise
   // (f16 costs the float32 path 5e-5 on the denoiser)
   std::vector<void*> biases; bool biasHalf;
-  // flashBias (--fast, a head width the flash kernel has): the biases instead in cuda/af3's flash layout -
+  // flashBias (--fast, a head width the flash kernel has): the biases instead in af3's flash layout -
   // [H, T, stride] f16, log2(e)-scaled, rows padded to `stride` - and the token blocks' attention on that
-  // kernel (scores never written), as cuda/af3's own denoiser runs
+  // kernel (scores never written), as af3's own denoiser runs
   bool flashBias = false; int stride = 0;
   const float* sInputs;
   // every token block's projections of the single alone, one batched GEMM a step: entry e of G [T, 72 Ct]
@@ -980,7 +980,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
           o, d.G + (size_t)(4 * nb + 2 * (b - 1) + 1) * C, F(Bp + "transition/outGateBias"));
   }
   if (d.flashBias) {
-    // q | k | v | gate in one GEMM (the weights' columns concatenated once), then cuda/af3's flash kernel:
+    // q | k | v | gate in one GEMM (the weights' columns concatenated once), then af3's flash kernel:
     // the query bias, QK^T, the pair bias, the softmax, PV and the gate, no [H, T, T] scores at all
     // (they were 52 of the sampler's 139 GPU ms at 1,044 tokens: the score matrix's softmax and two GEMMs)
     std::string wq = concatColumns("f/" + B + "attention/qkvg~", C, {{"f/" + B + "attention/queryWeights", C, false},

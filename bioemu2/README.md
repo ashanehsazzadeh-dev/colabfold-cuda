@@ -23,13 +23,13 @@ There is **no confidence head** in this checkpoint: the PDB's B-factors are zero
 ## Use
 
 ```
-bash cuda/build.sh bioemu2                     # the binary for this GPU
-cuda/bioemu2/fold out.pdb --job=tools/fixtures/bioemu2/6mrr.json
-cuda/bioemu2/fold out.pdb --sequence=GWSTELEKHREEL... -- --samples=8 --steps=200 --seed=3
+bash build.sh bioemu2                     # the binary for this GPU
+bioemu2/fold out.pdb --job=fixtures/bioemu2/6mrr.json
+bioemu2/fold out.pdb --sequence=GWSTELEKHREEL... -- --samples=8 --steps=200 --seed=3
 ```
 
 `fold` featurises into a scratch directory and folds with `--fast`; the int8 weights (490 MB) are fetched once into
-`<checkout>/af3am-bioemu2` (`cuda/featurise/fetch-weights bioemu2`, pinned in fetch.h) unless `--weights=<dir>`
+`<checkout>/af3am-bioemu2` (`cpp/featurise/fetch-weights bioemu2`, pinned in fetch.h) unless `--weights=<dir>`
 names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle).
 
 | input flag (export_input.mjs) | |
@@ -54,8 +54,8 @@ probabilities, token chain/residue ids, null confidences), `fold_summary_confide
 
 ## Held to the reference
 
-`python3 cuda/bioemu2/gate.py` (and `--only=oracles` / `--only=folds`, `--write` to re-record). The oracle arm runs
-every fixture in `tools/fixtures/bioemu2` that has a dump in `oracle-dumps/`, the denoiser fed a REAL sample
+`python3 bioemu2/gate.py` (and `--only=oracles` / `--only=folds`, `--write` to re-record). The oracle arm runs
+every fixture in `fixtures/bioemu2` that has a dump in `oracle-dumps/`, the denoiser fed a REAL sample
 re-noised at sigma 160 / 16 / 1 / 0.05 plus a propagation call at a 1 ns lag, from our trunk and from the
 reference's own. Worst stage relRMS on the float32 blob:
 
@@ -81,7 +81,7 @@ state saturates where the reference's grows).
   token rows: the atom stream is conditioned on its token's row broadcast to atoms, so its `cond_2` is the same for
   every atom of a token and every sample (an atom row reads it through a map; a padding atom reads a zero row, as the
   reference conditions it). Exact: the float32 oracle is unchanged by it.
-- **The trunk's pair track is cuda/ef2's** fused 256-channel kernels (`triangle256` / `transition256`, the
+- **The trunk's pair track is ef2's** fused 256-channel kernels (`triangle256` / `transition256`, the
   ESMFold2 trunk's), each block's weights re-laid once into ef2's layout (`fasttrunk.cuh`; 🔴 the incoming
   triangle's a and b swap, because ef2's incoming contraction is `sum_k a[k][j] b[k][i]` and Boltz's
   `sum_k a[k][i] b[k][j]`): 494 tokens 7.4 -> 1.6 s for four passes.
@@ -117,8 +117,8 @@ against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 
   exactly the seams the reference's steered samplers need; `edm_fkc` also needs the denoiser's VJP, which this port
   does not have.
 - **The native featuriser and the worker**: `export_input.mjs` is the input path. The C++ twin
-  (`cuda/featurise/bioemu2_features.h`) produces the same named arrays, so the native path is a serialisation of
+  (`cpp/featurise/bioemu2_features.h`) produces the same named arrays, so the native path is a serialisation of
   them into these entries (the list at the top of `export_input.mjs`, plus `pdb.template` and
   `confidence.template.json`).
 - The token attention is cuBLAS (per sample, a softmax kernel between): ~10 ms of a 58 ms step at 494 tokens.
-  BioEmu2's token heads are 48 wide, which none of cuda/af3's flash kernels take.
+  BioEmu2's token heads are 48 wide, which none of af3's flash kernels take.

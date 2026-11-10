@@ -1,5 +1,5 @@
 // The AF3 lineage's diffusion transformer for training (cpu/af3/diffusion/diffusion.js's diffusionTransformer;
-// cuda/af3/src/diffusion.cuh's diffusionTransformer<float> is what the forward is held to):
+// af3/src/diffusion.cuh's diffusionTransformer<float> is what the forward is held to):
 //
 //   per block:  x = AdaLN(act, cond); attention over tokens (q has a bias; an optional q/k LayerNorm) biased by the
 //               pair logits and the token mask, gated, projected and AdaLN-zero gated on cond;

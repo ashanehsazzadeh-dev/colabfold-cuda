@@ -1,15 +1,15 @@
-// The AF3 lineage's template embedder for training (cuda/grad/af3tmpl.cuh), two ways:
-//   1. float32: the template term against cuda/af3's embed<float>() on pass 0 - its z_init_generic seam in, its
+// The AF3 lineage's template embedder for training (grad/af3tmpl.cuh), two ways:
+//   1. float32: the template term against af3's embed<float>() on pass 0 - its z_init_generic seam in, its
 //      z_after_template seam out - on a family's bundle and an input featurised with templates (6MRR and its own
 //      crystal, two slots);
 //   2. -DGRAD_F64: the backward against central differences on the same bundle and input, a random pair in.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/test-af3tmpl cuda/grad/test_af3tmpl.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af3tmpl [--bundle=model-af3-full-f32] [--family=af3] [--input=cuda/grad/data/af3-tmpl-af3]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o cuda/grad/test-af3tmpl-f64 cuda/grad/test_af3tmpl.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3tmpl grad/test_af3tmpl.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af3tmpl [--bundle=model-af3-full-f32] [--family=af3] [--input=grad/data/af3-tmpl-af3]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-af3tmpl-f64 grad/test_af3tmpl.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
-#include "../featurise/af3_weights.h"
+#include "../cpp/featurise/af3_weights.h"
 #include "af3tmpl.cuh"
 #include "gradcheck.cuh"
 
@@ -42,7 +42,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string bundle = "model-af3-full-f32", family = "af3", input = "cuda/grad/data/af3-tmpl-af3";
+  std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-tmpl-af3";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
     std::vector<double> a, r;      // the template term itself, after - before
     for (size_t i = 0; i < nn * Cq; ++i) { a.push_back((double)mine[i] - b0[i]); r.push_back((double)port[i] - b0[i]); }
     double e = g::relRms(a, r);
-    printf("  the template term against cuda/af3's %s %.3e\n", direct ? "templateEmbedding" : "embed (z_after_template - z_init_generic)", e);
+    printf("  the template term against af3's %s %.3e\n", direct ? "templateEmbedding" : "embed (z_after_template - z_init_generic)", e);
     if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
   }
 #else

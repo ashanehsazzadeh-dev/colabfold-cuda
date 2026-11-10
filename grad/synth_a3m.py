@@ -1,6 +1,6 @@
 # A synthetic 1024-row unpaired alignment per protein chain of a structure - the query and 1023 random variants, 25% of
 # positions substituted - for timing, not for training (bench_train.sh's 1AON):
-#   python3 cuda/grad/synth_a3m.py <entry.cif> <out dir> <job.json from make_of3_example.py>
+#   python3 grad/synth_a3m.py <entry.cif> <out dir> <job.json from make_of3_example.py>
 import sys, os, random, json, gemmi
 st = gemmi.read_structure(sys.argv[1]); st.setup_entities(); out = sys.argv[2]; os.makedirs(out, exist_ok=True)
 job = json.load(open(sys.argv[3])); seqs = [next(iter(s.values()))["sequence"] for s in job["sequences"] if "protein" in s]

@@ -1,4 +1,4 @@
-// cuda/af3/export-model.mjs --no-weights, natively: a job (or a sequence) in, the AF3-lineage input out - the
+// af3/export-model.mjs --no-weights, natively: a job (or a sequence) in, the AF3-lineage input out - the
 // batch, the family's extras, the template passes and the PDB records - byte-identical to the JavaScript exporter
 // (tools/check-native-featuriser.py holds it to that).
 //

@@ -1,11 +1,11 @@
-// The AF3-lineage weights as cuda/af3 reads them, worked out from the bundle itself: shared/af3/weights/weights.js
+// The AF3-lineage weights as af3 reads them, worked out from the bundle itself: shared/af3/weights/weights.js
 // and diffusion-weights.js (trunkWeights, diffusionWeights, confidenceWeights, targetFeatureWeights, atomReference,
-// OpenDDE's expander, refiner and confidence head), walked in the order cuda/af3/export-model.mjs walks their
+// OpenDDE's expander, refiner and confidence head), walked in the order af3/export-model.mjs walks their
 // objects - so each native tensor gets the bundle tensor (or the slice of a stacked one) the page's loader reads
 // for it, the zeros and ones the loader makes, the per-block LayerNorm scales it folds into their projections,
 // every width it reads off a shape, and the family's dialect (dialects.inc, generated from shared/af3/dialect.js).
 //
-// 🔴 THIS REPLACED cuda/af3/maps/*.map, which were these lines written to a file by cuda/make_map.mjs from a
+// 🔴 THIS REPLACED af3/maps/*.map, which were these lines written to a file by cuda/make_map.mjs from a
 // float32 export - Node at every re-export, and a file per model to keep in step. The lines are the same format
 // (common.cuh's loadBundle reads them): `m <name> <value>`, `b <name> <bundle tensor> <first element> <length>`,
 // `z <name> <length>`, `p <name> <length> o|x ...` (ones; a scale folded into a projection) and `c <name> <values>`.
@@ -752,7 +752,7 @@ inline void atomReference(Walk& w, const std::string& p) {
   constantAtomBias(w, p + ".embedAtomFeaturesBias", HEAD + "/diffusion_embed_atom_features_bias", HEAD + "/diffusion_conformer_embedding_bias");
 }
 
-// every weight line of one family's bundle, in cuda/af3/export-model.mjs's order
+// every weight line of one family's bundle, in af3/export-model.mjs's order
 inline std::vector<std::string> af3WeightLines(const std::string& family, const Shapes& shapes) {
   Dialect d = dialectNamed(family);
   std::string canonical = d.t->name;

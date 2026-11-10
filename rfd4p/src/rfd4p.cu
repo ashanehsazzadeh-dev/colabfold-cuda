@@ -4,7 +4,7 @@
 //
 //   localfold-rfd4p --job=<spec.json> --weights=<dir> [--int8=<bundle>] [--out=<design.pdb>]
 //
-// `<input dir>` is `cuda/rfd4p/export_input.mjs`'s `model.idx`/`model.bin`: the trunk's features for
+// `<input dir>` is `rfd4p/export_input.mjs`'s `model.idx`/`model.bin`: the trunk's features for
 // one sampler step, which is the differential path. `--job=` is the whole thing in one process -
 // the spec read, the mmCIF featurised (`featurise/featurise.cpp`, linked in), the flow loop run and
 // a structure written. `--weights=` is `export_weights.mjs`'s float32 directory and `--int8=` the
@@ -20,9 +20,9 @@
 #include "encoder.cuh"
 #include "chirality.cuh"
 #include "partial.cuh"
-#include "generate.cuh"
-#include "metrics.h"
-#include "oracle.h"
+#include "../../cpp/rfd4p/src/generate.cuh"
+#include "../../cpp/rfd4p/src/metrics.h"
+#include "../../cpp/rfd4p/src/oracle.h"
 #include "bundle.cuh"
 #include <fstream>
 #include <sys/stat.h>
@@ -51,7 +51,7 @@ struct Opts {
 
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t);
 
-/** cuda/af3/localfold-af3 beside this binary's cuda/rfd4p. */
+/** af3/localfold-af3 beside this binary's rfd4p. */
 // The checkout's own build of an oracle: cuda/<oracle>/localfold-<oracle>, beside this binary's directory.
 std::string oracleBinary(const std::string& oracle) {
   char self[4096];
@@ -509,7 +509,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // 🔴 THE SAMPLE, BEFORE ANY OF THE WRITER'S OWN STEPS, so the writer can be held to the page's.
     // `processSampleToAtoms` takes exactly these - the decoded coordinates, the atom mask, the
     // residue types, the padding and the insertion head's logits - and does the grafting, the
-    // alignment and the naming itself; cuda/rfd4p/check-writer.mjs runs it on this dump and
+    // alignment and the naming itself; rfd4p/check-writer.mjs runs it on this dump and
     // requires the SAME TEXT as the file written below.
     if (!o.dumpSample.empty() && design == 0) {
       mkdir(o.dumpSample.c_str(), 0755);

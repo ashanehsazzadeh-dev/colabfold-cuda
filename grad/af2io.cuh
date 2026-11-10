@@ -1,6 +1,6 @@
 // AlphaFold 2's input embedder and output heads for training, around the Evoformer (af2.cuh) and the structure module
-// (af2sm.cuh). cuda/af2/src/evoformer.cuh's embed() and af2.cu's heads are what the forward is held to - and, through
-// cuda/af2/oracle.py's dumps, af3-any-model's JAX itself.
+// (af2sm.cuh). af2/src/evoformer.cuh's embed() and af2.cu's heads are what the forward is held to - and, through
+// af2/oracle.py's dumps, af3-any-model's JAX itself.
 //
 //   embedder  msa   = msa_feat W + b + target_feat W1d + b1d   (row 0: + LN(prev msa first row))
 //             pair  = left[aa_i] + right[aa_j] + prev_pos_linear(dgram of prev pseudo-beta) + LN(prev pair) + relpos

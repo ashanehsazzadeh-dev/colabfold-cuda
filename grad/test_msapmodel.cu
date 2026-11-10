@@ -1,12 +1,12 @@
-// MSA Pairformer's whole model for training (cuda/grad/msapmodel.cuh), two ways:
-//   1. float32: the new pieces against cuda/msap's own on its exported weights - the MSA embedding (msaEmbedK), the
+// MSA Pairformer's whole model for training (grad/msapmodel.cuh), two ways:
+//   1. float32: the new pieces against msap's own on its exported weights - the MSA embedding (msaEmbedK), the
 //      initial pair (pairInitK, with a chain break), both contact heads (contacts()) and the LM head (lmHead()) on
 //      random inputs; the layers between are test_msap's;
 //   2. -DGRAD_F64: the backward against central differences on a small random model (two layers, a contact head after
 //      each, the LM head), the embeddings' tables included.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-msapmodel cuda/grad/test_msapmodel.cu -lcublas -lcublasLt -ldl -lcurand
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-msapmodel-f64 cuda/grad/test_msapmodel.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-msapmodel grad/test_msapmodel.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-msapmodel-f64 grad/test_msapmodel.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #define main msap_main_
 #include "../msap/src/msap.cu"
@@ -40,7 +40,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/msap/weights";
+  std::string weights = "msap/weights";
   for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
   const int S = 5, L = 23, brk = 15;            // (a chain break at 15: the shifted index and the bond across it)
   std::vector<int> shifted(L);

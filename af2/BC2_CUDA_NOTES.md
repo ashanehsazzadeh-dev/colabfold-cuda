@@ -1,6 +1,6 @@
 # CUDA Optimization Notes from BindCraft2 (`ColabDesign2/dev/native_block`)
 
-During the optimization of the BindCraft2 native CUDA port (`ColabDesign2/dev/native_block`, which shares `flash.cuh` and AF2 trunk/structure module shapes with `localfold`), we profiled and verified several optimizations on Ampere (`sm_86`, NVIDIA A10) that directly apply to `localfold` (`cuda/af2`, `cuda/af3`, and `cuda/ef2`). We also ported `localfold`'s `ipaPairTermK` (1-block-per-query across all 12 heads) back into BindCraft2's `ipa.cuh`, which eliminated 12x redundant pair HBM reads and dropped `ipa::gatherK` from `14.05 ms` to `< 4 ms`.
+During the optimization of the BindCraft2 native CUDA port (`ColabDesign2/dev/native_block`, which shares `flash.cuh` and AF2 trunk/structure module shapes with `localfold`), we profiled and verified several optimizations on Ampere (`sm_86`, NVIDIA A10) that directly apply to `localfold` (`af2`, `af3`, and `ef2`). We also ported `localfold`'s `ipaPairTermK` (1-block-per-query across all 12 heads) back into BindCraft2's `ipa.cuh`, which eliminated 12x redundant pair HBM reads and dropped `ipa::gatherK` from `14.05 ms` to `< 4 ms`.
 
 Below are the concrete optimizations from our work that can be applied directly to `opus-55-opt`:
 
@@ -8,14 +8,14 @@ Below are the concrete optimizations from our work that can be applied directly 
 
 ## 1. `flashGridHalf`: Unpadded XOR-Swizzled Shared Memory (`fa2Ldk<D>()` / `fa2Kv<D>()`) + Running-Pointer `issue()` (`-12.2%` kernel time, bit-identical)
 
-**Where:** [`cuda/af3/src/flash.cuh:204-335`](../af3/src/flash.cuh) (used by `cuda/af2`, `cuda/af3`, and `cuda/ef2` whenever `MASKED = true` or `D = 48`).
+**Where:** [`af3/src/flash.cuh:204-335`](../af3/src/flash.cuh) (used by `af2`, `af3`, and `ef2` whenever `MASKED = true` or `D = 48`).
 
 **What:**
-In `cuda/af3/src/flash.cuh`, `flashGrid2R` (lines 1265–1385) uses:
+In `af3/src/flash.cuh`, `flashGrid2R` (lines 1265–1385) uses:
 - `fa2Ldk<D>()` (`D` when `D == 32` instead of `D + 8`) and `fa2Kv<D>(r, c)` (`r * D + (c ^ (((r >> 1) & 3) << 3))`), eliminating the `+8` shared-memory padding on `K` and `V` stages while avoiding bank conflicts on `cp.async` 16-byte stores and `ldmatrix.x4` / `ldmatrix.x4.trans` loads.
 - Running pointers `kvCur[KV_PER]` and `bCur[B_PER]` advanced by `kvStep` / `BK` inside the `!last` fast path of `issue()`.
 
-However, `flashGridHalf` (lines 204–490) still uses the old padded `LDK = D + 8` (`faStage` at line 205) and base+offset `kvBase[k]` / `bBase[k]` indexing (lines 279–315). Because **every masked attention** in `cuda/af2/src/evoformer.cuh` (when `seqMask != nullptr`), `cuda/af3`, and `cuda/ef2` dispatches to `flashGridHalf` rather than `flashGrid2R`, porting `fa2Ldk<D>()` / `fa2Kv<D>()` and running-pointer `kvCur` / `bCur` into `flashGridHalf`:
+However, `flashGridHalf` (lines 204–490) still uses the old padded `LDK = D + 8` (`faStage` at line 205) and base+offset `kvBase[k]` / `bBase[k]` indexing (lines 279–315). Because **every masked attention** in `af2/src/evoformer.cuh` (when `seqMask != nullptr`), `af3`, and `ef2` dispatches to `flashGridHalf` rather than `flashGrid2R`, porting `fa2Ldk<D>()` / `fa2Kv<D>()` and running-pointer `kvCur` / `bCur` into `flashGridHalf`:
 1. Shrinks `faStage<32, WARPS, BK>()` by `2 * BK * 8 * 2` bytes per stage (`3,072` bytes across double-buffered stages at `BK = 48`, or `4,096` bytes at `BK = 64`).
 2. Cuts 2 registers per thread and eliminates per-tile 64-bit address offset calculations on all non-final tiles.
 3. **Measured on A10 (`sm_86`)**: `261.26 ms -> 229.46 ms` (`-31.8 ms` / **`-12.2%`**) across 208 launches at `N = 384`, **bit-identical**.
@@ -41,8 +41,8 @@ Then inside `flashGridHalf`:
 ## 2. Single-Pass Register-Cached + Vectorized Warp LayerNorm (`layerNormTK` & `lnStatsK`)
 
 **Where:**
-- [`cuda/af2/src/fast.cuh:223-236`](src/fast.cuh#L223-L236) (`layerNormTK`)
-- [`cuda/af2/src/structure.cuh:270-282`](src/structure.cuh#L270-L282) (`lnStatsK`)
+- [`af2/src/fast.cuh:223-236`](src/fast.cuh#L223-L236) (`layerNormTK`)
+- [`af2/src/structure.cuh:270-282`](src/structure.cuh#L270-L282) (`lnStatsK`)
 
 **What:**
 Currently, `layerNormTK` and `lnStatsK` iterate `for (int c = lane; c < C; c += 32)` with scalar float loads and re-read `xr[c]` from global memory in 2–3 separate loops (mean pass, variance pass, and normalize+write pass).
@@ -53,7 +53,7 @@ Currently, `layerNormTK` and `lnStatsK` iterate `for (int c = lane; c < C; c += 
 
 ## 3. Register-Buffered Half-Warp Channel-Major `centerNormHK` (`mov.b32` Packed 16-bit Trick, `-43.5%` kernel time)
 
-**Where:** [`cuda/af3/src/elementwise.cuh:165-178`](../af3/src/elementwise.cuh#L165-L178) (`centerNormHK` general fallback used by 64-channel template stack and T4 paths when `C != 128 && C != 256`).
+**Where:** [`af3/src/elementwise.cuh:165-178`](../af3/src/elementwise.cuh#L165-L178) (`centerNormHK` general fallback used by 64-channel template stack and T4 paths when `C != 128 && C != 256`).
 
 **What:**
 In `centerNormHK`, when the shared-memory transpose specialization (`C == 256` or `C == 128`) is not taken (e.g. `C == 64` in the template pair stack), each thread walks `for (int c = 0; c < C; ++c)` over channel-major planes (`xs[c * M]`) **twice** from HBM — once to compute `(mean, rstd)` and a second time to normalize and write `out[r * C + c]`. When `[C, N, N]` exceeds L2 cache, the second loop re-reads the entire tensor from HBM.
@@ -74,7 +74,7 @@ On A10 (`sm_86`), this cut channel-major center LayerNorm stats/normalization ti
 
 ## 4. Destination-Contiguous Indexing in Transposed Orientation Epilogues (`swapAddK`)
 
-**Where:** [`cuda/af2/src/evoformer.cuh:86-93`](src/evoformer.cuh#L86-L93) (`swapAddK`).
+**Where:** [`af2/src/evoformer.cuh:86-93`](src/evoformer.cuh#L86-L93) (`swapAddK`).
 
 **What:**
 In `swapAddK`:

@@ -1,9 +1,9 @@
-"""The oracle for cuda/grad/of3loss.h: OpenFold3's training losses (aqlaboratory/openfold-3, openfold3/core/loss:
+"""The oracle for grad/of3loss.h: OpenFold3's training losses (aqlaboratory/openfold-3, openfold3/core/loss:
 diffusion.py, distogram.py, confidence.py, and the atom selections in core/utils/atomize_utils.py) transcribed line by
 line into torch, in float64, on the case test_of3loss.cu writes - its values, and its gradients by autograd, against
 the C++ side's own.
 
-    ~/venv_ef2/bin/python cuda/grad/of3_loss_oracle.py <case dir>
+    ~/venv_ef2/bin/python grad/of3_loss_oracle.py <case dir>
 
 The one liberty: OpenFold3 finds an atom within its residue through restype tables; here it is found by NAME in the
 batch's own per-slot names (the table's purpose), glycine by aatype (AF3's alphabet, G at 7), a purine by having N9.

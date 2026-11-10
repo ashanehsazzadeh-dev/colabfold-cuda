@@ -4,7 +4,7 @@
 //
 // A step, an example at a time (model.py OpenFold3.forward, runner.py _training_step_manual_clip):
 //   the example   one of --examples (a line each: `input truth [resolution=X] [weight=W] [preferred=i[,j]]`, as
-//                 cuda/grad/make_of3_example.py writes them), drawn by weight; cropped to --crop tokens (384) by OpenFold3's
+//                 grad/make_of3_example.py writes them), drawn by weight; cropped to --crop tokens (384) by OpenFold3's
 //                 three strategies (contiguous 0.2, spatial 0.4, spatial-interface 0.4; whole when it fits)
 //   dropout       pair 0.25 (the triangle updates rowwise, the ending attention columnwise) in every pairformer-style
 //                 stack and MSA 0.15 on the pair-weighted averaging, fresh masks a step (--no-dropout: off)
@@ -21,12 +21,12 @@
 //                 --batch examples with OpenFold3's warmup and decay, the EMA (0.999); --save / --resume
 //
 // --check-perm=k disguises example k (copies relabelled, symmetric components renamed) and the permutation must undo it.
-// Before training it holds its trunk to cuda/af3's runTrunk on the first example (pass 0 and three recycled passes)
+// Before training it holds its trunk to af3's runTrunk on the first example (pass 0 and three recycled passes)
 // - the composition this file writes, against the port's - and every example's recomputed atom windows to the
 // featuriser's own (the windows a crop rebuilds are the same function).
 //
-//   nvcc -O2 -std=c++17 -arch=sm_80 --default-stream per-thread -o cuda/grad/train-of3 cuda/grad/train_of3.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/train-of3 --bundle=model-openbind0-f32 --family=openbind0 --examples=<file> [--steps=N] [--batch=1]
+//   nvcc -O2 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/train-of3 grad/train_of3.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/train-of3 --bundle=model-openbind0-f32 --family=openbind0 --examples=<file> [--steps=N] [--batch=1]
 //       [--crop=384] [--samples=48] [--lr=1.8e-3] [--warmup=1000] [--bond=0] [--save=<ckpt>] [--save-every=N]
 //       [--resume=<ckpt>] [--seed=1] [--init=bundle|of3] [--tf32] [--bf16] [--bf16-confidence] [--mem] [--diffusion-saves=auto|keep|recompute] [--offload-pairs] [--transition-chunk=64] [--no-dropout] [--max-kept-saves=N] [--val=<file>] [--smoke]
 //       [--sample-batch=8|auto]
@@ -49,9 +49,9 @@
 #include "../af3/src/diffusion.cuh"
 #include "../af3/src/sampler.cuh"
 #include "../af3/src/profile.cuh"
-#include "../featurise/af3_weights.h"
-#include "../featurise/featurise.h"
-#include "../featurise/tables.h"
+#include "../cpp/featurise/af3_weights.h"
+#include "../cpp/featurise/featurise.h"
+#include "../cpp/featurise/tables.h"
 #include "adam.cuh"
 #include "af3conf.cuh"
 #include "af3denoise.cuh"
@@ -780,7 +780,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--bf16")) bf16Trunk = true;
     else if (!strcmp(argv[i], "--bf16-confidence")) bf16Confidence = true;
     else if (!strcmp(argv[i], "--mem")) MEM_REPORT = true;
-    else if (!strcmp(argv[i], "--profile")) profileStep = true;   // the last step's kernels by GPU time (CUPTI, cuda/af3's profile.cuh)
+    else if (!strcmp(argv[i], "--profile")) profileStep = true;   // the last step's kernels by GPU time (CUPTI, af3's profile.cuh)
     else if (!strcmp(argv[i], "--no-tc-bwd")) setTcBwd(false);   // bwdBf where bwdTc (the grid backward on tcgen05) would run
     else if (!strcmp(argv[i], "--offload-pairs")) offloadPairs = true;
     else if (auto v = opt("--transition-chunk=")) transitionChunkM = atof(v);
@@ -1194,7 +1194,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     auto cmp = [&](const char* what, const g::real* mine, const float* port, size_t len) {
       const double e_ = g::relRms(g::host(mine, len), hostF(port, len));
-      printf("  trunk %-26s against cuda/af3's runTrunk: %.3e%s\n", what, e_, e_ < 1e-3 ? "" : "  <-- ABOVE 1e-3");
+      printf("  trunk %-26s against af3's runTrunk: %.3e%s\n", what, e_, e_ < 1e-3 ? "" : "  <-- ABOVE 1e-3");
       ok &= e_ < 1e-3;
     };
     cycles(d, a, 1, [] {});
@@ -2167,7 +2167,7 @@ int main(int argc, char** argv) {
   const double before = smoke ? measure("before ") : 0;
   // ---- training
   // (the bundle's device copy was read once, into the parameters, and by the composition check: given back, as is the
-  // scratch cuda/af3's runTrunk drew from its pool)
+  // scratch af3's runTrunk drew from its pool)
   GK(cudaDeviceSynchronize());
   for (auto& sg : M.segs) if (sg.bundle && sg.device) { GK(cudaFree(sg.device)); sg.device = nullptr; }
   trimPool();

@@ -1,13 +1,13 @@
-// RFD4-Proteina's whole trunk for training (cuda/grad/rfd4trunk.cuh), two ways:
-//   1. float32: one cycle against cuda/rfd4p's forward() (FP32, one recycle) on its exported weights and a real input
-//      (cuda/rfd4p/data-n54): c, s_init, z_init, every layer's s and z, the CA coordinates, local latents, sequence
+// RFD4-Proteina's whole trunk for training (grad/rfd4trunk.cuh), two ways:
+//   1. float32: one cycle against rfd4p's forward() (FP32, one recycle) on its exported weights and a real input
+//      (rfd4p/data-n54): c, s_init, z_init, every layer's s and z, the CA coordinates, local latents, sequence
 //      logits and insertion logits;
 //   2. -DGRAD_F64: the backward against central differences on a small random trunk (two layers, an update between),
 //      every head a cotangent.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-rfd4trunk cuda/grad/test_rfd4trunk.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-rfd4trunk [--weights=cuda/rfd4p/weights-f32] [--input=cuda/rfd4p/data-n54]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-rfd4trunk-f64 cuda/grad/test_rfd4trunk.cu -lcublas -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-rfd4trunk grad/test_rfd4trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-rfd4trunk [--weights=rfd4p/weights-f32] [--input=rfd4p/data-n54]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-rfd4trunk-f64 grad/test_rfd4trunk.cu -lcublas -lcurand
 #ifndef GRAD_F64
 #include "../rfd4p/src/ops.cuh"
 #include "../rfd4p/src/trunk.cuh"
@@ -37,7 +37,7 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/rfd4p/weights-f32", input = "cuda/rfd4p/data-n54";
+  std::string weights = "rfd4p/weights-f32", input = "rfd4p/data-n54";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;

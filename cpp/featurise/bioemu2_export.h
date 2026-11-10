@@ -1,5 +1,5 @@
-// cuda/bioemu2/export_input.mjs, natively: BioEmu2's input for the CUDA port - shared/bioemu2/featurise.js's features
-// (bioemu2_features.h, byte for byte the JavaScript's) in cuda/af3's model.idx/model.bin format, with pdb.template and
+// bioemu2/export_input.mjs, natively: BioEmu2's input for the CUDA port - shared/bioemu2/featurise.js's features
+// (bioemu2_features.h, byte for byte the JavaScript's) in af3's model.idx/model.bin format, with pdb.template and
 // confidence.template.json beside them. Every convention is documented in the JavaScript; this transcribes.
 //
 //   bioemu2-featurise <out dir> (--job=<AF3 job.json> | --sequence=<SEQ>[:<SEQ>...]) [--mode=structure|equilibrium]

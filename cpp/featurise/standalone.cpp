@@ -1,5 +1,5 @@
-// A port as one command - see standalone.h. Compiled by g++ with the featuriser's own flags (cuda/build.sh), so the
-// input a standalone fold reads is byte for byte what cuda/featurise/<port>-featurise writes.
+// A port as one command - see standalone.h. Compiled by g++ with the featuriser's own flags (build.sh), so the
+// input a standalone fold reads is byte for byte what cpp/featurise/<port>-featurise writes.
 #include <sys/file.h>
 #include <fcntl.h>
 #include "standalone.h"
@@ -7,7 +7,7 @@
 
 namespace lf::standalone {
 
-// the featuriser's command line: the input directory first (its positional, as cuda/featurise/<port>-featurise
+// the featuriser's command line: the input directory first (its positional, as cpp/featurise/<port>-featurise
 // takes it), then the command's flags and the port's own
 static std::function<Args(const std::string&)> withAll(const std::vector<std::string>& list, const std::vector<std::string>& extra) {
   std::vector<std::string> flags = list;
@@ -95,7 +95,7 @@ WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
   LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3   accept DeepMind's terms without the prompt
 
-A refusal is one line, 'Error: ...', and a nonzero exit. More: cuda/af3/README.md.
+A refusal is one line, 'Error: ...', and a nonzero exit. More: af3/README.md.
 )";
 
 static const char* AF2_HELP = R"(localfold-af2 - AlphaFold 2, monomer and multimer, natively: a job in, a structure out.
@@ -154,7 +154,7 @@ OUTPUT (for --out=fold.pdb)
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
 
-A refusal is one line, 'Error: ...', and a nonzero exit. More: cuda/af2/README.md.
+A refusal is one line, 'Error: ...', and a nonzero exit. More: af2/README.md.
 )";
 
 static const char* EF2_HELP = R"(localfold-ef2 - ESMFold2, natively: a sequence (or job) in, a structure out, no alignment needed.
@@ -172,7 +172,7 @@ MODELS (--model=)
   ef2-fast-600m        the website's ESMFold2 (default): ESM-C 600M, 129 MB + 224 MB
   ef2-fast-300m        its 300M sibling, 129 MB + 130 MB
   ef2-fast, ef2
-                       the released checkpoints on ESM-C 6B, from local exports only (cuda/ef2/README.md)
+                       the released checkpoints on ESM-C 6B, from local exports only (ef2/README.md)
 
 INPUT
   --job=<job.json>         an AlphaFold 3 job file: proteins, DNA, RNA, ligands (CCD or SMILES), ions, modified
@@ -205,7 +205,7 @@ OUTPUT (for --out=fold.pdb)
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
 
-A refusal is one line, 'Error: ...', and a nonzero exit. More: cuda/ef2/README.md.
+A refusal is one line, 'Error: ...', and a nonzero exit. More: ef2/README.md.
 )";
 
 static const char* BIOEMU2_HELP = R"(localfold-bioemu2 - BioEmu2, natively: a sequence (or job) in, a structure or an ensemble out.
@@ -258,7 +258,7 @@ OUTPUT (for --out=fold.pdb)
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
 
-A refusal is one line, 'Error: ...', and a nonzero exit. More: cuda/bioemu2/README.md.
+A refusal is one line, 'Error: ...', and a nonzero exit. More: bioemu2/README.md.
 )";
 
 static void usage(const std::string& port, bool full) {
@@ -370,7 +370,7 @@ static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
   return featuriseAndFold(run, [args](const std::string& dir) { featuriseBioemu2Into(args(dir), dir); }, foldArgs, fold, argv0);
 }
 
-// the input flags each port's featuriser reads (cuda/featurise/<port>_export.h): any other input flag is refused by
+// the input flags each port's featuriser reads (cpp/featurise/<port>_export.h): any other input flag is refused by
 // name rather than dropped - a template handed to ESMFold2 must not fold as though it were not there
 static const std::set<std::string>& readsInput(const std::string& port) {
   static const std::set<std::string> AF3 = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template",

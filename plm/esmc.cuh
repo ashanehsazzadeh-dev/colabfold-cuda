@@ -1,5 +1,5 @@
 // ESM-C's tower (cpu/esmc/tower.js is the reading) - the protein language model ESMFold2 reads, here so that any
-// model can (cuda/plm: the language models, apart from the folding networks that read them):
+// model can (plm: the language models, apart from the folding networks that read them):
 //
 //   h    = LN(x; attn_norm) @ qkv -> [q | k | v]
 //   q, k = LN(q; q_norm), LN(k; k_norm)      over the FULL width, no offset, before the heads exist
@@ -8,8 +8,8 @@
 //   x    = x + swiglu(LN(x; ffn_norm) @ fc1) @ fc2
 //
 // esmcTower hands every hidden state to its caller - the embedding, each block's, and the last one after the final
-// LayerNorm - which is what ESMFold2's shim mixes (cuda/ef2/src/shim.cuh). Weights under "c/" (the ESM-C
-// bundle, or ESM-C 6B's resident int8 codes); its float32 building blocks are cuda/ef2's ops.cuh.
+// LayerNorm - which is what ESMFold2's shim mixes (ef2/src/shim.cuh). Weights under "c/" (the ESM-C
+// bundle, or ESM-C 6B's resident int8 codes); its float32 building blocks are ef2's ops.cuh.
 #pragma once
 #include "../ef2/src/ops.cuh"
 

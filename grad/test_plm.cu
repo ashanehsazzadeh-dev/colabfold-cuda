@@ -1,13 +1,13 @@
-// The language-model towers' training graph (cuda/grad/plm.cuh), two ways:
-//   1. its float32 forward against cuda/plm's own esmcTower on the same bundle (the inference port the page and
+// The language-model towers' training graph (grad/plm.cuh), two ways:
+//   1. its float32 forward against plm's own esmcTower on the same bundle (the inference port the page and
 //      ESMFold2 run), every layer: the conventions - norms, RoPE, the chain mask, the residual scale - are the port's;
 //   2. (-DGRAD_F64) its backward against central differences of its own forward (gradcheck.cuh): ESM-C's blocks
 //      and a randomly initialised sequence head with the masked-LM cross entropy, and an ESM2-shaped tower (biases,
 //      GELU, no q/k norms, embedding scale).
 //
-//   nvcc -O2 -std=c++17 -arch=sm_80 -o cuda/grad/test-plm cuda/grad/test_plm.cu -lcublas -lcurand
-//   nvcc ... -DGRAD_F64 -o cuda/grad/test-plm-f64 ...
-//   cuda/grad/test-plm [--bundle=model-esmc-600m-f32] [--rows=67]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-plm grad/test_plm.cu -lcublas -lcurand
+//   nvcc ... -DGRAD_F64 -o grad/test-plm-f64 ...
+//   grad/test-plm [--bundle=model-esmc-600m-f32] [--rows=67]
 #include "../plm/esmc.cuh"
 #include "gradcheck.cuh"
 #include "plm.cuh"
@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
   ids[0] = 0; ids[39] = 2; ids[40] = 0; ids[R - 1] = 2;
 
 #ifndef GRAD_F64
-  // ---- 1. the forward against cuda/plm's esmcTower
+  // ---- 1. the forward against plm's esmcTower
   M.loadBundle(bundle, "c");
   int layers = 0;
   while (M.has("c/blocks/" + std::to_string(layers) + "/qkv/weights")) ++layers;
@@ -127,7 +127,7 @@ int main(int argc, char** argv) {
   g::plm::towerForward(t, run, dIds, dSeq, nullptr, R);
   auto ours = g::host(run.out, ref.size());
   double e1 = g::relRms(ours, ref);
-  printf("ESM-C (%s, %d layers, %d rows, 2 chains): training forward against cuda/plm's esmcTower %.3e\n",
+  printf("ESM-C (%s, %d layers, %d rows, 2 chains): training forward against plm's esmcTower %.3e\n",
          bundle.c_str(), layers, R, e1);
   if (!(e1 < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
 #else

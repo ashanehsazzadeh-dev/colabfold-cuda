@@ -5,9 +5,9 @@
 #include <cmath>
 #include <algorithm>
 #include "common.cuh"
-#include "../../featurise/ptm.h"
+#include "../../cpp/featurise/ptm.h"
 
-// (the definitions are cuda/featurise/ptm.h's, every port's; this reads the batch for them)
+// (the definitions are cpp/featurise/ptm.h's, every port's; this reads the batch for them)
 inline double tmD0(int tokens) { return ptm::d0(tokens); }
 // AlphaFold 3's token frames' validity, the pTM anchors' mask (ptm::frameMask), off the batch: a ligand token's
 // position its first live dense slot's reference coordinate

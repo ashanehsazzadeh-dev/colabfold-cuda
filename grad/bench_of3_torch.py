@@ -1,8 +1,8 @@
-"""OpenFold3's own training step in PyTorch, timed - the reference cuda/grad/train-of3 is compared against: the full
+"""OpenFold3's own training step in PyTorch, timed - the reference grad/train-of3 is compared against: the full
 OpenFold3AllAtom model (48 pairformer blocks) from an openfold-3 checkout in train mode, OpenFold3Loss, the backward,
 on random_of3_features (OpenFold3's test batch) - as openfold3/tests/test_of3_model.py runs a step, at a training shape.
 
-    PYTHONPATH=<openfold-3 checkout> ~/venv_protenix/bin/python cuda/grad/bench_of3_torch.py [--tokens=384] [--msa=1024]
+    PYTHONPATH=<openfold-3 checkout> ~/venv_protenix/bin/python grad/bench_of3_torch.py [--tokens=384] [--msa=1024]
         [--templates=4] [--precision=fp32|tf32|bf16] [--steps=5] [--cueq] [--tf32-diffusion] [--compile]
 
 Recycles are fixed at none (num_recycles 0, one cycle) so a step is comparable with train-of3 --max-recycles=0;

@@ -4,7 +4,7 @@
 #include "pairtrack.cuh"
 #include "sharded.cuh"
 #include "constraints.cuh"
-#include "../../featurise/msa_draw.h"
+#include "../../cpp/featurise/msa_draw.h"
 
 // --msa-draw=pass|once|prefix: which rows a trunk pass reads (shared/af3/msa-draw.js); "pass" is AF3's
 inline std::string MSA_DRAW = "pass";
@@ -1058,7 +1058,7 @@ void templateEmbedding(Trunk& t, float* out) {
   int Ct = (int)M.meta(P + "channels");
   bool fused = M.flag(P + "fused");
   if (!M.has("template.passes")) {
-    fprintf(stderr, "this input was exported before template passes: export it again with export-model.mjs\n"); exit(1);
+    fprintf(stderr, "this input was exported before template passes: featurise it again with cpp/featurise/af3-featurise\n"); exit(1);
   }
   int passes = (int)M.meta("template.passes"), templates = (int)M.meta("template.templates");
   int width = (int)M.meta("template.featureWidth");
@@ -1201,7 +1201,7 @@ __global__ void biasRowsK(T* x, const float* b, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) x[t] = fromF<T>(toF(x[t]) + b[t % C]);
 }
-// lt [s][i][c] -> [i][c][s], the left operand of the shallow form's contraction (cuda/af2 has its twin)
+// lt [s][i][c] -> [i][c][s], the left operand of the shallow form's contraction (af2 has its twin)
 __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * L * O) return;
@@ -1240,7 +1240,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, n, n, S, &one, t.msaMask, n, t.msaMask, n, &zero, norm, n));
   bool after = M.flag("trunk.dialect.opmBiasAfterNorm");
   // a shallow alignment (a single sequence, a few rows): the output projection folded into the right operand
-  // first, then one contraction with K = O x S - cuda/af2's outerProductMean has the measurement (whole AF2
+  // first, then one contraction with K = O x S - af2's outerProductMean has the measurement (whole AF2
   // fold at 500 residues 18% faster on one row, the forms crossing between 128 and 256 rows)
   if constexpr (std::is_same_v<T, half>) {
     if (S <= OPM_SHALLOW) {
@@ -1287,7 +1287,7 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
     // col-major: P^T (n*O x bi*O) = R^T(op N on R as (n*O x S), ld n*O) * L_blk (op T)
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, n * O, bi * O, S, &down, R, cudaType<T>(), n * O,
                     L + (size_t)i0 * O, cudaType<T>(), n * O, &zero, P, cudaType<T>(), n * O, CUBLAS_COMPUTE_32F, algo));
-    // (16 bytes a thread where the type and width allow: cuda/af2's opmPermuteHK)
+    // (16 bytes a thread where the type and width allow: af2's opmPermuteHK)
     if constexpr (std::is_same_v<T, half>) {
       if (O % 8 == 0) opmPermuteHK<<<blocks((size_t)bi * per / 8), 256, 0, STREAM>>>(P, Pp, bi, n, O);
       else opmPermuteK<T><<<blocks((size_t)bi * per), 256, 0, STREAM>>>(P, Pp, bi, n, O);

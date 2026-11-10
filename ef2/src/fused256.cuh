@@ -1,4 +1,4 @@
-// ESMFold2's launchers for the 256-channel fused kernels (cuda/af3/src/fused256.cuh, shared with the AF3
+// ESMFold2's launchers for the 256-channel fused kernels (af3/src/fused256.cuh, shared with the AF3
 // lineage's 256-channel models)
 #pragma once
 #include "fast.cuh"
@@ -11,7 +11,7 @@ inline int FUSED256_MIN_TOKENS = 80;
 constexpr size_t TRI_IN256_SMEM = (size_t)128 * (256 + 8) * 2, TRI_OUT256_SMEM = (size_t)256 * 65 * 4 + 2 * 64 * 4,
                  TRANS_UP256_SMEM = transitionUpSmem<256, 8>();
 inline bool fused256Big() { return fitsSmem(std::max({TRI_IN256_SMEM, TRI_OUT256_SMEM, TRANS_UP256_SMEM})); }
-// ...or their T4 forms (cuda/af3's rounds: the input kernel and the transition at 16 warps, their rows normed
+// ...or their T4 forms (af3's rounds: the input kernel and the transition at 16 warps, their rows normed
 // 32 at a time; the output kernel's bf16 tile), byte-identical to the above
 constexpr size_t TRI_IN256_T4 = triIn256Smem<half>(256, 16, 8), TRANS_UP256_T4 = transitionUpSmem<256, 16, 16, 8>(),
                  TRI_OUT256_T4 = std::max(triangleOutSmem<256, 4, __nv_bfloat16, 16, __nv_bfloat16>(),

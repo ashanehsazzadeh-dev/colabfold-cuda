@@ -391,7 +391,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
 //   long form      51.2     148.0     507.6
 //
 // The crossover is about 40,000 pairs. 🔴 AND THE LONG FORM IS UNREACHABLE BY THE ORACLE, whose only
-// case is 54 tokens - so `LOCALFOLD_BIG` forces it at any size, exactly as cuda/af3's big-input
+// case is 54 tokens - so `LOCALFOLD_BIG` forces it at any size, exactly as af3's big-input
 // paths are checked. An untested branch that only runs on inputs nobody gates is how a port grows a
 // second, wrong implementation.
 inline bool longForm(size_t rows) {

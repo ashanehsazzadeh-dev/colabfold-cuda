@@ -1,4 +1,4 @@
-// cuda/af2/export_input.mjs, natively: AlphaFold 2's input for the CUDA port - the page's own features
+// af2/export_input.mjs, natively: AlphaFold 2's input for the CUDA port - the page's own features
 // (shared/input/a3m-features.js makeA3mFeatures: the deduplicated alignment, a seeded choice of cluster centres and
 // extra rows each pass, the masked centres, nearest-centre assignment, cluster profiles; query-only-features.js for
 // the residue numbering and chain identity), one set a pass, and the atom37 template the page builds.

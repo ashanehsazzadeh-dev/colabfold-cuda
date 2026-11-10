@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""OpenFold3's training set for cuda/grad/train-of3, from a list of PDB entries: each fetched from RCSB, filtered as
+"""OpenFold3's training set for grad/train-of3, from a list of PDB entries: each fetched from RCSB, filtered as
 AF3 SI 2.5 filters the weighted PDB set, built into an example (make_of3_example.py, with AF3's structure filters and
 optionally the featuriser's MSA and template search), and every chain and interface weighted by Algorithm 1 with its
 real N_clust - the number of datapoints of the set in its cluster.
 
-    ~/venv/bin/python cuda/grad/make_of3_dataset.py --ids=1BRS,5K9P,... --out=<dir> [--val=6MRR,...] [--search]
+    ~/venv/bin/python grad/make_of3_dataset.py --ids=1BRS,5K9P,... --out=<dir> [--val=6MRR,...] [--search]
         [--max-resolution=9] [--released-before=2021-09-30] [--family=openbind0]
 
 Writes <out>/train.txt (the --examples file: a line a chain and a line an interface) and <out>/val.txt (one whole line

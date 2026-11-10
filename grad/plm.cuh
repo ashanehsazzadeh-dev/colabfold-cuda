@@ -1,4 +1,4 @@
-// The protein language-model towers for training: ESM-C (cuda/plm/esmc.cuh) and ESM2 (cuda/plm/esm2.cuh) as one
+// The protein language-model towers for training: ESM-C (plm/esmc.cuh) and ESM2 (plm/esm2.cuh) as one
 // pre-LayerNorm transformer block with flags, forward with saves and backward into every parameter.
 //
 //   ESM-C:  h = LN(x; attn_norm) qkv;  q, k = LN(q; q_norm), LN(k; k_norm) over the full width, scale only;
@@ -7,7 +7,7 @@
 //   ESM2:   biases on every Linear, no q/k norms, x = embed * 0.88, exact GELU, final LN with offset
 //
 // The sequence head (ESM-C's: Linear, GELU, LayerNorm, Linear to the vocabulary) and a masked-LM cross entropy
-// close it into a loss. Rematerialised per block like cuda/grad/af2.cuh's stack: each block's input kept, its
+// close it into a loss. Rematerialised per block like grad/af2.cuh's stack: each block's input kept, its
 // forward replayed before its backward.
 #pragma once
 #include "pair.cuh"
@@ -41,7 +41,7 @@ struct Tower {
   Params params;
 };
 
-// every parameter, by the bundle's name (cuda/plm's), with its size
+// every parameter, by the bundle's name (plm's), with its size
 inline void forEachParam(Tower& t, const std::function<void(const std::string&, Param&, size_t)>& f) {
   const Config& c = t.cfg;
   auto ln = [&](const std::string& n, LayerNorm& l, int C, bool offset) {
@@ -222,7 +222,7 @@ inline void towerForward(Tower& t, Run& run, const int* ids, const int* seq, con
   run.finalSave = lnForward(t.final, run.xs[L], run.out, R);   // (its stats live in the arena until the next reset)
 }
 // dout [R, C] (the final LayerNorm's output's gradient) -> every parameter's. dstate(l, dx), when given, adds a
-// cotangent on block l's input xs[l] (ESMFold2's shim reads every hidden state: cuda/grad/ef2trunk.cuh); dx is that
+// cotangent on block l's input xs[l] (ESMFold2's shim reads every hidden state: grad/ef2trunk.cuh); dx is that
 // state's gradient so far
 inline void towerBackward(Tower& t, Run& run, const real* dout, const int* ids, const int* seq, const int* pos,
                           int upToLayers = -1, const std::function<void(int, real*)>& dstate = nullptr) {

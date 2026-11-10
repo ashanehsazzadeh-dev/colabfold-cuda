@@ -1,14 +1,14 @@
-// AlphaFold 2's structure module for training (cuda/grad/af2sm.cuh), two ways:
-//   1. float32: the whole module - eight IPA fold iterations and the side chain - against cuda/af2's structureModule()
-//      on model_1_ptm's weights (cuda/af2/weights-model_1_ptm) and a real input's sequence (cuda/af2/data-test59),
+// AlphaFold 2's structure module for training (grad/af2sm.cuh), two ways:
+//   1. float32: the whole module - eight IPA fold iterations and the side chain - against af2's structureModule()
+//      on model_1_ptm's weights (af2/weights-model_1_ptm) and a real input's sequence (af2/data-test59),
 //      random single and pair representations;
 //   2. -DGRAD_F64: the backward against central differences on a small random module, the real residue tables, every
 //      output a cotangent (the trajectory, the last act, both angle forms, atom14 and atom37), with and without
 //      stopRotGradient.
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o cuda/grad/test-af2sm cuda/grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
-//   cuda/grad/test-af2sm [--weights=cuda/af2/weights-model_1_ptm] [--input=cuda/af2/data-test59]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o cuda/grad/test-af2sm-f64 cuda/grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2sm grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
+//   grad/test-af2sm [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59]
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2sm-f64 grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
 #include "../af2/src/evoformer.cuh"
 #include "../af2/src/structure.cuh"
 #include "af2sm.cuh"
@@ -54,7 +54,7 @@ static g::af2::ResidueTables tables(const int* aatype) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "cuda/af2/weights-model_1_ptm", input = "cuda/af2/data-test59";
+  std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59";
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;

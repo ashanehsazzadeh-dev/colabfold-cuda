@@ -477,7 +477,7 @@ struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm, tmGlobal; dou
 // chains' summed off it (confidence_head.py: num_interface_tokens). centres: the bins' centres
 struct ChainTm { int nc = 0; int* chainOf = nullptr; float* tables = nullptr; };
 inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, const float* centres, int bins, const std::string& tag) {
-  const ptm::Layout L = ptm::layout(chainOfToken, seq, n);   // (cuda/featurise/ptm.h: every port's definition)
+  const ptm::Layout L = ptm::layout(chainOfToken, seq, n);   // (cpp/featurise/ptm.h: every port's definition)
   const std::vector<int>& of = L.of;
   const std::vector<float> tab = ptm::tables(L, centres, bins);
   ChainTm c; c.nc = L.nc();

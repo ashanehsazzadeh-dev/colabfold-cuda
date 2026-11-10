@@ -1,11 +1,11 @@
-# cuda/grad: backpropagation for the native ports, for training
+# grad: backpropagation for the native ports, for training
 
 Every CUDA port in this tree is forward-only, and fast because of that: fused kernels, int5 weights folded at load,
 LayerNorm scales folded into the next GEMM, inputs of a Linear dropped the moment its GEMM retires. Training needs
 the opposite of each of those choices, so the training graph is written **beside** each port, not inside it:
 
-- **The inference forward is untouched.** Nothing under `cuda/af2`, `cuda/af3`, `cuda/ef2`, ... includes
-  `cuda/grad`. A fold compiles and runs exactly as before; every `cuda/*/gate.py` baseline still holds because no
+- **The inference forward is untouched.** Nothing under `af2`, `af3`, `ef2`, ... includes
+  `grad`. A fold compiles and runs exactly as before; every `cuda/*/gate.py` baseline still holds because no
   byte of what it builds changed.
 - **Weight gradients as well as input gradients.** bindcraft2's native AF2 (sokrypton/bindcraft2, `native/`) has
   the forward and backward for design, where the weights are frozen: every backward GEMM there is `dX = dY W^T`
@@ -27,7 +27,7 @@ port computes, and its gradient is the gradient of that.
 | **AF2** (`af2.cuh`) | Evoformer block, main and extra-MSA stacks, OPM first/last; the rematerialised 48-block stack | JAX `jax.vjp` in float64 (`oracle_af2_block.py`) | <= 3.3e-5, and 0.00-0.03 of the JAX bar |
 | **AF2 structure module** (`af2sm.cuh`) | the eight shared-weight fold iterations (IPA with its point and pair terms, the transition, the quaternion backbone update) and the last iteration's side chain (angles -> the eight group frames -> atom14/atom37); cotangents on the whole trajectory, the last act, both angle forms and both atom layouts; `stopRotGradient` for AlphaFold 2's own training (off: af3-any-model's folding.py, which the port follows, keeps the rotation's gradient) | `structureModule()` on model_1_ptm and the trunk's real single and pair (data-test59's oracle): act 3.5e-7, rigid 1.8e-7, atom14 1.2e-7 - the port's own sensitivity to a 1e-7 nudge is 3.4e-7 | 51 tensors <= 3.5e-7 |
 | **AF2's whole model** (`test_af2model.cu`: af2io + af2 + af2sm) | one pass end to end: the embedder, the extra-MSA stack, the main stack, the single, the structure module, every head - the composition a loss trains through | **af3-any-model's JAX** (data-test59, pass 0, 4 + 48 blocks, 512 + 1,024 rows): the pairs <= 4.3e-7, the msa 1.7e-6, trajectory 4.0e-7, atom14 3.5e-7, every head's logits <= 8.7e-7; a step 593 ms forward, 2,037 ms backward | 255 tensors <= 9.0e-5 through the whole composition (each stack a block), 1,024 extra rows |
-| **AF2 embedder and heads** (`af2io.cuh`) | the input embedder (msa_feat and target projections, left/right singles, the recycled position's distogram, the recycled pair and first-row norms, both relative encodings, the extra MSA) and every head (single, pLDDT, PAE, distogram, masked MSA, experimentally resolved) | **af3-any-model's JAX itself** (cuda/af2/oracle.py's dump): embedded msa 1.5e-9, pair 2.9e-8; the heads on JAX's own representations 0 (PAE, distogram: the same bits) to 2.8e-7 | 37 tensors <= 1.1e-6, both relative encodings |
+| **AF2 embedder and heads** (`af2io.cuh`) | the input embedder (msa_feat and target projections, left/right singles, the recycled position's distogram, the recycled pair and first-row norms, both relative encodings, the extra MSA) and every head (single, pLDDT, PAE, distogram, masked MSA, experimentally resolved) | **af3-any-model's JAX itself** (af2/oracle.py's dump): embedded msa 1.5e-9, pair 2.9e-8; the heads on JAX's own representations 0 (PAE, distogram: the same bits) to 2.8e-7 | 37 tensors <= 1.1e-6, both relative encodings |
 | **AF2's template embedders** (`af2tmpl.cuh`) | the multimer's (nine pair-input projections and the query's, the pair stack in its order, the ReLU mean, the projection) and the monomer's (embedding2d, the stack with both attentions first, the pointwise attention over templates); the template torsion rows into the MSA | `templateEmbedding` on 1BRS with a template: 1.2e-7; `templateEmbeddingMonomer` on 5CAJ: 2.3e-7; `templateRows` 0 | 129 and 114 tensors <= 4.1e-5, two templates (the second moved 0.7 A) |
 | **AF3 lineage**, nine families (`af3.cuh`, `af3diff.cuh`) | pairformer block (sequential, chai-1's parallel, Mol-1's PairMixer), MSA block (AF3, update-first, chai-1 grouped), the 24-block diffusion transformer (AdaLN, chai-1's raw AdaLN, Boltz-2's up-gate, rf3's q/k norm and noResidual) | `pairformerBlockAt`, `msaBlock`, `diffusionTransformer` <float>: 2e-7..3.3e-5 on af3, boltz2, protenix2, intellifold2, rosettafold3, opendde, openbind0, mol1, chai1 | <= 8.5e-6 under every dialect switch |
 | **AF3 lineage: the whole denoiser** (`af3denoise.cuh`) | D(x, sigma) from the trunk's single and pair and target_feat: the diffusion conditioning (relpos, Fourier noise, the split/relpe pair forms), the atom encoder (reference embedding, atom pair and its MLP, the atom stack, aggregation), the transformer, the decoder, EDM's skip/out - into every parameter, the trunk's outputs and x | `denoise()`: af3 8.9e-6, protenix2 1.5e-6, intellifold2 1.7e-6, mol1 1.6e-6, rf3 9.9e-8 (its chirality term as the port computes it, a constant here), chai1 4.2e-6 (its structure-pair conditioning, raw AdaLN, decoder conditioning), opendde 4.9e-7 (on its 130 structural tokens), openbind0 2.0e-4, boltz2 4.1e-4 - the last two the transformer's float32 arithmetic (below) | every tensor of 688 <= 1.1e-5 (af3), at h = 1e-8; chai1 433 <= 6.3e-5; opendde 699 <= 1.2e-5 at h = 1e-7 |
@@ -65,7 +65,7 @@ the trunk embedder, the template term - which weighs even with no template, its 
 one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the confidence head) and trained as
 `projects/of3_all_atom` trains it:
 
-- **data** - `cuda/grad/make_of3_example.py <entry.cif> <dir>` turns a deposited structure into an example: the AF3 job of its
+- **data** - `grad/make_of3_example.py <entry.cif> <dir>` turns a deposited structure into an example: the AF3 job of its
   chains (each polymer its entity's FULL sequence, modified residues as modifications, every other chain a ligand of its
   components; polymers first, the order the featuriser gives asymId), the truth keyed by chain, residue and atom name,
   the resolution, the RDKit permutations, and the featurised input - and OpenFold3's datapoints: a line a chain and a
@@ -83,7 +83,7 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   tokens, 35 chains, 98 datapoints) trains at ~8.6 s a 384-token step with 4 samples, 0.7 s of it the host's crops. The crop
   cuts the host arrays and REBUILDS the atom windows with the featuriser's own `atomGathers` - held, on every example
   at load, to the windows the featuriser wrote.
-- **the set** - `cuda/grad/make_of3_dataset.py --ids=... --val=... --out=<dir> --search` builds a training set from PDB
+- **the set** - `grad/make_of3_dataset.py --ids=... --val=... --out=<dir> --search` builds a training set from PDB
   entries as AF3 SI 2.5 does: fetched from RCSB, resolution at most 9 A and released before `--released-before`
   (AF3's 2021-09-30), AF3's structure filters (crystallisation aids, polymer chains of under 4 resolved residues,
   all-unknown chains, clashing chains), the featuriser's MMseqs2 alignments, and templates from RCSB's sequence search
@@ -149,7 +149,7 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   with `AlphaFoldLRScheduler` (1.8e-3, a 1000-step warmup from 0, x0.95 every 50k past 50k), the EMA (0.999);
   `--save`/`--save-every`/`--resume` checkpoint all of it by parameter name.
 
-Before training it holds its trunk to cuda/af3's runTrunk on the first example, pass 0 and three recycled passes (1STP
+Before training it holds its trunk to af3's runTrunk on the first example, pass 0 and three recycled passes (1STP
 with its biotin: pair 6.5e-7 / 1.3e-6; 6MRR 3.5e-7 / 3.4e-7). The gate's smoke test (`--smoke`: before and after, on the
 first example whole with every draw seeded) asks the loss above its floor - smooth LDDT cannot reach zero, a perfect
 pair's eps being 0.804 - to halve: 6MRR, 20 steps at 1e-4, **0.491 -> 0.206** (mse 0.555 -> 0.095, distogram 1.70 ->
@@ -230,7 +230,7 @@ from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding
   losses on a host thread beside the diffusion samples, no allocation churn).
 
   And inference, beside it: OpenFold3's PyTorch (`bench_of3_infer_torch.py`: eval, bf16 autocast, its Triton triangle
-  kernels) against cuda/af3's `localfold-af3 --model=openbind0 --fast`, both at OpenFold3's inference settings - 1 + 3
+  kernels) against af3's `localfold-af3 --model=openbind0 --fast`, both at OpenFold3's inference settings - 1 + 3
   cycles, 5 samples x 200 diffusion steps, the confidence heads - on one random chain with a 1024-row alignment; a warm
   run each, the device's peak from the driver for both (weights and context included):
 
@@ -309,7 +309,7 @@ from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding
   The pretrained bundle reads 0.831 on 6MRR and 0.846 on 5K9P from their sequences alone.
 
 **The other AF3-lineage families through train-of3** (`--family=`): OpenFold3's recipe, so far, on another family's
-network. The composition check (the trunk against cuda/af3's runTrunk, pass 0 and three recycled passes) and the smoke
+network. The composition check (the trunk against af3's runTrunk, pass 0 and three recycled passes) and the smoke
 gate (6MRR, 20 steps: the loss above its floor must halve):
 
 | family | trunk against the port (pair, single) | loss above its floor, 20 steps |
@@ -325,7 +325,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   nothing below 0.5 A. **That is AlphaFold 3's head, not these targets**: the bins are its own (64 on [0, 32],
   `confidence_head.py`), and on its own inference output (localfold-af3, 6MRR, 200 steps) it predicts PAE 3.20 A
   where the error is 1.85, never below 0.765 A even on the diagonal - and DeepMind's server floors at 0.80 too
-  (tools/fixtures/fold_2026_09_01_10_17.zip, diagonal 0.80). OpenFold3's head was trained to finer errors. At 1e-4 a
+  (fixtures/fold_2026_09_01_10_17.zip, diagonal 0.80). OpenFold3's head was trained to finer errors. At 1e-4 a
   term the head barely moves the rest, and training it on these targets recalibrates it.
   AF3's weight terms allow modifying the parameters and forbid training on AlphaFold 3's OUTPUT, so a training set
   must hold no AF3 prediction (make_of3_dataset.py's are deposited structures).
@@ -378,7 +378,7 @@ threads a block over `blocks(n)` blocks, so the second half of their work never 
 stack read 0.12 against the port at its first block) and the AF2 structure module's rigid update and identity, which no
 gate saw because both its inputs were under 128 residues. The structure module's gate takes 1BRS (199) now.
 
-`tape.cuh` is a reverse-mode tape over `real` whose weights are Params (cuda/bioemu2/src/vjp.cuh's tape, op for op,
+`tape.cuh` is a reverse-mode tape over `real` whose weights are Params (bioemu2/src/vjp.cuh's tape, op for op,
 with the weights' gradients): BioEmu2's denoiser is written on it, the static context included, because a graph of
 ~2,000 ops with a handful of custom ones ported more faithfully op by op than as hand-written backwards.
 
@@ -416,16 +416,16 @@ only the pair bias, and a softmax gradient sums to zero over the keys) has only 
 parameter gradient starts as NaN, so one the backward never writes fails.
 
 ```
-~/.venv-lfjax/bin/python cuda/grad/oracle_af2_block.py --out cuda/grad/data/af2-block --seed 1
-~/.venv-lfjax/bin/python cuda/grad/oracle_af2_block.py --extra --out cuda/grad/data/af2-extra-block
-~/.venv-lfjax/bin/python cuda/grad/oracle_af2_block.py --opm-last --out cuda/grad/data/af2-block-opmlast
-~/.venv-lfjax/bin/python cuda/grad/oracle_af2_block.py --pad 0 --L 48 --S 7 --block 20 --out cuda/grad/data/af2-block-nopad
-~/.venv-lfjax/bin/python cuda/grad/oracle_af2_block.py --L 48 --S 7 --block 20 --out cuda/grad/data/af2-block-b20
-nvcc -O2 -std=c++17 -arch=sm_80 -o cuda/grad/test-af2-block cuda/grad/test_af2_block.cu -lcublas
-for d in cuda/grad/data/*/; do cuda/grad/test-af2-block $d | tail -1; done
+~/.venv-lfjax/bin/python grad/oracle_af2_block.py --out grad/data/af2-block --seed 1
+~/.venv-lfjax/bin/python grad/oracle_af2_block.py --extra --out grad/data/af2-extra-block
+~/.venv-lfjax/bin/python grad/oracle_af2_block.py --opm-last --out grad/data/af2-block-opmlast
+~/.venv-lfjax/bin/python grad/oracle_af2_block.py --pad 0 --L 48 --S 7 --block 20 --out grad/data/af2-block-nopad
+~/.venv-lfjax/bin/python grad/oracle_af2_block.py --L 48 --S 7 --block 20 --out grad/data/af2-block-b20
+nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-af2-block grad/test_af2_block.cu -lcublas
+for d in grad/data/*/; do grad/test-af2-block $d | tail -1; done
 ```
 
-`--nblocks 3 --block 10 --seed 3 --out cuda/grad/data/af2-stack3` dumps a three-block stack, which the same
+`--nblocks 3 --block 10 --seed 3 --out grad/data/af2-stack3` dumps a three-block stack, which the same
 binary runs through `af2::Stack` - inputs kept, every block replayed before its backward.
 
 All five single-block dumps pass, the worst tensor at 0.26-0.45 of its bar (2026-11-03, A100). The forward agrees with float64 at
