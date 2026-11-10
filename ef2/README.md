@@ -31,8 +31,8 @@ x.pdb --model=ef2-fast-300m --job=<job.json>`).
 
 ```
 bash build.sh ef2                          # once: the binary for this GPU (and the featuriser it links)
-ef2/localfold-ef2 --sequence=GWSTELEKHREEL... --out=6mrr.pdb
-ef2/localfold-ef2 --job=fixtures/af3-jobs/calmodulin_4calcium.json --out=cam.pdb
+ef2/ef2 --sequence=GWSTELEKHREEL... --out=6mrr.pdb
+ef2/ef2 --job=fixtures/af3-jobs/calmodulin_4calcium.json --out=cam.pdb
 ```
 
 ESMFold2 folds from the sequence alone - its language model (ESM-C) stands in for the alignment - so there is no
@@ -122,7 +122,7 @@ the RCSB, on every case of `npm run test:featurise` (`--ccd=ccd/components.cif`)
 
 ### On Colab and the website
 
-The website's Colab backend folds with this binary: `python/localfold/worker.py` keeps the model resident (`localfold-ef2 - --serve=<dir>`)
+The website's Colab backend folds with this binary: `python/localfold/worker.py` keeps the model resident (`ef2 - --serve=<dir>`)
 and streams the trunk's contacts and every sampler frame to the page. See docs/WEB.md.
 
 
@@ -149,7 +149,7 @@ The input options are af3's exporter's, resolved the same way:
 All nine of AlphaFold 3's loadable example jobs fold. On the covalent KRAS/sotorasib job, Cys12 SG to
 the ligand's C25 is 1.73 Å: bonded, through the declared bond.
 
-`fold` builds `localfold-ef2` if it is missing and reads the page's own published bundles as they are - the int5
+`fold` builds `ef2` if it is missing and reads the page's own published bundles as they are - the int5
 trunk and the int3 ESM-C, fetched once by `cpp/featurise/fetch-weights` from their Hugging Face remotes, 0.35 GB:
 their codes go to the device and are decoded there (af3's `Model::loadBundle`; bit-identical to
 decoding them on the host, and the load is 127 against 241 ms for the float32 file).
@@ -157,9 +157,9 @@ decoding them on the host, and the load is 127 against 241 ms for the float32 fi
 The quantisation costs accuracy, measured on the gate's cases: 6MRR 0.84 -> 1.42 A (pLDDT 78.3 -> 77.2),
 1BRS 0.53 -> 0.92 A, ligand bonds 0.047 -> 0.115 A rms, nucleic 0.036 -> 0.063, KRAS pLDDT 88.1 -> 83.7
 with the covalent SG-C25 still bonded (1.79 A). The float32 export (`export_weights.mjs`, 2.9 GB, from
-the unpublished float32 bundles) is what the oracle checks below use, through `localfold-ef2 --weights=`. It then starts `localfold-ef2` while the input is exported. `esmfold2`
+the unpublished float32 bundles) is what the oracle checks below use, through `ef2 --weights=`. It then starts `ef2` while the input is exported. `esmfold2`
 uploads the weights and, during the upload, warms up on a synthetic input of up to 96 tokens. It folds
-with `--fast`; flags after `--` go to `localfold-ef2` (`--seed=`, `--steps=`, `--inputs-window=`).
+with `--fast`; flags after `--` go to `ef2` (`--seed=`, `--steps=`, `--inputs-window=`).
 
 The weights come from two float32 bundles: `model-esmc-600m-f32`, and `model-esmfold2-conf-f32`.
 The second is biohub's trunk plus Synthyra's head:
@@ -169,7 +169,7 @@ python3 tools/export_esmfold2_trunk.py --esmfold2 esmfold2-fast-600m --out model
     --confidence ~/.cache/huggingface/hub/models--Synthyra--ESMFold2-600/snapshots/*/model.safetensors
 ```
 
-`localfold-ef2` refuses weights without a head, as the page does.
+`ef2` refuses weights without a head, as the page does.
 
 ## The released models: ESMFold2-Fast and ESMFold2
 
@@ -246,7 +246,7 @@ and its loader always takes ESM-C in bf16, so neither is a float32 reference. Th
 every seam, then runs Synthyra's head on the fold's own trunk pair and coordinates.
 
 `--float32-attention` neutralises the one bf16 cast the module makes whatever the model's dtype: q, k
-and v of every atom attention. That is the control `localfold-ef2 --atom-f32` is held to. 6MRR:
+and v of every atom attention. That is the control `ef2 --atom-f32` is held to. 6MRR:
 
 | seam | float32 | `--fast` |
 |---|---:|---:|
@@ -410,7 +410,7 @@ The fold's own compute is 0.09 and 0.40 s of that. The rest:
   261 tokens cost 0.2 s. The warm-up loads kernel modules and cuBLAS plans, and 96 tokens is already
   in the fused kernels' range.
 
-- **`fold` returns once the PDB is written.** On success `localfold-ef2 --detach-output` prints `ef2: done` and
+- **`fold` returns once the PDB is written.** On success `ef2 --detach-output` prints `ef2: done` and
   closes stdout, and the driver releases the device after the wrapper has returned (0.14 s), as
   af3's does.
 

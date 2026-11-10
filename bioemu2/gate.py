@@ -70,7 +70,7 @@ def run_oracle(name, job, dump, export, flags, weights, fast):
     if not os.path.exists(os.path.join(data, "model.idx")):
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), data, "--job=" + job, *export], check=True,
                        capture_output=True)
-    cmd = [os.path.join(HERE, "localfold-bioemu2"), data, f"--weights={weights}", f"--oracle={odir}", "--samples=0",
+    cmd = [os.path.join(HERE, "bioemu2"), data, f"--weights={weights}", f"--oracle={odir}", "--samples=0",
            *flags] + (["--fast"] if fast else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
@@ -222,7 +222,7 @@ def served_arm(weights):
     address, was this class)."""
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights as fetched
-    server = [os.path.join(HERE, "localfold-bioemu2"), "-", f"--weights={weights or fetched('bioemu2')[0]}", "--fast"]
+    server = [os.path.join(HERE, "bioemu2"), "-", f"--weights={weights or fetched('bioemu2')[0]}", "--fast"]
     jobs = []
     for name, (inputs, _, _) in fold_cases(weights).items():
         featurise, fold = split(inputs)

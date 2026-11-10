@@ -1,5 +1,5 @@
-localfold-rfd4p
-localfold-rfd4p.arch
+rfd4p
+rfd4p.arch
 *.o
 # The exported float32 weights (714 MB), the featurised inputs and the CPU reference's stages: all
 # written by export_weights.mjs / export_input.mjs, none of them this repository's to carry.

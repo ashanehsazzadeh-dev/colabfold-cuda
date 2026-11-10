@@ -3,14 +3,14 @@
 // EDM sampler - each stage held to af3-any-model's port (network/bioemu2.py, itself held to the vendor at 0.000 A)
 // on the same input (bioemu2/oracle.py).
 //
-//   localfold-bioemu2 <input dir> --weights=<dir with bioemu2*.bin.zst> [--oracle=<dir>] [--out=fold.pdb]
+//   bioemu2 <input dir> --weights=<dir with bioemu2*.bin.zst> [--oracle=<dir>] [--out=fold.pdb]
 //       [--samples=5] [--steps=200] [--seed=N] [--fast] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk] [--potentials=<yaml>]
 // <input dir> is bioemu2/export_input.mjs's; its mode (structure, equilibrium, propagation) is the input's.
 // --sampler=edm_gd / edm_fk: BioEmu2's steered samplers (src/steer.h, held to shared/bioemu2/sampler.js to the bit on a
 // toy denoiser), every sample a particle through this denoiser, the potentials on the host; --sampler=edm_fkc the
 // Feynman-Kac corrector, which takes the potentials' gradient back THROUGH the denoiser (src/vjp.cuh); the input needs its
 // steering tables (featurised with --steering). --potentials replaces the default potentials, as the vendor's flag.
-//   localfold-bioemu2 --job=<job.json> --out=<pdb> [...]  (any first argument that is a flag): the weights fetched, the
+//   bioemu2 --job=<job.json> --out=<pdb> [...]  (any first argument that is a flag): the weights fetched, the
 // input featurised in this process while the device starts, the fold (cpp/featurise/standalone.h)
 #include "fasttrunk.cuh"
 #include "sampler.cuh"
@@ -479,7 +479,7 @@ static bool flagInto(const std::string& f, Opts& o) {
 
 static int foldMain(int argc, char** argv) {
   if (argc < 2 || !strncmp(argv[1], "--", 2)) {
-    fprintf(stderr, "usage: localfold-bioemu2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--samples=5]"
+    fprintf(stderr, "usage: bioemu2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--samples=5]"
                     " [--steps=200] [--seed=N] [--step-scale=S] [--fast] [--serve=<dir>]\n");
     return 1;
   }

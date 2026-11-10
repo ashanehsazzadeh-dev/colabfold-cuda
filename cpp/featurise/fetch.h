@@ -91,7 +91,7 @@ inline void makeDirs(const std::string& dir) {
 }
 
 // Where the weights live by default (a command's --weights-dir names another): the checkout this binary was built in
-// (it sits at <checkout>/<port>/localfold-<port> or <checkout>/cpp/featurise/<tool>, and a checkout is the directory
+// (it sits at <checkout>/<port>/<port> or <checkout>/cpp/featurise/<tool>, and a checkout is the directory
 // holding cpp/featurise), where every wrapper and gate keep them; ~/.cache/localfold for a binary copied out of its
 // checkout. (LocalFold's worker passes its own --weights-dir.)
 inline std::string home() {

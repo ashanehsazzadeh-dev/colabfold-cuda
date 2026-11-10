@@ -13,12 +13,12 @@ notebook fold through them. This repository also stands alone.
 
 | Folder | What it runs | Command |
 |---|---|---|
-| [`af3/`](af3/README.md) | AlphaFold 3 and eight models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1. Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | `af3/localfold-af3` |
-| [`af2/`](af2/README.md) | AlphaFold 2: the five monomer models and the five multimer models | `af2/localfold-af2` |
-| [`ef2/`](ef2/README.md) | ESMFold2 (600M and 300M): a fold from the sequence alone, no alignment | `ef2/localfold-ef2` |
+| [`af3/`](af3/README.md) | AlphaFold 3 and eight models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1. Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | `af3/af3` |
+| [`af2/`](af2/README.md) | AlphaFold 2: the five monomer models and the five multimer models | `af2/af2` |
+| [`ef2/`](ef2/README.md) | ESMFold2 (600M and 300M): a fold from the sequence alone, no alignment | `ef2/ef2` |
 | [`bioemu2/`](bioemu2/README.md) | BioEmu2: an ensemble of structures rather than one | `bioemu2/fold` |
-| [`rfd4p/`](rfd4p/README.md) | RFD4-Proteina, a design model | `rfd4p/localfold-rfd4p` |
-| [`msap/`](msap/README.md) | MSA Pairformer: residue contacts from an alignment | `msap/localfold-msap` |
+| [`rfd4p/`](rfd4p/README.md) | RFD4-Proteina, a design model | `rfd4p/rfd4p` |
+| [`msap/`](msap/README.md) | MSA Pairformer: residue contacts from an alignment | `msap/msap` |
 | [`plm/`](plm/README.md) | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library, not a command) | |
 | [`grad/`](grad/README.md) | Training: the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | `grad/train-of3` |
 | `cpp/` | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | |
@@ -47,11 +47,11 @@ first, and those need no GPU at all (`bash build.sh featurise`).
 ## Your first fold
 
 ```
-af3/localfold-af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
-af3/localfold-af3 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
+af3/af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
+af3/af3 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
                   --model=boltz2 --search --out=6mrr.pdb
-af2/localfold-af2 --sequence=GWSTELEKHREEL... --search --out=6mrr-af2.pdb
-ef2/localfold-ef2 --sequence=GWSTELEKHREEL... --out=6mrr-ef2.pdb
+af2/af2 --sequence=GWSTELEKHREEL... --search --out=6mrr-af2.pdb
+ef2/ef2 --sequence=GWSTELEKHREEL... --out=6mrr-ef2.pdb
 ```
 
 - `--model=` picks the checkpoint, `--search` fetches alignments and templates from the ColabFold MMseqs2 server,

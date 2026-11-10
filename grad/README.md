@@ -230,11 +230,11 @@ from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding
   losses on a host thread beside the diffusion samples, no allocation churn).
 
   And inference, beside it: OpenFold3's PyTorch (`bench_of3_infer_torch.py`: eval, bf16 autocast, its Triton triangle
-  kernels) against af3's `localfold-af3 --model=openbind0 --fast`, both at OpenFold3's inference settings - 1 + 3
+  kernels) against af3's `af3 --model=openbind0 --fast`, both at OpenFold3's inference settings - 1 + 3
   cycles, 5 samples x 200 diffusion steps, the confidence heads - on one random chain with a 1024-row alignment; a warm
   run each, the device's peak from the driver for both (weights and context included):
 
-  | tokens | OpenFold3 PyTorch | localfold-af3 | speedup |
+  | tokens | OpenFold3 PyTorch | af3 | speedup |
   |---|---|---|---|
   | 256 | 13.4 s, 5.1 GiB | 0.60 s, 5.7 GiB | 22x |
   | 384 | 14.6 s, 8.7 GiB | 1.01 s, 7.1 GiB | 14x |
@@ -249,7 +249,7 @@ from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding
 
   (The port's peak falls past 3072: its big-input path takes over, the pair parked and its stages a block at a time.)
 
-  Across cards (2026-11-06, after aaa722a1 gave every phase's scratch back at every size), localfold-af3 at the same
+  Across cards (2026-11-06, after aaa722a1 gave every phase's scratch back at every size), af3 at the same
   settings - each card's driver-sampled peak, which on a large card includes what the port takes because it is free;
   the A100 column is what 40 GB is enough for:
 
@@ -323,7 +323,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   are. 🔴 Its pretrained confidence head starts far from the targets (PDE cross entropy 11.4 on 6MRR, OpenBind-0's
   0.92): it expects a mean PDE of 1.07 A where the rollout's is 0.40 (OpenBind-0: 0.70 against 0.58), and puts almost
   nothing below 0.5 A. **That is AlphaFold 3's head, not these targets**: the bins are its own (64 on [0, 32],
-  `confidence_head.py`), and on its own inference output (localfold-af3, 6MRR, 200 steps) it predicts PAE 3.20 A
+  `confidence_head.py`), and on its own inference output (af3, 6MRR, 200 steps) it predicts PAE 3.20 A
   where the error is 1.85, never below 0.765 A even on the diagonal - and DeepMind's server floors at 0.80 too
   (fixtures/fold_2026_09_01_10_17.zip, diagonal 0.80). OpenFold3's head was trained to finer errors. At 1e-4 a
   term the head barely moves the rest, and training it on these targets recalibrates it.

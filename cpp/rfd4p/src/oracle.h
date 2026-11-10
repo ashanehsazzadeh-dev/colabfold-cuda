@@ -1,7 +1,7 @@
 #pragma once
 /**
  * Upstream's refolding oracle (rfproteina/metrics/oracles), with LocalFold's own AlphaFold 3
- * (af3/localfold-af3) where upstream runs DeepMind's in a container: each design that passes
+ * (af3/af3) where upstream runs DeepMind's in a container: each design that passes
  * the pre-oracle filters is refolded from its sequence alone and scored - the oracle's confidences,
  * the design-against-refold RMSDs (`all_refolding_metrics.yaml`) and the pass criteria
  * (`all_pass_criteria.yaml`), under the job's `metrics_tags`.
@@ -1339,7 +1339,7 @@ inline Values passCriteria(const std::map<std::string, double>& m, const std::ve
 /** Where the oracle's files go, and the folding binary. */
 struct Run {
   std::string oracle;    // "af3" (refolding_oracles/af3.yaml) or "af2" (af2.yaml)
-  std::string binary;    // af3/localfold-af3 or af2/localfold-af2
+  std::string binary;    // af3/af3 or af2/af2
   std::string dir;       // the design's oracle directory
   std::string name;      // the design's example id
   uint32_t seed = 0;

@@ -1,8 +1,8 @@
 // One port, one command: a job in, a structure out, nothing else to run.
 //
-//   localfold-af3 --job=kras.json --out=kras.pdb [--model=boltz2] [--samples=5 ...]
-//   localfold-af2 --sequence=<A>:<B> --model=model_1_multimer_v3 --search --out=1brs.pdb
-//   localfold-ef2 --job=calmodulin.json --out=cam.pdb [--model=ef2-fast-300m]
+//   af3 --job=kras.json --out=kras.pdb [--model=boltz2] [--samples=5 ...]
+//   af2 --sequence=<A>:<B> --model=model_1_multimer_v3 --search --out=1brs.pdb
+//   ef2 --job=calmodulin.json --out=cam.pdb [--model=ef2-fast-300m]
 //
 // Each port's main hands a command whose first argument is a flag here (its old first argument, a featurised
 // input directory, is still taken as it was - the resident server and the tests use it). This:

@@ -11,8 +11,8 @@
 // embeddings and the heads is ef2's (ESMFold2's MSA encoder is the same module set): its kernels read the
 // weights tools/export_msap.py writes in ESMFold2's names and layouts.
 //
-//   localfold-msap --a3m=<alignment> --out=<dir> ...            contacts, logits, embeddings (USAGE below)
-//   localfold-msap --oracle=<dir> --check                       tools/oracle/dump_msap.py's own subsample, every stage
+//   msap --a3m=<alignment> --out=<dir> ...            contacts, logits, embeddings (USAGE below)
+//   msap --oracle=<dir> --check                       tools/oracle/dump_msap.py's own subsample, every stage
 //                                                               compared with the reference's
 //
 // The fast path (f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - "--fast" below) is the
@@ -723,7 +723,7 @@ inline bool checking = false;
 #define CHECK(...) do { if (checking) check(__VA_ARGS__); } while (0)
 
 static const char* USAGE =
-  "localfold-msap --a3m=<alignment> --out=<dir> [--f32] [--depth=512] [--chain-breaks=i,j] [--weights=<dir>]\n"
+  "msap --a3m=<alignment> --out=<dir> [--f32] [--depth=512] [--chain-breaks=i,j] [--weights=<dir>]\n"
   "               [--embeddings | --contacts-only] [--cov=70] [--qid=15] [--no-query-bias]\n"
   "  writes <dir>/cb_contacts.npy and confind_contacts.npy [L][L], logits.npy [L][26] (the query's 26 tokens,\n"
   "  ARNDCEQGHILKMFPSTWYVXBZUO-), subsample.a3m (the rows the model read), and with --embeddings query.npy [L][464]\n"
@@ -741,7 +741,7 @@ static const char* USAGE =
   "  --chain-breaks: the residue each chain after the first starts at (a ColabFold '#' header gives them)\n"
   "  --f32: every activation float32 (the reference arm, ~4x slower); --pair-f32: only the pair f32 (it is bf16 otherwise)\n"
   "  --contacts-only: stop at the last contact head's layer (19 of 22) - no logits, no embeddings\n"
-  "localfold-msap --oracle=<dump dir> [--check] [--repeat=N]    tools/oracle/dump_msap.py's subsample, its stages compared\n";
+  "msap --oracle=<dump dir> [--check] [--repeat=N]    tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
 int main(int argc, char** argv) {
   FAST = true;                    // (the f16 path is the port; --f32 is the reference arm)

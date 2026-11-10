@@ -21,12 +21,12 @@ static std::function<Args(const std::string&)> withAll(const std::vector<std::st
 
 // what each port takes: the short form with no arguments, the whole reference with --help (cuda/<port>/README.md,
 // "Guide", says the same at more length)
-static const char* AF3_HELP = R"(localfold-af3 - AlphaFold 3 and the seven models of its lineage, natively: a job in, a structure out.
+static const char* AF3_HELP = R"({cmd} - AlphaFold 3 and the seven models of its lineage, natively: a job in, a structure out.
 
-usage: localfold-af3 (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
+usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
 
-  localfold-af3 --job=kras.json --out=kras.pdb
-  localfold-af3 --sequence=MKV...:GSH... --model=boltz2 --search --samples=5 --out=complex.cif
+  {cmd} --job=kras.json --out=kras.pdb
+  {cmd} --sequence=MKV...:GSH... --model=boltz2 --search --samples=5 --out=complex.cif
 
 The weights are downloaded the first time, the input featurised in this process while the GPU starts, and the
 fold writes the structure and its confidences.
@@ -98,19 +98,19 @@ WEIGHTS
 A refusal is one line, 'Error: ...', and a nonzero exit. More: af3/README.md.
 )";
 
-static const char* AF2_HELP = R"(localfold-af2 - AlphaFold 2, monomer and multimer, natively: a job in, a structure out.
+static const char* AF2_HELP = R"({cmd} - AlphaFold 2, monomer and multimer, natively: a job in, a structure out.
 
-usage: localfold-af2 (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
+usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
 
-  localfold-af2 --sequence=MKV... --search --out=fold.pdb
-  localfold-af2 --sequence=<A>:<B> --model=model_1_multimer_v3 --search --out=complex.pdb
+  {cmd} --sequence=MKV... --search --out=fold.pdb
+  {cmd} --sequence=<A>:<B> --model=model_1_multimer_v3 --search --out=complex.pdb
 
 The weights are downloaded the first time, the input featurised in this process while the GPU starts, and the
 fold prints a line per pass (pLDDT, pTM, ipTM, how far the structure moved) and writes the structure and its
 confidences.
 
 PROTEIN CHAINS ONLY: no ligands, nucleic acids, modified residues or covalent bonds - a job or flag carrying
-one is refused, not folded without it (localfold-af3 and localfold-ef2 take them).
+one is refused, not folded without it (the af3 and ef2 binaries take them).
 
 MODELS (--model=)
   model_1_ptm (default), model_2_ptm      the monomer, with a template embedder
@@ -157,12 +157,12 @@ WEIGHTS
 A refusal is one line, 'Error: ...', and a nonzero exit. More: af2/README.md.
 )";
 
-static const char* EF2_HELP = R"(localfold-ef2 - ESMFold2, natively: a sequence (or job) in, a structure out, no alignment needed.
+static const char* EF2_HELP = R"({cmd} - ESMFold2, natively: a sequence (or job) in, a structure out, no alignment needed.
 
-usage: localfold-ef2 (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
+usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
 
-  localfold-ef2 --sequence=MKV... --out=fold.pdb
-  localfold-ef2 --job=calmodulin_4calcium.json --model=ef2-fast-300m --out=cam.pdb
+  {cmd} --sequence=MKV... --out=fold.pdb
+  {cmd} --job=calmodulin_4calcium.json --model=ef2-fast-300m --out=cam.pdb
 
 Its language model stands in for the alignment, so nothing leaves the machine. The weights are downloaded the
 first time, the input featurised in this process while the GPU starts, and the fold writes the structure and
@@ -183,7 +183,7 @@ INPUT
   --smiles='CCO|c1ccccc1'  ligands by SMILES, '|'-separated
   --modify=SEP@3[@<chain>] modified residues: CODE@position (1-based), comma-separated
   --a3m=<a.a3m>[,<b.a3m>]  the released ef2-fast and ef2 only; the fast 600M/300M read no alignment
-  --ccd=<components.cif>   read CCD components from this local dictionary instead of the RCSB (as localfold-af3)
+  --ccd=<components.cif>   read CCD components from this local dictionary instead of the RCSB (as af3 does)
   (no templates)
 
 FOLD
@@ -208,13 +208,13 @@ WEIGHTS
 A refusal is one line, 'Error: ...', and a nonzero exit. More: ef2/README.md.
 )";
 
-static const char* BIOEMU2_HELP = R"(localfold-bioemu2 - BioEmu2, natively: a sequence (or job) in, a structure or an ensemble out.
+static const char* BIOEMU2_HELP = R"({cmd} - BioEmu2, natively: a sequence (or job) in, a structure or an ensemble out.
 
-usage: localfold-bioemu2 (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--out=<path>] [options]
+usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--out=<path>] [options]
 
-  localfold-bioemu2 --sequence=MKV... --out=fold.pdb
-  localfold-bioemu2 --job=6mrr.json --mode=equilibrium --samples=10 --out=ens.pdb
-  localfold-bioemu2 --job=6mrr.json --propagate-from=ens.pdb --lag-ns=1 --propagation-steps=5 --samples=2 --out=traj.pdb
+  {cmd} --sequence=MKV... --out=fold.pdb
+  {cmd} --job=6mrr.json --mode=equilibrium --samples=10 --out=ens.pdb
+  {cmd} --job=6mrr.json --propagate-from=ens.pdb --lag-ns=1 --propagation-steps=5 --samples=2 --out=traj.pdb
 
 microsoft/bioemu2-preview (MIT). The weights are downloaded the first time, the input featurised in this process
 while the GPU starts, and every sample written. It has NO confidence head: the structures carry no pLDDT, and the
@@ -261,18 +261,24 @@ WEIGHTS
 A refusal is one line, 'Error: ...', and a nonzero exit. More: bioemu2/README.md.
 )";
 
-static void usage(const std::string& port, bool full) {
-  const char* help = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
+// the help, its own command named as it was run (af3/af3 from a checkout, af3 installed by LocalFold's wheel)
+static std::string helpFor(const std::string& port, const std::string& cmd) {
+  std::string h = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
+  for (size_t at = h.find("{cmd}"); at != std::string::npos; at = h.find("{cmd}", at + cmd.size())) h.replace(at, 5, cmd);
+  return h;
+}
+
+static void usage(const std::string& port, const std::string& cmd, bool full) {
+  std::string h = helpFor(port, cmd);
   if (full) {
-    fputs(help, stdout);
+    fputs(h.c_str(), stdout);
     printf("\nWithout --weights-dir the weights live under %s.\n", fetch::home().c_str());
     return;
   }
   // the short form: the help's first lines, up to the examples
-  std::string h = help;
   size_t cut = h.find("\n\n", h.find("usage:"));
   cut = h.find("\n\n", cut + 2);
-  fprintf(stderr, "%s\n\nrun localfold-%s --help for every option\n", h.substr(0, cut).c_str(), port.c_str());
+  fprintf(stderr, "%s\n\nrun %s --help for every option\n", h.substr(0, cut).c_str(), cmd.c_str());
 }
 
 // the model's weights, by its --model name (fetch.h's one table), refused when it is another port's
@@ -287,7 +293,7 @@ static std::vector<std::string> ccdFlag(const Run& run) {
 // of the wrong binary is refused before AlphaFold 3's terms prompt or a download
 static fetch::ModelWeights weightsFor(const Run& run, const std::string& port) {
   std::string owner = fetch::portOf(run.model);
-  if (owner != port) throw std::runtime_error(run.model + " is folded by localfold-" + owner + ", not localfold-" + port);
+  if (owner != port) throw std::runtime_error(run.model + " is folded by the " + owner + " binary, not the " + port + " one");
   // (several GPUs, a process each: one fetches while the others wait on the lock, then find the weights there)
   int lock = mgRank() >= 0 ? open((run.home + "/.localfold-fetch.lock").c_str(), O_CREAT | O_RDWR, 0644) : -1;
   if (lock >= 0) flock(lock, LOCK_EX);
@@ -385,9 +391,10 @@ static const std::set<std::string>& readsInput(const std::string& port) {
 int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
   std::string name = port;
   try {
-    if (argc < 2) { usage(name, false); return 1; }
+    const std::string cmd = argc > 0 && argv[0] && *argv[0] ? argv[0] : name;
+    if (argc < 2) { usage(name, cmd, false); return 1; }
     for (int i = 1; i < argc; ++i)
-      if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(name, true); return 0; }
+      if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(name, cmd, true); return 0; }
     Run run(argc, argv, name == "af3" ? "af3" : name == "af2" ? "model_1_ptm" : name == "bioemu2" ? "bioemu2" : "ef2-fast-600m");
     for (auto& a : run.list) {
       std::string n = flagName(a);

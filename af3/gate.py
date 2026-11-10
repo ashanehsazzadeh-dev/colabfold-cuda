@@ -149,7 +149,7 @@ def served_arm():
     problems = []
     for model, group in by_model.items():
         dirs = weights(model)
-        server = [os.path.join(HERE, "localfold-af3"), "-", f"--bundle={dirs[0]}", f"--family={model}",
+        server = [os.path.join(HERE, "af3"), "-", f"--bundle={dirs[0]}", f"--family={model}",
                   *([f"--esm-bundle={dirs[1]}"] if len(dirs) > 1 else []), "--fold", "--fast"]
         jobs = []
         for name, _, inputs, fold, *_ in group:

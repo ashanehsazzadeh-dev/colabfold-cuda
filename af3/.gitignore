@@ -9,6 +9,6 @@ weights/
 *.pdb
 *_confidences.json
 weights-*/
-/localfold-af3
-localfold-af3.arch
-localfold-af3.building
+/af3
+af3.arch
+af3.building
