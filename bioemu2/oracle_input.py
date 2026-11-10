@@ -1,5 +1,5 @@
 """A dump_bioemu2.py dump (LocalFold's tools/oracle: af3-any-model's own BioEmu2 port, stage by stage) as an oracle
-directory the native port loads beside its input (`bioemu2 <input> --oracle=<dir>`): every stage as
+directory the native port loads beside its input (`cf-bioemu2 <input> --oracle=<dir>`): every stage as
 `o/<stage>` in af3's model.idx/model.bin format, a scalar stage (each denoiser level's noise level) as `m o/<stage>`.
 
     python3 bioemu2/oracle_input.py <dump.json> <out dir>

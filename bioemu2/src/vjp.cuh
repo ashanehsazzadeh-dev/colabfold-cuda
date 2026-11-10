@@ -2,7 +2,7 @@
 // w . dD/dx, w . dD/dsigma - gradients into ACTIVATIONS only, the weights constants - which is what edm_fkc's
 // corrector asks of a denoiser. cpu/bioemu2/denoiser.js on cpu/bioemu2/tape.js, op for op: the same graph, every
 // op's backward written beside its forward, in float32 with cuBLAS held to plain float32 (no TF32) while it runs.
-// Held to af3-any-model's jax.grad (oracle-dumps/bioemu2-6mrr.json's vjp arms: bioemu2 --oracle) and, by
+// Held to af3-any-model's jax.grad (oracle-dumps/bioemu2-6mrr.json's vjp arms: cf-bioemu2 --oracle) and, by
 // that, to the CPU tape.
 //
 // What does not depend on sigma or the coordinates comes from the Denoiser (denoise.cuh): q0, a0, the single

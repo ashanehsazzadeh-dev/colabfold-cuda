@@ -21,8 +21,8 @@ ranking CSV, and on request the embeddings and the distogram. 6MRR folds in 0.45
 
 ```
 bash build.sh af3                          # once: the binary for this GPU (and the featuriser it links)
-af3/af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
-af3/af3 --sequence=GWSTELEKHREEL... --model=boltz2 --search --out=6mrr.pdb
+./cf-af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
+./cf-af3 --sequence=GWSTELEKHREEL... --model=boltz2 --search --out=6mrr.pdb
 ```
 
 One command runs the whole protocol in one process: the model's weights are downloaded the first time, the
@@ -197,7 +197,7 @@ the RCSB, on every case of `npm run test:featurise` (`--ccd=ccd/components.cif`)
 ### On Colab and the website
 
 The website's Colab backend (`notebooks/localfold.ipynb`) folds with this binary: `python/localfold/worker.py` keeps each model
-resident (`af3 - --serve=<dir>`) and streams every trunk pass and diffusion frame to the page. See docs/WEB.md.
+resident (`cf-af3 - --serve=<dir>`) and streams every trunk pass and diffusion frame to the page. See docs/WEB.md.
 
 
 ## The `fold` wrapper, search and templates, in detail
@@ -217,7 +217,7 @@ does (5CAJ: its own chain B found, 1.864 A with the alignment - a crystal templa
 alignment moves this target little: chain A by hand gives 1.836, and 0.289 without the alignment).
 Both send the sequences to api.colabfold.com, so they are flags, never defaults.
 
-`fold` builds `af3` if it is missing, reads the model's weights as published - **af3-any-model's
+`fold` builds `cf-af3` if it is missing, reads the model's weights as published - **af3-any-model's
 own int8 blob** for all eight (`af3am-<model>/`, fetched once by `cpp/featurise/fetch-weights
 <model>` from huggingface.co/sokrypton/af3-any-model, the files its JAX backend reads), with
 its codes decoded on the device and a weight walk naming each tensor's slice of it (below).
@@ -232,13 +232,13 @@ against 95.20). A job JSON to a PDB is 1.5 s of wall clock (KRAS with sotorasib)
 its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
 
 ```
-bash build.sh af3                       # af3, the featuriser linked in (cpp/featurise/standalone.o)
+bash build.sh af3                       # cf-af3, the featuriser linked in (cpp/featurise/standalone.o)
 cd af3
 ../featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>    # or --sequence=<SEQ> [--a3m=...]
-./af3 in --bundle=../../af3am-af3 --family=af3 --fold --fast --out=fold.pdb
+./cf-af3 in --bundle=../../af3am-af3 --family=af3 --fold --fast --out=fold.pdb
 python3 score.py fold.pdb ../fixtures/5caj-crystal.pdb A
 node --js-float16array --max-old-space-size=24000 export-model.mjs data   # + every oracle
-./af3 data                         # f32 path, every stage against AF3
+./cf-af3 data                         # f32 path, every stage against AF3
 ```
 
 The oracles want the float32 weights (`export-model.mjs weights --weights-only
@@ -1544,7 +1544,7 @@ latency-bound at 168 registers a thread with the L2 66% busy. At 10,000 tokens a
 
 ### Several GPUs on one fold (in progress, 2026-10-10)
 
-`af3/af3 --gpus=N|all ...` (or `LOCALFOLD_GPUS=N`) folds one job across N GPUs: one process a GPU (multigpu.cuh - CUDA IPC
+`./cf-af3 --gpus=N|all ...` (or `LOCALFOLD_GPUS=N`) folds one job across N GPUs: one process a GPU (multigpu.cuh - CUDA IPC
 buffers, a host barrier under /dev/shm, explicit peer copies, so NVLink and plain PCIe boxes both work), each with
 the port's single-device state unchanged. **Phase 1 (this):** every rank holds the whole trunk pair; each pair
 update - both triangle multiplications (their blocked forms), row and column grid attention (their chunked forms)

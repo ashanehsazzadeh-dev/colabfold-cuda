@@ -1182,7 +1182,7 @@ inline Emit emitMasks(const Batch& b) {
 
 // ---------------------------------------------------------------- the entry point
 //
-// 🔴 A FUNCTION, NOT A `main`, SO THE FOLD BINARY CAN CALL IT. `rfd4p --job=<spec>`
+// 🔴 A FUNCTION, NOT A `main`, SO THE FOLD BINARY CAN CALL IT. `cf-rfd4p --job=<spec>`
 // links this object and featurises in its OWN process before the fold, which is what every other
 // port here does (`lf::standalone::main`) - the alternative is a second process and a directory
 // on disk between them.

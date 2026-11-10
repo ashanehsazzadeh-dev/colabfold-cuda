@@ -3,7 +3,7 @@
 #
 #   bioemu2/fold <out.pdb> --job=<job.json> | --sequence=<SEQ>[:<SEQ>...]
 #       [--mode=structure|equilibrium] [--contacts=<json>] [--propagate-from=<pdb|cif> --lag-ns=1 --propagation-steps=1]
-#       [-- <bioemu2 flags: --samples=5 --steps=200 --seed=N --weights=<dir> ...>]
+#       [-- <cf-bioemu2 flags: --samples=5 --steps=200 --seed=N --weights=<dir> ...>]
 #
 # The input is featurised by cpp/featurise/bioemu2-featurise (LocalFold's shared/bioemu2/featurise.js, natively) into a scratch directory and
 # folded with --fast. The weights are af3-any-model's int8 blob (fetch.h's `bioemu2`), fetched once into
@@ -27,8 +27,8 @@ if [ -z "$weights" ]; then
   fi
   flags+=("--weights=$weights")
 fi
-[ -x "$here/bioemu2" ] || bash "$here/../build.sh" bioemu2 >&2
+[ -x "$here/../cf-bioemu2" ] || bash "$here/../build.sh" bioemu2 >&2
 dir="$(mktemp -d)"; trap 'rm -rf "$dir"' EXIT
 [ -x "$here/../cpp/featurise/bioemu2-featurise" ] || bash "$here/../build.sh" featurise >&2
 "$here/../cpp/featurise/bioemu2-featurise" "$dir" "${inputs[@]}" > /dev/null
-"$here/bioemu2" "$dir" --out="$out" --fast "${flags[@]}"
+"$here/../cf-bioemu2" "$dir" --out="$out" --fast "${flags[@]}"

@@ -1,29 +1,30 @@
 # colabfold-cuda
 
 Protein structure prediction on an NVIDIA GPU: AlphaFold 2, AlphaFold 3 and the models built on it, ESMFold2
-and BioEmu2, as native CUDA programs. Each is one command. You give it a sequence or an AlphaFold 3 job file and it
-writes a structure with its confidence scores. It downloads the weights the first time, featurises the input and
-runs the alignment search if asked, all in one process. Nothing else needs installing: no Python, no Node, no
-PyTorch or JAX.
+and BioEmu2, as native CUDA programs. Each model is one command at the top of the checkout (`./cf-af3`, `./cf-af2`,
+`./cf-ef2`, ...). You give it a sequence or an AlphaFold 3 job file and it writes a structure with its confidence
+scores. It downloads the weights the first time, featurises the input and runs the alignment search if asked, all
+in one process. Nothing else needs installing: no Python, no Node, no PyTorch or JAX.
 
 These are the native backends of [LocalFold](https://github.com/sokrypton/localfold), whose web page and Colab
 notebook fold through them. This repository also stands alone.
 
 ## What is here
 
-| Folder | What it runs | Command |
+| Command | What it runs | Source and reference |
 |---|---|---|
-| [`af3/`](af3/README.md) | AlphaFold 3 and eight models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1. Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | `af3/af3` |
-| [`af2/`](af2/README.md) | AlphaFold 2: the five monomer models and the five multimer models | `af2/af2` |
-| [`ef2/`](ef2/README.md) | ESMFold2 (600M and 300M): a fold from the sequence alone, no alignment | `ef2/ef2` |
-| [`bioemu2/`](bioemu2/README.md) | BioEmu2: an ensemble of structures rather than one | `bioemu2/fold` |
-| [`rfd4p/`](rfd4p/README.md) | RFD4-Proteina, a design model | `rfd4p/rfd4p` |
-| [`msap/`](msap/README.md) | MSA Pairformer: residue contacts from an alignment | `msap/msap` |
-| [`plm/`](plm/README.md) | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library, not a command) | |
-| [`grad/`](grad/README.md) | Training: the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | `grad/train-of3` |
-| `cpp/` | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | |
+| `./cf-af3` | AlphaFold 3 and eight models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1. Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
+| `./cf-af2` | AlphaFold 2: the five monomer models and the five multimer models | [`af2/`](af2/README.md) |
+| `./cf-ef2` | ESMFold2 (600M and 300M): a fold from the sequence alone, no alignment | [`ef2/`](ef2/README.md) |
+| `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
+| `./cf-rfd4p` | RFD4-Proteina, a design model | [`rfd4p/`](rfd4p/README.md) |
+| `./cf-msap` | MSA Pairformer: residue contacts from an alignment | [`msap/`](msap/README.md) |
+| `grad/train-of3` | Training: the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | [`grad/`](grad/README.md) |
+| | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library) | [`plm/`](plm/README.md) |
+| | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
 
-Each folder's README is the full reference: every option, what each model takes, and how it was checked.
+The commands are built into the top of the checkout. Each folder holds a port's source, its gate (`gate.py`) and
+its README, which is the full reference: every option, what each model takes, and how it was checked.
 
 ## What you need
 
@@ -37,8 +38,8 @@ Each folder's README is the full reference: every option, what each model takes,
 ```
 git clone https://github.com/sokrypton/colabfold-cuda
 cd colabfold-cuda
-bash build.sh                 # AF3, AF2 and ESMFold2, for the GPU in this machine (a few minutes)
-bash build.sh bioemu2 rfd4p   # any others, by name
+bash build.sh                 # ./cf-af3, ./cf-af2 and ./cf-ef2, for the GPU in this machine (a few minutes)
+bash build.sh bioemu2 rfd4p   # any others, by name: ./cf-bioemu2, ./cf-rfd4p
 ```
 
 `build.sh` compiles for the card `nvidia-smi` reports and rebuilds only what changed. It builds the featurisers
@@ -47,11 +48,12 @@ first, and those need no GPU at all (`bash build.sh featurise`).
 ## Your first fold
 
 ```
-af3/af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
-af3/af3 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
-                  --model=boltz2 --search --out=6mrr.pdb
-af2/af2 --sequence=GWSTELEKHREEL... --search --out=6mrr-af2.pdb
-ef2/ef2 --sequence=GWSTELEKHREEL... --out=6mrr-ef2.pdb
+./cf-af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
+./cf-af3 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
+         --model=boltz2 --search --out=6mrr.pdb
+./cf-af2 --sequence=GWSTELEKHREEL... --search --out=6mrr-af2.pdb
+./cf-ef2 --sequence=GWSTELEKHREEL... --out=6mrr-ef2.pdb
+./cf-bioemu2 --sequence=GWSTELEKHREEL... --samples=10 --out=6mrr-ensemble.pdb
 ```
 
 - `--model=` picks the checkpoint, `--search` fetches alignments and templates from the ColabFold MMseqs2 server,

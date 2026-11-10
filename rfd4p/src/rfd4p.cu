@@ -1,8 +1,8 @@
 // The native CUDA port of RFD4-Proteina.
 //
-//   rfd4p <input dir> --weights=<dir> [--oracle=<dir>] [--out=<path>]
+//   cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>] [--out=<path>]
 //
-//   rfd4p --job=<spec.json> --weights=<dir> [--int8=<bundle>] [--out=<design.pdb>]
+//   cf-rfd4p --job=<spec.json> --weights=<dir> [--int8=<bundle>] [--out=<design.pdb>]
 //
 // `<input dir>` is `rfd4p/export_input.mjs`'s `model.idx`/`model.bin`: the trunk's features for
 // one sampler step, which is the differential path. `--job=` is the whole thing in one process -
@@ -51,14 +51,13 @@ struct Opts {
 
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t);
 
-/** af3/af3 beside this binary's rfd4p. */
-// The checkout's own build of an oracle: cuda/<oracle>/<oracle>, beside this binary's directory.
+/** The checkout's own build of an oracle (cf-af3, cf-af2), beside this binary (cf-rfd4p). */
 std::string oracleBinary(const std::string& oracle) {
   char self[4096];
   const ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-  std::string dir = n > 0 ? std::string(self, (size_t)n) : std::string("./rfd4p");
+  std::string dir = n > 0 ? std::string(self, (size_t)n) : std::string("./cf-rfd4p");
   dir = dir.substr(0, dir.rfind('/'));
-  return dir + "/../" + oracle + "/" + oracle;
+  return dir + "/cf-" + oracle;
 }
 
 int run(const Opts& o) {
@@ -997,8 +996,8 @@ int main(int argc, char** argv) {
     if (!strncmp(argv[i], "--job=", 6)) return jobMain(argc, argv);
   }
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
-    fprintf(stderr, "usage: rfd4p <input dir> --weights=<dir> [--oracle=<dir>]\n"
-                    "       rfd4p --job=<spec.json> --weights=<dir> [--out=<pdb>]\n");
+    fprintf(stderr, "usage: cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>]\n"
+                    "       cf-rfd4p --job=<spec.json> --weights=<dir> [--out=<pdb>]\n");
     return 1;
   }
   return foldMain(argc, argv);

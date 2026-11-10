@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the native ports for this machine's GPU, and the native featurisers beside them:
 #
-#   bash build.sh [af3] [af2] [ef2] [bioemu2] (af3, af2 and ef2 when none is named: cuda/<port>/<port>)
+#   bash build.sh [af3] [af2] [ef2] [bioemu2] (af3, af2 and ef2 when none is named: cf-<port>)
 #   bash build.sh msap                         (MSA Pairformer: contacts from an alignment, built only when named)
 #   bash build.sh featurise                    (the featurisers alone: no GPU, no nvcc)
 #
@@ -9,7 +9,7 @@
 # resolve-templates - host C++, no GPU, a job JSON in and each port's input out, byte for byte the page's) are built
 # first and always, so a fold needs no Node at all.
 # Each port is compiled for the card nvidia-smi reports (sm_75 a T4, sm_89 an L4, sm_80 an A100), the three
-# in parallel, each to a temporary file moved into place only when whole - so cuda/<port>/<port> either
+# in parallel, each to a temporary file moved into place only when whole - so cf-<port> either
 # does not exist or is a finished binary, and a fold never starts on half of one. While it runs,
 # /tmp/localfold-cuda-build holds this script's pid (python/localfold/worker.py waits on it rather than
 # refusing a fold that arrives mid-build); the log is /tmp/localfold-cuda-build.log. A port already
@@ -127,12 +127,12 @@ for port in "${ports[@]}"; do
   # AF3 - the page's default model, so usually the first fold - at full priority and the others niced: a
   # Colab VM has two cores and three compiles, and the first fold waits only on its own port's binary
   prio=""; [ "$port" = af3 ] || prio="nice -n 10"
-  out="$here/$port/$port"
+  out="$here/cf-$port"
   # (the stamp is the card AND the sources - every port includes af3/src's shared headers - so a
   # checkout that changed a kernel rebuilds rather than keep the last binary)
   # (and the weight walks in cpp/featurise, which af3 and af2 include)
   # (msap is built on ef2's kernels, so their headers are its sources too; it links no featuriser)
-  # (bioemu2 is built on them too, and links the featuriser: `bioemu2 --job=...`)
+  # (bioemu2 is built on them too, and links the featuriser: `cf-bioemu2 --job=...`)
   # (the object a port links, and the stamp file that says it is the current one: the link waits
   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
@@ -144,7 +144,7 @@ for port in "${ports[@]}"; do
   # 🔴 AND ITS FEATURISER'S SOURCES ARE IN THE STAMP, because it LINKS that object. The stamp
   # below hashes `cpp/featurise` - the AF3 lineage's - and rfd4p's pipeline lives in
   # `cpp/rfd4p/featurise`, so a change there rebuilt `rfd4p-featurise` and left
-  # `rfd4p` linked against the PREVIOUS object. A structure job featurised correctly
+  # `cf-rfd4p` linked against the PREVIOUS object. A structure job featurised correctly
   # through the standalone binary and refused through the fold one, with nothing in the diff to
   # explain it. Same shape as the stamp that hashed five files while the structure path lived
   # in three more.

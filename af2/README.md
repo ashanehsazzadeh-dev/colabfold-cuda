@@ -22,8 +22,8 @@ difference against the browser is the network's, never the featuriser's, and no 
 
 ```
 bash build.sh af2                          # once: the binary for this GPU (and the featuriser it links)
-af2/af2 --sequence=GWSTELEKHREEL... --search --out=6mrr.pdb
-af2/af2 --sequence=<barnase>:<barstar> --model=model_1_multimer_v3 --search --out=1brs.pdb
+./cf-af2 --sequence=GWSTELEKHREEL... --search --out=6mrr.pdb
+./cf-af2 --sequence=<barnase>:<barstar> --model=model_1_multimer_v3 --search --out=1brs.pdb
 ```
 
 One command runs the whole protocol in one process: the model's weights are downloaded the first time, the
@@ -124,7 +124,7 @@ Downloaded once into `model/`, `model-multimer/` and `model-{mono,multi}-<N>-del
 
 ### On Colab and the website
 
-The website's Colab backend folds with this binary: `python/localfold/worker.py` keeps the model resident (`af2 - --serve=<dir>`)
+The website's Colab backend folds with this binary: `python/localfold/worker.py` keeps the model resident (`cf-af2 - --serve=<dir>`)
 and streams every pass to the page. See docs/WEB.md.
 
 
@@ -509,7 +509,7 @@ one job after another. Separate processes are separate CUDA contexts, which the 
 MPS: slower than in turn); one process's streams overlap, and every AF2 thread already has its own
 (`STREAM` is `cudaStreamPerThread`, built `--default-stream per-thread`). So:
 
-- `af2 --multi <args> :: <args> :: ...` runs each group's `foldMain` on a thread - its own bundle and
+- `cf-af2 --multi <args> :: <args> :: ...` runs each group's `foldMain` on a thread - its own bundle and
   delta, warm-up and `--serve` directory. Every mutable global and function-level static the AF2 build reads is
   `LF_TLS` (`thread_local` in this binary only: AF3's cuBLAS warm-up and weight-upload threads read them as the
   process's, so there it is nothing).

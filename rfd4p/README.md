@@ -5,7 +5,7 @@ in one process with no JavaScript** - the featuriser, the trunk, the autoencoder
 the flow sampler are all here, and all held to `cpu/rfd4p/` and `shared/rfd4p/` stage by stage.
 
 ```
-./cuda/rfd4p/rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb --fast
+./cf-rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb --fast
 generated 53 residues, 265 atoms over 25 steps (52 trunk passes) -> design.pdb
   sampling 0.42 s
 ```
@@ -44,7 +44,7 @@ with all 53 inside [3.6, 4.0]**, radius of gyration 10.3 A for a 54-mer.
 node rfd4p/export_weights.mjs rfd4p/weights-f32 --include=all   # 4,371 entries, 1.7 GB (trunk, decoder, encoder)
 node rfd4p/export_input.mjs  rfd4p/data --oracle=rfd4p/oracle
 bash build.sh rfd4p
-./cuda/rfd4p/rfd4p rfd4p/data --weights=rfd4p/weights-f32 --oracle=rfd4p/oracle
+./cf-rfd4p rfd4p/data --weights=rfd4p/weights-f32 --oracle=rfd4p/oracle
 ```
 
 On `custom_cath_monomer` (54 tokens, the one preset that needs no structure), against the float32
@@ -337,8 +337,8 @@ featurises before it folds, so a condition spec goes in and a structure comes ou
 else on the path.
 
 ```
-rfd4p/rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb
-rfd4p/rfd4p --job=<job.json> --int8=model-rfd4p-int8 --out=design.pdb
+./cf-rfd4p --job=<job.json> --weights=rfd4p/weights-f32 --out=design.pdb
+./cf-rfd4p --job=<job.json> --int8=model-rfd4p-int8 --out=design.pdb
 ```
 
 🔴 **THE SECOND LINE IS A WHOLE DESIGN WITH NO FLOAT CHECKPOINT**, which is the difference between
@@ -431,7 +431,7 @@ layouts, the condition registry and its enums, the CATH maps), and
 
 ## A design's metrics, as upstream's evaluation computes them
 
-`rfd4p --job=<job> --metrics=<file.json>` writes upstream's inline design metrics for
+`cf-rfd4p --job=<job> --metrics=<file.json>` writes upstream's inline design metrics for
 the design it just wrote, keyed as upstream keys them (`clash_metrics.frac_atoms_clashing_1p5A`,
 `sse_accuracy.overall_accuracy`, ...), and the pre-oracle verdict filter by filter; the design
 page computes the same (shared/rfd4p/metrics.js), shows a line of it under each candidate and
@@ -648,8 +648,8 @@ alone - and scores the refold: the oracle's confidences (`oracle.overall_plddt`,
 ...) and the pass criteria (`ppi.pass`, `motif_scaffold.pass`, ...), each under the job's
 `metrics_tags` (`unconditional_refolding`, `ppi_refolding`, `dna_refolding`, `sm_binder_refolding`,
 `motif_scaffold_refolding`, ...). Upstream runs DeepMind's AlphaFold 3 in a container for that
-(`refolding_oracles/af3.yaml`), or AlphaFold 2 (`af2.yaml`); `rfd4p --refold` runs ours
-(`af3/af3`) and `--refold=af2` ours of the other (`af2/af2`), writing
+(`refolding_oracles/af3.yaml`), or AlphaFold 2 (`af2.yaml`); `cf-rfd4p --refold` runs ours
+(`./cf-af3`) and `--refold=af2` ours of the other (`./cf-af2`), writing
 `<design>.refold.json` and, under `<design>_refold/`, the job, the fold's files and the refolded
 structure (`src/oracle.h`).
 
@@ -706,7 +706,7 @@ design with our AF2 as upstream's worker folds it with ColabFold's - `model_1_pt
 sequences grouped), three recycles and the multimer's 0.5 A early stop, the template from the
 design's coordinates-with-insertion - and summarises the fold as upstream's `_chain_summary` does:
 per-chain pLDDT and PAE, and each chain's pTM and each pair's ipTM recomputed from the PAE logits
-(`af2 --raw-confidences`) with DeepMind's `predicted_tm_score`, in numpy's own float32
+(`cf-af2 --raw-confidences`) with DeepMind's `predicted_tm_score`, in numpy's own float32
 summation order (a bucket-padded PAE is a strided view, which numpy sums 8192 elements of whole
 rows at a time) and rounding (`chain_pair_iptm` is a float32 array). `check-rfd4p-oracle.py
 --oracle=af2` holds our AF2's featurised input to upstream's own `build_raw_features_from_payload`
@@ -966,7 +966,7 @@ pinned checkpoint revision) found, and this round fixed:
     which is what every structure preset writes and what the contig-only subset could not say.
     `applyConditions` writes those selections onto the atoms
     (`featurise/conditions.h`), every dtype the presets use. **A job that names an input
-    structure FOLDS natively now** - `rfd4p --job=<spec with an input>` reads the
+    structure FOLDS natively now** - `cf-rfd4p --job=<spec with an input>` reads the
     mmCIF, runs the fourteen stages and samples, 67 tokens of 1PRW at CA-CA 3.798 A - and the
     featuriser is byte-exact against `export_input.mjs` on both routes.
     Its output carries the INPUT's own residue numbering and chain letters, so a motif still
@@ -1207,7 +1207,7 @@ pinned checkpoint revision) found, and this round fixed:
 
     🔴 **AND `build.sh` WITH NO ARGUMENTS DOES NOT BUILD rfd4p** (`ports=(af3 af2 ef2)`),
     while the featuriser-binary block sits OUTSIDE the port loop - so every `bash build.sh`
-    in this campaign rebuilt `rfd4p-featurise` and left `rfd4p` alone. A structure job
+    in this campaign rebuilt `rfd4p-featurise` and left `cf-rfd4p` alone. A structure job
     featurised correctly through the standalone binary and refused through the fold one, with
     nothing in the diff to explain it; the fold binary was eight hours old. **And the fold
     binary's own stamp hashed `cpp/featurise` while rfd4p LINKS

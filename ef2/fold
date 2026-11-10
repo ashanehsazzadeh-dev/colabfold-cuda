@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # The native ESMFold2 (ef2-fast-600m) in one command:
 #
-#   ef2/fold <out.pdb> --sequence=<SEQ>[:<SEQ>...] [-- <ef2 flags>]
+#   ef2/fold <out.pdb> --sequence=<SEQ>[:<SEQ>...] [-- <cf-ef2 flags>]
 #   ef2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
 #   ef2/fold cam.pdb --job=fixtures/af3-jobs/calmodulin_4calcium.json --model=ef2-fast-300m
 #
-# A wrapper over the standalone binary, `ef2/ef2 --out=<out.pdb> <flags>` (cpp/featurise/standalone.h),
+# A wrapper over the standalone binary, `./cf-ef2 --out=<out.pdb> <flags>` (cpp/featurise/standalone.h),
 # which it builds if it is missing: --model=ef2-fast-600m (the default: the experimental tier the page ships),
 # ef2-fast-300m (its 300M sibling), their published bundles fetched once - or one of the released models,
 # ef2-fast and ef2 (ESMFold2 itself, with its MSA encoder), from their local exports (README.md, "The released models").
@@ -15,5 +15,5 @@ here="$(cd "$(dirname "$0")" && pwd)"
 out="$1"; shift
 args=()
 for a in "$@"; do [ "$a" = "--" ] || args+=("$a"); done
-[ -x "$here/ef2" ] || bash "$here/../build.sh" ef2 >&2
-exec "$here/ef2" --out="$out" "${args[@]}"
+[ -x "$here/../cf-ef2" ] || bash "$here/../build.sh" ef2 >&2
+exec "$here/../cf-ef2" --out="$out" "${args[@]}"

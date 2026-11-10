@@ -21,10 +21,10 @@ Every module but the outer product, the input embeddings and the heads is one ES
 ## Use
 
 ```
-bash build.sh msap                                  # msap/msap
+bash build.sh msap                                  # ./cf-msap
 ~/venv_msap/bin/python tools/export_msap.py              # msap/weights (needs torch; the checkpoint is fetched
                                                          #   by MSAPairformer.from_pretrained(weights_dir=~/msap/weights))
-msap/msap --a3m=x.a3m --out=x/            # x/cb_contacts.npy, confind_contacts.npy [L][L],
+./cf-msap --a3m=x.a3m --out=x/            # x/cb_contacts.npy, confind_contacts.npy [L][L],
                                                          #   logits.npy [L][26], subsample.a3m
 ```
 
@@ -96,7 +96,7 @@ The greedy stage does the selecting. A redundancy cut before it is quadratic in 
 - every module of layer 0 and the pair and MSA after chosen layers;
 - the heads.
 
-`msap --oracle=<dump> --check` reads the same tokens and compares every stage. The numbers below are relative RMS:
+`cf-msap --oracle=<dump> --check` reads the same tokens and compares every stage. The numbers below are relative RMS:
 
 | 5CAJ, 512 × 261 | float32 | `--fast` |
 |---|---|---|

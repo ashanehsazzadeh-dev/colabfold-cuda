@@ -121,7 +121,7 @@ def oracle_cases():
 
 
 def run_oracle(data, fast):
-    cmd = [os.path.join(HERE, "ef2"), data, f"--weights={os.path.join(HERE, 'weights')}",
+    cmd = [os.path.join(REPO, "cf-ef2"), data, f"--weights={os.path.join(HERE, 'weights')}",
            f"--oracle={data}/oracle-f32att", "--atom-f32", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
@@ -142,7 +142,7 @@ def served_arm():
     sys.path.insert(0, os.path.dirname(HERE))
     from served import served, split, weights
     trunk, tower = weights("ef2-fast-600m")
-    server = [os.path.join(HERE, "ef2"), "-", f"--fold-bundle={trunk}", f"--esmc-bundle={tower}", "--fast",
+    server = [os.path.join(REPO, "cf-ef2"), "-", f"--fold-bundle={trunk}", f"--esmc-bundle={tower}", "--fast",
               "--warm=96,800"]
     jobs = []
     for case in fold_cases():
