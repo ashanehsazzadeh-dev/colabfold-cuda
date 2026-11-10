@@ -6,7 +6,7 @@
              distogram, the denoiser's static context, every denoise level and the propagation arm) held to
              1e-5 in float32 (they are 1e-7..5e-6) and 5e-3 in --fast (2e-3..3e-3). A dump that is missing is
              skipped and says so: dumps are gitignored, made by hand.
-  folds    - real targets through bioemu2/fold (--fast, the int8 blob, 200 steps, 5 samples, seed 0), held
+  folds    - real targets through ./cf-bioemu2 (--fast, the int8 blob, 200 steps, 5 samples, seed 0), held
              to gate-baseline.json: 6MRR's CA RMSD to its crystal (each sample's, the mean and the best), the
              bond geometry of a ligand, an atomised phosphoserine and two nucleic chains (af3/bonds.py: rms
              against the CCD's ideals), the equilibrium mode and a propagation chain from a sample.
@@ -16,7 +16,7 @@
     python3 bioemu2/gate.py                 # both arms against the baseline
     python3 bioemu2/gate.py --write         # re-record the fold baseline
     python3 bioemu2/gate.py --only=folds    # one arm (or a case name)
-    python3 bioemu2/gate.py --weights-f32=<dir> --weights=<dir>   # (the oracle's float32 blob; the folds' int8)
+    python3 bioemu2/gate.py --weights-f32=<dir> --weights=<dir>   # (the oracle's float32 blob; the folds' weights dir)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -111,7 +111,7 @@ def fold(name, inputs, flags=()):
     pdb = os.path.join(TMP, name + ".pdb")
     for f in glob.glob(os.path.join(TMP, name + "*.pdb")):
         os.remove(f)
-    p = subprocess.run([os.path.join(HERE, "fold"), pdb, *inputs, "--", "--samples=5", "--steps=200", "--seed=0", *flags],
+    p = subprocess.run([os.path.join(REPO, "cf-bioemu2"), f"--out={pdb}", *inputs, "--samples=5", "--steps=200", "--seed=0", *flags],
                        capture_output=True, text=True)
     text = p.stdout + p.stderr
     if p.returncode or not os.path.exists(pdb):
@@ -128,7 +128,7 @@ def bonds(pdb, codes):
 
 def fold_cases(weights):
     crystal = os.path.join(FIX, "6mrr-crystal.pdb")
-    w = [f"--weights={weights}"] if weights else []
+    w = [f"--weights-dir={weights}"] if weights else []
     cases = {}
 
     def score6mrr(samples):
@@ -150,7 +150,7 @@ def propagation(weights):
     start = os.path.join(TMP, "6mrr.pdb")
     if not os.path.exists(start):
         return {"error": "no 6mrr fold to propagate from (run the folds arm)"}
-    w = [f"--weights={weights}"] if weights else []
+    w = [f"--weights-dir={weights}"] if weights else []
     samples, text, timing = fold("6mrr-propagate", ["--job=" + os.path.join(JOBS, "6mrr.json"), "--propagate-from=" + start,
                                                     "--lag-ns=1", "--propagation-steps=2"], w)
     if not samples:

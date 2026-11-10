@@ -9,7 +9,7 @@ cpp/featurise/standalone.o
 cpp/featurise/*.stamp
 cpp/featurise/*.building
 
-# what a checkout keeps beside the code (fetch-weights' default directory is the checkout):
+# what a checkout may keep beside the code (bundles a tool exports or is handed, oracle dumps):
 # the published bundles, af3-any-model's blobs, wwPDB's dictionary, oracle dumps
 model-*
 /model

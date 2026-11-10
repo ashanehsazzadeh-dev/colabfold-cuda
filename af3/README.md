@@ -167,7 +167,7 @@ can poll the directory.
 
 ### Weights
 
-Downloaded once into `af3am-<model>/` in the directory `--weights-dir=<dir>` names, else in the checkout the binary was built in (`~/.cache/localfold` for a binary copied out of its checkout). The download is locked, so two folds
+Downloaded once into `af3am-<model>/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. The download is locked, so two folds
 asking at once share one, and an interrupted one leaves nothing that reads as finished. `cpp/featurise/fetch-weights <model>`
 fetches without folding (it takes `--weights-dir` too).
 
@@ -176,7 +176,7 @@ fetches without folding (it takes `--weights-dir` too).
 A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By
 default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd` -
 as the website does - so a new component needs the network once. To fold with none:
-- `cpp/featurise/fetch-weights ccd` (`localfold-fetch ccd` from the wheel) downloads the whole dictionary once into
+- `cpp/featurise/fetch-weights ccd` (`cf-fetch ccd` from the wheel) downloads the whole dictionary once into
   the weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no
   `--ccd` needed;
 - or `--ccd=<components.cif>` names a dictionary you already have (AlphaFold 3 installs carry one; `.gz` works,

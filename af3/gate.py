@@ -90,7 +90,7 @@ def run(name, model, inputs, fold, ref, codes=None):
     pdb = os.path.join(TMP, name + ".pdb")
     if os.path.exists(pdb):
         os.remove(pdb)
-    cmd = [os.path.join(HERE, "fold"), pdb, f"--model={model}", *inputs, "--", *fold]
+    cmd = [os.path.join(REPO, "cf-af3"), f"--out={pdb}", f"--model={model}", *inputs, *fold]
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     m = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text)

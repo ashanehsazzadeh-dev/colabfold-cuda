@@ -261,7 +261,7 @@ WEIGHTS
 A refusal is one line, 'Error: ...', and a nonzero exit. More: bioemu2/README.md.
 )";
 
-// the help, its own command named as it was run (af3/af3 from a checkout, af3 installed by LocalFold's wheel)
+// the help, its own command named as it was run (./cf-af3 from a checkout, cf-af3 on the PATH from LocalFold's wheel)
 static std::string helpFor(const std::string& port, const std::string& cmd) {
   std::string h = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
   for (size_t at = h.find("{cmd}"); at != std::string::npos; at = h.find("{cmd}", at + cmd.size())) h.replace(at, 5, cmd);

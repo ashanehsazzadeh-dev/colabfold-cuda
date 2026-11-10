@@ -64,8 +64,9 @@ first, and those need no GPU at all (`bash build.sh featurise`).
 
 ## Weights and their terms
 
-A model's weights download the first time it is used. They go to this checkout, or to `--weights-dir=<dir>`; a
-binary copied out of the checkout uses `~/.cache/localfold`. They come from the bundles LocalFold publishes and from
+A model's weights download the first time it is used, into `~/.cache/localfold` (or `--weights-dir=<dir>`), where
+every binary - and LocalFold, and colabfold-metal on a Mac - finds the same copy. They come from the bundles LocalFold
+publishes and from
 [af3-any-model](https://huggingface.co/sokrypton/af3-any-model).
 
 **The weights are not this repository's, and each carries its authors' licence.** Check it before any use beyond

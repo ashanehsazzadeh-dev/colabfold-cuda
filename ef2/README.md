@@ -20,8 +20,8 @@ ligands, SMILES and modified residues included - writing the same files byte for
 Beside it every fold writes AlphaFold 3's `<stem>_confidences.json` (the expected PAE, `token_plddts`,
 the token layout) and `<stem>_summary_confidences.json` (pTM, ipTM, mean pLDDT), as af3 does -
 what the CUDA backend (python/localfold/worker.py) hands the page. The 300M checkpoint folds through the
-same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-300m-int3`; `ef2/fold
-x.pdb --model=ef2-fast-300m --job=<job.json>`).
+same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-300m-int3`; `./cf-ef2
+--out=x.pdb --model=ef2-fast-300m --job=<job.json>`).
 
 ## Guide
 
@@ -94,8 +94,7 @@ step (step SSSS of NNNN). Files land complete, so a viewer can poll the director
 ### Weights
 
 Downloaded once into `model-esmfold2-int5/` and `model-esmc-600m-int3/` (300M: `model-ef2-fast-300m-int5/`,
-`model-esmc-300m-int3/`) in the directory `--weights-dir=<dir>` names, else in the checkout the binary was built in
-(`~/.cache/localfold` for a binary copied out of its checkout). `cpp/featurise/fetch-weights ef2-fast-600m`
+`model-esmc-300m-int3/`) in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. `cpp/featurise/fetch-weights ef2-fast-600m`
 fetches without folding (it takes `--weights-dir` too).
 
 ### Ligand and residue definitions (the CCD)
@@ -103,7 +102,7 @@ fetches without folding (it takes `--weights-dir` too).
 A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By
 default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd` -
 as the website does - so a new component needs the network once. To fold with none:
-- `cpp/featurise/fetch-weights ccd` (`localfold-fetch ccd` from the wheel) downloads the whole dictionary once into
+- `cpp/featurise/fetch-weights ccd` (`cf-fetch ccd` from the wheel) downloads the whole dictionary once into
   the weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no
   `--ccd` needed;
 - or `--ccd=<components.cif>` names a dictionary you already have (AlphaFold 3 installs carry one; `.gz` works,
@@ -129,12 +128,12 @@ and streams the trunk's contacts and every sampler frame to the page. See docs/W
 ## Run, in detail
 
 ```
-ef2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
-ef2/fold 1brs.pdb --sequence=<A>:<D>                  # chains joined by ':'
-ef2/fold gol.pdb --sequence=<SEQ> --ligands=GOL --modify=SEP@3
-ef2/fold dna.pdb --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
-ef2/fold lig.pdb --sequence=<SEQ> "--smiles=OCC(O)CO"
-ef2/fold kras.pdb --job=fixtures/af3-jobs/kras_g12c_sotorasib.json
+./cf-ef2 --out=6mrr.pdb --sequence=GWSTELEKHREEL...
+./cf-ef2 --out=1brs.pdb --sequence=<A>:<D>                  # chains joined by ':'
+./cf-ef2 --out=gol.pdb --sequence=<SEQ> --ligands=GOL --modify=SEP@3
+./cf-ef2 --out=dna.pdb --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
+./cf-ef2 --out=lig.pdb --sequence=<SEQ> "--smiles=OCC(O)CO"
+./cf-ef2 --out=kras.pdb --job=fixtures/af3-jobs/kras_g12c_sotorasib.json
 ```
 
 
@@ -176,8 +175,8 @@ python3 tools/export_esmfold2_trunk.py --esmfold2 esmfold2-fast-600m --out model
 The same binary folds biohub's two released checkpoints, which the page does not ship (their tower is ESM-C 6B):
 
 ```
-ef2/fold 6mrr.pdb --model=ef2-fast --sequence=GWSTELEKHREEL...
-ef2/fold 6mrr.pdb --model=ef2 --sequence=GWSTELEKHREEL... --a3m=<one A3M per protein chain>
+./cf-ef2 --out=6mrr.pdb --model=ef2-fast --sequence=GWSTELEKHREEL...
+./cf-ef2 --out=6mrr.pdb --model=ef2 --sequence=GWSTELEKHREEL... --a3m=<one A3M per protein chain>
 ```
 
 What they add over the experimental tier:

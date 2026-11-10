@@ -7,7 +7,7 @@
 // Each port's main hands a command whose first argument is a flag here (its old first argument, a featurised
 // input directory, is still taken as it was - the resident server and the tests use it). This:
 //   1. fetches the model's published weights if they are not on disk (fetch.h: the page's own bytes) - into
-//      --weights-dir=<dir> when given, else the checkout the binary was built in (~/.cache/localfold out of one),
+//      --weights-dir=<dir> when given, else ~/.cache/localfold,
 //   2. featurises the input IN THIS PROCESS on a thread - the page's featuriser, byte for byte (the same code as
 //      cpp/featurise/<port>-featurise, which tools/check-native-featuriser.py holds to the JavaScript) - into a
 //      temporary directory, while the port starts CUDA and puts the weights on the device (--wait-input),

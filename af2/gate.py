@@ -1,6 +1,6 @@
 """The native AlphaFold 2's regression gate, three arms:
 
-  folds    - real targets through af2/fold (--fast), scored against the deposited structure
+  folds    - real targets through ./cf-af2 (--fast), scored against the deposited structure
              (af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
   oracles  - every af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
@@ -28,6 +28,14 @@ REPO = os.path.dirname(HERE)
 FIX = os.path.join(REPO, "fixtures")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
 TMP = os.environ.get("GATE_TMP", "/tmp/af2-gate")
+# On a Mac the same cases fold through colabfold-metal's ./cf-af2 (this file is the same in both repositories),
+# held to this chip's own baseline (gate_baseline.py) with the A100's printed beside it
+METAL = sys.platform == "darwin"
+if METAL:
+    sys.path.insert(0, REPO)
+    import gate_baseline  # noqa: E402
+    A100, BASELINE = BASELINE, gate_baseline.baseline(HERE, write="--write" in sys.argv)
+    TMP = os.environ.get("GATE_TMP", "/tmp/metal-native-af2-gate")
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
@@ -85,7 +93,7 @@ def run_fold(name, inputs, ref):
     pdb = os.path.join(TMP, name + ".pdb")
     if os.path.exists(pdb):
         os.remove(pdb)
-    p = subprocess.run([os.path.join(HERE, "fold"), pdb, *inputs], capture_output=True, text=True)
+    p = subprocess.run([os.path.join(REPO, "cf-af2"), f"--out={pdb}", *inputs], capture_output=True, text=True)
     text = p.stdout + p.stderr
     # the FINAL line (each pass prints its own "  pass k/n: mean pLDDT ..." first, and the first of those is not the fold)
     m = re.search(r"^mean pLDDT ([\d.]+)\s+pTM ([\d.nan]+)", text, re.M)
@@ -129,6 +137,9 @@ def main():
     write = "--write" in sys.argv
     only = next((a.split("=", 1)[1].split(",") for a in sys.argv if a.startswith("--only=")), None)
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
+    if METAL and os.path.exists(A100):
+        a100 = json.load(open(A100))
+        print("A100 baseline: " + ", ".join(f"{k} {v.get('rmsd')} / {v.get('plddt')}" for k, v in sorted(a100.items())))
     failed = 0
     if not only or "folds" in only or any(c[0] in only for c in fold_cases()):
         for name, inputs, ref in fold_cases():
@@ -140,7 +151,7 @@ def main():
                 verdict, failed = "FAILED: " + got["error"], failed + 1
             elif want and not write:
                 ok = abs(got["plddt"] - want["plddt"]) <= TOL_PLDDT and got["rmsd"] is not None \
-                    and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, TOL_RMSD_REL * want["rmsd"])
+                    and abs(got["rmsd"] - want["rmsd"]) <= max(TOL_RMSD, (0.1 if METAL and want["plddt"] < 50 else TOL_RMSD_REL) * want["rmsd"])
                 verdict = ("ok" if ok else "MOVED") + f" (baseline {json.dumps(want)})"
                 failed += not ok
             if write and "error" not in got:

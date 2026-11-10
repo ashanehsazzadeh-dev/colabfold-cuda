@@ -410,7 +410,7 @@ int main(int argc, char** argv) {
   if (self == "bioemu2-featurise") return bioemu2Main(argc, argv);
   if (self == "resolve-templates") return resolveMain(argc, argv);
   if (self == "chem-probe") return chemMain();
-  if (self == "fetch-weights" || self == "localfold-fetch") return fetchMain(argc, argv);   // (the wheel's name for it)
+  if (self == "fetch-weights" || self == "cf-fetch") return fetchMain(argc, argv);   // (the wheel's name for it)
   if (self == "msa-search") return msaMain(argc, argv);
   fprintf(stderr, "featurise: run as af3-featurise, af2-featurise, ef2-featurise, bioemu2-featurise, resolve-templates, fetch-weights or msa-search (not %s)\n", self.c_str());
   return 2;

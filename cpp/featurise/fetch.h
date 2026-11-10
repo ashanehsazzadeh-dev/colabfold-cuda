@@ -90,20 +90,9 @@ inline void makeDirs(const std::string& dir) {
   if (system(("mkdir -p " + search::shellQuote(dir)).c_str()) != 0) throw std::runtime_error("cannot create " + dir);
 }
 
-// Where the weights live by default (a command's --weights-dir names another): the checkout this binary was built in
-// (it sits at <checkout>/cf-<port> or <checkout>/cpp/featurise/<tool>, and a checkout is the directory
-// holding cpp/featurise), where every wrapper and gate keep them; ~/.cache/localfold for a binary copied out of its
-// checkout. (LocalFold's worker passes its own --weights-dir.)
+// Where the weights live by default (a command's --weights-dir names another): ~/.cache/localfold, for every binary
+// wherever it sits - a checkout, a wheel, either backend - so all of them share one copy of each model.
 inline std::string home() {
-  char self[4096];
-  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-  if (n > 0) {
-    std::string dir(self, (size_t)n);
-    for (int up = 0; up < 3 && dir.rfind('/') != std::string::npos; ++up) {
-      dir = dir.substr(0, dir.rfind('/'));                     // <exe's dir>, then its parents
-      if (!dir.empty() && exists(dir + "/cpp/featurise/fetch.h")) return dir;
-    }
-  }
   const char* user = std::getenv("HOME");
   if (!user || !*user) throw std::runtime_error("no HOME to keep the weights under: name a directory with --weights-dir");
   return std::string(user) + "/.cache/localfold";

@@ -6,8 +6,8 @@
 #   af3/fold 5caj.pdb --sequence=<SEQ> --a3m=5caj.a3m --template=5caj.pdb:A
 #   af3/fold 6mrr.pdb --model=protenix2 --sequence=<SEQ>
 #
-# --model=<name> picks the model (default af3): af3-any-model's own published int8 blob (af3am-<name>/, fetched
-# once by cpp/featurise/fetch-weights; chai1 with ESM2 3B's beside it), read through its weight walk
+# --model=<name> picks the model (default af3): af3-any-model's own published int8 blob (fetched once by
+# cpp/featurise/fetch-weights into ~/.cache/localfold; chai1 with ESM2 3B's beside it), read through its weight walk
 # (cpp/featurise/af3_weights.h). A single fold is the standalone binary, `./cf-af3 --out=<out.pdb> <flags>`
 # (cpp/featurise/standalone.h: the weights fetched, the input featurised in the same process).
 # AlphaFold 3's are Google DeepMind's, for academic non-commercial use: the first fetch asks you to accept its
@@ -45,11 +45,12 @@ if [ -z "$batch" ] && [ -z "$serve" ] && ! { [ -f "/tmp/af3-serve-$model-$(id -u
   [ -x "$here/../cf-af3" ] || bash "$repo/build.sh" af3 >&2
   exec "$here/../cf-af3" --out="$out" --model="$model" "${inputs[@]}" "${foldflags[@]}"
 fi
-"$repo/cpp/featurise/fetch-weights" "$model" >/dev/null || exit 1      # (chai1: ESM2 3B too; a no-op once here)
-wflags=(--bundle="$repo/af3am-$model" --family="$model"); dialect=(--family="$model")
-if [ "$model" = chai1 ]; then
-  wflags+=(--esm-bundle="$repo/af3am-esm2")
-fi
+# the weights where fetch-weights keeps them (~/.cache/localfold, or --weights-dir): its "<model>: <dir>" lines, chai1's
+# second its ESM2 3B (a no-op once fetched)
+mapfile -t wdirs < <("$repo/cpp/featurise/fetch-weights" "$model" | sed -n "s|^$model: \(/.*\)$|\1|p")
+[ ${#wdirs[@]} -gt 0 ] || { echo "fetch-weights $model named no weights" >&2; exit 1; }
+wflags=(--bundle="${wdirs[0]}" --family="$model"); dialect=(--family="$model")
+[ ${#wdirs[@]} -lt 2 ] || wflags+=(--esm-bundle="${wdirs[1]}")
 [ -x "$here/../cf-af3" ] || bash "$repo/build.sh" af3 >&2
 featurise=("$repo/cpp/featurise/af3-featurise")
 serve_dir="/tmp/af3-serve-$model-$(id -u)"

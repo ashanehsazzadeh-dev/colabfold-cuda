@@ -114,7 +114,7 @@ maps). Files land complete, so a viewer can poll the directory.
 
 ### Weights
 
-Downloaded once into `model/`, `model-multimer/` and `model-{mono,multi}-<N>-delta/` in the directory `--weights-dir=<dir>` names, else in the checkout the binary was built in (`~/.cache/localfold` for a binary copied out of its checkout). `cpp/featurise/fetch-weights model_3_ptm ...` fetches without folding (it takes `--weights-dir` too).
+Downloaded once into `model/`, `model-multimer/` and `model-{mono,multi}-<N>-delta/` in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names. `cpp/featurise/fetch-weights model_3_ptm ...` fetches without folding (it takes `--weights-dir` too).
 
 ### Limits and errors
 
@@ -131,13 +131,13 @@ and streams every pass to the page. See docs/WEB.md.
 ## Run, in detail
 
 ```
-af2/fold ub.pdb --job=fixtures/af3-jobs/ubiquitin_monomer.json --model=model_3_ptm   # any of the ten
-af2/fold 6mrr.pdb --sequence=GWSTELEKHREEL...
-af2/fold 5caj.pdb --sequence=<SEQ> --a3m=fixtures/5caj-a.a3m
-af2/fold 5caj.pdb --sequence=<SEQ> --template=fixtures/5caj-crystal.pdb:A
-af2/fold 1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 \
+./cf-af2 --out=ub.pdb --job=fixtures/af3-jobs/ubiquitin_monomer.json --model=model_3_ptm   # any of the ten
+./cf-af2 --out=6mrr.pdb --sequence=GWSTELEKHREEL...
+./cf-af2 --out=5caj.pdb --sequence=<SEQ> --a3m=fixtures/5caj-a.a3m
+./cf-af2 --out=5caj.pdb --sequence=<SEQ> --template=fixtures/5caj-crystal.pdb:A
+./cf-af2 --out=1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 \
     --template=fixtures/1brs-crystal.pdb:A+D
-af2/fold 1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 --search
+./cf-af2 --out=1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 --search
 ```
 
 

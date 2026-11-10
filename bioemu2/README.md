@@ -24,12 +24,12 @@ There is **no confidence head** in this checkpoint: the PDB's B-factors are zero
 
 ```
 bash build.sh bioemu2                     # the binary for this GPU
-bioemu2/fold out.pdb --job=fixtures/bioemu2/6mrr.json
-bioemu2/fold out.pdb --sequence=GWSTELEKHREEL... -- --samples=8 --steps=200 --seed=3
+./cf-bioemu2 --out=out.pdb --job=fixtures/bioemu2/6mrr.json
+./cf-bioemu2 --out=out.pdb --sequence=GWSTELEKHREEL... --samples=8 --steps=200 --seed=3
 ```
 
-`fold` featurises into a scratch directory and folds with `--fast`; the int8 weights (490 MB) are fetched once into
-`<checkout>/af3am-bioemu2` (`cpp/featurise/fetch-weights bioemu2`, pinned in fetch.h) unless `--weights=<dir>`
+It featurises into a scratch directory and folds with `--fast`; the int8 weights (490 MB) are fetched once into
+`~/.cache/localfold/af3am-bioemu2` (`cpp/featurise/fetch-weights bioemu2`, pinned in fetch.h) unless `--weights=<dir>`
 names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle).
 
 | input flag (export_input.mjs) | |
