@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -114,27 +115,39 @@ def run(name, model, inputs, fold, ref, codes=None):
 def served_seeds():
     """🔴 A RESIDENT SERVER MUST FOLD A JOB AT THAT JOB'S --seed: it parsed the flag and then folded at its own
     start-up seed, so two folds of one input at two seeds were one fold (fixed 2026-10-30). Every case above runs
-    in a fresh process and cannot see it. Returns a problem, or None."""
-    fold = os.path.join(HERE, "fold")
-    # (`--serve` itself says whether one was up: a stopped server's pid file outlives it, and folds with no server
-    # behind them run in fresh processes, where the seed always worked - which is how this case first passed on
-    # the broken binary)
-    up = "already serving" in subprocess.run([fold, "--serve"], check=True, capture_output=True, text=True).stdout
+    in a fresh process and cannot see it. Through the binary's own resident mode - `./cf-af3 --serve=<dir>`, then
+    each fold handed to it with `--server=<dir>` - and the third fold, seed 1 again, must also be a fresh fold's.
+    Returns a problem, or None."""
+    binary, serve = os.path.join(REPO, "cf-af3"), os.path.join(TMP, "served-seeds")
+    log = open(os.path.join(TMP, "served-seeds.log"), "w")
+    server = subprocess.Popen([binary, f"--serve={serve}", "--steps=25"], stdout=log, stderr=subprocess.STDOUT)
     try:
+        for _ in range(600):
+            if server.poll() is not None or "serving" in open(log.name).read():
+                break
+            time.sleep(0.1)
+        if server.poll() is not None:
+            return "the resident server did not start: " + open(log.name).read().strip()[-200:]
         out = {}
         for tag, seed in (("a", 1), ("b", 2), ("c", 1)):
             pdb = os.path.join(TMP, f"served-seed-{tag}.pdb")
-            subprocess.run([fold, pdb, f"--sequence={SEQ_6MRR}", "--", "--steps=25", f"--seed={seed}"],
+            subprocess.run([binary, f"--server={serve}", f"--sequence={SEQ_6MRR}", f"--seed={seed}", f"--out={pdb}"],
                            check=True, capture_output=True)
             out[tag] = [l for l in open(pdb) if l.startswith("ATOM")]
+        cold = os.path.join(TMP, "served-seed-cold.pdb")
+        subprocess.run([binary, f"--sequence={SEQ_6MRR}", "--steps=25", "--seed=1", f"--out={cold}"],
+                       check=True, capture_output=True)
         if out["a"] == out["b"]:
             return "seeds 1 and 2 folded the same structure on the resident server"
         if out["a"] != out["c"]:
             return "seed 1 folded twice on the resident server came back different"
+        if out["a"] != [l for l in open(cold) if l.startswith("ATOM")]:
+            return "seed 1 on the resident server is not a fresh process's seed 1"
         return None
     finally:
-        if not up:
-            subprocess.run([fold, "--stop"], capture_output=True)
+        server.terminate()
+        server.wait()
+        log.close()
 
 
 def served_arm():

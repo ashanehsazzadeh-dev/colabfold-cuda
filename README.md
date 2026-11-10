@@ -61,6 +61,9 @@ first, and those need no GPU at all (`bash build.sh featurise`).
 - Besides the PDB (or mmCIF), a fold writes AlphaFold 3's confidence files: pLDDT, PAE, PDE, pTM and ipTM, and the
   ranking score.
 - The KRAS job above takes about 1.6 s on an A100 once its weights are on disk.
+- Many AF3 folds: `./cf-af3 --batch=<file>` folds every line (`<out.pdb> <input flags>`) in one process, and
+  `./cf-af3 --serve=<dir>` keeps a model loaded so each `./cf-af3 --server=<dir> --job=...` is a warm fold (about
+  0.5 s for a small protein).
 
 ## Weights and their terms
 

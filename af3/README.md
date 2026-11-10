@@ -200,11 +200,11 @@ The website's Colab backend (`notebooks/localfold.ipynb`) folds with this binary
 resident (`cf-af3 - --serve=<dir>`) and streams every trunk pass and diffusion frame to the page. See docs/WEB.md.
 
 
-## The `fold` wrapper, search and templates, in detail
+## Search and templates, in detail
 
 ```
-af3/fold kras.pdb --job=fixtures/af3-jobs/kras_g12c_sotorasib.json -- --samples=5
-af3/fold 5caj.pdb --sequence=<SEQ> --a3m=fixtures/5caj-a.a3m
+./cf-af3 --out=kras.pdb --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --samples=5
+./cf-af3 --out=5caj.pdb --sequence=<SEQ> --a3m=fixtures/5caj-a.a3m
 ```
 
 
@@ -532,11 +532,12 @@ alone, residues paired by aligning the sequences (a numbering gap in the referen
 
 ## Many inputs
 
-`af3/fold --batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`) in one
-`af3` process (`af3 dir1,dir2,... --out=a.pdb,b.pdb` underneath): the weights load once and every
+`./cf-af3 --batch=<file>` folds every line of `<file>` (`<out.pdb> <input flags>`, quoted as a shell would; the
+command's own input and fold flags apply to every line) in one process (`dir1,dir2,... --out=a.pdb,b.pdb`
+underneath, each line featurised on a thread while the ones before it fold): the weights load once and every
 fold after the first skips CUDA's start-up, the weight upload and the first fold's warm-up, and
 each input folds as soon as its export lands - three folds in 2.4 s where three commands take 4.4.
-Each input's outputs are byte-identical to folding it alone. A single `fold` command starts `af3`
+Each input's outputs are byte-identical to folding it alone. A single fold starts the trunk
 before the export too (`--wait-input`), so the CUDA context and the weight upload overlap it, and
 returns once the outputs are written rather than after the driver has released the process's
 device memory (`--detach-output`: a quarter second), and the weights go up through pinned buffers
@@ -547,12 +548,12 @@ a command, of which the fold is
 
 ## A resident af3
 
-`af3/fold --serve` starts one `af3` (`--serve=DIR`) that keeps the weights on the device and
-every kernel and cuBLAS plan warm; until `af3/fold --stop`, every ordinary `fold` command
-for that model featurises its input (the native featuriser starts in milliseconds, where the Node exporter it
-replaced needed a resident process of its own) and hands it to the server as a job (per-job
-`--samples`, `--steps`, `--recycles`, `--seed`) - 6MRR 0.53 s a command, against 1.00 s starting
-both each time. The outputs are byte-identical either way.
+`./cf-af3 --serve=<dir> [--model=<model>]` stays up with that model's weights on the device and every kernel and
+cuBLAS plan warm (it writes `<dir>/model` and `<dir>/pid`; stop it with Ctrl-C or a signal). Each
+`./cf-af3 --server=<dir> --job=... --out=...` then featurises its input for the server's model and hands it over as a
+job (per-job `--samples`, `--steps`, `--recycles`, `--seed`; `--out` and `--frames` made absolute), waits, prints the
+server's output and exits with its status - 6MRR 0.46-0.52 s a command, against ~1.5 s starting both each time. The
+outputs are byte-identical either way; it refuses a server that has stopped, nothing serving, or another model.
 
 What a warm job costs around the fold, measured through python/localfold/worker.py (AF3, 5CAJ, its crystal as the
 template, A100): 732 ms job to result, of which the trunk and the sampler were ~410. Two host costs grew as the
@@ -1367,7 +1368,7 @@ Every input converged at the earliest pass the rule allows (0.02 A on the confid
 
 ### 🔴 5,000 tokens on a 40 GB A100
 
-`af3/fold` folds a **5,000-token** chain on this A100 at a **35.0 GB** peak in 12.2 minutes (trunk
+`./cf-af3` folds a **5,000-token** chain on this A100 at a **35.0 GB** peak in 12.2 minutes (trunk
 11.0, diffusion at 100 steps 1.0, confidence 0.2), every consecutive CA-CA in band (median 3.913 A).
 4,192 tokens: 34.4 GB, 6.5 minutes. What it took, beyond the stage releases above - each only on a card
 short of room, so a fold that fits runs exactly as before (68, 262 and 1572 tokens byte-identical):

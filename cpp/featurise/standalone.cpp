@@ -2,6 +2,9 @@
 // input a standalone fold reads is byte for byte what cpp/featurise/<port>-featurise writes.
 #include <sys/file.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <chrono>
+#include <fstream>
 #include "standalone.h"
 #include "standalone_api.h"
 
@@ -83,6 +86,13 @@ FOLD
   --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk
                            pass, frame-SSSS.pdb every diffusion step
   --save-embeddings  --save-distogram
+
+MANY FOLDS
+  --batch=<file>           every line "<out> <input flags>" in this one process: the weights uploaded once, each
+                           fold after the first warm, each line featurised while the ones before it fold
+  --serve=<dir>            stay up with --model's weights resident, folding each job handed to <dir>
+  --server=<dir>           hand this fold to the cf-af3 serving <dir> and wait for it: the featurisation and a
+                           warm fold, not the weights and CUDA's start (its model is the server's)
 
 OUTPUT (for --out=fold.pdb)
   fold.pdb                        the structure (the best sample), B-factors pLDDT
@@ -302,15 +312,174 @@ static fetch::ModelWeights weightsFor(const Run& run, const std::string& port) {
   return w;
 }
 
+// ---- AlphaFold 3: a fold, a batch of them in one process, or a resident server and the folds handed to it
+
+// a --batch line as a shell splits it: words, with '...' and "..." each one word
+static std::vector<std::string> shellWords(const std::string& line) {
+  std::vector<std::string> words;
+  std::string w;
+  bool any = false;
+  for (size_t i = 0; i < line.size(); ++i) {
+    char c = line[i];
+    if (c == '\'' || c == '"') {
+      size_t end = line.find(c, i + 1);
+      if (end == std::string::npos) throw std::runtime_error("an unclosed quote in: " + line);
+      w += line.substr(i + 1, end - i - 1); i = end; any = true;
+    } else if (c == ' ' || c == '\t') {
+      if (any) { words.push_back(w); w.clear(); any = false; }
+    } else { w += c; any = true; }
+  }
+  if (any) words.push_back(w);
+  return words;
+}
+
+// a path as an absolute one: a resident server runs in another directory than the command that hands it a job
+static std::string absolute(const std::string& path) {
+  if (path.empty() || path[0] == '/') return path;
+  char cwd[4096];
+  if (!getcwd(cwd, sizeof cwd)) throw std::runtime_error("no working directory");
+  return std::string(cwd) + "/" + path;
+}
+
+static int runFold(int (*fold)(int, char**), std::vector<std::string> a) {
+  std::vector<char*> argv;
+  for (auto& x : a) argv.push_back(x.data());
+  argv.push_back(nullptr);
+  return fold((int)a.size(), argv.data());
+}
+
+// what a run's flags are without the named ones
+static std::vector<std::string> without(const std::vector<std::string>& flags, const std::set<std::string>& names) {
+  std::vector<std::string> out;
+  for (auto& f : flags) if (!names.count(flagName(f))) out.push_back(f);
+  return out;
+}
+
+// --server=<dir>: featurise here for the model a resident cf-af3 holds (--serve=<dir>), hand it the job, wait for it,
+// and say what it said - each fold then pays the featurisation and a warm fold, not the weights and CUDA's start
+static int af3Client(Run& run) {
+  const std::string dir = run.args.option("server");
+  if (!fetch::exists(dir + "/model") || !fetch::exists(dir + "/pid"))
+    throw std::runtime_error("nothing serves at " + dir + " - start one with: cf-af3 --serve=" + dir + " [--model=<model>]");
+  std::string model = readFile(dir + "/model"); while (!model.empty() && isspace((unsigned char)model.back())) model.pop_back();
+  const int pid = atoi(readFile(dir + "/pid").c_str());
+  auto alive = [pid] { return pid > 0 && kill(pid, 0) == 0; };
+  if (!alive()) throw std::runtime_error("the cf-af3 that served " + dir + " has stopped - start one with --serve=" + dir);
+  if (!run.args.option("model").empty() && run.model != model)
+    throw std::runtime_error(dir + " serves " + model + ", not " + run.model + " (one model a server)");
+  // the input, featurised for the server's model, in a directory the server can read
+  std::string in = tempDir();
+  std::vector<std::string> extra = {"--no-weights", "--family=" + model};
+  Run probe = run; probe.model = model;
+  for (auto& f : ccdFlag(probe)) extra.push_back(f);
+  featuriseAf3Into(withAll(without(run.list, {"server"}), extra)(in), in);
+  // the job: its input, then a flag a line (--out and --frames absolute)
+  std::string flags = in + "\n";
+  bool out = false;
+  for (auto& f : run.foldFlags()) {
+    std::string n = flagName(f);
+    if (n == "server") continue;
+    if (n == "out" || n == "frames") { flags += "--" + n + "=" + absolute(run.args.option(n)) + "\n"; out |= n == "out"; continue; }
+    flags += f + "\n";
+  }
+  if (!out) flags += "--out=" + absolute(run.out) + "\n";
+  std::string id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(getpid());
+  std::string base = dir + "/" + id;
+  writeText(base + ".tmp", flags);
+  if (rename((base + ".tmp").c_str(), (base + ".job").c_str()) != 0) throw std::runtime_error("cannot hand " + dir + " a job");
+  while (!fetch::exists(base + ".done")) {
+    if (!alive()) {
+      if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), stdout);
+      throw std::runtime_error("the cf-af3 serving " + dir + " stopped during this fold (its own output: " + dir + "/server.log, if it was started with one)");
+    }
+    usleep(2000);
+  }
+  if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), stdout);
+  fflush(stdout);
+  const int code = atoi(readFile(base + ".done").c_str());
+  unlink((base + ".log").c_str()); unlink((base + ".done").c_str());
+  std::string parent = in.substr(0, in.rfind('/'));
+  if (system(("rm -rf " + search::shellQuote(parent)).c_str())) {}
+  return code;
+}
+
+// --batch=<file>: every line "<out> <input flags>" in ONE process - the weights uploaded once, every fold after the
+// first warm - each line featurised on a thread while the ones before it fold (the fold waits for each in turn, and
+// stops at one whose featurisation failed)
+static std::vector<std::string> BATCH_DIRS;
+static int af3Batch(Run& run, const std::vector<std::string>& foldArgs, const std::vector<std::string>& extra,
+                    int (*fold)(int, char**), const char* argv0) {
+  std::ifstream file(run.args.option("batch"));
+  if (!file) throw std::runtime_error("cannot read " + run.args.option("batch"));
+  std::vector<std::vector<std::string>> lines;
+  std::vector<std::string> outs;
+  for (std::string line; std::getline(file, line);) {
+    std::vector<std::string> w = shellWords(line);
+    if (w.empty() || w[0][0] == '#') continue;
+    outs.push_back(w[0]);
+    w.erase(w.begin());
+    // (the command's own input flags apply to every line, after the line's own)
+    for (auto& f : run.list) if (inputFlags().count(flagName(f))) w.push_back(f);
+    lines.push_back(w);
+  }
+  if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
+  for (size_t k = 0; k < lines.size(); ++k) BATCH_DIRS.push_back(tempDir());
+  std::atexit([] {
+    for (int k = 0; !FEATURISED && k < 20000; ++k) usleep(1000);
+    if (!FEATURISED) return;
+    for (auto& d : BATCH_DIRS) if (system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
+  });
+  std::thread([lines, extra] {
+    for (size_t k = 0; k < lines.size(); ++k) {
+      try {
+        featuriseAf3Into(withAll(lines[k], extra)(BATCH_DIRS[k]), BATCH_DIRS[k]);
+      } catch (const std::exception& e) {
+        fprintf(stderr, "Error (line %zu): %s\n", k + 1, e.what()); fflush(stderr);
+        try { fetch::makeDirs(BATCH_DIRS[k]); writeText(BATCH_DIRS[k] + "/model.failed", std::string(e.what()) + "\n"); } catch (...) {}
+        break;                      // (the fold stops at this one; the folds before it stand)
+      }
+    }
+    FEATURISED = true;
+  }).detach();
+  std::string ins, os;
+  for (size_t k = 0; k < lines.size(); ++k) { ins += (k ? "," : "") + BATCH_DIRS[k]; os += (k ? "," : "") + outs[k]; }
+  std::vector<std::string> a = {argv0, ins};
+  for (auto& f : foldArgs) a.push_back(f);
+  a.push_back("--out=" + os);
+  a.push_back("--wait-input=0");
+  return runFold(fold, a);
+}
+
 static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
+  // (option(), not has(): has() matches a bare --flag, and each of these takes a value)
+  if (!run.args.option("server").empty()) return af3Client(run);
+  const bool serve = !run.args.option("serve").empty(), batch = !run.args.option("batch").empty();
+  if (serve && batch) throw std::runtime_error("--serve and --batch are two ways to fold many jobs: one at a time");
+  if (serve)
+    for (auto& f : run.list)
+      if (inputFlags().count(flagName(f)))
+        throw std::runtime_error("--serve takes no input (--" + flagName(f) + "): hand it jobs with cf-af3 --server=<dir> --job=...");
   fetch::ModelWeights w = weightsFor(run, "af3");
   std::vector<std::string> foldArgs = {"--bundle=" + w.dirs[0], "--family=" + run.model};
   if (w.dirs.size() > 1) foldArgs.push_back("--esm-bundle=" + w.dirs[1]);       // (chai-1's ESM2 3B)
   foldArgs.push_back("--fold");
   foldArgs.push_back("--fast");
-  for (auto& f : run.foldFlags()) foldArgs.push_back(f);
+  for (auto& f : without(run.foldFlags(), {"batch", "out"})) foldArgs.push_back(f);
   std::vector<std::string> extra = {"--no-weights", "--family=" + run.model};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
+  // --serve=<dir>: stay up with this model's weights resident, folding each job handed to <dir> (by --server=<dir>):
+  // which model, and which process, are written there for those commands to check
+  if (serve) {
+    const std::string dir = run.args.option("serve");
+    fetch::makeDirs(dir);
+    writeText(dir + "/model", run.model + "\n");
+    writeText(dir + "/pid", std::to_string(getpid()) + "\n");
+    std::vector<std::string> a = {argv0, "-"};
+    for (auto& f : foldArgs) a.push_back(f);
+    return runFold(fold, a);
+  }
+  if (batch) return af3Batch(run, foldArgs, extra, fold, argv0);
+  foldArgs.push_back("--out=" + run.out);
   auto args = withAll(run.list, extra);
   return featuriseAndFold(run, [args](const std::string& dir) { featuriseAf3Into(args(dir), dir); }, foldArgs, fold, argv0);
 }

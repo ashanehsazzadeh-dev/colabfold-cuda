@@ -1223,7 +1223,7 @@ static int foldMain(int argc, char** argv) {
   };
   // --detach-output: the last line is "af3: done" and stdout closes, so a caller reading it to its
   // end can return while the driver releases this process's device memory (0.25 s, the rest of the
-  // exit); af3/fold does
+  // exit); a batch reading it does
   if (!serveDir.empty()) {
     // the job's flags: --out, --samples, --steps, --sigma-max, --frames, --recycles, --seed, --seeds
     const int steps0 = steps, recycles0 = recycles, samples0 = samples, folds0 = folds;
