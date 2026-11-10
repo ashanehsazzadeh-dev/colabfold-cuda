@@ -30,7 +30,7 @@ x.pdb --model=ef2-fast-300m --job=<job.json>`).
 `--help` prints every option; with no arguments the binary prints a short usage.
 
 ```
-bash build.sh esmfold2                     # once: the binary for this GPU (and the featuriser it links)
+bash build.sh ef2                          # once: the binary for this GPU (and the featuriser it links)
 ef2/localfold-ef2 --sequence=GWSTELEKHREEL... --out=6mrr.pdb
 ef2/localfold-ef2 --job=fixtures/af3-jobs/calmodulin_4calcium.json --out=cam.pdb
 ```

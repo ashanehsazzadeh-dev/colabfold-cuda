@@ -12,7 +12,7 @@
 # where a crop does not fit without it (it parks each block's pair in host memory: free over a GH200's C2C link, ~7 GB
 # a step across PCIe at 512 tokens).
 set -uo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."   # (this repository's root)
 work=/tmp/of3-train-bench; py=python3; crops=()
 for a in "$@"; do case "$a" in --dir=*) work="${a#--dir=}" ;; --python=*) py="${a#--python=}" ;; *) crops+=("$a") ;; esac; done
 [ ${#crops[@]} -gt 0 ] || crops=(256 384 512 640 768)

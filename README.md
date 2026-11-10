@@ -1,0 +1,123 @@
+# colabfold-cuda
+
+Protein structure prediction on an NVIDIA GPU: AlphaFold 2, AlphaFold 3 and the models built on it, ESMFold2
+and BioEmu2, as native CUDA programs. Each is one command. You give it a sequence or an AlphaFold 3 job file and it
+writes a structure with its confidence scores. It downloads the weights the first time, featurises the input and
+runs the alignment search if asked, all in one process. Nothing else needs installing: no Python, no Node, no
+PyTorch or JAX.
+
+These are the native backends of [LocalFold](https://github.com/sokrypton/localfold), whose web page and Colab
+notebook fold through them. This repository also stands alone.
+
+## What is here
+
+| Folder | What it runs | Command |
+|---|---|---|
+| [`af3/`](af3/README.md) | AlphaFold 3 and eight models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1. Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | `af3/localfold-af3` |
+| [`af2/`](af2/README.md) | AlphaFold 2: the five monomer models and the five multimer models | `af2/localfold-af2` |
+| [`ef2/`](ef2/README.md) | ESMFold2 (600M and 300M): a fold from the sequence alone, no alignment | `ef2/localfold-ef2` |
+| [`bioemu2/`](bioemu2/README.md) | BioEmu2: an ensemble of structures rather than one | `bioemu2/fold` |
+| [`rfd4p/`](rfd4p/README.md) | RFD4-Proteina, a design model | `rfd4p/localfold-rfd4p` |
+| [`msap/`](msap/README.md) | MSA Pairformer: residue contacts from an alignment | `msap/localfold-msap` |
+| [`plm/`](plm/README.md) | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library, not a command) | |
+| [`grad/`](grad/README.md) | Training: the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | `grad/train-of3` |
+| `cpp/` | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | |
+
+Each folder's README is the full reference: every option, what each model takes, and how it was checked.
+
+## What you need
+
+- An NVIDIA GPU, a T4 or newer (sm_75, sm_80, sm_86, sm_89, ...).
+- Linux, the CUDA toolkit (`nvcc` and cuBLAS; built here with 12.2, and on Colab with 13), and `g++` with C++17.
+- `curl` and `gzip`, used for the weight download and the alignment search.
+- Python 3, only to run the gates.
+
+## Install
+
+```
+git clone https://github.com/sokrypton/colabfold-cuda
+cd colabfold-cuda
+bash build.sh                 # AF3, AF2 and ESMFold2, for the GPU in this machine (a few minutes)
+bash build.sh bioemu2 rfd4p   # any others, by name
+```
+
+`build.sh` compiles for the card `nvidia-smi` reports and rebuilds only what changed. It builds the featurisers
+first, and those need no GPU at all (`bash build.sh featurise`).
+
+## Your first fold
+
+```
+af3/localfold-af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
+af3/localfold-af3 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
+                  --model=boltz2 --search --out=6mrr.pdb
+af2/localfold-af2 --sequence=GWSTELEKHREEL... --search --out=6mrr-af2.pdb
+ef2/localfold-ef2 --sequence=GWSTELEKHREEL... --out=6mrr-ef2.pdb
+```
+
+- `--model=` picks the checkpoint, `--search` fetches alignments and templates from the ColabFold MMseqs2 server,
+  and `--help` lists everything else.
+- Besides the PDB (or mmCIF), a fold writes AlphaFold 3's confidence files: pLDDT, PAE, PDE, pTM and ipTM, and the
+  ranking score.
+- The KRAS job above takes about 1.6 s on an A100 once its weights are on disk.
+
+## Weights and their terms
+
+A model's weights download the first time it is used. They go to this checkout, or to `--weights-dir=<dir>`; a
+binary copied out of the checkout uses `~/.cache/localfold`. They come from the bundles LocalFold publishes and from
+[af3-any-model](https://huggingface.co/sokrypton/af3-any-model).
+
+**The weights are not this repository's, and each carries its authors' licence.** Check it before any use beyond
+research:
+
+- **AlphaFold 3** is Google DeepMind's, for academic non-commercial use only. The first download asks you to accept
+  the [terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md); setting
+  `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` accepts them.
+- **AlphaFold 2** is under DeepMind's
+  [CC BY 4.0 parameters licence](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE).
+- **RFD4-Proteina** is NVIDIA's, under NVIDIA's terms. It reads LocalFold's published int8 bundle (`--int8=`) or
+  float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
+
+## Is it right? The gates
+
+Every port is held to its reference, stage by stage, as its README records. Each port also has a regression gate:
+it folds a fixed set of cases, scores them against the deposited crystal structures in `fixtures/`, and holds each
+to a recorded baseline.
+
+```
+python3 af3/gate.py       # all nine AF3-lineage models, ligands, nucleic acids, templates, a complex
+python3 af2/gate.py
+python3 ef2/gate.py
+python3 bioemu2/gate.py
+bash grad/run_gates.sh    # the training graph (hours)
+```
+
+- A baseline is one machine's. These were recorded on an A100, and a fold does not reproduce to the last digit on
+  another GPU.
+- Each gate's `served` arm folds every case again on one long-running server, the way LocalFold's worker runs it,
+  and requires the identical structure.
+- `--write` re-records a baseline after a deliberate change.
+
+## How it fits with LocalFold and colabfold-metal
+
+- **LocalFold** carries this repository as its `cuda/` submodule. Its server and Colab notebook fold through these
+  binaries.
+- **The JavaScript references stay in LocalFold.** LocalFold's JavaScript featuriser is the reference the native
+  featurisers are held to, byte for byte, by its `npm run test:featurise`. The JavaScript exporters, the ColabFold
+  parity tools and the RFD4-Proteina gate stay there with it, so this repository has no JavaScript.
+- **[colabfold-metal](https://github.com/sokrypton/colabfold-metal)** is the same set of ports for Apple silicon.
+  `cpp/` is the same files, byte for byte, in both repositories, so a change to the featuriser merges from one to
+  the other.
+
+## Credits and licence
+
+The code is [Beerware](LICENSE). It grew inside LocalFold, so its history and its authors are LocalFold's.
+
+The models are their authors'. The ports were checked against
+[af3-any-model](https://github.com/sokrypton/alphafold3), which runs these models on one JAX code base, and against
+each model's own released code. For the method, cite the original publications, starting with AlphaFold:
+
+> Jumper J, et al. Highly accurate protein structure prediction with AlphaFold. *Nature* 596, 583–589 (2021).
+
+The `--search` alignments come from the ColabFold MMseqs2 server:
+
+> Mirdita M, et al. ColabFold: making protein folding accessible to all. *Nature Methods* 19, 679–682 (2022).

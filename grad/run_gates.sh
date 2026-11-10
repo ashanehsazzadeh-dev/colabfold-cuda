@@ -4,7 +4,7 @@
 # oracle dumps (grad/README.md); a missing bundle is reported, not skipped silently.
 #   bash grad/run_gates.sh            (from the repository root)
 set -u
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."   # (this repository's root)
 NV="nvcc -std=c++17 -arch=sm_${LOCALFOLD_SM:-80}"
 fail=0
 run() { echo "== $*"; "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst" || true; "$@" > /dev/null 2>&1 || fail=1; }
