@@ -57,6 +57,10 @@ int main(int argc, char** argv) {
   const double t = 5.0;
   std::vector<double> dx(A * 3, 0);
   auto D = of3::diffusionLoss(L, x, xt, gm, t, W, &dx);
+  // (and with the bond term off - Protenix's base training weighs it 0 - for protenix_loss_reference.py)
+  std::vector<double> dx0(A * 3, 0);
+  of3::DiffusionWeights W0; W0.bond = 0;
+  const auto D0 = of3::diffusionLoss(L, x, xt, gm, t, W0, &dx0);
   {
     // the device's smooth LDDT against the host's (the trainer's path)
     of3dev::SmoothLddt sl; sl.init(L, xt, gm);
@@ -115,5 +119,6 @@ int main(int argc, char** argv) {
   put(out + "/lDg.bin", lDg); put(out + "/lPl.bin", lPl); put(out + "/lPde.bin", lPde); put(out + "/lPae.bin", lPae); put(out + "/lRs.bin", lRs);
   put(out + "/dx.bin", dx); put(out + "/gDg.bin", gDg); put(out + "/gPl.bin", gPl); put(out + "/gPde.bin", gPde); put(out + "/gPae.bin", gPae); put(out + "/gRs.bin", gRs);
   put(out + "/values.bin", {D.mse, D.bond, D.lddt, D.total, dg, pl, pde, pae, rs, t, (double)n, (double)dense});
+  put(out + "/dx0.bin", dx0); put(out + "/values0.bin", {D0.mse, D0.lddt, D0.total});
   return 0;
 }

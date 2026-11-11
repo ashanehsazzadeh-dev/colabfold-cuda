@@ -38,11 +38,13 @@ build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu -lnccl
+build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/test-of3loss -O2 grad/test_of3loss.cu
 build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
 build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
 build grad/test-boltz2crop -O2 grad/test_boltz2crop.cu
+build grad/test-protenixcrop -O2 grad/test_protenixcrop.cu
 build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu
 build grad/test-plm -O2 grad/test_plm.cu
 build grad/test-plm-f64 -O2 -DGRAD_F64 grad/test_plm.cu
@@ -228,6 +230,28 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
       run grad/train-boltz2 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=20 --lr=1e-4 --warmup=1 --smoke
     fi
+  fi
+  # Protenix's recipe (train-protenix, recipe_protenix.h): OpenFold3's losses against Protenix's own (protenix/model/loss.py,
+  # imported and called: a bytedance/Protenix checkout at ~/beta/protenix-src, run in ~/venv_protenix) on the kitchen sink
+  # featurised for protenix2; its crop against Protenix's own CropData under replayed draws; and 6MRR's smoke
+  if [ $2 = protenix2 ]; then
+    ks=grad/data/protenix2-kitchen-sink
+    [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
+    mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case
+    cr=grad/data/protenix2-crop
+    mkdir -p $cr && run grad/test-protenixcrop --input=$ks/input --out=$cr
+    if [ -d "$HOME/beta/protenix-src/protenix" ] && [ -x "$HOME/venv_protenix/bin/python" ]; then
+      run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_loss_reference.py $ks/case
+      run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_crop_oracle.py $cr
+      run grad/test-protenixcrop --replay=$cr
+    else echo "== protenix_loss_reference.py, protenix_crop_oracle.py: no Protenix checkout (~/beta/protenix-src) or ~/venv_protenix here"; fi
+    ex=grad/data/train-6mrr-$2
+    mkdir -p $ex
+    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
+           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
+      fixtures/6mrr-crystal.pdb > $ex/truth.txt
+    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
+    run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
   fi
 done
 run grad/test-atom-f64

@@ -64,8 +64,9 @@ what every method shares - the network composed from the bundle, the example's p
 batching and memory planning, the optimiser, the checkpoints, data parallelism, validation - as a template over a
 recipe, which decides only what is the method's: its crop settings, the rollout's sampler and steps, the truth each loss
 reads, the losses and their weights, which parameters train, its learning rate, its smoke gate's question.
-`train-of3` is OpenFold3's recipe (`recipe_of3.h`), `train-boltz2` Boltz-2's (`recipe_boltz2.h`, below); each takes
-only its own flags (`--bond` the first, `--stage` the second) and refuses the other's by name. There is no AlphaFold 3
+`train-of3` is OpenFold3's recipe (`recipe_of3.h`), `train-boltz2` Boltz-2's (`recipe_boltz2.h`, below),
+`train-protenix` Protenix's (`recipe_protenix.h`, below: OpenFold3's recipe with Protenix's differences overridden); each
+takes only its own flags (`--bond` the first, `--stage` the second) and refuses another's by name. There is no AlphaFold 3
 recipe - DeepMind never published its training - so AF3's parameters train by OpenFold3's. The split moved no number:
 the smoke runs read as they did, 6MRR af3 0.3598 -> 0.1206, boltz2 0.330 -> 0.075 and 1.350 -> 1.135 (0.073 and 1.166
 since Boltz-2's own crop, whose draws move the random stream).
@@ -326,6 +327,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
 |---|---|---|
 | openbind0 | (above) | (above) |
 | af3 (`model-af3-full-f32`) | 3.2e-7, 1.3e-7 | 0.360 -> 0.121 |
+| protenix2 (`model-protenix2-f32`) | - | 0.424 -> 0.137 (`train-protenix`, Protenix's recipe) |
 | boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.330 -> 0.073 (`train-boltz2`, its structure stage; `train-of3`'s OpenFold3 losses read 0.331 -> 0.092); `train-boltz2 --stage=confidence` 1.350 -> 1.166, the held tensors unchanged |
 
 - **AlphaFold 3** - its bundle is af3.bin's own parameters (no tensor tied, nothing derived but the Fourier embedding's
@@ -339,6 +341,32 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   term the head barely moves the rest, and training it on these targets recalibrates it.
   AF3's weight terms allow modifying the parameters and forbid training on AlphaFold 3's OUTPUT, so a training set
   must hold no AF3 prediction (make_of3_dataset.py's are deposited structures).
+- 🔴 **Protenix** - `train-protenix` trains protenix2 (Protenix-v2, 464.7 M parameters) by bytedance/Protenix's own
+  recipe (runner/train.py, protenix.py's `main_train_loop`, configs_base.py, train_demo.sh; a checkout at
+  `~/beta/protenix-src`). 🔴 **Its base losses ARE OpenFold3's** - shown, not assumed: `protenix_loss_reference.py`
+  imports Protenix's own loss classes and calls them on test-of3loss's case (the kitchen sink featurised for
+  protenix2), each loss's atoms chosen by Protenix's own `AddAtomArrayAnnot` on a biotite AtomArray built from it, and
+  `of3loss.h` agrees: distogram and PDE 1.1e-11 (Protenix's eps 1e-6 against 1e-8), pLDDT and resolved 1e-16, smooth
+  LDDT 7.8e-11, the mse 1.8e-8 and the whole diffusion gradient 3.5e-7 (Protenix aligns in float32). Its bins look
+  different (it counts boundaries 2.3125-21.6875 where OpenFold3 takes the nearest centre over 2-22) and are the same
+  partition. Watched failing with OpenFold3's distogram edges put on Protenix's side (gradient 0.64) and pLDDT's
+  nucleotide radius at 15 A (1.22). What is Protenix's own, in `recipe_protenix.h`: PAE and the bond term weighed ZERO
+  (`alpha_pae` 0, `alpha_bond` 0 - its fine-tuning stages turn them on, and those are not ported); the confidence terms
+  on any example with a resolution of 0.1-4.0 A, whatever its set (no distillation or disordered-set rules); 1 + U{0..9}
+  cycles (N_cycle 10, drawn U{1..N_cycle}); the confidence head's pairformer undropped (`pairformer_dropout` 0, where
+  OpenFold3's is 0.25 - the core asks its recipe now); 64 diffusion samples (protenix-v2's `diffusion_batch_size`); max
+  lr 1e-3 after 2,000 warmup steps (train_demo.sh); and **its crop** (`protenixcrop.h`, `CropData`): around the
+  sampled chain or interface (`preferred=`, else every chain), contiguous / spatial / spatial-interface 0.2 / 0.4 / 0.4
+  with the options its training dataset passes - ligands and non-standard residues kept whole, the last fragment
+  dropped rather than cut, metal ions out of a contiguous crop - the spatial distances in float32 with 1e-3 x the token
+  index added to break ties, and no chain crop. Held by `test-protenixcrop` + `protenix_crop_oracle.py` to Protenix's
+  own `CropData` (its random.choices, torch.randint and torch.randperm wrapped and replayed): **600 of 600 the same
+  tokens** on the kitchen sink packed in a sphere (137 contiguous, 238 spatial, 225 interface; five metal ions),
+  watched failing without the tie-break noise (569) and with metals kept (1 of 137 contiguous). Still OpenFold3's: the
+  truth's permutation (`of3perm.h`; Protenix's is its own chain and atom permutation, matched to the mini-rollout too -
+  not yet held to it) and the sampler (AF3's, the bundle's, as Protenix's inference). Not emulated: Adam's coupled
+  `weight_decay` 1e-8, and the scheduler's first decay one step later than Protenix's. 🔴 **Protenix's README says the
+  Protenix-v2 WEIGHTS are proprietary** ("not released under any open-source license"); the code is Apache 2.0.
 - **Boltz-2** - composed here too: its target_feat (the encoder's columns plus six token tables, `targetFeatAtomOnly`)
   and its fused template features (each slot's sparse feature rows, cropped with the rest; training's template draw
   keeps k = U{0..l} of the real slots whole, the rest weighing zero - a fused row carries both residues' restypes

@@ -14,7 +14,8 @@
 struct Of3Recipe {
   static constexpr const char* prog = "train-of3";
   static constexpr const char* defaultFamily = "openbind0";
-  int samples = 48; double maxLr = 1.8e-3;
+  int samples = 48, maxRecycles = 3; long warmup = 1000; double maxLr = 1.8e-3;
+  double confidenceDropout = 0.25;   // (the confidence head's pairformer, as every pairformer-style stack)
   static constexpr double distWeight = 3e-2, confWeight = 1e-4;
   of3::DiffusionWeights DW;
 

@@ -22,7 +22,8 @@
 struct Boltz2Recipe {
   static constexpr const char* prog = "train-boltz2";
   static constexpr const char* defaultFamily = "boltz2";
-  int samples = 32; double maxLr = 5e-4;
+  int samples = 32, maxRecycles = 3; long warmup = 1000; double maxLr = 5e-4;   // (recycling_steps, lr_warmup_no_steps)
+  double confidenceDropout = 0.25;   // (confidence_model_args' pairformer dropout)
   std::string stage = "structure";
   bool structure = true, confidence = false;
   static constexpr double distWeight = 3e-2, bfWeight = 1e-3;

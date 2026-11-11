@@ -1,0 +1,71 @@
+// Protenix's training recipe (bytedance/Protenix: runner/train.py, protenix/model/protenix.py's main_train_loop,
+// configs/configs_base.py, train_demo.sh), for train_core.cuh - grad/train-protenix, protenix2's parameters (Protenix-v2,
+// configs_model_type.py's "protenix-v2"). OpenFold3's recipe where Protenix's is the same, and here only where it
+// is not:
+//   the losses    OpenFold3's (of3loss.h) - held to Protenix's own loss functions by protenix_loss_reference.py:
+//                 the diffusion terms to 1.8e-8 (Protenix aligns in float32), the heads to 1e-11 - at Protenix's base
+//                 weights: 4 (w(t) mse + smooth LDDT), 0.03 distogram, 1e-4 pLDDT, PDE and resolved, PAE and the bond
+//                 term ZERO (alpha_pae 0, alpha_bond 0: its fine-tuning stages turn them on); the confidence terms
+//                 on any example whose resolution is 0.1-4.0 A, whatever its set
+//   the crop      Protenix's (protenixcrop.h, CropData): around the sampled chain or interface (the example's
+//                 preferred=, else every chain), contiguous / spatial / spatial-interface 0.2 / 0.4 / 0.4, ligands
+//                 kept whole, metal ions out of a contiguous crop; no chain crop
+//   the trunk     1 + U{0..9} cycles (N_cycle 10, drawn U{1..N_cycle}); the confidence head's pairformer undropped
+//                 (pairformer_dropout 0)
+//   the update    64 diffusion samples (protenix-v2's diffusion_batch_size), max lr 1e-3 after 2,000 warmup steps
+//                 (train_demo.sh), Adam (0.9, 0.95), the gradient clipped at 10, the EMA 0.999
+// Not emulated: Adam's weight_decay 1e-8 (coupled L2, use_adamw false - a hundred-millionth of each weight a step);
+// the scheduler's first decay one step later (Protenix decays at step 50,000 itself, OpenFold3's from 50,001).
+#pragma once
+#include "recipe_of3.h"
+#include "protenixcrop.h"
+
+struct ProtenixRecipe : Of3Recipe {
+  static constexpr const char* prog = "train-protenix";
+  static constexpr const char* defaultFamily = "protenix2";
+  ProtenixRecipe() { samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; }
+
+  bool arg(const char*) { return false; }   // (no --bond: Protenix's base training weighs it 0)
+  bool configure(const std::string& family, bool) {
+    if (family != "protenix2") { fprintf(stderr, "%s: Protenix's recipe trains protenix2 (Protenix-v2): --family=protenix2\n", prog); return false; }
+    return true;
+  }
+  bool chainCrop(const Example&) const { return false; }
+  std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
+    std::vector<int> centre(base.n);
+    for (int t = 0; t < base.n; ++t) centre[t] = L.atomized[t] ? L.start[t] : L.lddtRep[t];
+    const auto tok = pxcrop::tokens(base.n, base.dense, base.asym.data(), centre, L.exists, base.uid.data(), base.xt, base.gm);
+    // (the reference chains: the example's preferred chain or interface, by pxcrop::tokens's numbering; else every one)
+    std::vector<int> ref;
+    for (int t = 0; t < base.n; ++t) {
+      const bool want = base.preferred.empty() || std::count(base.preferred.begin(), base.preferred.end(), base.asym[t]);
+      if (want && !std::count(ref.begin(), ref.end(), tok[t].chain)) ref.push_back(tok[t].chain);
+    }
+    pxcrop::Draws D;
+    D.choice = [&](const std::vector<double>& w) {
+      double s = 0; for (double v : w) s += v;
+      double r = std::uniform_real_distribution<double>(0, s)(gen);
+      for (size_t i = 0; i < w.size(); ++i) { if (r < w[i]) return (int)i; r -= w[i]; }
+      return (int)w.size() - 1;
+    };
+    D.randint = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi - 1)(gen); };
+    D.randperm = [&](int m) { std::vector<int> p(m); for (int i = 0; i < m; ++i) p[i] = i; std::shuffle(p.begin(), p.end(), gen); return p; };
+    pxcrop::Crop C;
+    try { C = pxcrop::crop(tok, budget, ref, D); }
+    catch (const std::exception& x) { fprintf(stderr, "%s: %s: Protenix's crop: %s\n", prog, base.input.c_str(), x.what()); exit(1); }
+    if (C.keep.empty()) { fprintf(stderr, "%s: %s: Protenix's crop kept no token\n", prog, base.input.c_str()); exit(1); }
+    strategy = C.method;
+    return C.keep;
+  }
+  Ex begin(const Example& full, const Example&, const of3::Layout&) const {
+    Ex x; x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0; return x;
+  }
+  // (alpha_pae 0: no PAE term, its gradient none)
+  void confidenceLosses(const Ex&, const Example& e, const of3::Layout& Lay, const g::af3::ConfidenceHead& ch,
+                        const std::vector<double>& xp, const g::real* const lg[4], double w, std::vector<double>* const gr[4], Losses& L) const {
+    L.plddt = of3::plddtLoss(Lay, xp, e.xt, e.gm, lg[0], ch.PB, w, gr[0]->data());
+    L.pde = of3::pdeLoss(Lay, xp, e.xt, e.gm, lg[1], ch.NB, w, gr[1]->data());
+    L.pae = 0;
+    if (lg[3]) L.resolved = of3::resolvedLoss(Lay, e.gm, lg[3], w, gr[3]->data());
+  }
+};

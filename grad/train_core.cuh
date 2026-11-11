@@ -34,7 +34,7 @@
 //   nvcc -O2 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/train-of3 grad/train_of3.cu -lcublas -lcublasLt -ldl -lcurand -lnccl
 //   (grad/train-boltz2: grad/train_boltz2.cu, the same)
 //   grad/train-of3 --bundle=model-openbind0-f32 --family=openbind0 --examples=<file> [--steps=N] [--batch=1]
-//       [--crop=384] [--samples=N] [--lr=X] [--warmup=1000] [--save=<ckpt>] [--save-every=N]
+//       [--crop=384] [--samples=N] [--lr=X] [--warmup=N] [--max-recycles=N] [--save=<ckpt>] [--save-every=N]
 //       [--resume=<ckpt>] [--seed=1] [--init=bundle|of3] [--tf32] [--bf16] [--bf16-confidence] [--mem] [--diffusion-saves=auto|keep|recompute] [--offload-pairs] [--transition-chunk=64] [--no-dropout] [--max-kept-saves=N] [--val=<file>] [--smoke]
 //       [--sample-batch=8|auto] [--source=<map>]   and the recipe's own: train-of3 [--bond=0], train-boltz2 [--stage=structure|confidence]
 // --check-tc-bwd=k: the tcgen05 grid backward's gradients against bwdBf's (the example cropped)
@@ -773,7 +773,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   // for 95 GB; each block's saves grow as n^2, so a crop keeps what its spare holds)
   struct { int keep = 0; double perNN = 0; } pfSeen;
   int sampleBatch = 8;   // the diffusion samples a denoiser pass (--sample-batch; 0, --sample-batch=auto: as many as the room holds)
-  int maxRecycles = 3;   // OpenFold3's num_recycles: a step runs 1 + U{0..max} cycles (--max-recycles)
+  int maxRecycles = -1;  // a step runs 1 + U{0..max} cycles (--max-recycles; the recipe's: OpenFold3's num_recycles 3)
   int checkBatch = -1;
   int steps = 30, samples = 48, batch = 1, crop = 384, saveEvery = 0, checkCkpt = -1, checkPerm = -1, checkBf16 = -1, checkConfs = -1, checkChunk = -1, checkTcBwd = -1; std::string init = "bundle";
   bool dropout = true, dropInFixed = false, bf16Trunk = false, bf16Confidence = false, offloadPairs = false;
@@ -782,7 +782,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   bool sameDraws = false;   // --same-draws: every rank rank 0's examples and draws (the averaging's check: one process's step)   // (dropInFixed: --check-ckpt's fixed draws with the masks on)
   std::string valPath; int valEvery = 0, valSamples = 5, valSteps = 200, valCrop = 1536; unsigned seed = 1; bool smoke = false, ckpt = true;
   int maxKept = 1 << 30;   // --max-kept-saves=N: at most N pairformer blocks' saves kept past the forward (0: every block recomputed - OpenFold3's blocks_per_ckpt 1, the memory-minimal arm)
-  double lrMax = 0; long warmup = 1000;
+  double lrMax = 0; long warmup = -1;
   bool samplesSet = false, lrSet = false;
   for (int i = 1; i < argc; ++i) {
     auto opt = [&](const char* k) { const size_t l = strlen(k); return !strncmp(argv[i], k, l) ? argv[i] + l : nullptr; };
@@ -841,6 +841,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   if (!rec.configure(family, !sourceDir.empty())) return 1;
   if (!samplesSet) samples = rec.samples;
   if (!lrSet) lrMax = rec.maxLr;
+  if (warmup < 0) warmup = rec.warmup;
+  if (maxRecycles < 0) maxRecycles = rec.maxRecycles;
   std::vector<std::string> lines;
   {
     std::ifstream f(examplesPath); std::string l;
@@ -1451,7 +1453,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       msaB[k].pairHalf.dropRate = on ? 0.25f : 0; msaB[k].pairHalf.dropSeed = base * 1000 + 200 + k;
     }
     for (size_t k = 0; k < tm.blocks.size(); ++k) { tm.blocks[k].dropRate = on ? 0.25f : 0; tm.blocks[k].dropSeed = base * 1000 + 300 + k; }
-    for (size_t k = 0; k < ch.blocks.size(); ++k) { ch.blocks[k].dropRate = on ? 0.25f : 0; ch.blocks[k].dropSeed = base * 1000 + 400 + k; }
+    for (size_t k = 0; k < ch.blocks.size(); ++k) { ch.blocks[k].dropRate = on ? (float)rec.confidenceDropout : 0; ch.blocks[k].dropSeed = base * 1000 + 400 + k; }
   };
   long stepIndex = 0;   // (an example's index in the run, all ranks alike: the synced recycle draw's key)
   // pinned host buffers that grow to the largest call's (the confidence logits and their gradients), and the event their
