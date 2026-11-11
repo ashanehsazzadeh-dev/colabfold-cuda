@@ -880,11 +880,14 @@ inline void denoisePost(Denoiser& m, const AtomBatch& b, DenoiseSave& s, const r
 }
 inline DenoiseSave denoiseForward(Denoiser& m, const AtomBatch& b, const real* trunkSingle, const real* trunkPair,
                                   const real* targetFeat, const real* seqMask, const real* x, real sigma, const int* ri,
-                                  const int* ti, const int* asym, const int* ent, const int* sym, real* out) {
+                                  const int* ti, const int* asym, const int* ent, const int* sym, real* out,
+                                  const real* condSingle = nullptr, const real* condPair = nullptr) {
+  // (condSingle / condPair: the trunk outputs the conditioning reads, where they are not the encoder's - OpenFold3's
+  // use_conditioning off zeroes the conditioning's alone, diffusion_conditioning.py)
   const int n = b.tokens, P = m.enc.perToken;
   DenoiseSave s{}; s.n = n;
   denoiseScales(s, sigma);
-  s.cs = condForward(m.cond, trunkSingle, trunkPair, targetFeat, ri, ti, asym, ent, sym, sigma, n);
+  s.cs = condForward(m.cond, condSingle ? condSingle : trunkSingle, condPair ? condPair : trunkPair, targetFeat, ri, ti, asym, ent, sym, sigma, n);
   denoisePre(m, b, s, trunkSingle, x, ARENA.get((size_t)n * P));
   real* trOut = ARENA.get((size_t)n * P);
   {
@@ -974,7 +977,8 @@ inline void denoiseBackPre(Denoiser& m, const AtomBatch& b, const DenoiseSave& s
 }
 // dout [atoms, 3] -> every parameter; dtrunkSingle, dtrunkPair, dtargetFeat, dx (added; any may be null)
 inline void denoiseBackward(Denoiser& m, const AtomBatch& b, const DenoiseSave& s, const real* trunkSingle, const real* seqMask,
-                            const real* dout, real* dtrunkSingle, real* dtrunkPair, real* dtargetFeat, real* dx) {
+                            const real* dout, real* dtrunkSingle, real* dtrunkPair, real* dtargetFeat, real* dx,
+                            bool condFromTrunk = true) {
   Scratch scratch;
   const int n = s.n, Cs = m.cond.Cs, P = m.enc.perToken;
   const size_t nn = (size_t)n * n;
@@ -983,7 +987,8 @@ inline void denoiseBackward(Denoiser& m, const AtomBatch& b, const DenoiseSave& 
   real *dtok = ARENA.get((size_t)n * P), *dsF = ARENA.zeros((size_t)n * Cs), *dpc = ARENA.zeros(nn * m.cond.Cz);
   transformerBackward(m.tr, m.run, s.cs.sFinal, seqMask, s.cs.pairOut, g.dtrOut, dtok, dsF, dpc);
   denoiseBackPre(m, b, s, g, trunkSingle, dtok, dsF, dpc, dtrunkSingle, dx);
-  condBackward(m.cond, s.cs, dpc, dsF, dtrunkSingle, dtrunkPair, dtargetFeat);
+  // (condFromTrunk false: the conditioning read zeros, so the trunk takes none of its cotangent)
+  condBackward(m.cond, s.cs, dpc, dsF, condFromTrunk ? dtrunkSingle : nullptr, condFromTrunk ? dtrunkPair : nullptr, dtargetFeat);
 }
 
 // S samples at once (OpenFold3's diffusion batch): one pair conditioning, each sample's own noise level in its single
@@ -1054,13 +1059,14 @@ inline int groupSize(const AtomBatch& b, int C, int S) {
 inline DenoiseBatch denoiseBatchForward(Denoiser& m, const AtomBatch& b, const real* trunkSingle, const real* trunkPair,
                                         const real* targetFeat, const real* seqMask, const std::vector<const real*>& xs,
                                         const std::vector<real>& sigmas, const int* ri, const int* ti, const int* asym,
-                                        const int* ent, const int* sym, const std::vector<real*>& outs, int G = 0) {
+                                        const int* ent, const int* sym, const std::vector<real*>& outs, int G = 0,
+                                        const real* condSingle = nullptr, const real* condPair = nullptr) {
   DenoiseBatch B; B.S = (int)xs.size(); B.n = b.tokens;
   const int n = b.tokens, P = m.enc.perToken, Cs = m.cond.Cs, S = B.S;
   B.G = G = G > 0 ? std::min(G, S) : groupSize(b, m.enc.C, S);
   const size_t atoms = (size_t)n * b.dense;
   std::optional<Range> r_; r_.emplace("dn.cond");
-  B.pair = condForward(m.cond, trunkSingle, trunkPair, targetFeat, ri, ti, asym, ent, sym, sigmas[0], n);
+  B.pair = condForward(m.cond, condSingle ? condSingle : trunkSingle, condPair ? condPair : trunkPair, targetFeat, ri, ti, asym, ent, sym, sigmas[0], n);
   r_.reset(); r_.emplace("dn.encShared");
   B.enc = encShared(m.enc, b, trunkSingle, B.pair.pairOut);
   B.dec = decShared(m, b, B.enc);
@@ -1109,7 +1115,7 @@ inline DenoiseBatch denoiseBatchForward(Denoiser& m, const AtomBatch& b, const r
 // douts[k] -> every parameter; dtrunkSingle, dtrunkPair, dtargetFeat and dxs[k] (added; any may be null, dxs empty)
 inline void denoiseBatchBackward(Denoiser& m, const AtomBatch& b, const DenoiseBatch& B, const real* trunkSingle,
                                  const std::vector<const real*>& douts, real* dtrunkSingle, real* dtrunkPair,
-                                 real* dtargetFeat, const std::vector<real*>& dxs) {
+                                 real* dtargetFeat, const std::vector<real*>& dxs, bool condFromTrunk = true) {
   Scratch scratch;
   const int n = B.n, S = B.S, G = B.G, P = m.enc.perToken, Cs = m.cond.Cs, ng = (int)B.per.size();
   const size_t nn = (size_t)n * n, atoms = (size_t)n * b.dense;
@@ -1134,9 +1140,9 @@ inline void denoiseBatchBackward(Denoiser& m, const AtomBatch& b, const DenoiseB
     denoiseBackPre(m, B.at(j).b, B.per[j], g[j], trunkSingle, dtokS + k0 * n * P, dsFS + k0 * n * Cs, dpc, dtrunkSingle,
                    dxS ? dxS + k0 * atoms * 3 : nullptr, &eg);
   }
-  { Range rc_("dnb.condSingle"); condSingleBatchBackward(m.cond, B.cs, B.scal, S, dsFS, dtrunkSingle, dtargetFeat); }
+  { Range rc_("dnb.condSingle"); condSingleBatchBackward(m.cond, B.cs, B.scal, S, dsFS, condFromTrunk ? dtrunkSingle : nullptr, dtargetFeat); }
   { Range re_("dnb.encShared"); decSharedBackward(m, b, B.enc, B.dec, dsg, eg); encSharedBackward(m.enc, b, B.enc, trunkSingle, eg, dtrunkSingle, dpc); }
-  { Range rc_("dnb.cond"); condBackward(m.cond, B.pair, dpc, nullptr, nullptr, dtrunkPair, nullptr); }                  // (the one pair half)
+  { Range rc_("dnb.cond"); condBackward(m.cond, B.pair, dpc, nullptr, nullptr, condFromTrunk ? dtrunkPair : nullptr, nullptr); }   // (the one pair half)
   if (dxS) for (int k = 0; k < S; ++k) add(dxs[k], dxS + (size_t)k * atoms * 3, atoms * 3);
 }
 

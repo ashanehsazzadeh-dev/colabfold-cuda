@@ -20,6 +20,13 @@ struct Of3Recipe {
   // (of3train.cuh's rules, all OpenFold3's off: grad_manager's per-sample clip and participation mean, a zeroed gradient
   // still stepped; its recycle count drawn an example)
   bool skipIdle = false, clipAfterMean = false, emaWarm = false, cyclesPerStep = false;
+  // (initial_training.yml: use_conditioning_prob 0.8 - the diffusion conditioning on the trunk outputs - and
+  // use_confidence_emb_prob 0.8 - the trunk pair into the confidence head; model_config.py's 1.0 is inference's)
+  double conditioningProb = 0.8, confidenceEmbProb = 0.8;
+  // (float32 by default: the references train bf16-mixed, but this port's bf16 trunk is not torch's autocast - --check-bf16 reads 0.036 on 6MRR and 0.25 on 1BRS against float32 - so --bf16 is a choice, not the recipe)
+  bool bf16Trunk = false, bf16Confidence = false;
+  bool conformerPool = true;   // (a fresh conformer a featurisation: one of the example's pool)
+  int noisedUnresolved = 0;   // (an unresolved atom's noisy input 0: xl_noisy * atom_mask; see the core's noising)
   static constexpr double distWeight = 3e-2, confWeight = 1e-4;
   of3::DiffusionWeights DW;
 
@@ -64,6 +71,15 @@ struct Of3Recipe {
     keepMsaRows(e, rows);
   }
   std::vector<int> cycleRows(const Example& e, std::mt19937_64& gen, int S) const { return subsampleAllMsa(e, gen, S); }
+
+  // the templates (sample_templates, template.py): a chain of fewer than 5 tokens in the crop none, else
+  // k = min(U{0..l}, n_templates 4) of its l, drawn at random (np.random.choice: random order)
+  std::vector<int> templateDraw(int l, int tokens, std::mt19937_64& gen) const {
+    if (tokens < 5 || l == 0) return {};
+    const int k = std::min(std::uniform_int_distribution<int>(0, l)(gen), 4);
+    std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
+    std::shuffle(p.begin(), p.end(), gen); p.resize(k); return p;
+  }
 
   bool chainCrop(const Example& full) const { return !(full.set == "monomer" || full.set == "rna"); }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {

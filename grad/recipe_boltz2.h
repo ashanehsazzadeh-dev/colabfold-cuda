@@ -28,6 +28,10 @@ struct Boltz2Recipe {
   // (torch's AdamW skipping a grad-None parameter; Lightning's clip of the step's mean gradient; ema.py's warm_start;
   // the recycle count from RandomState(global_step))
   bool skipIdle = true, clipAfterMean = true, emaWarm = true, cyclesPerStep = true;
+  double conditioningProb = 1, confidenceEmbProb = 1;   // (no conditioning dropped)
+  bool bf16Trunk = false, bf16Confidence = false;   // (float32 by default, as recipe_of3.h says why)
+  bool conformerPool = true;   // (featurizerv2_train.py: a random conformer of the molecule's a residue)
+  int noisedUnresolved = 2;   // (centred on the resolved atoms, then on every real one, all noised)
   std::string stage = "structure";
   bool structure = true, confidence = false;
   static constexpr double distWeight = 3e-2, bfWeight = 1e-3;
@@ -43,6 +47,7 @@ struct Boltz2Recipe {
   bool arg(const char* a) {
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
     if (!strncmp(a, "--crop-atoms=", 13)) { cropAtoms = atoi(a + 13); return true; }
+    if (!strcmp(a, "--templates")) { useTemplates = true; return true; }
     return false;
   }
   bool configure(const std::string& family, bool hasSource) {
@@ -131,6 +136,18 @@ struct Boltz2Recipe {
   }
   std::vector<int> cycleRows(const Example& e, std::mt19937_64&, int S) const {
     std::vector<int> r(std::min(S, e.P)); for (size_t i = 0; i < r.size(); ++i) r[i] = (int)i; return r;
+  }
+
+  // the templates (trainingv2.py load_templates): structurev2.yaml trains with none (use_templates false); --templates
+  // turns Boltz-2's draw on - a chain none with probability 0.6, else randint(1, min(4, l) + 1) of its l, a random
+  // permutation's first
+  bool useTemplates = false;
+  std::vector<int> templateDraw(int l, int, std::mt19937_64& gen) const {
+    const int m = std::min(4, l);
+    if (!useTemplates || m == 0 || std::uniform_real_distribution<double>(0, 1)(gen) < 0.6) return {};
+    const int k = std::uniform_int_distribution<int>(1, m)(gen);
+    std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
+    std::shuffle(p.begin(), p.end(), gen); p.resize(k); return p;
   }
 
   // BoltzCropper (boltz2crop.h): the sampler's chain or interface where the example names one (preferred=), else a

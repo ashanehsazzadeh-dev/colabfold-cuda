@@ -25,7 +25,9 @@ struct ProtenixRecipe : Of3Recipe {
   static constexpr const char* defaultFamily = "protenix2";
   // (train.py: the loss averaged over the step's examples and ranks, its gradient clipped once - every head in the
   // graph, so a zeroed head still steps; the recycle count from RandomState(current_step))
-  ProtenixRecipe() { valCycles = 10; samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; clipAfterMean = true; cyclesPerStep = true; }
+  ProtenixRecipe() { valCycles = 10; samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; clipAfterMean = true; cyclesPerStep = true;
+    conditioningProb = 1; confidenceEmbProb = 1; noisedUnresolved = 1;
+    conformerPool = false; }   // (ccd.py: one cached conformer a component, rotated and moved each featurisation)   // (condition_ / confidence_embedding_drop_rate 0)
 
   bool arg(const char*) { return false; }   // (no --bond: Protenix's base training weighs it 0)
   bool configure(const std::string& family, bool) {
@@ -42,6 +44,12 @@ struct ProtenixRecipe : Of3Recipe {
     std::vector<int> p(e.P); for (int i = 0; i < e.P; ++i) p[i] = i;
     std::shuffle(p.begin(), p.end(), gen);
     p.resize(std::min(k, S)); return p;
+  }
+  // the templates (template_featurizer.py): the hits shuffled, the first four kept (the release-date filter is the
+  // example builder's), template_dropout_rate 0 - so every chain min(4, l) of its l, in random order
+  std::vector<int> templateDraw(int l, int, std::mt19937_64& gen) const {
+    std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
+    std::shuffle(p.begin(), p.end(), gen); if (l > 4) p.resize(4); return p;
   }
   bool chainCrop(const Example&) const { return false; }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {

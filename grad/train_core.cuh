@@ -405,22 +405,24 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   return o;
 }
 
-// ---- OpenFold3's training templates (sample_templates, AF3 SI 2.4): for each chain, k = min(U{0..l}, n) of the l
-// templates it has, drawn at random (not the top k inference takes) - here over the slots the input carries. Each new
-// slot is assembled a chain at a time from the slot that chain drew (its intra-chain block; pairs across chains masked,
-// as the features are), the rest padding (the gap restype, no geometry); all-padding slots folded into one pass.
-static void sampleTemplates(Example& e, std::mt19937_64& rng) {
+// ---- the training templates: for each chain, the recipe's draw of the l templates it has - `draw(l, tokens, rng)`,
+// which of them (indices, in slot order) for a chain of `tokens` tokens in the crop; OpenFold3's k = min(U{0..l}, 4) at
+// random - here over the slots the input carries. Each new slot is assembled a chain at a time from the slot that chain
+// drew (its intra-chain block; pairs across chains masked, as the features are), the rest padding (the gap restype, no
+// geometry); all-padding slots folded into one pass.
+using TemplateDraw = std::function<std::vector<int>(int, int, std::mt19937_64&)>;
+static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw& draw) {
   const int n = e.n; const size_t nn = (size_t)n * n;
   if (e.featureWidth) {
-    // fused features (boltz2): a pair's columns carry both residues' restypes and masks together, so a slot cannot be
-    // re-assembled a chain at a time from the rows alone - k = U{0..l} of the l real slots kept whole, the rest
-    // weighed zero (the padding these families give an empty slot) and out of the divisor
+    // fused features (boltz2, protenix2): a pair's columns carry both residues' restypes and masks together, so a slot
+    // cannot be re-assembled a chain at a time from the rows alone - the draw over the l real slots, the chosen kept
+    // whole, the rest weighed zero (the padding these families give an empty slot) and out of the divisor
     std::vector<int> real; for (size_t k = 0; k < e.slots.size(); ++k) if (e.slots[k].geo) real.push_back((int)k);
     if (real.empty()) return;
-    std::shuffle(real.begin(), real.end(), rng);
-    const int keep = std::uniform_int_distribution<int>(0, (int)real.size())(rng);
-    for (int j = keep; j < (int)real.size(); ++j) e.slots[real[j]].repeat = 0;
-    e.templates = keep;
+    const std::vector<int> pick = draw((int)real.size(), n, rng);
+    std::vector<char> kept(real.size(), 0); for (int i : pick) kept[i] = 1;
+    for (size_t j = 0; j < real.size(); ++j) if (!kept[j]) e.slots[real[j]].repeat = 0;
+    e.templates = (int)pick.size();
     return;
   }
   std::vector<int> concrete;                 // each of the e.templates slots -> its pass
@@ -441,10 +443,10 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng) {
       if (has) avail.push_back(j);
     }
     const int l = (int)avail.size();
-    const int k = std::min(std::uniform_int_distribution<int>(0, l)(rng), total);
-    std::shuffle(avail.begin(), avail.end(), rng);
-    avail.resize(k);
-    drawn[c] = avail;
+    int tokens = 0; for (int t = 0; t < n; ++t) tokens += e.asym[t] == c;
+    std::vector<int> chosen; for (int i : draw(l, tokens, rng)) chosen.push_back(avail[i]);
+    if ((int)chosen.size() > total) chosen.resize(total);
+    drawn[c] = chosen;
     any |= l > 0;
   }
   if (!any) return;                          // (no chain has a template: the input's padding stands)
@@ -479,11 +481,12 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng) {
 // OpenFold3's conformer augmentation (featurization/conformer.py: centre_random_augmentation on each conformer's
 // ref_pos): every reference space centred over its live atoms, then a uniform random rotation and an N(0, 1)
 // translation - every featurisation, so a fresh pose each step
-static void augmentConformers(Example& e, std::mt19937_64& rng) {
+static void augmentConformers(Example& e, std::mt19937_64& rng, bool fromPool = true) {
   std::normal_distribution<double> nd(0, 1);
-  // first a fresh conformer for every component the pool has (OpenFold3: ETKDGv3 at each featurisation): one of its
-  // runs at random, by atom name; an atom the run lacks keeps the featuriser's position
-  if (e.conformers) {
+  // first a fresh conformer for every component the pool has (OpenFold3: ETKDGv3 at each featurisation; Boltz-2: one of
+  // its molecule's cached conformers a residue): one of its runs at random, by atom name; an atom the run lacks keeps
+  // the featuriser's position. fromPool false (Protenix: one cached conformer a CCD code): the featuriser's alone
+  if (e.conformers && fromPool) {
     std::map<std::pair<int, int>, int> pick;
     for (int t = 0; t < e.n; ++t) {
       auto c = e.componentOf.find({e.asym[t], e.ri[t]});
@@ -812,7 +815,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   std::string valPath; int valEvery = 0, valSamples = 5, valSteps = 200, valCrop = 1536; unsigned seed = 1; bool smoke = false, ckpt = true;
   int maxKept = 1 << 30;   // --max-kept-saves=N: at most N pairformer blocks' saves kept past the forward (0: every block recomputed - OpenFold3's blocks_per_ckpt 1, the memory-minimal arm)
   double lrMax = 0; long warmup = -1;
-  bool samplesSet = false, lrSet = false;
+  bool samplesSet = false, lrSet = false, precisionSet = false;
   for (int i = 1; i < argc; ++i) {
     auto opt = [&](const char* k) { const size_t l = strlen(k); return !strncmp(argv[i], k, l) ? argv[i] + l : nullptr; };
     if (auto v = opt("--bundle=")) bundle = v;
@@ -836,8 +839,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-ckpt")) ckpt = false;
     else if (auto v = opt("--max-kept-saves=")) maxKept = atoi(v);
     else if (!strcmp(argv[i], "--no-dropout")) dropout = false;
-    else if (!strcmp(argv[i], "--bf16")) bf16Trunk = true;
-    else if (!strcmp(argv[i], "--bf16-confidence")) bf16Confidence = true;
+    else if (!strcmp(argv[i], "--bf16")) { bf16Trunk = true; precisionSet = true; }
+    else if (!strcmp(argv[i], "--bf16-confidence")) { bf16Confidence = true; precisionSet = true; }
+    else if (!strcmp(argv[i], "--fp32")) { bf16Trunk = bf16Confidence = false; precisionSet = true; }
     else if (!strcmp(argv[i], "--mem")) MEM_REPORT = true;
     else if (!strcmp(argv[i], "--profile")) profileStep = true;   // the last step's kernels by GPU time (CUPTI, af3's profile.cuh)
     else if (!strcmp(argv[i], "--no-tc-bwd")) setTcBwd(false);   // bwdBf where bwdTc (the grid backward on tcgen05) would run
@@ -870,6 +874,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   if (!rec.configure(family, !sourceDir.empty())) return 1;
   if (!samplesSet) samples = rec.samples;
   if (!lrSet) lrMax = rec.maxLr;
+  // (the recipe's precision - float32 throughout unless --bf16 / --bf16-confidence; --fp32 says so outright)
+  if (!precisionSet) { bf16Trunk = rec.bf16Trunk; bf16Confidence = rec.bf16Confidence; }
+#ifdef GRAD_F64
+  bf16Trunk = bf16Confidence = false;   // (a float64 build: the references' arithmetic, no bf16 kernels)
+#endif
   if (warmup < 0) warmup = rec.warmup;
   if (maxRecycles < 0) maxRecycles = rec.maxRecycles;
   std::vector<std::string> lines;
@@ -1545,7 +1554,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     rS_.reset(); rS_.emplace("prep.subset");
     Example e = subset(full, keepFull);
     rS_.reset(); rS_.emplace("prep.tmplConf");
-    if (!fixed) { sampleTemplates(e, gen); augmentConformers(e, gen); rec.msaStep(e, gen); }
+    if (!fixed) { sampleTemplates(e, gen, [&](int l, int tok, std::mt19937_64& r) { return rec.templateDraw(l, tok, r); }); augmentConformers(e, gen, rec.conformerPool); rec.msaStep(e, gen); }
     rS_.reset();
     const of3::Layout Lay = layoutOf(e);
     typename Recipe::Ex ex = rec.begin(full, e, Lay);   // (the recipe's view of the example: its layouts, its confidence truth)
@@ -1615,6 +1624,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     std::vector<g::real> betaH(n * 3, 0);
     if (rollOut) for (int t = 0; t < n; ++t) if (e.pbSlot[t] >= 0) for (int p = 0; p < 3; ++p) betaH[t * 3 + p] = xp[((size_t)t * e.dense + e.pbSlot[t]) * 3 + p];
     g::af3::ConfidenceBatch cb{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders};
+    // (the recipe's: in training, the trunk pair into the head kept with probability confidenceEmbProb, else zero -
+    // OpenFold3's use_confidence_emb_prob 0.8, model.py / head_modules.py zij * 0; a draw a step)
+    std::uniform_real_distribution<double> U01(0, 1);
+    const bool confEmb = !train || U01(gen) < rec.confidenceEmbProb;
+    const g::real* confPair = confEmb ? a.pairs[nMsa + nPf] : d.zeros(nn * Cz);
     // the head's forward (saves kept in the caller's scratch); its logits into o
     auto confidenceRun = [&](g::af3::ConfidenceLogits& o) {
       g::real* betaD = g::ARENA.get(n * 3);
@@ -1622,7 +1636,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       // (--bf16-confidence: the head's blocks on their bf16 kernels too - OpenFold3 runs the head in float32 in
       // training, autocast off around it)
       const bool prevBf = g::BF16; g::BF16 = bf16Confidence;
-      auto cs = g::af3::confidenceForward(ch, a.pairs[nMsa + nPf], a.singles[nPf], a.tf, betaD, d.seqMask, d.pairMask, d.pairMaskT, n, o, cb);
+      auto cs = g::af3::confidenceForward(ch, confPair, a.singles[nPf], a.tf, betaD, d.seqMask, d.pairMask, d.pairMaskT, n, o, cb);
       g::BF16 = prevBf;
       return cs;
     };
@@ -1678,7 +1692,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       };
       const size_t nPd = nn * ch.NB;
       const bool prevBf = g::BF16; g::BF16 = bf16Confidence;
-      g::af3::confidenceBackward(ch, cs, a.pairs[nMsa + nPf], a.singles[nPf], a.tf, d.seqMask, d.pairMask, d.pairMaskT,
+      g::af3::confidenceBackward(ch, cs, confPair, a.singles[nPf], a.tf, d.seqMask, d.pairMask, d.pairMaskT,
                                  g::af3::ConfidenceLogits{put(1, nPd), put(2, nPd), put(0, A * ch.PB), put(3, ch.hasResolved ? A * 2 : 0)},
                                  nullptr, nullptr, nullptr, cb);
       g::BF16 = prevBf;
@@ -1687,6 +1701,12 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const auto t2 = now();
     // the diffusion samples (model.py _train_diffusion), each its own denoiser pass
     g::real *dTs = d.zeros((size_t)n * Cs), *dTp = d.zeros(nn * Cz), *dTf = d.zeros((size_t)n * te.F);
+    // (the recipe's: in training, the diffusion conditioning on the trunk's single and pair with probability
+    // conditioningProb, else on zeros - the atom encoder still reads the trunk single - and the trunk none of the
+    // conditioning's cotangent: OpenFold3's use_conditioning_prob 0.8, model.py / diffusion_conditioning.py; a draw a step)
+    const bool useCond = !train || U01(gen) < rec.conditioningProb;
+    const g::real* condS = useCond ? nullptr : d.zeros((size_t)n * Cs);
+    const g::real* condP = useCond ? nullptr : d.zeros(nn * Cz);
     g::real *xD = d.zeros(A * 3), *xo = d.zeros(A * 3), *dxo = d.zeros(A * 3);
     size_t nRes = 0; for (size_t i = 0; i < A; ++i) nRes += e.gm[i] > 0;
     // (the smooth LDDT's atoms: the recipe's - OpenFold3's disordered set, protein tokens alone)
@@ -1765,18 +1785,30 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         const int smp = s0 + k;
         const double sigma = fixed ? sd * exp(-1.2 + 1.5 * (-1.0 + 2.0 * smp / std::max(1, nSamples - 1))) : sd * exp(-1.2 + 1.5 * N01(gen));
         sig[k] = sigma;
-        // centre_random_augmentation over the resolved atoms (the unresolved at the origin), then the noise
+        // centre_random_augmentation, then the noise - an unresolved atom as the recipe has it (noisedUnresolved): 0,
+        // OpenFold3's (the noisy input times the resolved mask, diffusion_module.py); 1, Protenix's (every atom moved
+        // with the resolved ones' centre, its truth the parser's 0, and noised); 2, Boltz-2's (the truth centred on
+        // the resolved atoms in the featuriser, then on every real atom by AtomDiffusion.forward, and noised)
         double R[3][3]; std::normal_distribution<double> nd(0, 1); rotation(nd, gen, R);
         double cen[3] = {0, 0, 0}; for (size_t i = 0; i < A; ++i) if (e.gm[i] > 0) for (int q = 0; q < 3; ++q) cen[q] += e.xt[i * 3 + q] / std::max<size_t>(nRes, 1);
+        const int mode = rec.noisedUnresolved;
+        auto truth = [&](size_t i, int q) { return e.gm[i] > 0 ? e.xt[i * 3 + q] : 0.0; };
+        if (mode == 2) {   // (then the mean of every real atom, the unresolved at minus the resolved centre)
+          double c2[3] = {0, 0, 0}; size_t real = 0;
+          for (size_t i = 0; i < A; ++i) if (e.predMask[i] > 0) { ++real; for (int q = 0; q < 3; ++q) c2[q] += truth(i, q) - cen[q]; }
+          for (int q = 0; q < 3; ++q) cen[q] += c2[q] / std::max<size_t>(real, 1);
+        }
         const double tr[3] = {nd(gen), nd(gen), nd(gen)};
         g::real* xn = pinned[10].get((size_t)S * A * 3) + (size_t)k * A * 3;   // (pinned: the copy is the stream's)
         std::fill(xn, xn + A * 3, (g::real)0);
         for (size_t i = 0; i < A; ++i) {
           if (!(e.predMask[i] > 0)) continue;
+          const bool moved = e.gm[i] > 0 || mode != 0;
           for (int p = 0; p < 3; ++p) {
             double v = 0;
-            if (e.gm[i] > 0) { v = tr[p]; for (int q = 0; q < 3; ++q) v += R[p][q] * (e.xt[i * 3 + q] - cen[q]); }
-            xn[i * 3 + p] = (g::real)(v + sigma * nd(gen));
+            if (moved) { v = tr[p]; for (int q = 0; q < 3; ++q) v += R[p][q] * (truth(i, q) - cen[q]); }
+            const double eps = nd(gen);
+            xn[i * 3 + p] = (g::real)(moved ? v + sigma * eps : 0.0);
           }
         }
         xin[k] = g::ARENA.get(A * 3); xout[k] = g::ARENA.get(A * 3); dxd[k] = g::ARENA.get(A * 3);
@@ -1786,12 +1818,12 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       rD_.reset(); rD_.emplace("diff.fwd");
       g::af3::DenoiseSave one{};
       g::af3::DenoiseBatch batch;
-      if (SB == 1) one = g::af3::denoiseForward(dn, d.b, a.singles[nPf], a.pairs[nMsa + nPf], a.tf, d.seqMask, xin[0], (g::real)sig[0], d.ri, d.ti, d.asym, d.ent, d.sym, xout[0]);
+      if (SB == 1) one = g::af3::denoiseForward(dn, d.b, a.singles[nPf], a.pairs[nMsa + nPf], a.tf, d.seqMask, xin[0], (g::real)sig[0], d.ri, d.ti, d.asym, d.ent, d.sym, xout[0], condS, condP);
       else {
         std::vector<const g::real*> xs(xin.begin(), xin.end());
         std::vector<g::real> sg(sig.begin(), sig.end());
         dn.run.keep = keepDiff;
-        batch = g::af3::denoiseBatchForward(dn, d.b, a.singles[nPf], a.pairs[nMsa + nPf], a.tf, d.seqMask, xs, sg, d.ri, d.ti, d.asym, d.ent, d.sym, xout);
+        batch = g::af3::denoiseBatchForward(dn, d.b, a.singles[nPf], a.pairs[nMsa + nPf], a.tf, d.seqMask, xs, sg, d.ri, d.ti, d.asym, d.ent, d.sym, xout, 0, condS, condP);
       }
       rD_.reset(); rD_.emplace("diff.loss");
       // (the batch's predictions out and its cotangents back through pinned memory, one synchronisation)
@@ -1821,10 +1853,10 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       if (train) {
         g::Range r_("diff.bwd");
         g::real *ts = g::ARENA.zeros((size_t)n * Cs), *tp = g::ARENA.zeros(nn * Cz), *tfd = g::ARENA.zeros((size_t)n * te.F);
-        if (SB == 1) g::af3::denoiseBackward(dn, d.b, one, a.singles[nPf], d.seqMask, dxd[0], ts, tp, tfd, nullptr);
+        if (SB == 1) g::af3::denoiseBackward(dn, d.b, one, a.singles[nPf], d.seqMask, dxd[0], ts, tp, tfd, nullptr, useCond);
         else {
           std::vector<const g::real*> douts(dxd.begin(), dxd.end());
-          g::af3::denoiseBatchBackward(dn, d.b, batch, a.singles[nPf], douts, ts, tp, tfd, {});
+          g::af3::denoiseBatchBackward(dn, d.b, batch, a.singles[nPf], douts, ts, tp, tfd, {}, useCond);
         }
         dn.run.keep = false; dn.run.saves.clear();
         g::add(dTs, ts, (size_t)n * Cs); g::add(dTp, tp, nn * Cz); g::add(dTf, tfd, (size_t)n * te.F);
@@ -2209,7 +2241,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       std::vector<int> keep(full.n); for (int t = 0; t < full.n; ++t) keep[t] = t;
       if (full.n > valCrop) keep = cropTokens(full, layoutOf(full, false), valCrop, CropWeights{0, 1, 0}, gen, strategy);
       Example e = subset(full, keep);
-      augmentConformers(e, gen);
+      augmentConformers(e, gen, rec.conformerPool);
       const of3::Layout Lay = layoutOf(e);
       const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
       const int Sv = rec.msaRows(e);
