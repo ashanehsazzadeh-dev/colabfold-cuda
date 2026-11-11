@@ -42,6 +42,7 @@ struct Boltz2Recipe {
   static constexpr double distWeight = 3e-2, bfWeight = 1e-3;
   double confWeight = 1e-4;
   b2::DiffusionWeights W{};
+  void checkWithoutMse() { W.mse = 0; }   // (--check-step: recipe_of3.h says why)
   static constexpr double stepScales[6] = {1.0, 1.1, 1.2, 1.3, 1.4, 1.5};   // (step_scale_random)
   // the optimiser's parameters, for the B-factor head and the confidence stage's check
   const OptimizerSetup* os = nullptr;
@@ -49,11 +50,21 @@ struct Boltz2Recipe {
   std::vector<double> bfGradW, bfGradB;   // (the B-factor head's gradients this example, added after the scatter)
 
   int cropAtoms = 3456;   // (structurev2.yaml's max_atoms)
+  b2contact::Options condOpt;
   bool arg(const char* a) {
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
     if (!strncmp(a, "--crop-atoms=", 13)) { cropAtoms = atoi(a + 13); return true; }
     if (!strcmp(a, "--templates")) { useTemplates = true; return true; }
+    // (structurev2.yaml's binder_pocket_conditioned_prop and contact_conditioned_prop, 0.15 each)
+    // (each a "while random() < prop" loop, Boltz's own: at 1 or more it never ends)
+    if (!strncmp(a, "--pocket-prop=", 14)) { condOpt.pocketProp = prop(a, a + 14); return true; }
+    if (!strncmp(a, "--contact-prop=", 15)) { condOpt.contactProp = prop(a, a + 15); return true; }
     return false;
+  }
+  static double prop(const char* a, const char* v) {
+    const double p = atof(v);
+    if (!(p >= 0 && p < 1)) { fprintf(stderr, "%s: %s: a conditioning proportion is in [0, 1) - Boltz draws another constraint while random() < it, so 1 never stops\n", prog, a); exit(1); }
+    return p;
   }
   bool configure(const std::string& family, bool hasSource) {
     if (family != "boltz2" || !hasSource) {
@@ -217,7 +228,7 @@ struct Boltz2Recipe {
       }
       const auto T = b2contact::tokens(e.n, e.dense, chain.data(), e.ri.data(), mol.data(), x.B.center, Lay.exists, e.xt, e.gm);
       try {
-        auto c = std::make_shared<b2contact::Conditioning>(b2contact::sample(T, b2contact::Options{}, b2contact::engineRng(gen)));
+        auto c = std::make_shared<b2contact::Conditioning>(b2contact::sample(T, condOpt, b2contact::engineRng(gen)));
         if (c->conditioned()) { x.cond = c; ++conditioned; }
       } catch (const std::exception&) { ++raised; }
     }

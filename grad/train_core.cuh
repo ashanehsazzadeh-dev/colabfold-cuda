@@ -830,7 +830,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   int sampleBatch = 8;   // the diffusion samples a denoiser pass (--sample-batch; 0, --sample-batch=auto: as many as the room holds)
   int maxRecycles = -1;  // a step runs 1 + U{0..max} cycles (--max-recycles; the recipe's: OpenFold3's num_recycles 3)
   int checkBatch = -1;
-  int steps = 30, samples = 48, batch = -1, crop = -1, saveEvery = 0, checkCkpt = -1, checkPerm = -1, checkBf16 = -1, checkConfs = -1, checkChunk = -1, checkTcBwd = -1; std::string init = "bundle";
+  int steps = 30, samples = 48, batch = -1, crop = -1, saveEvery = 0, checkCkpt = -1, checkPerm = -1, checkBf16 = -1, checkConfs = -1, checkChunk = -1, checkTcBwd = -1, checkStep = -1; std::string init = "bundle";
   bool dropout = true, dropInFixed = false, bf16Trunk = false, bf16Confidence = false, offloadPairs = false;
   double transitionChunkM = 64;
   int world = 1, rank = 0; std::string dp = "nccl", rendezvous;      // data parallel (of3dist.cuh)
@@ -877,6 +877,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     else if (auto v = opt("--rendezvous=")) rendezvous = v;
     else if (!strcmp(argv[i], "--same-draws")) sameDraws = true;
     else if (auto v = opt("--check-ckpt=")) checkCkpt = atoi(v);
+    else if (auto v = opt("--check-step=")) checkStep = atoi(v);
     else if (auto v = opt("--check-perm=")) checkPerm = atoi(v);
     else if (auto v = opt("--check-bf16=")) checkBf16 = atoi(v);
     else if (auto v = opt("--check-chunk=")) checkChunk = atoi(v);
@@ -1553,6 +1554,12 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   std::vector<Pinned> pinned(13);
   cudaEvent_t confCopied; GK(cudaEventCreateWithFlags(&confCopied, cudaEventDisableTiming));
   cudaEvent_t distCopied; GK(cudaEventCreateWithFlags(&distCopied, cudaEventDisableTiming));
+  // (--check-step's: one cycle; the recipe's own draws on a fixed example too; the rollout's coordinates frozen - the
+  // rollout still run, so every draw after it is the same - and the last one kept)
+  int forceCycles = 0; bool checkDraws = false, hostLddt = false; const std::vector<double>* frozenRollout = nullptr; std::vector<double> lastRollout;
+  // (--check-step's too: each sample's prediction and the truth it was scored against, for the corners below)
+  struct Scored { std::vector<double> x, xt, gm; };
+  std::vector<Scored> scored;
   auto runExample = [&](const Example& full, bool train, bool fixed, int nSamples, std::mt19937_64& gen) {
     Losses L;
     setDropout(train && (!fixed || dropInFixed) && dropout, gen());
@@ -1586,7 +1593,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     else if (moreThanFourSlots(e)) sampleTemplates(e, gen, firstFour);   // (a measurement: inference's top four)
     rS_.reset();
     const of3::Layout Lay = layoutOf(e);
-    typename Recipe::Ex ex = rec.begin(full, e, Lay, gen, train && !fixed);   // (the recipe's view of the example: its layouts, its confidence truth)
+    typename Recipe::Ex ex = rec.begin(full, e, Lay, gen, train && (!fixed || checkDraws));   // (the recipe's view of the example: its layouts, its confidence truth)
     const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
     const int S = rec.msaRows(e);   // (the most rows a cycle draws: the buffers' size; d.S each cycle's)
     memPhase("step start");
@@ -1607,7 +1614,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     // (keyed by the example, OpenFold3's - or, cyclesPerStep, by the optimiser step, one count for every example of it:
     // Boltz-2's RandomState(global_step), Protenix's RandomState(current_step))
     std::mt19937_64 synced(seed * 1000003ull + (uint64_t)(rec.cyclesPerStep ? opt.step : stepIndex));
-    const int c = fixed ? 4 : 1 + (int)(synced() % (uint64_t)(maxRecycles + 1));
+    const int c = forceCycles ? forceCycles : fixed ? 4 : 1 + (int)(synced() % (uint64_t)(maxRecycles + 1));
     const int pfKeep = trunkGrad && !fixed && ckpt && !a.off ? std::min({pfSeen.keep, nPf, maxKept}) : 0;
     if (rec.pairedFlags) { d.pairedRow = (unsigned char*)d.zeros(((size_t)S + sizeof(g::real)) / sizeof(g::real)); d.flagPaired = true; }
     cycles(d, a, c, [&] { putMsa(d, e, rec.cycleRows(e, gen, S)); }, pfKeep);
@@ -1622,6 +1629,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       Sampler sp = trainS;
       const int nsteps = rec.rolloutSteps(fixed, gen, sp);
       xp = rollout(d, a, e, gen, nsteps, sp);
+      if (frozenRollout) xp = *frozenRollout;
+      lastRollout = xp;
       memPhase("rollout");
     }
     // the distogram: its loss on the host, its cotangent kept for the backward
@@ -1872,8 +1881,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       for (int k = 0; k < S; ++k) {
         const g::real* xh = hOut + (size_t)k * A * 3;
         std::vector<double> xp(xh, xh + A * 3), dx(A * 3, 0);
+        if (checkDraws) scored.push_back({xp, e.xt, e.gm});
         const auto tl = std::chrono::steady_clock::now();
-        auto smooth = [&](double sc_, std::vector<double>* g) { if (train && g) sl.addGrad(k, sc_, *g); return sl.value(k); };
+        // (--check-step: the host's float64 smooth LDDT, where the device's pair terms are float32)
+        std::function<double(double, std::vector<double>*)> smooth;
+        if (!hostLddt) smooth = [&](double sc_, std::vector<double>* g) { if (train && g) sl.addGrad(k, sc_, *g); return sl.value(k); };
         rec.diffusionLoss(ex, e, Lay, xp, sig[k], dx, nSamples, smooth, L);
         tLoss += msOf(tl, std::chrono::steady_clock::now());
         g::real* r = hDx + (size_t)k * A * 3;
@@ -2029,6 +2041,107 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     return std::make_pair(L, confOn);
   };
 
+  // --check-step=k (a float64 build): example k's WHOLE training step held to finite differences - every path the
+  // trainer composes (the recipe's conditioning drops, unresolved atoms, MSA rows, its own heads and z_init terms, the
+  // sources' scatter) - entry by entry over tensors from every part of the network. As the references differentiate
+  // it: one cycle (earlier ones carry no gradient), the rollout frozen (no gradient through it), the structure losses
+  // against every tensor but the confidence head's and the confidence losses against the head's (its inputs detached)
+  if (checkStep >= 0) {
+#ifndef GRAD_F64
+    fprintf(stderr, "--check-step is a float64 build's (-DGRAD_F64)\n"); return 1;
+#else
+    dropInFixed = true; forceCycles = 1; checkDraws = true; hostLddt = true; rec.checkWithoutMse();
+    const Example& E = examples.at(checkStep);
+    auto run = [&](double& structure, double& confidence) {
+      ps.zeroGrad(); scored.clear();
+      std::mt19937_64 gen(99);
+      const auto r = runExample(E, true, true, 4, gen);
+      Losses L = r.first;
+      structure = rec.total(L, false); confidence = rec.total(L, r.second) - structure;
+      if (fromSource) bm.scatter();
+      rec.afterScatter();
+      GK(cudaStreamSynchronize(STREAM));
+    };
+    double S0, C0, S1, C1;
+    run(S0, C0);
+    const std::vector<double> frozen = lastRollout; frozenRollout = &frozen;
+    run(S1, C1); run(S0, C0);
+    // (the loss's own run-to-run floor - the batched smooth LDDT's pair terms are float32 even here - which bounds what a
+    // difference can resolve: noise / h)
+    const double noiseS = std::fabs(S1 - S0), noiseC = std::fabs(C1 - C0);
+    printf("  the loss twice: structure %.12f, %.12f; confidence %.12f, %.12f\n", S0, S1, C0, C1);
+    std::vector<std::vector<double>> grad(optPs.all.size());
+    for (size_t i = 0; i < optPs.all.size(); ++i) grad[i] = g::host(optPs.all[i]->g, optPs.all[i]->n);
+    auto isConf = [&](size_t i) { const std::string& nm = optPs.all[i]->name; return !nm.compare(0, 11, "confidence.") || !nm.compare(0, 18, "confidence_module."); };
+    // the tensors: the trainable ones a stride apart (a stage that freezes most of the network still checks ~24), and
+    // every one of the recipe's own (B-factor, contact conditioning); in each its largest-gradient entry
+    std::vector<size_t> pick, live;
+    for (size_t i = 0; i < optPs.all.size(); ++i) if (!opt.frozen[i]) live.push_back(i);
+    const size_t stride = std::max<size_t>(1, live.size() / 24);
+    for (size_t j = 0; j < live.size(); ++j) {
+      const size_t i = live[j]; const std::string& nm = optPs.all[i]->name;
+      if (j % stride == 0 || nm.find("bfactor") != std::string::npos || nm.find("contact_conditioning") != std::string::npos) pick.push_back(i);
+    }
+    int checked = 0, bad = 0; double worst = 0, worstOff = 0;
+    for (size_t i : pick) {
+      const auto& gi = grad[i];
+      size_t at = 0; for (size_t k = 1; k < gi.size(); ++k) if (std::fabs(gi[k]) > std::fabs(gi[at])) at = k;
+      if (!(std::fabs(gi[at]) > 1e-9)) continue;   // (a tensor this example does not reach)
+      g::real* w = optPs.all[i]->w + at;
+      g::real w0; GK(cudaMemcpy(&w0, w, sizeof(g::real), cudaMemcpyDeviceToHost));
+      // (h: 1e-3 of the weight's scale - the loss's floor sets the smallest step a difference resolves)
+      const double h = 1e-3 * std::max(0.05, std::fabs((double)w0));
+      double sp, cp, sm, cm;
+      auto set = [&](g::real v) { GK(cudaMemcpy(w, &v, sizeof(g::real), cudaMemcpyHostToDevice)); if (fromSource) bm.gather(); };
+      // (smooth LDDT scores a pair through |d - d_true|, a corner at d = d_true: a step whose two sides put any resolved
+      // pair within 30 A on opposite sides of its corner differences across it, not along the slope - and with thousands
+      // of pairs one sits that close often enough (Boltz-2's token transformer, layer 18: the difference creeping toward
+      // a right gradient as h^0.5). So a step is halved until no pair changes side between its two runs)
+      int corners = 0;
+      auto central = [&](double step) {
+        set(w0 + step); run(sp, cp); const auto plus = scored; set(w0 - step); run(sm, cm); set(w0);
+        corners = 0;
+        for (size_t k = 0; k < plus.size() && k < scored.size(); ++k) {
+          const Scored &P = plus[k], &M = scored[k];
+          const size_t A = P.gm.size();
+          auto d = [](const std::vector<double>& x, size_t a, size_t b) {
+            double v = 0; for (int q = 0; q < 3; ++q) { const double t = x[a * 3 + q] - x[b * 3 + q]; v += t * t; } return std::sqrt(v);
+          };
+          for (size_t a = 0; a < A; ++a) if (P.gm[a] > 0)
+            for (size_t b = a + 1; b < A; ++b) if (P.gm[b] > 0) {
+              const double t = d(P.xt, a, b);
+              if (t < 30 && (d(P.x, a, b) > t) != (d(M.x, a, b) > t)) ++corners;
+            }
+        }
+        return isConf(i) ? (cp - cm) / (2 * step) : (sp - sm) / (2 * step);
+      };
+      double hc = h, fd = central(hc);
+      for (int halve = 0; corners && halve < 8; ++halve) fd = central(hc /= 2);
+      const int cornersLeft = corners;
+      double hUsed = hc;
+      // (an entry agrees within 1e-3 relative, or within the floor's reach: 10 x noise / h)
+      auto judge = [&](double f, double step, double& diff, double& e) {
+        diff = std::fabs(f - gi[at]); e = diff / std::max(std::fabs(f), std::fabs(gi[at]));
+        return e > 1e-3 && diff > 10 * (isConf(i) ? noiseC : noiseS) / step + 1e-12;
+      };
+      double diff, e;
+      bool off = judge(fd, hc, diff, e);
+      // (an entry off is retried with Richardson's extrapolation, (4 D(h/2) - D(h)) / 3, which cancels the difference's
+      // h^2 term: a weight multiplying a large input - the B-factor head's, on Boltz-2's unnormalised trunk single -
+      // curves enough at h for the plain difference to read 0.5% off a right gradient)
+      if (off) { const double half = central(hc / 2); if (!corners) { fd = (4 * half - fd) / 3; hUsed = hc / 2; off = judge(fd, hUsed, diff, e); } }
+      const double floor = 10 * (isConf(i) ? noiseC : noiseS) / hUsed + 1e-12;
+      worst = std::max(worst, e); worstOff = std::max(worstOff, off ? e : 0.0); ++checked; bad += off;
+      printf("  %-64s [%zu]  analytic % .6e  differences % .6e  rel %.1e (floor %.1e)%s%s%s\n", optPs.all[i]->name.c_str(), at, gi[at], fd, e, floor,
+             hc != h ? ("  step /" + std::to_string((int)std::lround(h / hc)) + " (corners)").c_str() : "",
+             hUsed != hc ? "  extrapolated" : "", cornersLeft ? "  corners left" : (off ? "  <-" : ""));
+    }
+    frozenRollout = nullptr; forceCycles = 0; checkDraws = false; hostLddt = false; dropInFixed = false;
+    printf("the whole step: %d tensors' largest-gradient entries against central differences, %d off (worst rel %.2e; of those off %.2e)  %s\n",
+           checked, bad, worst, worstOff, bad == 0 && checked > 0 ? "PASS" : "FAIL");
+    if (bad || !checked) return 1;
+#endif
+  }
   // --check-ckpt=k: example k (whole, fixed draws) backward twice - recomputing each block's saves, and keeping them -
   // and every parameter's gradient compared: the recomputation must change nothing
   if (checkCkpt >= 0) {

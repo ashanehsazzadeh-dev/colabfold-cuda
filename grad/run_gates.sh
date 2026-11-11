@@ -40,6 +40,8 @@ build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
+build grad/train-boltz2-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_boltz2.cu -lnccl
+build grad/train-protenix-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_protenix.cu -lnccl
 build grad/test-of3loss -O2 grad/test_of3loss.cu
 build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
 build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
@@ -170,6 +172,10 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     # the batched diffusion samples against one at a time: the same function to 1e-14 in float64, a reordering in float32
     run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
     run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
+    # the whole training step against central differences, in float64: the recipe's draws (both conditioning drops:
+    # the default draws drop them, probability 1 keeps them), the structure losses and the confidence losses
+    run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0
+    run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0 --conditioning-prob=1 --confidence-emb-prob=1
     # the truth's permutation (AF3 SI 4.2) on 1BRS - three barnase/barstar pairs - disguised and recovered; the example
     # builder wants gemmi and RDKit (~/venv)
     if [ -x "$HOME/venv/bin/python" ]; then
@@ -241,6 +247,10 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     if [ -n "$src" ]; then
       run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
       run grad/train-boltz2 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=20 --lr=1e-4 --warmup=1 --smoke
+      # ...each stage's whole step against central differences (float64; the structure stage with pocket and contact
+      # conditioning drawn, its module's gradients through the map)
+      run grad/train-boltz2-f64 --bundle=$1 $src --examples=$ex/example.txt --steps=0 --check-step=0 --pocket-prop=0.9 --contact-prop=0.9
+      run grad/train-boltz2-f64 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=0 --check-step=0
     fi
   fi
   # Protenix's recipe (train-protenix, recipe_protenix.h): OpenFold3's losses against Protenix's own (protenix/model/loss.py,
@@ -269,6 +279,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       fixtures/6mrr-crystal.pdb > $ex/truth.txt
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
     run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-protenix-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
   fi
 done
 run grad/test-atom-f64

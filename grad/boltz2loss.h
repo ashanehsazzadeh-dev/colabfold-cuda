@@ -112,7 +112,7 @@ inline double dist(const std::vector<double>& x, size_t a, size_t b) {     // to
 
 // ---------------------------------------------------------------- diffusion (AtomDiffusion.compute_loss)
 struct Diffusion { double mse = 0, lddt = 0, total = 0; };
-struct DiffusionWeights { double dna = 5, rna = 5, ligand = 10, sigmaData = 16; };
+struct DiffusionWeights { double dna = 5, rna = 5, ligand = 10, sigmaData = 16, mse = 1; };   // (mse: 1, Boltz's; 0 for train-boltz2 --check-step)
 
 // one diffusion sample: x the denoised positions, xt/gm the truth and its resolved mask, sigma its noise level;
 // total = (sigma^2 + sd^2) / (sigma sd)^2 mse + (1 - smooth lddt), and dx += d total / d x * scale. `smoothLddt` (null:
@@ -145,7 +145,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
         double al = tr[p]; for (int c = 0; c < 3; ++c) al += R[p][c] * xt[i * 3 + c];
         const double e = x[i * 3 + p] - al;
         D.mse += wa[i] * e * e / den;
-        if (dx) (*dx)[i * 3 + p] += scale * lw * 2 * wa[i] * e / den;
+        if (dx) (*dx)[i * 3 + p] += scale * W.mse * lw * 2 * wa[i] * e / den;
       }
   }
   if (smoothLddt) D.lddt = smoothLddt(scale, dx);
@@ -178,7 +178,7 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
         (*dx)[t_.l * 3 + p] += g; (*dx)[t_.m * 3 + p] -= g;
       }
   }
-  D.total = lw * D.mse + D.lddt;
+  D.total = W.mse * lw * D.mse + D.lddt;
   return D;
 }
 

@@ -107,6 +107,19 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   and the optimisation from its published training command, `train_demo.sh` (lr 1e-3, 2,000 warmup, EMA 0.999, crop 384) -
   `train.py --model_name protenix-v2` with nothing else gives lr 1.8e-3, warmup 10, no EMA and crop 256, which read as
   unset defaults rather than a recipe.
+- **the whole step, against central differences** (`--check-step=k`, a float64 build, all three in the gate): example k's
+  training step as the trainer composes it - the recipe's draws, conditioning drops, MSA rows, its own heads (Boltz-2's
+  B-factor head, its contact conditioning through the source map) - the structure losses against every tensor but the
+  confidence head's and the confidence losses against the head's, as the references differentiate them: one cycle, the
+  rollout frozen, the MSE left out (its alignment is a stop-gradient), the host's float64 smooth LDDT. ~25 trainable
+  tensors a run, each's largest-gradient entry: openbind0 9.5e-4 worst (conditioning dropped) and 6.3e-4 (kept), boltz2
+  5.7e-4 (structure, conditioning drawn) and 2.2e-7 (confidence), protenix2 1.1e-5. 🔴 **Two things a difference can
+  get wrong, both met here.** Smooth LDDT scores a pair through |d - d_true|, a corner: with thousands of pairs one sits
+  close enough for a step to cross it, and the difference creeps toward the right gradient as h^0.5 (Boltz-2's token
+  transformer layer 18 read 0.7% off a right gradient) - so a step is halved until no pair within 30 A changes side
+  between its two runs. And a weight multiplying a large input curves at the step (the B-factor head on Boltz-2's
+  unnormalised trunk single read 0.5% off) - so an entry still off is retried with Richardson's extrapolation. Boltz-2's
+  `--pocket-prop` / `--contact-prop` refuse 1: its sampler draws another constraint while random() < the proportion.
 - **precision stays float32 by default for all three.** The references train bf16-mixed, but this port's bf16 trunk is
   not torch's autocast: `--check-bf16` reads 0.036 on 6MRR and 0.25 on 1BRS against float32 (0.077 on 1BRS before
   this audit, the draws moving it), past its own 0.05 bar - `--bf16` is offered, not the recipe.

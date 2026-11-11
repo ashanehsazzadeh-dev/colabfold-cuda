@@ -38,6 +38,9 @@ struct Of3Recipe {
   bool arg(const char* a) {
     if (!strncmp(a, "--bond=", 7)) { DW.bond = atof(a + 7); bondSet = true; return true; }
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
+    // (initial_training.yml's use_conditioning_prob and use_confidence_emb_prob)
+    if (!strncmp(a, "--conditioning-prob=", 20)) { conditioningProb = atof(a + 20); return true; }
+    if (!strncmp(a, "--confidence-emb-prob=", 22)) { confidenceEmbProb = atof(a + 22); return true; }
     return false;
   }
   bool bondSet = false;
@@ -74,6 +77,9 @@ struct Of3Recipe {
     return true;
   }
   bool rollOut() const { return true; }
+  // (--check-step: the mse out of the step - its alignment is a stop-gradient the differences cannot follow; the mse with
+  // it is held to each reference's own autograd by the loss oracles)
+  void checkWithoutMse() { DW.mse = 0; }
 
   // ---- the MSA. The step's (subsample_main, sample_processing/msa.py - before the cycles, after the crop): each chain's
   // main MSA - its rows past the paired block, a residue of it aligned - cut to k ~ U{1..N} of its N rows, chosen at
