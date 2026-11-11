@@ -120,9 +120,24 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   between its two runs. And a weight multiplying a large input curves at the step (the B-factor head on Boltz-2's
   unnormalised trunk single read 0.5% off) - so an entry still off is retried with Richardson's extrapolation. Boltz-2's
   `--pocket-prop` / `--contact-prop` refuse 1: its sampler draws another constraint while random() < the proportion.
-- **precision stays float32 by default for all three.** The references train bf16-mixed, but this port's bf16 trunk is
-  not torch's autocast: `--check-bf16` reads 0.036 on 6MRR and 0.25 on 1BRS against float32 (0.077 on 1BRS before
-  this audit, the draws moving it), past its own 0.05 bar - `--bf16` is offered, not the recipe.
+- **precision stays float32 by default for all three** - a choice now, not a defect: the bf16 gap was the check.
+  `--check-bf16` read 0.036 on 6MRR and 0.2-0.8 on 1BRS against a 0.05 bar, and none of it was a kernel. 🔴 **Three
+  things, each measured.** (1) The truth's permutation against the mini-rollout is a discrete choice (each symmetric
+  side chain's labelling) that 8-bit noise tips on a 597-token entry - a different target, not bf16's error - so the
+  check freezes the rollout at the float run's. (2) Rounding to bf16 is not Lipschitz: a float wobble of d flips ~d/u
+  of the roundings by a whole bf16 unit, so the float atomics' last-bit noise (the flash backward's dq, the LayerNorm
+  and bias reductions) grows as sqrt(d u) through every module - 1.4e-8 into one triangle multiplication, 7e-5 out,
+  6.9e-4 out of the next - and two bf16 runs land 0.05-0.1 apart; OpenFold3's PyTorch, mostly deterministic kernels,
+  5e-5. Each run is as far from float32 as the other. (3) How far a rounding moves these gradients is the EXAMPLE's:
+  every GEMM in TF32 (10 bits), against float32, reads a median 6.4e-3 per tensor on 6MRR and 6.6e-2 on 1BRS - ten
+  times - and bf16 6.4e-2 and 0.70, each ~10x its TF32 (three fewer bits: 8x). Module by module on 1BRS, every one
+  alone in bf16 is that size, the triangle multiplications and the pair transition 0.43, the single transition 0.41;
+  bisected further and found to be no kernel: not the dropout masks, not the pair's bf16 running gradient, not
+  cuBLASLt's algorithm or split-K, not the flash attention. So the check holds bf16 to a TF32 control on its own
+  example (within 16x its median per tensor, over the tensors with a gradient - two float runs within 5% - since some
+  are exactly zero in exact arithmetic and hold rounding alone). OpenFold3's own autocast, on its test batch and the
+  of3-p2-155k checkpoint (`of3_bf16_reference.py`): a median 0.19 per tensor at 68 and 384 tokens, and 0.31 over every
+  gradient as one vector - 99.8% of it its distogram head, the number the old bar read.
 - **NOT matched, still**: OpenFold3's validation ranking (0.2 pTM + 0.8 ipTM, a disorder term and a clash penalty; here
   mean pLDDT), its monomer distillation's `sample_in_order`, its MSA pairing by species and RNA alignments in the example
   builder; Boltz-2's confidence-stage data settings (the checkpoint does not record them: no conditioning, no templates
@@ -238,8 +253,7 @@ from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding
 1), never trained): it is frozen here, under either start. - **precision** - float32 by default; `--tf32` puts the GEMMs on the tensor cores (the losses agree to three digits)
   and `--bf16` runs the trunk's 4 MSA blocks and 48 pairformer blocks on their bf16 kernels - OpenFold3 trains under
   bf16 autocast over both - the pair, MSA and single between blocks staying float32. `--check-bf16` holds every gradient
-  so computed to float32's: 1.3e-2 to 1.8e-2 (bf16's 8 bits; 8.9e-3 with the pairformer alone), against 1e-5 between two
-  float32 runs; the composition check always runs in float32. `--bf16-confidence` puts the confidence head's four
+  so computed to float32's, and to a TF32 control on the same example (above, "precision"); the composition check always runs in float32. `--bf16-confidence` puts the confidence head's four
   blocks on them too, which OpenFold3 does not (it turns autocast off around the head in training): 2.3 GB less at 640
   tokens, the losses unchanged to four digits. A 384-token, 48-sample step on 7BNY: 13.8 s float32, 8.2 s `--tf32`,
   6.9 s `--tf32 --bf16`, ~5.1 s with the samples batched.

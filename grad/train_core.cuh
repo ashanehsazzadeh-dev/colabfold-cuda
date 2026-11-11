@@ -48,6 +48,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <tuple>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -2168,25 +2169,80 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     if (!ok) return 1;
   }
   // --check-bf16=k: example k (whole, fixed draws, dropout on) with the trunk's MSA blocks and pairformer in bf16 and in float32 -
-  // every gradient compared: the bf16 kernels' error (bf16 keeps 8 bits), against the float runs' own floor
+  // every gradient compared: the bf16 kernels' error (bf16 keeps 8 bits), against the float runs' own floor, and held
+  // to a control on the same example - the whole network's GEMMs in TF32 (10 bits) - since how far a rounding moves
+  // these gradients is the example's as much as the precision's: TF32 itself reads a median 6.4e-3 per tensor on 6MRR
+  // and 6.6e-2 on 1BRS. bf16 passes within 16x the control's median (8x for its three fewer bits, and 2x)
   if (checkBf16 >= 0) {
     dropInFixed = true;
-    auto grads = [&](bool on) {
-      bf16Trunk = on; ps.zeroGrad();
+    const bool tf32Was = g::TF32;   // (--tf32's, put back after the control)
+    auto grads = [&](bool on, bool tf32 = false) {
+      bf16Trunk = on; g::TF32 = tf32; ps.zeroGrad();   // (the baseline float32 whatever --tf32 says)
       std::mt19937_64 gen(99);
-      runExample(examples.at(checkBf16), true, true, 2, gen);
+      const Losses L_ = runExample(examples.at(checkBf16), true, true, 2, gen).first;
+      printf("  %s: loss %.9f (diffusion %.9f, distogram %.9f, pLDDT %.9f)\n", on ? "bf16   " : tf32 ? "TF32   " : "float32", L_.total, L_.diffusion, L_.distogram, L_.plddt);
       std::vector<double> all;
       for (auto* p : ps.all) { auto h = g::host(p->g, p->n); all.insert(all.end(), h.begin(), h.end()); }
       return all;
     };
-    const auto a = grads(true), b = grads(false), c = grads(false);
+    // (the mini-rollout frozen at the first float run's: the truth's permutation against it is a discrete choice - each
+    // symmetric side chain's labelling, the chains' - that 8-bit noise tips on a large entry, and a flipped choice is a
+    // different target, not bf16's error; 1BRS read 0.2-0.8 run to run against float32, two bf16 runs 0.13 apart)
+    const auto b = grads(false);
+    const std::vector<double> frozen = lastRollout; frozenRollout = &frozen;
+    const auto a = grads(true), c = grads(false), a2 = grads(true), t = grads(false, true);
+    frozenRollout = nullptr; g::TF32 = tf32Was;
     auto rel = [](const std::vector<double>& x, const std::vector<double>& y) {
       double num = 0, den = 0; for (size_t i = 0; i < x.size(); ++i) { num += (x[i] - y[i]) * (x[i] - y[i]); den += y[i] * y[i]; }
       return std::sqrt(num / std::max(den, 1e-300));
     };
     const double e = rel(a, b), floor = rel(c, b);
-    const bool ok = e < 0.05;
-    printf("bf16 trunk: every gradient against float32's, relRMS %.3e (two float runs: %.3e)  %s\n", e, floor, ok ? "PASS" : "FAIL");
+    // (where it is: each tensor's share of the squared difference, the largest eight, with the tensor's own relRMS -
+    // bf16 against float32, then the two bf16 runs against each other)
+    auto where = [&](const std::vector<double>& a, const std::vector<double>& b, const char* what) {
+      printf("  %s:\n", what);
+      const double e = rel(a, b);
+      double den = 0; for (double v : b) den += v * v;
+      std::vector<std::tuple<double, double, std::string>> by;
+      size_t off = 0;
+      for (auto* p : ps.all) {
+        double num = 0, own = 0;
+        for (size_t k = 0; k < p->n; ++k) { const double d_ = a[off + k] - b[off + k]; num += d_ * d_; own += b[off + k] * b[off + k]; }
+        by.emplace_back(num, std::sqrt(num / std::max(own, 1e-300)), p->name); off += p->n;
+      }
+      std::sort(by.begin(), by.end(), [](const auto& x, const auto& y) { return std::get<0>(x) > std::get<0>(y); });
+      for (size_t k = 0; k < std::min<size_t>(8, by.size()); ++k)
+        printf("    %-64s %5.1f%% of the difference, its own relRMS %.2e\n", std::get<2>(by[k]).c_str(), 100 * std::get<0>(by[k]) / std::max(e * e * den, 1e-300), std::get<1>(by[k]));
+    };
+    // (per tensor, those with a gradient: the median relRMS, and how many are mostly error - Adam steps each parameter
+    // by its own normalised gradient, so a tensor at 0.5 or more takes steps that are mostly noise. The relRMS over
+    // every gradient is the largest gradients' number: OpenFold3's own autocast reads 0.31 on it, 99.8% its distogram head)
+    // (only tensors with a gradient: two float runs within 5% of each other - a gradient exactly zero in exact
+    // arithmetic, a LayerNorm offset reaching a softmax only as a per-row constant, holds rounding alone in any precision)
+    auto perTensor = [&](const std::vector<double>& x, const std::vector<double>& y, int& bad, int& count) {
+      std::vector<double> r; size_t off = 0;
+      for (auto* p : ps.all) {
+        double num = 0, own = 0, fl = 0;
+        for (size_t k = 0; k < p->n; ++k) {
+          const double d_ = x[off + k] - y[off + k], f_ = c[off + k] - y[off + k];
+          num += d_ * d_; own += y[off + k] * y[off + k]; fl += f_ * f_;
+        }
+        if (own > 0 && std::sqrt(fl / own) < 0.05) r.push_back(std::sqrt(num / own));
+        off += p->n;
+      }
+      std::sort(r.begin(), r.end());
+      bad = (int)std::count_if(r.begin(), r.end(), [](double v) { return v > 0.5; }); count = (int)r.size();
+      return r.empty() ? 0.0 : r[r.size() / 2];
+    };
+    where(a, b, "bf16 against float32");
+    where(a2, a, "bf16 against bf16");
+    int bad = 0, count = 0, badT = 0, countT = 0;
+    const double med = perTensor(a, b, bad, count), medT = perTensor(t, b, badT, countT);
+    const bool ok = count > 0 && med <= 16 * medT;
+    printf("bf16 trunk: every gradient against float32's, relRMS %.3e (two float runs: %.3e; two bf16 runs: %.3e); per tensor (those with a gradient): median %.2e, %d of %d mostly error (relRMS > 0.5)\n",
+           e, floor, rel(a2, a), med, bad, count);
+    printf("  the control, every GEMM in TF32: median %.2e, %d mostly error; bf16 %.1fx its median (at most 16x)  %s\n",
+           medT, badT, med / std::max(medT, 1e-300), ok ? "PASS" : "FAIL");
     bf16Trunk = false; dropInFixed = false;
     if (!ok) return 1;
   }

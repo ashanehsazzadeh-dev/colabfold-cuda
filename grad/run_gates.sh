@@ -172,6 +172,8 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     # the batched diffusion samples against one at a time: the same function to 1e-14 in float64, a reordering in float32
     run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
     run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
+    # the bf16 trunk's gradients against float32's, held to a TF32 control on the same example
+    run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-bf16=0
     # the whole training step against central differences, in float64: the recipe's draws (both conditioning drops:
     # the default draws drop them, probability 1 keeps them), the structure losses and the confidence losses
     run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0

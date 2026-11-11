@@ -185,9 +185,9 @@ int main(int argc, char** argv) {
     float *pm = mask(n, n, 7), *seq = mask(1, n, 9);
     float *po, *so, *dp, *ds;
     GK(cudaMalloc(&po, nn * Cz * 4)); GK(cudaMalloc(&so, (size_t)n * Cs * 4)); GK(cudaMalloc(&dp, nn * Cz * 4)); GK(cudaMalloc(&ds, (size_t)n * Cs * 4));
-    Run r[2];
-    for (int arm = 0; arm < 2; ++arm) {
-      setBf16(arm == 1);
+    Run r[3];
+    for (int arm = 0; arm < 3; ++arm) {
+      setBf16(arm >= 1);
       ps.zeroGrad(); ARENA.reset();
       auto s = af3::pairformerForward(b, d, pair, sing, pm, pm, seq, nullptr, po, so, n);
       af3::pairformerBackward(b, d, s, pm, pm, seq, ctp, cts, dp, ds, nullptr);
@@ -197,6 +197,15 @@ int main(int argc, char** argv) {
     }
     const char* names[] = {"pair out", "single out", "d pair", "d single"};
     compare("AF3 pairformer block (n 80)", r[0], r[1], ps.all, names, 1e-2, 1e-2, 3e-2);
+    // ...and bf16 against itself, the same block twice - reported, not held: the forward repeats to the bit, the
+    // backward to the float atomics' last bits (the flash backward's dq, the LayerNorm reductions) as bf16 rounds them -
+    // 0 or ~1e-3 in d pair as the atomics happen to land, which a 48-block trunk carries to bf16's own resolution
+    printf("AF3 pairformer block (n 80), bf16 twice\n");
+    for (int i = 0; i < 4; ++i) printf("  %-60s %.2e\n", names[i], rms(r[2].out[i], r[1].out[i]));
+    double worst = 0; std::string wn; Acc all;
+    for (size_t i = 0; i < ps.all.size(); ++i) { Acc a; rms(r[2].grads[i], r[1].grads[i], &a); all.e += a.e; all.y += a.y;
+      const double t = sqrt(a.e / std::max(a.y, 1e-30)); if (t > worst) { worst = t; wn = ps.all[i]->name; } }
+    printf("  %-60s %.2e\n  worst tensor (%s) %.2e\n", "every parameter gradient", sqrt(all.e / all.y), wn.c_str(), worst);
   }
   printf(fails ? "FAIL\n" : "PASS\n");
   return fails ? 1 : 0;
