@@ -70,6 +70,54 @@ takes only its own flags (`--bond` the first, `--stage` the second) and refuses 
 recipe - DeepMind never published its training - so AF3's parameters train by OpenFold3's. The split moved no number:
 the smoke runs read as they did, 6MRR af3 0.3598 -> 0.1206, boltz2 0.330 -> 0.075 and 1.350 -> 1.135 (0.073 and 1.166
 since Boltz-2's own crop, whose draws move the random stream).
+
+🔴 **THE TRAINING AUDIT (2026-11-11): THREE INDEPENDENT REVIEWS, ONE A RECIPE, AGAINST EACH REFERENCE'S OWN CODE - AND
+WHAT THEY FOUND, FIXED.** The losses, the symmetry corrections and the crops held; what fed them did not. In the core
+(every recipe): dropout masks were a step's, so every recycle reused them (each reference draws a mask a call) - fresh
+now, the last cycle's kept for the backward's recomputation; every recipe trained on OpenFold3's 1024 MSA rows a cycle
+at FULL depth, where all three draw the depth (now each recipe's MSA draw, below); an unresolved atom entered the
+diffusion as origin-plus-noise, which none of the three does; the template draw was OpenFold3's for all three and wrong
+for OpenFold3 too (l capped at the four stored slots: `af3-featurise --template-slots=20` and twenty RCSB hits a chain
+now); a tensor no example of a step touched still took an optimiser step. Each recipe now, against its reference -
+- **`train-of3` (OpenFold3)**: `initial_training.yml`'s `use_conditioning_prob` 0.8 (the diffusion conditioning on zero
+  trunk outputs a step in five, the atom encoder still reading the trunk single) and `use_confidence_emb_prob` 0.8 (the
+  trunk pair into the confidence head zeroed) - both absent before; `subsample_main` (each chain's main MSA cut to
+  k ~ U{1..N} rows a step, the paired block kept) before the per-cycle 1024; an unresolved atom's noisy input 0
+  (`xl_noisy * atom_mask`); templates min(U{0..l}, 4) at random over up to twenty hits, none for a chain under five
+  tokens in the crop; the dataset mixture (weighted-pdb 0.5, monomer distillation 0.5, disordered 0.02, RNA 0.05) where
+  lines were drawn flat; the global batch 256 (`--batch` defaults to 256 over the ranks; the gate runs say `--batch=1`);
+  and `--stage=initial|finetune1|finetune2|finetune3` from its training YAMLs (crops 640 / 768, 32 samples, bond 4 and
+  smooth LDDT 0, the disordered set whole; finetune3 the confidence heads alone).
+- **`train-boltz2` (Boltz-2)**: its dropout MASK SHAPE (`get_dropout_mask`: one draw a whole row i - or column j, or MSA
+  row - every position and channel alike), where every stack had OpenFold's (j, channel) masks (`test-droplines`); its MSA
+  (a step's depth randint(1, 8193), the query alone 5% of the time, the query first and a random subset, the same rows
+  every recycle, the profile recomputed over them, `msa_paired` on every row of the paired block - it had been the
+  shuffled row 0); its optimiser rules (a tensor with no gradient not stepped or decayed, as torch's AdamW skips a
+  grad-None parameter - its confidence head had decayed ~7% over 50k structure-stage steps; the step's mean gradient
+  clipped once; the EMA's warm start); an unresolved atom centred on the resolved atoms, then on every real one, and
+  noised; no templates (`structurev2.yaml` `use_templates: false`; `--templates` for its 0.6 / U{1..min(4, l)} draw);
+  RCSB 0.55 / AFDB 0.45 (`set=afdb`); the method feature from the entry (`method=`, AFDB for the distillation set -
+  it read X-ray for everything); validation with its training sampler; and its **pocket / contact conditioning**
+  (`boltz2contact.h/.cuh`, below).
+- **`train-protenix` (Protenix-v2)**: its own truth permutation (`protenixperm.h`, below); its MSA draw (every cycle
+  k ~ U{1..N} of a random permutation, to 16384); its weights (a datapoint's over its copies, nothing with an ion:
+  `copies=` and `ion=` from `make_of3_example.py`); one cached conformer a component, no pool; templates the hits
+  shuffled, the first four; the step's mean gradient clipped once; validation at 10 cycles. 🔴 **Its configuration is
+  a CHOICE between two Protenix publishes**: the model's shape from protenix-v2's own config (N_cycle 10, 64 samples)
+  and the optimisation from its published training command, `train_demo.sh` (lr 1e-3, 2,000 warmup, EMA 0.999, crop 384) -
+  `train.py --model_name protenix-v2` with nothing else gives lr 1.8e-3, warmup 10, no EMA and crop 256, which read as
+  unset defaults rather than a recipe.
+- **precision stays float32 by default for all three.** The references train bf16-mixed, but this port's bf16 trunk is
+  not torch's autocast: `--check-bf16` reads 0.036 on 6MRR and 0.25 on 1BRS against float32 (0.077 on 1BRS before
+  this audit, the draws moving it), past its own 0.05 bar - `--bf16` is offered, not the recipe.
+- **NOT matched, still**: OpenFold3's validation ranking (0.2 pTM + 0.8 ipTM, a disorder term and a clash penalty; here
+  mean pLDDT), its monomer distillation's `sample_in_order`, its MSA pairing by species and RNA alignments in the example
+  builder; Boltz-2's confidence-stage data settings (the checkpoint does not record them: no conditioning, no templates
+  there) and its featuriser's quirk of leaving the last reference space un-augmented (`range(max(ref_space_uid))`);
+  Protenix's coupled `weight_decay` 1e-8 and its scheduler's first decay a step earlier; Boltz-2's sampler raising on a
+  chain with no resolved atom serves another example there and trains this one unconditioned here. Smoke runs after
+  it all: openbind0 0.481 -> 0.206, af3 0.362 -> 0.114, boltz2 0.439 -> 0.071 (structure) and 1.350 -> 1.127
+  (confidence), protenix2 0.422 -> 0.142.
 `train-of3` - **OpenFold3's training, in CUDA** (OpenBind-0 is OpenFold3 v0.5.0, so the recipe is its own, read from
 aqlaboratory/openfold-3 at `~/beta/of3-src`): the family's whole training network composed from its bundle (target_feat,
 the trunk embedder, the template term - which weighs even with no template, its padded slots' restype zero being a
@@ -121,8 +169,9 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   it on (1.1e-6, 3.9e-7) and `--check-ckpt` holds the recomputation to the kept saves with it on. Off for measurements
   and validation, as OpenFold3's eval mode; `--no-dropout` turns it off for training.
 - **the trunk** - 1 + U{0..3} cycles (drawn from a generator every rank shares, `synced_generator`), the gradient
-  through the last; each cycle's MSA a fresh 1024 rows, the valid ones
-  in a random order then invalid ones (`_subsample_all_msa`). Every MSA and pairformer block's saves are dropped as it
+  through the last; each chain's main MSA cut to k ~ U{1..N} rows a step (`subsample_main`), then each cycle's 1024
+  rows, the valid ones (shuffled only where there are more) then invalid ones (`_subsample_all_msa`) - the recipe's MSA
+  draw, each recipe its own (above). Every MSA and pairformer block's saves are dropped as it
   finishes and recomputed before its backward (OpenFold3's `blocks_per_ckpt` 1): `--check-ckpt` holds every gradient so
   computed to the one with the saves kept - 2.6e-5, against 2.3e-5 between two identical runs (the backward's atomics).
 - **losses** - `of3loss.h`, OpenFold3's nine (mse with the per-type weights and Algorithm 28's weighted alignment, bond,
@@ -145,7 +194,8 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   an entry - every repeated molecule's copies relabelled, every symmetric component renamed, moved and perturbed 0.1 A -
   and it must come back: 1BRS (three barnase/barstar pairs) 21.7 A as labelled, **0.175 A** permuted; 7BNY (four
   chains, nine sulfates) 37.3 A to 0.174.
-- **diffusion** - `--samples` (48) noised copies of the truth, centred over its resolved atoms, rotated and moved,
+- **diffusion** - `--samples` (48) noised copies of the truth, centred over its resolved atoms, rotated and moved (an
+  unresolved atom's noisy input zero, `xl_noisy * atom_mask`; the other recipes' their own, above),
   sigma = 16 exp(-1.2 + 1.5 N(0, 1)), batched as OpenFold3 batches them: `--sample-batch` (8) samples a denoiser pass -
   `--sample-batch=auto` as many as the device's free memory holds (the first pass 4, its peak a sample measured, the
   mapping it grew given back after the last, so the room is the diffusion's alone: 4 -> 28 a pass at 512 tokens on the
@@ -309,7 +359,7 @@ from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding
   process's step - the backward's atomics. Rank 0 writes the log, the checkpoint and the validation. 🔴 The NCCL
   transport has run only at one rank here (its id exchange, init and both all-reduces): this box has one GPU, and NCCL
   refuses two ranks on one device.
-- **end to end** - the whole recipe at OpenFold3's own settings (lr 1.8e-3 and its 1000-step warmup, 48 samples, 384-token
+- **end to end** - the recipe as it stood before the audit above, at OpenFold3's own settings (lr 1.8e-3 and its 1000-step warmup, 48 samples, 384-token
   crops, `--tf32 --bf16`) on the set above, from the bundle: 150 steps over the 54 datapoints, the EMA validated and
   checkpointed every 50 - 6MRR and 1CRN at lDDT 0.8862, 0.8869, 0.8874 (the EMA moving as slowly as a 0.999 decay
   under a warmup at 2.7e-4 should) - and resumed from the step-150 checkpoint at step 150, the schedule continuing
@@ -355,23 +405,36 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   on any example with a resolution of 0.1-4.0 A, whatever its set (no distillation or disordered-set rules); 1 + U{0..9}
   cycles (N_cycle 10, drawn U{1..N_cycle}); the confidence head's pairformer undropped (`pairformer_dropout` 0, where
   OpenFold3's is 0.25 - the core asks its recipe now); 64 diffusion samples (protenix-v2's `diffusion_batch_size`); max
-  lr 1e-3 after 2,000 warmup steps (train_demo.sh); and **its crop** (`protenixcrop.h`, `CropData`): around the
+  lr 1e-3 after 2,000 warmup steps (train_demo.sh: a choice, the audit above says which); and **its crop** (`protenixcrop.h`, `CropData`): around the
   sampled chain or interface (`preferred=`, else every chain), contiguous / spatial / spatial-interface 0.2 / 0.4 / 0.4
   with the options its training dataset passes - ligands and non-standard residues kept whole, the last fragment
   dropped rather than cut, metal ions out of a contiguous crop - the spatial distances in float32 with 1e-3 x the token
   index added to break ties, and no chain crop. Held by `test-protenixcrop` + `protenix_crop_oracle.py` to Protenix's
   own `CropData` (its random.choices, torch.randint and torch.randperm wrapped and replayed): **600 of 600 the same
   tokens** on the kitchen sink packed in a sphere (137 contiguous, 238 spatial, 225 interface; five metal ions),
-  watched failing without the tie-break noise (569) and with metals kept (1 of 137 contiguous). Still OpenFold3's: the
-  truth's permutation (`of3perm.h`; Protenix's is its own chain and atom permutation, matched to the mini-rollout too -
-  not yet held to it) and the sampler (AF3's, the bundle's, as Protenix's inference). Not emulated: Adam's coupled
+  watched failing without the tie-break noise (569) and with metals kept (1 of 137 contiguous). **And its truth
+  permutation** (`protenixperm.h`): Protenix's chain permutation against the mini-rollout (an anchor - polymer, fewest
+  truth copies, longest, then random - each truth copy aligned onto it, the rest matched greedily by centroid, the
+  candidate of lowest mean per-molecule RMSD kept only if it beats the unpermuted, a spatial crop's truth dropping what
+  it does not hold), then its atom permutation; `test-protenixperm` + `protenix_perm_oracle.py` call Protenix's own
+  `chain_permutation.run` and `atom_permutation.run`: 16 of 16 cases exact, watched failing with the revert rule off.
+  A molecule is a chain here (Protenix joins covalently bonded chains into one). Still AF3's: the sampler (the bundle's,
+  as Protenix's inference). Not emulated: Adam's coupled
   `weight_decay` 1e-8, and the scheduler's first decay one step later than Protenix's. Protenix's README now calls the
   Protenix-v2 weights proprietary; they were first released fully open, and that release is the one used here -
   cleared by the user's lawyers (2026-11-11). The code is Apache 2.0.
+- 🔴 **Boltz-2's pocket / contact conditioning** (`boltz2contact.h` the sampler, `boltz2contact.cuh` the module): in
+  the structure stage a step's example draws Boltz-2's conditioning (featurizerv2_train.py `process_token_features`:
+  pocket 0.15, contact 0.15, cutoffs 4-20, geometric p 0.3), and z_init takes ContactConditioning's term - its class
+  encodings and the Fourier-encoded threshold through `encoder` - on the map's own tensors, added less the port's uniform
+  `encoding_unspecified` so that tensor's gradient is its own pairs' alone. `test-boltz2contact` +
+  `boltz2_contact_oracle.py`: the sampler 1000 of 1000 the same classes and thresholds as Boltz's under replayed draws
+  (and 1000 on 1BRS), the module 1e-7 against Boltz's own on the checkpoint in float32, its float64 gradcheck 1.9e-6;
+  each watched failing. The add-and-subtract into z_init is by construction, not checked by a gradient of its own.
 - **Boltz-2** - composed here too: its target_feat (the encoder's columns plus six token tables, `targetFeatAtomOnly`)
   and its fused template features (each slot's sparse feature rows, cropped with the rest; training's template draw
   keeps k = U{0..l} of the real slots whole, the rest weighing zero - a fused row carries both residues' restypes
-  together, so OpenFold3's chain-at-a-time assembly does not apply. Boltz-2's own training draw is not public).
+  together, so OpenFold3's chain-at-a-time assembly does not apply; Boltz-2's own draw is `trainingv2.py`'s, the audit above).
   **`--source=<map>` steps Boltz-2's own parameters**, not the bundle's: the bundle is af3-any-model's converter's
   work, which copies one tensor into several (the relative encoding into the diffusion conditioning's, the atom
   transformers' one adaLN into a query and a key copy), negates and halves, permutes the MSA columns, writes zeros for
@@ -416,7 +479,8 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   "the recipe" when they are the last stage's. Smoke on 6MRR, 20 steps: the structure stage 0.330 -> 0.075 above the
   floor; the confidence stage's loss 1.350 -> 1.135 with every held tensor byte-identical (its gate: a pretrained
   head's cross-entropy has a floor nobody knows, so a fall of a tenth and the held bytes, the latter watched failing
-  with the hold removed). Both stages: AdamW's decoupled weight decay 0.003 by Boltz-2's own names, less its
+  with the hold removed). Both stages: AdamW's decoupled weight decay 0.003 by Boltz-2's own names (a tensor no example
+  of the step touched neither decayed nor stepped, as torch skips a grad-None parameter), less its
   exclusions (`norm`, `rel_pos`, `.s_init`, `.z_init_`, `token_bonds`, `embed_atom_features`,
   `dist_bin_pairwise_embed`: 3,518 of 5,035 tensors decay); and the B-factor head trained - a Linear on the trunk's
   single the port has no tensor for, so its forward and gradients are the trainer's own, on the map's carried values,
