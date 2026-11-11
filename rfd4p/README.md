@@ -354,7 +354,7 @@ else on the path.
 ```
 
 🔴 **THE SECOND LINE IS A WHOLE DESIGN WITH NO FLOAT CHECKPOINT**, which is the difference between
-a run anybody can make and one that needs NVIDIA's weight terms accepted: the published int8
+a run anybody can make and one that needs NVIDIA's whole float release: the published int8
 bundle carries every table the featuriser wants as **float32**, by the bundle's own rule that only
 the matrices are coded. The gate folds a converged job that way and scores the CHAIN - 52 CA-CA at
 a mean of 3.72 A - rather than comparing coordinates with the float arm, because int8 perturbs the

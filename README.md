@@ -80,8 +80,9 @@ research:
   `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` accepts them.
 - **AlphaFold 2** is under DeepMind's
   [CC BY 4.0 parameters licence](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE).
-- **RFD4-Proteina** is NVIDIA's, under NVIDIA's terms. It reads LocalFold's published int8 bundle (`--int8=`) or
-  float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
+- **RFD4-Proteina**'s weights are [BSD 3-Clause](https://huggingface.co/nvidia/RFD4-Proteina/blob/main/LICENSE) (the Institute for Protein Design, University of
+  Washington; released by NVIDIA). It reads LocalFold's published int8 bundle (fetched the first time, or
+  `--int8=`) or float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
 
 ## Is it right? The gates
 
