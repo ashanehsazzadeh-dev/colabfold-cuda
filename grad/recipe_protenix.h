@@ -10,6 +10,8 @@
 //   the crop      Protenix's (protenixcrop.h, CropData): around the sampled chain or interface (the example's
 //                 preferred=, else every chain), contiguous / spatial / spatial-interface 0.2 / 0.4 / 0.4, ligands
 //                 kept whole, metal ions out of a contiguous crop; no chain crop
+//   the truth     Protenix's own chain and atom permutation against the mini-rollout (protenixperm.h, 16 of 16 cases
+//                 exact against permutation.py)
 //   the trunk     1 + U{0..9} cycles (N_cycle 10, drawn U{1..N_cycle}); the confidence head's pairformer undropped
 //                 (pairformer_dropout 0)
 //   the update    64 diffusion samples (protenix-v2's diffusion_batch_size), max lr 1e-3 after 2,000 warmup steps
@@ -19,6 +21,7 @@
 #pragma once
 #include "recipe_of3.h"
 #include "protenixcrop.h"
+#include "protenixperm.h"
 
 struct ProtenixRecipe : Of3Recipe {
   static constexpr const char* prog = "train-protenix";
@@ -81,10 +84,22 @@ struct ProtenixRecipe : Of3Recipe {
     catch (const std::exception& x) { fprintf(stderr, "%s: %s: Protenix's crop: %s\n", prog, base.input.c_str(), x.what()); exit(1); }
     if (C.keep.empty()) { fprintf(stderr, "%s: %s: Protenix's crop kept no token\n", prog, base.input.c_str()); exit(1); }
     strategy = C.method;
+    lastSpatial = C.method != "ContiguousCropping";
     return C.keep;
   }
+  // (the crop's kind reaches the truth's permutation: a spatial crop's truth drops the molecules it does not hold)
+  mutable bool lastSpatial = false;
+  struct Ex : Of3Recipe::Ex { bool spatial = false; };
   Ex begin(const Example& full, const Example&, const of3::Layout&) const {
-    Ex x; x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0; return x;
+    Ex x; x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0; x.spatial = lastSpatial; lastSpatial = false; return x;
+  }
+  // the truth's permutation (permutation.py permute_label_to_match_mini_rollout): Protenix's chain permutation -
+  // anchor, candidates aligned and matched greedily, the best by mean per-molecule RMSD, reverted unless better - then
+  // its atom permutation (protenixperm.h, held to Protenix's own by protenix_perm_oracle.py); in place, every loss
+  // after it reading the permuted truth
+  void confidenceTruth(Ex& x, const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp, Example& e,
+                       std::mt19937_64& gen) const {
+    pxperm::permuteTruth(P, keep, xp, e.xt, e.gm, gen, x.spatial, nullptr);
   }
   // (alpha_pae 0: no PAE term, its gradient none)
   void confidenceLosses(const Ex&, const Example& e, const of3::Layout& Lay, const g::af3::ConfidenceHead& ch,

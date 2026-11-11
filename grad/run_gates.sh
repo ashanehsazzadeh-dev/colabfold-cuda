@@ -45,6 +45,7 @@ build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
 build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
 build grad/test-boltz2crop -O2 grad/test_boltz2crop.cu
 build grad/test-protenixcrop -O2 grad/test_protenixcrop.cu
+build grad/test-protenixperm -O2 grad/test_protenixperm.cu
 build grad/test-droplines -O2 grad/test_droplines.cu
 build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu
 build grad/test-plm -O2 grad/test_plm.cu
@@ -246,6 +247,11 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_loss_reference.py $ks/case
       run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_crop_oracle.py $cr
       run grad/test-protenixcrop --replay=$cr
+      # ...and its truth permutation (chain then atom, against the mini-rollout), against permutation.py's own
+      pp=grad/data/protenix2-perm
+      [ -d $pp/input ] || cpp/featurise/af3-featurise $pp/input --no-weights --family=$2 --job=fixtures/protenixperm/job.json > /dev/null
+      mkdir -p $pp/case && run grad/test-protenixperm --input=$pp/input --out=$pp/case
+      run env PYTHONPATH=$HOME/beta/protenix-src "$HOME/venv_protenix/bin/python" -W ignore grad/protenix_perm_oracle.py $pp/case
     else echo "== protenix_loss_reference.py, protenix_crop_oracle.py: no Protenix checkout (~/beta/protenix-src) or ~/venv_protenix here"; fi
     ex=grad/data/train-6mrr-$2
     mkdir -p $ex
