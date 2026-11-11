@@ -1531,7 +1531,7 @@ int run(int argc, char** argv) {
               }
             }
             auto sAt = std::find_if(spec.begin(), spec.end(),
-                                    [&](const auto& kv) { return kv.first == key; });
+                                    [&, &key = key](const auto& kv) { return kv.first == key; });
             if (sAt == spec.end()) { spec.push_back({key, {}}); sAt = spec.end() - 1; }
             sAt->second.push_back({value, list});
           }

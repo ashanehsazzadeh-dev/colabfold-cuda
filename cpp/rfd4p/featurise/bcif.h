@@ -202,9 +202,7 @@ inline Column decode(const Msg& data, const Msg& encodings) {
 /** `String(x)`: an integral value as its digits, any other as the shortest text that reads back. */
 inline string text(double x) {
   if (x == (double)(long long)x && std::fabs(x) < 1e15) return std::to_string((long long)x);
-  char buf[64];
-  const auto r = std::to_chars(buf, buf + sizeof buf, x);
-  return string(buf, r.ptr);
+  return lf::toCharsShortest(x);
 }
 
 /** A BinaryCIF file's first data block, as `cif::parseBlock` shapes an mmCIF's. */

@@ -11,8 +11,8 @@
  */
 #include "generate.cuh"
 #include "metrics_tags.h"
-#include "../../../rfd4p/src/superpose.h"
-#include "../../../rfd4p/src/symmetry.h"
+#include "superpose.h"
+#include "symmetry.h"
 #include "../../featurise/jsmath.h"
 #include <array>
 #include <cstring>

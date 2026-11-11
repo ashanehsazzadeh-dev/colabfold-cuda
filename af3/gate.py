@@ -17,6 +17,9 @@ import subprocess
 import sys
 import time
 
+if "-h" in sys.argv or "--help" in sys.argv:   # (the usage above, before anything runs)
+    sys.exit(__doc__)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 FIX = os.path.join(REPO, "fixtures")

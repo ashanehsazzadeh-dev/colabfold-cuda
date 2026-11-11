@@ -9,8 +9,8 @@
 #pragma once
 #include "../../../rfd4p/src/decoder.cuh"
 #include "../../../rfd4p/src/sampler.cuh"
-#include "../../../rfd4p/src/superpose.h"
-#include "../../../rfd4p/src/assign.h"
+#include "superpose.h"
+#include "assign.h"
 #include "../featurise/tables.inc"
 #include <array>
 #include <charconv>

@@ -586,9 +586,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
   // `String(x)` of a parsed coordinate: the shortest text that reads back as the same double.
   auto fmt = [](double x) {
     if (!std::isfinite(x)) return string("?");
-    char buf[64];
-    const auto r = std::to_chars(buf, buf + sizeof buf, x);
-    return string(buf, r.ptr);
+    return lf::toCharsShortest(x);
   };
   std::map<string, vector<string>> as;
   for (size_t k = 0; k < prepared.size(); ++k) {

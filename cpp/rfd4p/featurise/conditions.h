@@ -429,7 +429,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
         for (const auto& [label, idxs] : groupedIndices) {
           for (const int idx : idxs) a.ann.ints["condition_index_1_residue"][idx] = 0;
           auto at = std::find_if(pendingIndexGroups.begin(), pendingIndexGroups.end(),
-                                 [&](const auto& kv) { return kv.first == label; });
+                                 [&, &label = label](const auto& kv) { return kv.first == label; });
           if (at == pendingIndexGroups.end()) { pendingIndexGroups.push_back({label, {}}); at = pendingIndexGroups.end() - 1; }
           at->second.insert(at->second.end(), idxs.begin(), idxs.end());
         }

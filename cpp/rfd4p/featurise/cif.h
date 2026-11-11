@@ -22,6 +22,7 @@
 #include <vector>
 #include "tables.inc"
 #include "links.h"
+#include "../../featurise/jsnum.h"
 
 namespace rfd4p {
 namespace cif {

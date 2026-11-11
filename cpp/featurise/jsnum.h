@@ -51,6 +51,41 @@ inline std::string jsNumber(double v) {
   return sign + out;
 }
 
+// std::to_chars(first, last, v) for a double - the shortest digits that round-trip, written fixed or scientific,
+// whichever is shorter (fixed on a tie) - as a string. On Apple it is spelled out, for jsNumber's reason above:
+// the libc++ symbol needs macOS 13.3, and a call to it does not compile against an older deployment target.
+inline std::string toCharsShortest(double v) {
+  char buf[64];
+#ifdef __APPLE__
+  if (std::isnan(v)) return std::signbit(v) ? "-nan" : "nan";
+  if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+  std::string sign = std::signbit(v) ? "-" : "";
+  double a = std::fabs(v);
+  if (a == 0) return sign + "0";
+  for (int p = 0; p < 17; ++p) {
+    snprintf(buf, sizeof buf, "%.*e", p, a);
+    if (strtod(buf, nullptr) == a) break;
+  }
+  std::string sci(buf);
+  size_t e = sci.find('e');
+  std::string mant = sci.substr(0, e);
+  int exp10 = std::atoi(sci.c_str() + e + 1);
+  std::string digits;
+  for (char c : mant) if (c != '.') digits += c;
+  int k = (int)digits.size(), n = exp10 + 1;      // value = 0.digits * 10^n
+  std::string ex = std::to_string(std::abs(exp10));
+  if (ex.size() < 2) ex = "0" + ex;
+  std::string scientific = digits.substr(0, 1) + (k > 1 ? "." + digits.substr(1) : "") + "e" + (exp10 < 0 ? "-" : "+") + ex;
+  std::string fixed = n >= k ? digits + std::string(n - k, '0')
+                    : n > 0  ? digits.substr(0, n) + "." + digits.substr(n)
+                             : "0." + std::string(-n, '0') + digits;
+  return sign + (fixed.size() <= scientific.size() ? fixed : scientific);
+#else
+  auto r = std::to_chars(buf, buf + sizeof buf, v);
+  return std::string(buf, r.ptr);
+#endif
+}
+
 // Number.parseFloat: leading whitespace, then the longest prefix that is a decimal literal (or Infinity);
 // NaN where there is none
 inline double jsParseFloat(const std::string& text) {

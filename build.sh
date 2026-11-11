@@ -93,7 +93,7 @@ rfbin="$here/cpp/rfd4p/featurise/rfd4p-featurise"
 # through a scratch copy where you can.
 rfstamp="$(cat "$here"/cpp/rfd4p/featurise/*.cpp "$here"/cpp/rfd4p/featurise/*.h \
   "$here"/cpp/rfd4p/featurise/*.inc \
-  "$here"/rfd4p/src/assign.h "$here"/rfd4p/src/superpose.h "$here"/cpp/rfd4p/src/schedule.h \
+  "$here"/cpp/rfd4p/src/assign.h "$here"/cpp/rfd4p/src/superpose.h "$here"/cpp/rfd4p/src/schedule.h \
   "$here"/cpp/rfd4p/src/metrics_tags.h \
   "$here"/cpp/featurise/*.h \
   | sha256sum | cut -c1-16)"
@@ -148,8 +148,8 @@ for port in "${ports[@]}"; do
   # through the standalone binary and refused through the fold one, with nothing in the diff to
   # explain it. Same shape as the stamp that hashed five files while the structure path lived
   # in three more.
-  # (and its own .h headers - metrics.h, oracle.h, symmetry.h - which `src/*.cu*` does not match)
-  [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/rfd4p/src/*.h "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
+  # (and its .h headers in cpp/rfd4p - metrics.h, oracle.h, symmetry.h - which `src/*.cu*` does not match)
+  [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
   stamp="$arch ${LOCALFOLD_RPATH:-} ${cupti[*]} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/af3/src/*.cuh "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"

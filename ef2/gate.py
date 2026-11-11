@@ -187,6 +187,8 @@ def main():
             heldTo = case[4] if len(case) > 4 else None         # another case's baseline, never one of its own
             if only and "folds" not in only and name not in only:
                 continue
+            if METAL and "--gpus=2" in inputs:                  # (two ranks are CUDA's: Metal's cf-ef2 has one)
+                continue
             got, want = run_fold(name, inputs, ref, codes), base.get(heldTo or name)
             verdict = "recorded" if write else "NEW (no baseline)"
             if "error" in got:

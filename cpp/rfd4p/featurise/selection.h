@@ -544,9 +544,7 @@ inline string jsString(const Q& q) {
     snprintf(buf, sizeof buf, "%.0f", q.d == 0 ? 0.0 : q.d);
     return buf;
   }
-  char buf[64];
-  const auto r = std::to_chars(buf, buf + sizeof buf, q.d);
-  return string(buf, r.ptr);
+  return lf::toCharsShortest(q.d);
 }
 
 // ---------------------------------------------------------------- the atoms

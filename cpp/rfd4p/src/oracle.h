@@ -210,9 +210,7 @@ inline std::string jsonString(const std::string& s) {
 }
 /** A float32 as the shortest double that reads back as it (Python's repr of `float(np.float32)`). */
 inline std::string reprFloat(float v) {
-  char b[64];
-  const auto r = std::to_chars(b, b + sizeof b, (double)v);
-  return std::string(b, r.ptr);
+  return lf::toCharsShortest((double)v);
 }
 inline std::string fixed3(double v) { char b[64]; snprintf(b, sizeof b, "%.3f", v); return b; }
 
