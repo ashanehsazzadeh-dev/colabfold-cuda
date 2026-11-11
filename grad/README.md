@@ -376,7 +376,12 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   each port tensor's slice of the bundle through a table of the map expanded element by element, and kept the last
   eight - while a stacked tensor (64 pairformer blocks in one) is read a block at a time by dozens of port tensors in
   turn, so it rebuilt nearly every one (772.7 s). The runs are read straight from the map now, a port tensor a thread,
-  the same runs in the same order (a fingerprint of them, printed beside the count, is the same either way).
+  the same runs in the same order (a fingerprint of them, printed beside the count, is the same either way). 🔴 **AND
+  ITS VALIDATION SCORED THE LIVE WEIGHTS UNTIL 2026-11-11**: the optimiser swaps in the EMA by swapping each
+  parameter's pointer, and `gather()` rebuilt the port from the live slab regardless - so after 3 steps at lr 1e-3 the
+  "EMA" read lDDT 0.6928 (pLDDT 81.7), the live weights', where it reads 0.9257 against the pretrained 0.9205 now. It
+  gathers from wherever the sources point. The bundle path was never affected (af3: 0.8682 pretrained, 0.8705 after
+  the same 3 steps, 0.8699 with `--bf16 --tf32`).
 
 
 

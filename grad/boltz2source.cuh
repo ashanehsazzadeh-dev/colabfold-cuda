@@ -332,8 +332,17 @@ struct Boltz2Source {
     for (auto& q : extra) printf("  (not read by the graph: %s)\n", q.name.c_str());
     if (nb2) exit(1);
   }
-  // the port's tensors from the sources (after every optimiser step, and after swapping in the EMA)
-  void gather() { sourceGatherK<<<nRuns, 256, 0, STREAM>>>(runs, w); }
+  // the port's tensors from the sources (after every optimiser step, and after swapping in the EMA). 🔴 FROM WHERE THE
+  // SOURCES ARE NOW, not from this slab: Of3Optimizer::swapEma swaps each parameter's POINTER with its EMA's, so
+  // gathering from `w` rebuilt the live weights under the EMA's name - validation and the EMA's evaluation scored the
+  // live ones, and the B-factor head (read through the pointer) the EMA's beside them. The EMA's slab lays the sources
+  // out at the same 64-aligned offsets; a parameter that is not where that says is refused.
+  void gather() {
+    const real* base = params[0].w - offset[0];
+    for (size_t i = 0; i < params.size(); ++i)
+      if (params[i].w != base + offset[i]) { fprintf(stderr, "boltz2 source: %s is not at its offset in the slab gathered from\n", names[i].c_str()); exit(1); }
+    sourceGatherK<<<nRuns, 256, 0, STREAM>>>(runs, base);
+  }
   // the port's gradients onto the sources (their g zeroed first)
   void scatter() {
     GK(cudaMemsetAsync(g, 0, total * sizeof(real), STREAM));
