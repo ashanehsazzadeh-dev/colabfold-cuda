@@ -67,7 +67,8 @@ reads, the losses and their weights, which parameters train, its learning rate, 
 `train-of3` is OpenFold3's recipe (`recipe_of3.h`), `train-boltz2` Boltz-2's (`recipe_boltz2.h`, below); each takes
 only its own flags (`--bond` the first, `--stage` the second) and refuses the other's by name. There is no AlphaFold 3
 recipe - DeepMind never published its training - so AF3's parameters train by OpenFold3's. The split moved no number:
-the smoke runs read as they did, 6MRR af3 0.3598 -> 0.1206, boltz2 0.330 -> 0.075 and 1.350 -> 1.135.
+the smoke runs read as they did, 6MRR af3 0.3598 -> 0.1206, boltz2 0.330 -> 0.075 and 1.350 -> 1.135 (0.073 and 1.166
+since Boltz-2's own crop, whose draws move the random stream).
 `train-of3` - **OpenFold3's training, in CUDA** (OpenBind-0 is OpenFold3 v0.5.0, so the recipe is its own, read from
 aqlaboratory/openfold-3 at `~/beta/of3-src`): the family's whole training network composed from its bundle (target_feat,
 the trunk embedder, the template term - which weighs even with no template, its padded slots' restype zero being a
@@ -325,7 +326,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
 |---|---|---|
 | openbind0 | (above) | (above) |
 | af3 (`model-af3-full-f32`) | 3.2e-7, 1.3e-7 | 0.360 -> 0.121 |
-| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.330 -> 0.075 (`train-boltz2`, its structure stage; `train-of3`'s OpenFold3 losses read 0.331 -> 0.092); `train-boltz2 --stage=confidence` 1.350 -> 1.135, the held tensors unchanged |
+| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.330 -> 0.073 (`train-boltz2`, its structure stage; `train-of3`'s OpenFold3 losses read 0.331 -> 0.092); `train-boltz2 --stage=confidence` 1.350 -> 1.166, the held tensors unchanged |
 
 - **AlphaFold 3** - its bundle is af3.bin's own parameters (no tensor tied, nothing derived but the Fourier embedding's
   constants and five zero tensors the input embedder's encoder never reads), so its tensors are the parameters as they
@@ -412,11 +413,23 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   noise_scale 1.0, a step_scale drawn a rollout from `step_scale_random` (1.0-1.5); validation samples as Boltz-2
   predicts (the bundle's 1e-4, 1.003, 1.5). The inference port is byte-identical through the kernel's change (6MRR,
   boltz2); validation on 6MRR at step 0 reads lDDT 0.914 with Boltz-2's sampler and 0.915 with AF3's. Not emulated:
-  Boltz centres over its padded atoms too (up to 31 a window's padding). Still not Boltz-2's: its crops
-  (`BoltzCropper`: a neighbourhood of 0-40 tokens, at most 384 tokens and 3,456 atoms) and its data (RCSB 0.55 at
-  resolution <= 9 A and AFDB distillation 0.45 with its B-factors overridden; pocket and contact conditioning 0.15
-  each, single-sequence 0.05, templates off) - both in the `v2` branch now, and the cropper worth porting from `cp`'s
-  copy. Its gradient clipping is Lightning's `gradient_clip_val` 10 on a batch of one with no accumulation - the
+  Boltz centres over its padded atoms too (up to 31 a window's padding). 🔴 **And the crop is Boltz-2's**
+  (`boltz2crop.h`, `cp`'s `BoltzCropper`; 2026-11-11): a query token - from the example's `preferred=` chain or
+  interface, as Boltz's sampler hands one over, else a random interface (chain pairs with resolved atoms within 5 A,
+  `compute_interfaces`) or chain - then every resolved token by its distance from it, each bringing its chain's
+  residues within a neighbourhood drawn from 0, 2, ..., 40 (0 the residue alone, all of a ligand's atoms; 40 a
+  contiguous run), until the next would pass `--crop` tokens (384, `max_tokens`) or `--crop-atoms` (3,456,
+  `max_atoms`). No chain crop - Boltz has none - and it crops every entry whatever its size, so a token whose centre
+  is unresolved and that no neighbourhood reaches is dropped, as there. Held by `test-boltz2crop` +
+  `boltz2_crop_oracle.py` to `cp`'s own `BoltzCropper.crop` (a checkout at `~/beta/boltz-cp`: pip's boltz has no
+  training crop), which crops the kitchen sink - synthetic chains packed in a sphere, 19 interfaces, 8% of its tokens
+  unresolved - 400 times under numpy draws it records and the C++ replays: **400 of 400 the same tokens** (133 of a
+  sampled chain, 133 of a sampled interface, 134 drawn), and the 19 interfaces Boltz's `compute_interfaces` finds.
+  Watched failing with the stop made a skip (79 of 400) and the interface cutoff at 10 A (148). On 1BRS (597 tokens,
+  six chains) it crops 360-384 tokens, the atom cap binding below 384. The DNA double-helix option is off in Boltz-2's
+  configs and not ported. Still not Boltz-2's: its data (RCSB 0.55 at resolution <= 9 A and AFDB distillation 0.45
+  with its B-factors overridden; pocket and contact conditioning 0.15 each, single-sequence 0.05, templates off). Its
+  gradient clipping is Lightning's `gradient_clip_val` 10 on a batch of one with no accumulation - the
   trainer's per-example clip on one GPU; on several, Lightning clips after the average and this trainer before it.
   🔴 **AND THE `v2` BRANCH IS BUGGY, AS REPORTED; `cp` FIXES WHAT FOLLOWS.** The cropper's neighbourhood loop
   (`while new_tokens.size < neighborhood_size`) never ends when fewer tokens are left; the paired MSA's residue

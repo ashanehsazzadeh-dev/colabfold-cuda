@@ -28,9 +28,10 @@ struct Of3Recipe {
   bool rollOut() const { return true; }
   bool structureLosses() const { return true; }
 
-  CropPlan cropPlan(const Example& full) const {
-    if (full.set == "monomer" || full.set == "rna") return CropPlan{CropWeights{0.25, 0.75, 0.0}, false};
-    return CropPlan{};
+  bool chainCrop(const Example& full) const { return !(full.set == "monomer" || full.set == "rna"); }
+  std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
+    CropWeights cw; if (base.set == "monomer" || base.set == "rna") cw = CropWeights{0.25, 0.75, 0.0};
+    return ::cropTokens(base, L, budget, cw, gen, strategy);
   }
   struct Ex { bool confOn = false; std::vector<double> lossAtom; };   // (lossAtom: the disordered set's protein atoms)
   Ex begin(const Example& full, const Example& e, const of3::Layout&) const {

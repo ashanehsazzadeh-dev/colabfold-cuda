@@ -12,10 +12,12 @@
 //                        step scale drawn from step_scale_random, its truth chosen by Boltz-2's own symmetry
 //                        correction (boltz2sym.h)
 // The losses are boltz2loss.h, held to boltz 2.2.1's own functions by boltz2_loss_oracle.py; both stages AdamW's 0.003
-// weight decay by Boltz-2's names. Still OpenFold3's here: the crop (BoltzCropper is next) and the data.
+// weight decay by Boltz-2's names. The crop is Boltz-2's (boltz2crop.h, BoltzCropper: no chain crop, a neighbourhood of
+// 0-40, at most --crop tokens - 384, its max_tokens - and --crop-atoms atoms, 3,456); the data mix is not ported.
 #pragma once
 #include "boltz2loss.h"
 #include "boltz2sym.h"
+#include "boltz2crop.h"
 
 struct Boltz2Recipe {
   static constexpr const char* prog = "train-boltz2";
@@ -32,8 +34,10 @@ struct Boltz2Recipe {
   int bfW = -1, bfB = -1, bfBins = 0;
   std::vector<double> bfGradW, bfGradB;   // (the B-factor head's gradients this example, added after the scatter)
 
+  int cropAtoms = 3456;   // (structurev2.yaml's max_atoms)
   bool arg(const char* a) {
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
+    if (!strncmp(a, "--crop-atoms=", 13)) { cropAtoms = atoi(a + 13); return true; }
     return false;
   }
   bool configure(const std::string& family, bool hasSource) {
@@ -93,7 +97,23 @@ struct Boltz2Recipe {
   bool rollOut() const { return confidence; }
   bool structureLosses() const { return structure; }
 
-  CropPlan cropPlan(const Example&) const { return CropPlan{}; }   // (OpenFold3's, until BoltzCropper)
+  // BoltzCropper (boltz2crop.h): the sampler's chain or interface where the example names one (preferred=), else a
+  // random interface or chain of the entry - every time, as Boltz crops whatever an entry's size
+  bool chainCrop(const Example&) const { return false; }
+  std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
+    const b2::Layout B = b2::makeLayout(L, base.names.data(), base.aatype.data(), base.isMod.data());
+    const b2crop::Entry E = b2crop::entry(base.n, base.dense, base.asym.data(), base.ri.data(), B.center, L.exists, base.xt, base.gm);
+    auto draw = [&](int k) { return std::uniform_int_distribution<int>(0, k - 1)(gen); };
+    const int chain = base.preferred.size() == 1 ? base.preferred[0] : -1;
+    const std::pair<int, int> iface = base.preferred.size() == 2 ? std::make_pair(std::min(base.preferred[0], base.preferred[1]), std::max(base.preferred[0], base.preferred[1]))
+                                                                 : std::make_pair(-1, -1);
+    std::vector<int> keep;
+    try { keep = b2crop::crop(E, budget, cropAtoms, draw, chain, iface); }
+    catch (const std::exception& x) { fprintf(stderr, "%s: %s: BoltzCropper: %s\n", prog, base.input.c_str(), x.what()); exit(1); }
+    if (keep.empty()) { fprintf(stderr, "%s: %s: BoltzCropper kept no token\n", prog, base.input.c_str()); exit(1); }
+    strategy = "BoltzCropper";
+    return keep;
+  }
   // (the confidence head on every example of its stage - no resolution window; the confidence truth its own)
   struct Ex { bool confOn = false; b2::Layout B; std::vector<double> xtC, gmC; };
   Ex begin(const Example&, const Example& e, const of3::Layout& Lay) const {

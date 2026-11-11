@@ -745,7 +745,6 @@ struct Sampler {
   const double* drawScales = nullptr; int nDraw = 0;   // (stepScale <= 0: a rollout's drawn from these)
 };
 struct Losses { double mse = 0, bond = 0, lddt = 0, diffusion = 0, distogram = 0, plddt = 0, pde = 0, pae = 0, resolved = 0, bfactor = 0, total = 0; };
-struct CropPlan { CropWeights weights; bool chainCrop = true; };
 struct OptimizerSetup {
   g::Of3Optimizer& opt; g::Params& ps; g::Boltz2Source& bm;
   const std::vector<char>& confSource;   // (a tensor of the confidence head, by its source name or the port's)
@@ -1481,18 +1480,17 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     std::optional<g::Range> rL_; rL_.emplace("prep.layoutFull");
     const of3::Layout Lfull = layoutOf(full, false);
     rL_.reset();
-    // (the recipe's crop: its strategies' weights, and whether a chain crop comes first)
-    const CropPlan plan = rec.cropPlan(full);
+    // (the recipe's crop: whether a chain crop comes first, then its token crop)
     // the chain crop first (the truth becomes the chain-cropped entry, as there), then the token crop
     std::vector<int> keepC(full.n); for (int t = 0; t < full.n; ++t) keepC[t] = t;
-    { g::Range r_("prep.chainCrop"); if (!fixed && plan.chainCrop) keepC = chainCrop(full, Lfull, gen); }
+    { g::Range r_("prep.chainCrop"); if (!fixed && rec.chainCrop(full)) keepC = chainCrop(full, Lfull, gen); }
     std::optional<g::Range> rS_; rS_.emplace("prep.subsetC");
     const Example base = keepC.size() == (size_t)full.n ? full : subset(full, keepC, false);
     rS_.reset();
     const of3::PermInput gtPerm = keepC.size() == (size_t)full.n ? full.perm : subsetPerm(full.perm, keepC);
     std::vector<int> keep(base.n); for (int t = 0; t < base.n; ++t) keep[t] = t;
     rS_.emplace("prep.cropTokens");
-    if (!fixed) keep = cropTokens(base, keepC.size() == (size_t)full.n ? Lfull : layoutOf(base, false), crop, plan.weights, gen, strategy);
+    if (!fixed) keep = rec.cropTokens(base, keepC.size() == (size_t)full.n ? Lfull : layoutOf(base, false), crop, gen, strategy);
     if (keepC.size() != (size_t)full.n) strategy = "chains " + std::to_string(base.n) + "/" + std::to_string(full.n) + ", " + strategy;
     // (the crop from the whole entry, its tokens mapped through the chain crop)
     std::vector<int> keepFull(keep.size()); for (size_t k = 0; k < keep.size(); ++k) keepFull[k] = keepC[keep[k]];

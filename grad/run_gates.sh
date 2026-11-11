@@ -42,6 +42,7 @@ build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_o
 build grad/test-of3loss -O2 grad/test_of3loss.cu
 build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
 build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
+build grad/test-boltz2crop -O2 grad/test_boltz2crop.cu
 build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu
 build grad/test-plm -O2 grad/test_plm.cu
 build grad/test-plm-f64 -O2 -DGRAD_F64 grad/test_plm.cu
@@ -193,6 +194,14 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     [ -d $sy/input ] || cpp/featurise/af3-featurise $sy/input --no-weights --family=$2 --job=fixtures/boltz2sym/job.json > /dev/null
     mkdir -p $sy/case && run grad/test-boltz2sym --input=$sy/input --out=$sy/case
     if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_sym_oracle.py $sy/case; fi
+    # ...and its training crop (BoltzCropper, boltz2crop.h), against the cp branch's own under its recorded draws (a
+    # jwohlwend/boltz checkout of branch cp at ~/beta/boltz-cp: pip's boltz has no training crop)
+    cr=grad/data/boltz2-crop
+    mkdir -p $cr && run grad/test-boltz2crop --input=$ks/input --out=$cr
+    if [ -d "$HOME/beta/boltz-cp/src/boltz/data/crop" ] && [ -x "$HOME/venv_boltz/bin/python" ]; then
+      run env PYTHONPATH=$HOME/beta/boltz-cp/src "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_crop_oracle.py $cr $HOME/beta/boltz-cp
+      run grad/test-boltz2crop --replay=$cr
+    else echo "== boltz2_crop_oracle.py: no jwohlwend/boltz cp checkout (~/beta/boltz-cp) or ~/venv_boltz here"; fi
   fi
   if [ $2 = af3 ] || [ $2 = boltz2 ]; then
     ex=grad/data/train-6mrr-$2
