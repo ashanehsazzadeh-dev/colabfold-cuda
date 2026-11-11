@@ -45,13 +45,16 @@ __global__ void emaK(real* __restrict__ e, const real* __restrict__ w, real deca
 // step's GPU time in kernels of a few blocks, and the host's time to issue them. The arithmetic per element unchanged.
 struct OptTab { real *w, *g, *acc, *m, *v, *ema; size_t n; };
 constexpr int OPT_CHUNK = 16384;
-__global__ void sqSumAllK(const OptTab* __restrict__ tab, const uint2* __restrict__ chunks, const unsigned char* __restrict__ on, double* out) {
+// (fromAcc: the accumulator's norm, each parameter's scaled by scale[]; else the gradients')
+__global__ void sqSumAllK(const OptTab* __restrict__ tab, const uint2* __restrict__ chunks, const unsigned char* __restrict__ on, double* out,
+                          bool fromAcc = false, const real* __restrict__ scale = nullptr) {
   const uint2 c = chunks[blockIdx.x];
   double s = 0;
   if (on[c.x]) {
     const OptTab& t = tab[c.x];
     const size_t end = t.n < (size_t)c.y + OPT_CHUNK ? t.n : (size_t)c.y + OPT_CHUNK;
-    for (size_t i = (size_t)c.y + threadIdx.x; i < end; i += blockDim.x) { const double v = t.g[i]; s += v * v; }
+    const double sc = fromAcc ? (double)scale[c.x] : 1.0;
+    for (size_t i = (size_t)c.y + threadIdx.x; i < end; i += blockDim.x) { const double v = (fromAcc ? t.acc[i] : t.g[i]) * sc; s += v * v; }
   }
   for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
   __shared__ double sh[32];
@@ -74,8 +77,13 @@ __global__ void adamAllK(const OptTab* __restrict__ tab, const uint2* __restrict
                          const real* __restrict__ wds, real lr, real b1, real b2, real eps, real c1, real c2, real decay) {
   const uint2 c = chunks[blockIdx.x];
   const real inv = invs[c.x];
-  if (inv < 0) return;                                  // (frozen)
+  if (inv < 0 && inv > (real)-1.5) return;              // (frozen)
   const OptTab& t = tab[c.x];
+  if (inv < 0) {                                        // (idle - no gradient this step: no step, the EMA only)
+    const size_t end = (t.n < (size_t)c.y + OPT_CHUNK ? t.n : (size_t)c.y + OPT_CHUNK);
+    for (size_t i = (size_t)c.y + threadIdx.x; i < end; i += blockDim.x) { t.ema[i] -= (1 - decay) * (t.ema[i] - t.w[i]); t.acc[i] = 0; }
+    return;
+  }
   const real keep = 1 - lr * wds[c.x];                  // (AdamW: the weight decayed first)
   const size_t end = (t.n < (size_t)c.y + OPT_CHUNK ? t.n : (size_t)c.y + OPT_CHUNK);
   for (size_t i = (size_t)c.y + threadIdx.x; i < end; i += blockDim.x) {
@@ -102,6 +110,12 @@ struct Of3Optimizer {
   OptTab* tab = nullptr; uint2* chunks = nullptr; unsigned char* onD = nullptr; real* invD = nullptr; real* decayD = nullptr; unsigned nChunks = 0;
   std::vector<unsigned char> onH; std::vector<real> invH, decay;    // decay: each parameter's weight decay (0: Adam's)
   double lastNorm = 0, lastLr = 0;
+  // the recipe's rules (all off: OpenFold3's): skipIdle - a parameter no example of the step took part in is not stepped
+  // (torch skips a parameter whose grad is None: Boltz-2's); clipAfterMean - the examples' gradients averaged over every
+  // example of the step (and rank) and that mean clipped once, as a loss averaged then backpropagated is (Boltz-2's
+  // Lightning, Protenix's), where OpenFold3 clips each example and averages a parameter over the examples it took part
+  // in; emaWarm - the EMA's decay min(decay, (1 + step) / (10 + step)) (Boltz-2's EMA warm_start)
+  bool skipIdle = false, clipAfterMean = false, emaWarm = false;
   // m, v, the accumulator and the EMA each one allocation, every parameter's at its offset (64-element aligned): four
   // slabs instead of a cudaMalloc a tensor (3760 of them in OpenBind-0, each rounded up - 2 GB of rounding over the
   // four), and the accumulators one contiguous range the data-parallel sum reads in place
@@ -151,7 +165,7 @@ struct Of3Optimizer {
     double h; GK(cudaMemcpyAsync(&h, norm, sizeof(double), cudaMemcpyDeviceToHost, STREAM));
     GK(cudaStreamSynchronize(STREAM));
     lastNorm = std::sqrt(h);
-    const double coef = clip / std::max(lastNorm, clip);
+    const double coef = clipAfterMean ? 1.0 : clip / std::max(lastNorm, clip);
     scaleAddAllK<<<nChunks, 256, 0, STREAM>>>(tab, chunks, onD, (real)coef);
     for (size_t i = 0; i < ps.all.size(); ++i) if (onH[i]) ++participation[i];
     ++examples;
@@ -165,15 +179,31 @@ struct Of3Optimizer {
       comm->sumReals(accSlab, slabN);
       comm->sumInts(participation);
     }
+    int total = examples;
+    if (clipAfterMean && comm && comm->world > 1) { std::vector<int> e{examples}; comm->sumInts(e); total = e[0]; }
     lastLr = lr(step);             // (the scheduler's lr for this step, then stepped)
     ++step;
     const real c1 = (real)(1 - std::pow(b1, (double)step)), c2 = (real)(1 - std::pow(b2, (double)step));
     for (size_t i = 0; i < ps.all.size(); ++i) {
-      invH[i] = frozen[i] ? (real)-1 : (real)(1.0 / std::max(1, participation[i]));
+      invH[i] = frozen[i] ? (real)-1 : skipIdle && participation[i] == 0 ? (real)-2
+              : clipAfterMean ? (real)(1.0 / std::max(1, total)) : (real)(1.0 / std::max(1, participation[i]));
       participation[i] = 0;
     }
     GK(cudaMemcpyAsync(invD, invH.data(), invH.size() * sizeof(real), cudaMemcpyHostToDevice, STREAM));
-    adamAllK<<<nChunks, 256, 0, STREAM>>>(tab, chunks, invD, decayD, (real)lastLr, (real)b1, (real)b2, (real)eps, c1, c2, (real)emaDecay);
+    if (clipAfterMean) {   // (the mean's global norm, over the parameters being stepped, clipped at `clip`)
+      for (size_t i = 0; i < ps.all.size(); ++i) onH[i] = invH[i] > 0;
+      GK(cudaMemcpyAsync(onD, onH.data(), onH.size(), cudaMemcpyHostToDevice, STREAM));
+      GK(cudaMemsetAsync(norm, 0, sizeof(double), STREAM));
+      sqSumAllK<<<nChunks, 256, 0, STREAM>>>(tab, chunks, onD, norm, true, invD);
+      double h; GK(cudaMemcpyAsync(&h, norm, sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+      GK(cudaStreamSynchronize(STREAM));
+      lastNorm = std::sqrt(h);
+      const double coef = clip / std::max(lastNorm, clip);
+      for (size_t i = 0; i < ps.all.size(); ++i) if (invH[i] > 0) invH[i] = (real)(invH[i] * coef);
+      GK(cudaMemcpyAsync(invD, invH.data(), invH.size() * sizeof(real), cudaMemcpyHostToDevice, STREAM));
+    }
+    const double dEma = emaWarm ? std::min(emaDecay, (1.0 + step) / (10.0 + step)) : emaDecay;
+    adamAllK<<<nChunks, 256, 0, STREAM>>>(tab, chunks, invD, decayD, (real)lastLr, (real)b1, (real)b2, (real)eps, c1, c2, (real)dEma);
     examples = 0;
   }
   // ---- a checkpoint: "LFCKPT1", the step, then per parameter its name, length and four arrays (w, m, v, ema)

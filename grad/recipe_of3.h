@@ -16,6 +16,10 @@ struct Of3Recipe {
   static constexpr const char* defaultFamily = "openbind0";
   int samples = 48, maxRecycles = 3; long warmup = 1000; double maxLr = 1.8e-3;
   double confidenceDropout = 0.25;   // (the confidence head's pairformer, as every pairformer-style stack)
+  bool dropoutLines = false;         // (OpenFold's DropoutRowwise / Columnwise masks)
+  // (of3train.cuh's rules, all OpenFold3's off: grad_manager's per-sample clip and participation mean, a zeroed gradient
+  // still stepped; its recycle count drawn an example)
+  bool skipIdle = false, clipAfterMean = false, emaWarm = false, cyclesPerStep = false;
   static constexpr double distWeight = 3e-2, confWeight = 1e-4;
   of3::DiffusionWeights DW;
 
@@ -28,6 +32,38 @@ struct Of3Recipe {
   bool optimizer(const OptimizerSetup&) { return true; }
   bool rollOut() const { return true; }
   bool structureLosses() const { return true; }
+
+  // ---- the MSA. The step's (subsample_main, sample_processing/msa.py - before the cycles, after the crop): each chain's
+  // main MSA - its rows past the paired block, a residue of it aligned - cut to k ~ U{1..N} of its N rows, chosen at
+  // random and kept in order, within max_rows 16384 less the paired block; the paired block, the query first, kept; the
+  // profile the whole MSA's, as there (featurised before). A cycle's (MSAModuleEmbedder._subsample_all_msa): 1024 rows
+  static constexpr bool pairedFlags = false;   // (the paired feature on the query row alone)
+  int valCycles = 4;                           // (validation: 1 + 3 recycles)
+  int msaRows(const Example& e) const { return std::min(1024, e.P); }
+  void msaStep(Example& e, std::mt19937_64& gen) const {
+    const int n = e.n;
+    int paired = 0; while (paired < e.P && e.msaPaired[paired]) ++paired;
+    const int lim = std::max(0, 16384 - paired);
+    std::vector<int> chains; for (int t = 0; t < n; ++t) if (!std::count(chains.begin(), chains.end(), e.asym[t])) chains.push_back(e.asym[t]);
+    std::vector<char> keep(e.P, 0); for (int r = 0; r < paired; ++r) keep[r] = 1;
+    for (int c : chains) {
+      std::vector<int> rows;
+      for (int r = paired; r < e.P; ++r) {
+        bool own = false;
+        for (int t = 0; t < n && !own; ++t) own = e.asym[t] == c && e.msaMask[(size_t)r * n + t] > 0 && e.msaCode[(size_t)r * n + t] != 21;
+        if (own) rows.push_back(r);
+      }
+      if (rows.empty() || lim == 0) continue;
+      const int k = std::uniform_int_distribution<int>(1, (int)rows.size())(gen);
+      std::vector<int> idx(rows.size()); for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+      for (int i = 0; i < k; ++i) std::swap(idx[i], idx[std::uniform_int_distribution<int>(i, (int)idx.size() - 1)(gen)]);
+      idx.resize(k); std::sort(idx.begin(), idx.end()); if ((int)idx.size() > lim) idx.resize(lim);
+      for (int i : idx) keep[rows[i]] = 1;
+    }
+    std::vector<int> rows; for (int r = 0; r < e.P; ++r) if (keep[r]) rows.push_back(r);
+    keepMsaRows(e, rows);
+  }
+  std::vector<int> cycleRows(const Example& e, std::mt19937_64& gen, int S) const { return subsampleAllMsa(e, gen, S); }
 
   bool chainCrop(const Example& full) const { return !(full.set == "monomer" || full.set == "rna"); }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {

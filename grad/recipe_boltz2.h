@@ -24,6 +24,10 @@ struct Boltz2Recipe {
   static constexpr const char* defaultFamily = "boltz2";
   int samples = 32, maxRecycles = 3; long warmup = 1000; double maxLr = 5e-4;   // (recycling_steps, lr_warmup_no_steps)
   double confidenceDropout = 0.25;   // (confidence_model_args' pairformer dropout)
+  bool dropoutLines = true;          // (layers/dropout.py get_dropout_mask: one draw a row, z[:, :, 0:1, 0:1])
+  // (torch's AdamW skipping a grad-None parameter; Lightning's clip of the step's mean gradient; ema.py's warm_start;
+  // the recycle count from RandomState(global_step))
+  bool skipIdle = true, clipAfterMean = true, emaWarm = true, cyclesPerStep = true;
   std::string stage = "structure";
   bool structure = true, confidence = false;
   static constexpr double distWeight = 3e-2, bfWeight = 1e-3;
@@ -97,6 +101,37 @@ struct Boltz2Recipe {
   // B-factor or trunk backward)
   bool rollOut() const { return confidence; }
   bool structureLosses() const { return structure; }
+
+  // the MSA (featurizerv2_train.py process_msa_features / construct_paired_msa, structurev2.yaml max_seqs 8192,
+  // single_sequence_prop 0.05, msa_sampling): the step's depth ~ randint(1, 8192 + 1) - or, one time in twenty, the
+  // query alone - its rows the query and a random subset of the rest (random_subset), the same rows every recycle (no
+  // MSA subsampling in the module), the profile their mean one-hot (the deletion mean theirs, zero: boltz2 keeps none);
+  // the paired feature on every row of the paired block (msa_paired), not the query's alone
+  static constexpr bool pairedFlags = true;
+  int valCycles = 4;   // (validation_args recycling_steps 3)
+  int msaRows(const Example& e) const { return std::min(8193, e.P); }
+  void msaStep(Example& e, std::mt19937_64& gen) const {
+    std::uniform_real_distribution<double> U(0, 1);
+    const int depth = U(gen) > 0.05 ? std::uniform_int_distribution<int>(1, 8193)(gen) : 1;
+    std::vector<int> rows;
+    if (e.P > depth) {
+      std::vector<int> rest(e.P - 1); for (int i = 0; i < e.P - 1; ++i) rest[i] = i + 1;
+      for (int i = 0; i < depth - 1; ++i) std::swap(rest[i], rest[std::uniform_int_distribution<int>(i, (int)rest.size() - 1)(gen)]);
+      rows.push_back(0); rows.insert(rows.end(), rest.begin(), rest.begin() + (depth - 1));
+    } else for (int r = 0; r < e.P; ++r) rows.push_back(r);
+    keepMsaRows(e, rows);
+    const int n = e.n, W = e.profW;
+    std::fill(e.profile.begin(), e.profile.end(), 0.f); std::fill(e.delMean.begin(), e.delMean.end(), 0.f);
+    for (int r = 0; r < e.P; ++r)
+      for (int t = 0; t < n; ++t) {
+        const int code = e.msaCode[(size_t)r * n + t];
+        if (code >= 0 && code < W) e.profile[(size_t)t * W + code] = (float)((double)e.profile[(size_t)t * W + code] + 1.0 / e.P);
+        e.delMean[t] = (float)((double)e.delMean[t] + e.msaDel[(size_t)r * n + t] / e.P);
+      }
+  }
+  std::vector<int> cycleRows(const Example& e, std::mt19937_64&, int S) const {
+    std::vector<int> r(std::min(S, e.P)); for (size_t i = 0; i < r.size(); ++i) r[i] = (int)i; return r;
+  }
 
   // BoltzCropper (boltz2crop.h): the sampler's chain or interface where the example names one (preferred=), else a
   // random interface or chain of the entry - every time, as Boltz crops whatever an entry's size

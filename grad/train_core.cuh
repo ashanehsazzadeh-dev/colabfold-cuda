@@ -149,6 +149,7 @@ struct Example {
   std::vector<int> aatype, ri, ti, asym, ent, sym, isDna, isRna, isLigand, isMod, refElement, names, uid, pbSlot;
   std::vector<float> profile, delMean, seqMask, refPos, refMask, refCharge, predMask, bonds, orders;
   std::vector<int> msaCode; std::vector<float> msaDel, msaMask;      // the MSA pool [P][n]
+  std::vector<char> msaPaired;                 // [P]: a row of the featuriser's paired block (the query's among them)
   // a slot: the nine-projection embedder's geometry, or (fused: boltz2, protenix2, rf3) its sparse feature rows - K
   // (column, value) pairs a token pair, as the featuriser writes them
   struct Slot { double repeat = 0; std::vector<int> aatype, bin, fidx; std::vector<float> pb, uv, bb, fval; bool geo = false; int K = 0; };
@@ -238,6 +239,8 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
     e.msaCode.resize((size_t)e.P * n); e.msaDel.resize((size_t)e.P * n); e.msaMask.resize((size_t)e.P * n);
     for (int r = 0; r < e.P; ++r)
       lf::unpackMsaRow(pool, r, n, &e.msaCode[(size_t)r * n], &e.msaDel[(size_t)r * n], &e.msaMask[(size_t)r * n]);
+    const int paired = M.has("batch.pairedRows") ? std::max(1, (int)M.meta("batch.pairedRows")) : 1;
+    e.msaPaired.assign(e.P, 0); for (int r = 0; r < std::min(paired, e.P); ++r) e.msaPaired[r] = 1;
   }
   // the template slots
   {
@@ -388,7 +391,7 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   if (!whole) return o;     // (per token and per atom alone: what a crop reads to choose)
   if (!e.bonds.empty()) o.bonds = pair(e.bonds, 1);
   if (!e.orders.empty()) o.orders = pair(e.orders, 1);
-  o.msaCode.assign((size_t)e.P * m, 0); o.msaDel.assign((size_t)e.P * m, 0); o.msaMask.assign((size_t)e.P * m, 0);
+  o.msaCode.assign((size_t)e.P * m, 0); o.msaDel.assign((size_t)e.P * m, 0); o.msaMask.assign((size_t)e.P * m, 0); o.msaPaired = e.msaPaired;
   for (int r = 0; r < e.P; ++r) for (int a = 0; a < m; ++a) {
     const size_t s = (size_t)r * e.n + keep[a], d = (size_t)r * m + a;
     o.msaCode[d] = e.msaCode[s]; o.msaDel[d] = e.msaDel[s]; o.msaMask[d] = e.msaMask[s];
@@ -664,6 +667,7 @@ struct Dev {
   int n = 0, dense = 0, S = 0;
   g::af3::AtomBatch b;
   int *ri, *ti, *asym, *ent, *sym, *aatype, *msaRows;
+  unsigned char* pairedRow = nullptr; bool flagPaired = false;   // (the rows' msa_paired flags, where the recipe keeps them)
   g::af3::TokenFlags flags{};                                   // (boltz2's target_feat sum reads them)
   g::real *profile, *delMean, *seqMask, *pairMask, *pairMaskT, *bonds = nullptr, *orders = nullptr, *deletion, *msaMask;
   std::vector<g::af3::TemplateSlot> slots; int templates = 0;
@@ -682,7 +686,7 @@ static g::af3::Gather devGather(Dev& d, const lf::Gather& q) {
   return g::af3::Gather{d.up(q.indices), d.upR(q.mask), q.count};
 }
 static void upload(Dev& d, const Example& e, bool padded, bool qblock, int S) {
-  d.n = e.n; d.dense = e.dense; d.S = S;
+  d.n = e.n; d.dense = e.dense; d.S = S;   // (S: the most rows a cycle draws)
   const int n = e.n; const size_t nn = (size_t)n * n;
   lf::Batch w = windows(e, padded, qblock);
   g::af3::AtomBatch& b = d.b;
@@ -715,26 +719,51 @@ static void upload(Dev& d, const Example& e, bool padded, bool qblock, int S) {
     } else if (f.geo) { s.bin = d.up(f.bin); s.pb = d.upR(f.pb); s.uv = d.upR(f.uv); s.bb = d.upR(f.bb); }
   }
 }
-// a cycle's MSA rows (MSAModuleEmbedder._subsample_all_msa): the valid rows (any unmasked cell) in a random order,
-// then invalid ones, S of them; into d's rows
-static void drawMsa(Dev& d, const Example& e, std::mt19937_64& rng) {
+// a cycle's MSA rows (the recipe's cycleRows: which of the pool, in which order) into d's - as many as it drew, d.S then
+// that count (the buffers hold the recipe's msaRows), so a cycle's MSA module runs over exactly its rows
+static void putMsa(Dev& d, const Example& e, const std::vector<int>& chosen) {
+  const int n = e.n, S = (int)chosen.size();
+  if (S < 1) { fprintf(stderr, "%s: an MSA draw of no rows\n", e.input.c_str()); exit(1); }
+  std::vector<int> codes((size_t)S * n); std::vector<g::real> del((size_t)S * n), mask((size_t)S * n);
+  std::vector<unsigned char> paired(S);
+  for (int k = 0; k < S; ++k) {
+    paired[k] = e.msaPaired[chosen[k]];
+    for (int t = 0; t < n; ++t) {
+      const size_t s = (size_t)chosen[k] * n + t, o = (size_t)k * n + t;
+      codes[o] = e.msaCode[s]; del[o] = e.msaDel[s]; mask[o] = e.msaMask[s];
+    }
+  }
+  d.S = S;
+  GK(cudaMemcpy(d.msaRows, codes.data(), codes.size() * 4, cudaMemcpyHostToDevice));
+  GK(cudaMemcpy(d.deletion, del.data(), del.size() * sizeof(g::real), cudaMemcpyHostToDevice));
+  GK(cudaMemcpy(d.msaMask, mask.data(), mask.size() * sizeof(g::real), cudaMemcpyHostToDevice));
+  if (d.pairedRow) GK(cudaMemcpy(d.pairedRow, paired.data(), S, cudaMemcpyHostToDevice));
+}
+// OpenFold3's per-cycle rows (MSAModuleEmbedder._subsample_all_msa): S of the valid rows (any unmasked cell) - a random
+// S where there are more, else all in order - then invalid ones to S
+static std::vector<int> subsampleAllMsa(const Example& e, std::mt19937_64& rng, int S) {
   const int n = e.n;
   std::vector<int> valid, invalid;
   for (int r = 0; r < e.P; ++r) {
     bool any = false; for (int t = 0; t < n && !any; ++t) any = e.msaMask[(size_t)r * n + t] > 0;
     (any ? valid : invalid).push_back(r);
   }
-  std::shuffle(valid.begin(), valid.end(), rng); std::shuffle(invalid.begin(), invalid.end(), rng);
-  std::vector<int> chosen(valid.begin(), valid.begin() + std::min<size_t>(valid.size(), d.S));
-  for (size_t k = 0; (int)chosen.size() < d.S && k < invalid.size(); ++k) chosen.push_back(invalid[k]);
-  std::vector<int> codes((size_t)d.S * n); std::vector<g::real> del((size_t)d.S * n), mask((size_t)d.S * n);
-  for (int k = 0; k < d.S; ++k) for (int t = 0; t < n; ++t) {
-    const size_t s = (size_t)chosen[k] * n + t, o = (size_t)k * n + t;
-    codes[o] = e.msaCode[s]; del[o] = e.msaDel[s]; mask[o] = e.msaMask[s];
+  if ((int)valid.size() >= S) std::shuffle(valid.begin(), valid.end(), rng);
+  std::vector<int> chosen(valid.begin(), valid.begin() + std::min<size_t>(valid.size(), S));
+  for (size_t k = 0; (int)chosen.size() < S && k < invalid.size(); ++k) chosen.push_back(invalid[k]);
+  return chosen;
+}
+// the pool cut to `rows` (in that order): the codes, deletions, masks and paired flags
+static void keepMsaRows(Example& e, const std::vector<int>& rows) {
+  const int n = e.n;
+  std::vector<int> code(rows.size() * n); std::vector<float> del(rows.size() * n), mask(rows.size() * n); std::vector<char> pr(rows.size());
+  for (size_t k = 0; k < rows.size(); ++k) {
+    pr[k] = e.msaPaired[rows[k]];
+    std::copy_n(&e.msaCode[(size_t)rows[k] * n], n, &code[k * n]);
+    std::copy_n(&e.msaDel[(size_t)rows[k] * n], n, &del[k * n]);
+    std::copy_n(&e.msaMask[(size_t)rows[k] * n], n, &mask[k * n]);
   }
-  GK(cudaMemcpy(d.msaRows, codes.data(), codes.size() * 4, cudaMemcpyHostToDevice));
-  GK(cudaMemcpy(d.deletion, del.data(), del.size() * sizeof(g::real), cudaMemcpyHostToDevice));
-  GK(cudaMemcpy(d.msaMask, mask.data(), mask.size() * sizeof(g::real), cudaMemcpyHostToDevice));
+  e.msaCode.swap(code); e.msaDel.swap(del); e.msaMask.swap(mask); e.msaPaired.swap(pr); e.P = (int)rows.size();
 }
 // (bonds false: without the token-bond matrix, which only the bond loss reads - n x n doubles, 580 MB and ~370 ms on a
 // whole 8,500-token entry, where a crop's choice reads the per-token fields alone)
@@ -1118,7 +1147,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   std::vector<g::af3::MsaSave> msaS(nMsa);
   std::vector<g::af3::PairformerSave> pfS(nPf);
   auto embedBatch = [&](Dev& d) {
-    return g::af3::EmbedBatch{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders, d.msaRows, d.deletion, d.n, d.S};
+    auto eb = g::af3::EmbedBatch{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders, d.msaRows, d.deletion, d.n, d.S};
+    if (d.flagPaired) eb.pairedRow = d.pairedRow;
+    return eb;
   };
   // --offload-pairs: block j's input out to the host once block j is queued; block j waits for block j - 2's (whose
   // slot it writes)
@@ -1181,6 +1212,16 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     g::BF16 = prevBf;
     g::af3::distogramForward(dh, a.pairs[nMsa + nPf], n, a.logits);
   };
+  // the trunk stacks' dropout seeds for cycle `pass` of a step whose draw is `dropBase` - fresh masks every recycle, as
+  // every reference draws them (torch's dropout a call); the last cycle's stay set, so the backward's recomputation
+  // regenerates the masks its forward used
+  uint64_t dropBase = 0;
+  auto seedCycle = [&](int pass) {
+    const uint64_t b = dropBase * 1000 + 1000003ull * (uint64_t)pass;
+    for (size_t k = 0; k < pf.size(); ++k) pf[k].dropSeed = b + k;
+    for (size_t k = 0; k < msaB.size(); ++k) { msaB[k].dropSeed = b + 100 + k; msaB[k].pairHalf.dropSeed = b + 200 + k; }
+    for (size_t k = 0; k < tm.blocks.size(); ++k) tm.blocks[k].dropSeed = b + 300 + k;
+  };
   // `c` cycles (model.py run_trunk): the first c - 1 without a gradient, each handing its pair and single on; `draw`
   // fills the cycle's MSA rows first
   auto cycles = [&](Dev& d, Acts& a, int c, const std::function<void()>& draw, int keep = 0) {   // (keep: the last pass's)
@@ -1188,6 +1229,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     GK(cudaMemsetAsync(a.prevPair, 0, nn * Cz * sizeof(g::real), STREAM));
     GK(cudaMemsetAsync(a.prevSingle, 0, (size_t)d.n * Cs * sizeof(g::real), STREAM));
     for (int pass = 0; pass < c; ++pass) {
+      seedCycle(pass);
       draw();
       g::ARENA.reset();
       trunkForward(d, a, pass + 1 == c ? keep : 0);
@@ -1428,6 +1470,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   std::vector<char> confSource(optPs.all.size(), 0);
   for (size_t i = 0; i < optPs.all.size(); ++i) confSource[i] = !optPs.all[i]->name.compare(0, 18, "confidence_module.");
   g::Of3Optimizer opt; opt.maxLr = lrMax; opt.warmup = warmup; opt.init(optPs);
+  opt.skipIdle = rec.skipIdle; opt.clipAfterMean = rec.clipAfterMean; opt.emaWarm = rec.emaWarm;
   memPhase("optimizer");
   // the Fourier noise embeddings are held, never trained (a buffer in OpenFold3; requires_grad off in Boltz-2)
   for (size_t i = 0; i < optPs.all.size(); ++i) if (optPs.all[i]->name.find("fourier") != std::string::npos) opt.frozen[i] = 1;
@@ -1445,15 +1488,18 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   // one example through the whole network: its losses, and (train) its gradients in the parameters. `fixed` draws
   // everything from a seeded generator and the noise levels from a fixed ladder - a measurement, comparable run to run.
   // training's dropout (OpenFold3: pair 0.25 in every pairformer-style stack - trunk, MSA module, template, confidence -
-  // MSA 0.15), fresh masks a step; off (eval) for a measurement and validation
+  // MSA 0.15), fresh masks every recycle (seedCycle); off (eval) for a measurement and validation. The mask's shape is
+  // the recipe's: OpenFold's rowwise masks (a draw per (j, channel), shared over i), or Boltz-2's (dropoutLines: a draw
+  // a whole row i - or column j, or MSA row - every position and channel of it alike)
   auto setDropout = [&](bool on, uint64_t base) {
-    for (size_t k = 0; k < pf.size(); ++k) { pf[k].dropRate = on ? 0.25f : 0; pf[k].dropSeed = base * 1000 + k; }
-    for (size_t k = 0; k < msaB.size(); ++k) {
-      msaB[k].dropRate = on ? 0.15f : 0; msaB[k].dropSeed = base * 1000 + 100 + k;
-      msaB[k].pairHalf.dropRate = on ? 0.25f : 0; msaB[k].pairHalf.dropSeed = base * 1000 + 200 + k;
+    const bool lines = rec.dropoutLines;
+    for (auto& b : pf) { b.dropRate = on ? 0.25f : 0; b.dropLines = lines; }
+    for (auto& b : msaB) { b.dropRate = on ? 0.15f : 0; b.dropLines = lines; b.pairHalf.dropRate = on ? 0.25f : 0; b.pairHalf.dropLines = lines; }
+    for (auto& b : tm.blocks) { b.dropRate = on ? 0.25f : 0; b.dropLines = lines; }
+    for (size_t k = 0; k < ch.blocks.size(); ++k) {
+      ch.blocks[k].dropRate = on ? (float)rec.confidenceDropout : 0; ch.blocks[k].dropLines = lines; ch.blocks[k].dropSeed = base * 1000 + 400 + k;
     }
-    for (size_t k = 0; k < tm.blocks.size(); ++k) { tm.blocks[k].dropRate = on ? 0.25f : 0; tm.blocks[k].dropSeed = base * 1000 + 300 + k; }
-    for (size_t k = 0; k < ch.blocks.size(); ++k) { ch.blocks[k].dropRate = on ? (float)rec.confidenceDropout : 0; ch.blocks[k].dropSeed = base * 1000 + 400 + k; }
+    dropBase = base; seedCycle(0);
   };
   long stepIndex = 0;   // (an example's index in the run, all ranks alike: the synced recycle draw's key)
   // pinned host buffers that grow to the largest call's (the confidence logits and their gradients), and the event their
@@ -1499,12 +1545,12 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     rS_.reset(); rS_.emplace("prep.subset");
     Example e = subset(full, keepFull);
     rS_.reset(); rS_.emplace("prep.tmplConf");
-    if (!fixed) { sampleTemplates(e, gen); augmentConformers(e, gen); }
+    if (!fixed) { sampleTemplates(e, gen); augmentConformers(e, gen); rec.msaStep(e, gen); }
     rS_.reset();
     const of3::Layout Lay = layoutOf(e);
     typename Recipe::Ex ex = rec.begin(full, e, Lay);   // (the recipe's view of the example: its layouts, its confidence truth)
     const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
-    const int S = std::min(1024, e.P);
+    const int S = rec.msaRows(e);   // (the most rows a cycle draws: the buffers' size; d.S each cycle's)
     memPhase("step start");
     rPrep_.reset();
     Dev d; { g::Range r_("step.upload"); upload(d, e, padded, qblock, S); }
@@ -1518,10 +1564,13 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     if (!structureLosses) nSamples = 0;
     // the trunk
     // (model.py: the recycle count from a generator every rank shares - the same number on every rank a step)
-    std::mt19937_64 synced(seed * 1000003ull + (uint64_t)stepIndex);
+    // (keyed by the example, OpenFold3's - or, cyclesPerStep, by the optimiser step, one count for every example of it:
+    // Boltz-2's RandomState(global_step), Protenix's RandomState(current_step))
+    std::mt19937_64 synced(seed * 1000003ull + (uint64_t)(rec.cyclesPerStep ? opt.step : stepIndex));
     const int c = fixed ? 4 : 1 + (int)(synced() % (uint64_t)(maxRecycles + 1));
     const int pfKeep = trunkGrad && !fixed && ckpt && !a.off ? std::min({pfSeen.keep, nPf, maxKept}) : 0;
-    cycles(d, a, c, [&] { drawMsa(d, e, gen); }, pfKeep);
+    if (rec.pairedFlags) { d.pairedRow = (unsigned char*)d.zeros(((size_t)S + sizeof(g::real)) / sizeof(g::real)); d.flagPaired = true; }
+    cycles(d, a, c, [&] { putMsa(d, e, rec.cycleRows(e, gen, S)); }, pfKeep);
     const auto t1 = now();
     // (a recipe's own head on the trunk's single - Boltz-2's B-factor: its loss, and the trunk's cotangent for the backward)
     g::real* bfDs = rec.trunkSingleHead(ex, e, d, a.singles[nPf], Cs, train, L);
@@ -1880,6 +1929,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         if (k == nPf - 1) memPhase("pairformer block, backward");
       }
       g::real* dzIn = doubleAdd ? g::cloneR(dp, nn * Cz) : nullptr;
+      const int S = d.S;   // (the last cycle's rows: the one with the gradient)
       g::real* dm = g::ARENA.zeros((size_t)S * n * Cm);
       for (int k = nMsa; k-- > 0;) {
         g::Range r_("bw.msa");
@@ -1909,7 +1959,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const auto t4 = now();
     int withTemplates = 0; for (auto& sl : e.slots) if (sl.geo) withTemplates += (int)std::lround(sl.repeat);
     if (!fixed) printf("  %s: %d of %d tokens (%s), %d cycles, %d MSA rows, %d templates; ms: trunk %.0f, rollout+confidence %.0f, diffusion %.0f (host losses %.0f, %d samples a batch at most, transformer saves %s), trunk backward %.0f (%d of %d pairformer blocks' saves kept)\n",
-                       full.input.c_str(), n, full.n, strategy.c_str(), c, S, withTemplates, msOf(t0, t1), msOf(t1, t2), msOf(t2, t3), tLoss, widestBatch, diffKept ? "kept" : "replayed", msOf(t3, t4), pfKeep, nPf);
+                       full.input.c_str(), n, full.n, strategy.c_str(), c, d.S, withTemplates, msOf(t0, t1), msOf(t1, t2), msOf(t2, t3), tLoss, widestBatch, diffKept ? "kept" : "replayed", msOf(t3, t4), pfKeep, nPf);
     if (a.off) GK(cudaStreamSynchronize(offload.copy));
     a.release(); d.release();
     return std::make_pair(L, confOn);
@@ -2162,9 +2212,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       augmentConformers(e, gen);
       const of3::Layout Lay = layoutOf(e);
       const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
-      Dev d; upload(d, e, padded, qblock, std::min(1024, e.P));
+      const int Sv = rec.msaRows(e);
+      Dev d; upload(d, e, padded, qblock, Sv);
+      if (rec.pairedFlags) { d.pairedRow = (unsigned char*)d.zeros(((size_t)Sv + sizeof(g::real)) / sizeof(g::real)); d.flagPaired = true; }
       Acts a = makeActs(n, d.S, offloadPairs);
-      cycles(d, a, 4, [&] { drawMsa(d, e, gen); });
+      cycles(d, a, rec.valCycles, [&] { putMsa(d, e, rec.cycleRows(e, gen, Sv)); });
       std::vector<double> scores, plddts;
       for (int s = 0; s < valSamples; ++s) {
         g::Scratch sc;

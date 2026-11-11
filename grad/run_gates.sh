@@ -45,6 +45,7 @@ build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
 build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
 build grad/test-boltz2crop -O2 grad/test_boltz2crop.cu
 build grad/test-protenixcrop -O2 grad/test_protenixcrop.cu
+build grad/test-droplines -O2 grad/test_droplines.cu
 build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu
 build grad/test-plm -O2 grad/test_plm.cu
 build grad/test-plm-f64 -O2 -DGRAD_F64 grad/test_plm.cu
@@ -95,6 +96,7 @@ built
 run grad/test-flash                                     # the flash attention against the bmm path it replaces
 run grad/test-bf16                                      # BF16 mode (bf16 storage, bf16 tensor cores) against float32, whole blocks
 run grad/test-dropout-f64                               # AF2 training dropout: the backward regenerates the forward's masks
+run grad/test-droplines   # (the AF3 lineage's dropout masks: OpenFold's and Boltz-2's shapes)
 for d in grad/data/af2-*/; do run grad/test-af2-block-f64 "$d" --gradcheck; done
 for d in grad/data/af2-block*/ grad/data/af2-extra-block/; do run grad/test-af2-block "$d"; done
 run grad/test-af2sm

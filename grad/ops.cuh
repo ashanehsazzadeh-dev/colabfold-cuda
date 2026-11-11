@@ -404,19 +404,25 @@ __host__ __device__ __forceinline__ unsigned long long dropMix(unsigned long lon
 // the mask is a function of (b, c) rowwise and (a, c) columnwise: drawn once into a table of R x C bytes (R = B or A),
 // which the elementwise passes read from cache - the two hashes an element were most of a pass (a 512-token pair
 // update's masked copy 402 us, its bandwidth ~90)
-__global__ void dropTableK(unsigned char* keep, int R, int C, bool perRow, float rate, unsigned long long seed) {
+// (lines: Boltz-2's mask, get_dropout_mask - one draw a whole line, every channel of it alike: a table row's C entries
+// one value, the row's index the key)
+__global__ void dropTableK(unsigned char* keep, int R, int C, bool perRow, float rate, unsigned long long seed, bool lines) {
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)R * C) return;
-  const unsigned long long key = perRow ? (unsigned long long)t : (unsigned long long)t | (1ull << 62);
+  const unsigned long long key = lines ? (unsigned long long)(t / C) | (1ull << 61)
+                                       : perRow ? (unsigned long long)t : (unsigned long long)t | (1ull << 62);
   const float u = (float)(dropMix(seed ^ dropMix(key)) >> 40) * (1.f / 16777216.f);
   keep[t] = u < rate ? 0 : 1;
 }
-inline const unsigned char* dropTable(int A, int B, int C, bool perRow, float rate, unsigned long long seed) {
+inline const unsigned char* dropTable(int A, int B, int C, bool perRow, float rate, unsigned long long seed, bool lines = false) {
   const size_t m = (size_t)(perRow ? B : A) * C;
   unsigned char* k = reinterpret_cast<unsigned char*>(ARENA.get((m + sizeof(real) - 1) / sizeof(real)));
-  dropTableK<<<blocks(m), 256, 0, STREAM>>>(k, perRow ? B : A, C, perRow, rate, seed);
+  dropTableK<<<blocks(m), 256, 0, STREAM>>>(k, perRow ? B : A, C, perRow, rate, seed, lines);
   return k;
 }
+// the axis a mask is indexed on: OpenFold's rowwise mask (shared over A, a draw per (b, c)) - or, lines, Boltz-2's
+// rowwise one (a draw per a, shared over b and c), which is the other axis's table with its channels alike
+__host__ __device__ __forceinline__ bool dropAxis(bool perRow, bool lines) { return lines ? !perRow : perRow; }
 // element t's entry of the table
 __device__ __forceinline__ size_t dropAt(size_t t, int B, int C, bool perRow) {
   const int c = (int)(t % C);

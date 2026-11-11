@@ -23,12 +23,25 @@
 struct ProtenixRecipe : Of3Recipe {
   static constexpr const char* prog = "train-protenix";
   static constexpr const char* defaultFamily = "protenix2";
-  ProtenixRecipe() { samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; }
+  // (train.py: the loss averaged over the step's examples and ranks, its gradient clipped once - every head in the
+  // graph, so a zeroed head still steps; the recycle count from RandomState(current_step))
+  ProtenixRecipe() { valCycles = 10; samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; clipAfterMean = true; cyclesPerStep = true; }
 
   bool arg(const char*) { return false; }   // (no --bond: Protenix's base training weighs it 0)
   bool configure(const std::string& family, bool) {
     if (family != "protenix2") { fprintf(stderr, "%s: Protenix's recipe trains protenix2 (Protenix-v2): --family=protenix2\n", prog); return false; }
     return true;
+  }
+  // the MSA (pairformer.py MSAModule.forward, model/utils.py sample_msa_feature_dict_random_without_replacement): every
+  // cycle k ~ U{1..N} of the N rows, a random permutation's first k (the query among them, or not), at most 16384
+  // (sample_cutoff); nothing before the cycles; validation 10 cycles (N_cycle)
+  int msaRows(const Example& e) const { return std::min(16384, e.P); }
+  void msaStep(Example&, std::mt19937_64&) const {}
+  std::vector<int> cycleRows(const Example& e, std::mt19937_64& gen, int S) const {
+    const int k = std::uniform_int_distribution<int>(std::min(1, e.P), e.P)(gen);
+    std::vector<int> p(e.P); for (int i = 0; i < e.P; ++i) p[i] = i;
+    std::shuffle(p.begin(), p.end(), gen);
+    p.resize(std::min(k, S)); return p;
   }
   bool chainCrop(const Example&) const { return false; }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {

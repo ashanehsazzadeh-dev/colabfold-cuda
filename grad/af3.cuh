@@ -501,6 +501,7 @@ struct Pairformer {
   // them and none is stored.
   float dropRate = 0;
   unsigned long long dropSeed = 0;
+  bool dropLines = false;   // Boltz-2's masks: a draw a row (or column), every channel and position of it alike
 };
 inline void dropAdd(real* out, const real* in, const real* u, int A, int B, int C, bool perRow, float rate, unsigned long long seed, int module) {
   Scratch sc;
@@ -515,17 +516,19 @@ inline void dropAdd(real* out, const real* in, const real* u, int A, int B, int 
 #endif
   dropAddK<<<blocks(n), 256, 0, STREAM>>>(out, in, u, keep, A, B, C, perRow, rate);
 }
-inline void drop3(real* x, int A, int B, int C, bool perRow, float rate, unsigned long long seed, int module) {
+inline void drop3(real* x, int A, int B, int C, bool perRow, float rate, unsigned long long seed, int module, bool lines = false) {
   if (rate <= 0) return;
   Scratch sc;
-  const unsigned char* keep = dropTable(A, B, C, perRow, rate, dropMix(seed * 8 + module));
+  perRow = dropAxis(perRow, lines);
+  const unsigned char* keep = dropTable(A, B, C, perRow, rate, dropMix(seed * 8 + module), lines);
   dropK<<<blocks((size_t)A * B * C), 256, 0, STREAM>>>(x, keep, A, B, C, perRow, rate);
 }
 #ifndef GRAD_F64
-inline bf* drop3Bf(const bf* x, int A, int B, int C, bool perRow, float rate, unsigned long long seed, int module) {
+inline bf* drop3Bf(const bf* x, int A, int B, int C, bool perRow, float rate, unsigned long long seed, int module, bool lines = false) {
   const size_t n = (size_t)A * B * C;
   bf* y = bfGet(n);
-  const unsigned char* keep = dropTable(A, B, C, perRow, rate, dropMix(seed * 8 + module));   // (in the caller's scratch)
+  perRow = dropAxis(perRow, lines);
+  const unsigned char* keep = dropTable(A, B, C, perRow, rate, dropMix(seed * 8 + module), lines);   // (in the caller's scratch)
   if (C % 8 == 0 && ((uintptr_t)x | (uintptr_t)y) % 16 == 0)
     dropCopyBf8K<<<blocks(n / 8), 256, 0, STREAM>>>(reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(y), keep, A, B, C, perRow, rate);
   else dropCopyBfK<<<blocks(n), 256, 0, STREAM>>>(x, y, keep, A, B, C, perRow, rate);
@@ -636,7 +639,8 @@ inline PairformerSave pairformerForward(Pairformer& b, const Dialect& d, const r
     // each update linked into the next pair by the module that makes it (Resid: the input, and the dropout's mask table)
     const float rate = b.dropRate;
     auto link = [&](const real* in, bool perRow, int module) {
-      return Resid{in, rate > 0 ? dropTable(n, n, Cz, perRow, rate, dropMix(b.dropSeed * 8 + module)) : nullptr, perRow, rate};
+      perRow = dropAxis(perRow, b.dropLines);
+      return Resid{in, rate > 0 ? dropTable(n, n, Cz, perRow, rate, dropMix(b.dropSeed * 8 + module), b.dropLines) : nullptr, perRow, rate};
     };
     s.p1 = ARENA.get(nn * Cz);
     s.tOut = triMulForward(b.triOut, pair, pairMask, s.p1, n, link(pair, true, DROP3_TRI_OUT));
@@ -701,7 +705,7 @@ inline void pairformerBackward(Pairformer& b, const Dialect& d, const Pairformer
     { Range r_("bw.pairTrans"); gtBackward(b.pairTrans, s.pt, dpb, dpb); }
     // (dropout: an update's gradient is a masked copy of the running one, so the in-place pass reads the copy)
     const float rate = b.dropRate;
-    auto du = [&](bool perRow, int module) -> const bf* { return rate > 0 ? drop3Bf(dpb, n, n, Cz, perRow, rate, b.dropSeed, module) : dpb; };
+    auto du = [&](bool perRow, int module) -> const bf* { return rate > 0 ? drop3Bf(dpb, n, n, Cz, perRow, rate, b.dropSeed, module, b.dropLines) : dpb; };
     if (b.hasGrid) {
       { Range r_("bw.grid2"); Scratch sc; gridBackward(b.grid2, d, s.g2, pairMask, maskT, du(false, DROP3_END), dpb); }
       { Range r_("bw.grid1"); Scratch sc; gridBackward(b.grid1, d, s.g1, pairMask, maskT, du(true, DROP3_START), dpb); }
@@ -725,7 +729,7 @@ inline void pairformerBackward(Pairformer& b, const Dialect& d, const Pairformer
   auto cur = [&](Scratch&) { return BF16 ? dp : cloneR(dp, nn * Cz); };
   // (with dropout an update's gradient is the running gradient under the forward's mask: always a masked copy)
   const float rate = b.dropRate;
-  auto masked = [&](Scratch&, bool perRow, int module) { real* du = cloneR(dp, nn * Cz); drop3(du, n, n, Cz, perRow, rate, b.dropSeed, module); return du; };
+  auto masked = [&](Scratch&, bool perRow, int module) { real* du = cloneR(dp, nn * Cz); drop3(du, n, n, Cz, perRow, rate, b.dropSeed, module, b.dropLines); return du; };
   { Range r_("bw.pairTrans"); Scratch sc; real* du = cur(sc); gtBackward(b.pairTrans, s.pt, du, dp); }
   if (b.hasGrid) {
     { Range r_("bw.grid2"); Scratch sc; real* du = rate > 0 ? masked(sc, false, DROP3_END) : cur(sc); gridBackward(b.grid2, d, s.g2, pairMask, maskT, du, dp); }
@@ -878,6 +882,7 @@ struct MsaBlock {
   // MSA's rows), at dropRate; the pair half's own in pairHalf
   float dropRate = 0;
   unsigned long long dropSeed = 0;
+  bool dropLines = false;   // Boltz-2's: a whole MSA row dropped (one draw a row)
 };
 struct MsaSave {
   OpmSave opm;
@@ -923,7 +928,7 @@ inline MsaSave msaForward(MsaBlock& b, const Dialect& d, const real* msa, const 
   if (b.dropRate > 0) {
     real* mu = ARENA.zeros(rows * Cm);
     s.att = pwaForward(b.att, msa, msaMask, seqMask, b.updateFirst ? pair : p, mu, S, n);
-    drop3(mu, S, n, Cm, true, b.dropRate, b.dropSeed, DROP3_MSA); add(s.msaA, mu, rows * Cm);
+    drop3(mu, S, n, Cm, true, b.dropRate, b.dropSeed, DROP3_MSA, b.dropLines); add(s.msaA, mu, rows * Cm);
   } else
     s.att = pwaForward(b.att, msa, msaMask, seqMask, b.updateFirst ? pair : p, s.msaA, S, n);
   GK(cudaMemcpyAsync(msaOut, s.msaA, rows * Cm * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
@@ -958,7 +963,7 @@ inline void msaBackward(MsaBlock& b, const Dialect& d, const MsaSave& s, const r
     pairformerBackward(b.pairHalf, d, s.ph, pairMask, maskT, seqMask, dpairOut, nullptr, dp, nullptr, nullptr);
     if (b.updateFirst) opmBackward(b.opm, s.opm, msaMask, dp, dm);    // p = pairA + OPM(msaOut)
     { Scratch sc; real* du = cloneR(dm, rows * Cm); gtBackward(b.trans, s.tr, du, dm); }   // msaOut = msaA + T(msaA)
-    { Scratch sc; real* du = cloneR(dm, rows * Cm); drop3(du, S, n, Cm, true, b.dropRate, b.dropSeed, DROP3_MSA); pwaBackward(b.att, s.att, msaMask, du, dm, dp); }
+    { Scratch sc; real* du = cloneR(dm, rows * Cm); drop3(du, S, n, Cm, true, b.dropRate, b.dropSeed, DROP3_MSA, b.dropLines); pwaBackward(b.att, s.att, msaMask, du, dm, dp); }
     if (!b.updateFirst) opmBackward(b.opm, s.opm, msaMask, dp, dm);   // pairA = pair + OPM(msa)
   }
   GK(cudaMemcpyAsync(dmsa, dm, rows * Cm * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
