@@ -455,9 +455,17 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
     drawn[c] = chosen;
     any |= l > 0;
   }
-  if (!any) return;                          // (no chain has a template: the input's padding stands)
+  if (!any) {                                // (no chain has a template: the input's padding stands - cut to the four a
+    if (total > 4) {                         // fold reads where the entry carries more)
+      Example::Slot pad; pad.aatype.assign(n, GAP); pad.repeat = 4;
+      e.slots.assign(1, std::move(pad));
+    }
+    return;
+  }
+  // (the slots out: the four a fold reads - n_templates - however many hits the entry carries, --template-slots)
+  const int outSlots = std::min(total, 4);
   std::vector<Example::Slot> real; int padding = 0;
-  for (int j = 0; j < total; ++j) {
+  for (int j = 0; j < outSlots; ++j) {
     Example::Slot o; o.aatype.assign(n, GAP);
     bool filled = false;
     for (int c : chains) filled |= (int)drawn[c].size() > j;
@@ -483,6 +491,14 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
   if (padding) { Example::Slot pad; pad.aatype.assign(n, GAP); pad.repeat = padding; real.push_back(std::move(pad)); }
   e.slots = std::move(real);
 }
+
+// an entry carrying more template slots than a fold reads (--template-slots), and the draw a measurement takes of them:
+// a chain's first four, as inference takes the top four
+static bool moreThanFourSlots(const Example& e) {
+  double k = 0; for (const auto& s : e.slots) if (s.geo) k += s.repeat;
+  return k > 4;
+}
+static std::vector<int> firstFour(int l, int, std::mt19937_64&) { std::vector<int> p; for (int i = 0; i < std::min(l, 4); ++i) p.push_back(i); return p; }
 
 // OpenFold3's conformer augmentation (featurization/conformer.py: centre_random_augmentation on each conformer's
 // ref_pos): every reference space centred over its live atoms, then a uniform random rotation and an N(0, 1)
@@ -818,7 +834,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   double transitionChunkM = 64;
   int world = 1, rank = 0; std::string dp = "nccl", rendezvous;      // data parallel (of3dist.cuh)
   bool sameDraws = false;   // --same-draws: every rank rank 0's examples and draws (the averaging's check: one process's step)   // (dropInFixed: --check-ckpt's fixed draws with the masks on)
-  std::string valPath; int valEvery = 0, valSamples = 5, valSteps = 200, valCrop = 1536; unsigned seed = 1; bool smoke = false, ckpt = true;
+  // (validation uncropped by default, as OpenFold3, Boltz-2 and Protenix validate: --val-crop to bound an entry)
+  std::string valPath; int valEvery = 0, valSamples = 5, valSteps = 200, valCrop = 1 << 30; unsigned seed = 1; bool smoke = false, ckpt = true;
   int maxKept = 1 << 30;   // --max-kept-saves=N: at most N pairformer blocks' saves kept past the forward (0: every block recomputed - OpenFold3's blocks_per_ckpt 1, the memory-minimal arm)
   double lrMax = 0; long warmup = -1;
   bool samplesSet = false, lrSet = false, precisionSet = false;
@@ -1564,6 +1581,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     Example e = subset(full, keepFull);
     rS_.reset(); rS_.emplace("prep.tmplConf");
     if (!fixed) { sampleTemplates(e, gen, [&](int l, int tok, std::mt19937_64& r) { return rec.templateDraw(l, tok, r); }); augmentConformers(e, gen, rec.conformerPool); rec.msaStep(e, gen); }
+    else if (moreThanFourSlots(e)) sampleTemplates(e, gen, firstFour);   // (a measurement: inference's top four)
     rS_.reset();
     const of3::Layout Lay = layoutOf(e);
     typename Recipe::Ex ex = rec.begin(full, e, Lay);   // (the recipe's view of the example: its layouts, its confidence truth)
@@ -2251,6 +2269,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       std::vector<int> keep(full.n); for (int t = 0; t < full.n; ++t) keep[t] = t;
       if (full.n > valCrop) keep = cropTokens(full, layoutOf(full, false), valCrop, CropWeights{0, 1, 0}, gen, strategy);
       Example e = subset(full, keep);
+      if (moreThanFourSlots(e)) sampleTemplates(e, gen, firstFour);
       augmentConformers(e, gen, rec.conformerPool);
       const of3::Layout Lay = layoutOf(e);
       const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();

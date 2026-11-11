@@ -472,7 +472,8 @@ inline std::string ptmCode(const Json* type, const std::string& where) {
 // before the page's reader sees the job - up to four a chain, chain i's k-th in slot k - and builds them itself
 struct JobTemplate { std::string text; int chain = 0; std::string label; bool hasMapping = false; std::vector<std::pair<int, int>> mapping; };
 
-inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr) {
+// (maxTemplates: a chain's templates read, the four a fold reads - more only for a training entry, --template-slots)
+inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4) {
   Json parsed;
   try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
   if (lifted != nullptr) {          // af3/export-model.mjs: jobTemplates, then `delete body.templates`
@@ -489,7 +490,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
       const Json* list = body.get("templates");
       for (int c = 0; c < copies; ++c) {
         if (list != nullptr && list->isArray())
-          for (size_t k = 0; k < std::min<size_t>(4, list->a.size()); ++k) {
+          for (size_t k = 0; k < std::min<size_t>(maxTemplates, list->a.size()); ++k) {
             const Json& t = list->a[k];
             const Json* mmcif = t.get("mmcif");
             if (mmcif == nullptr || !mmcif->isString())

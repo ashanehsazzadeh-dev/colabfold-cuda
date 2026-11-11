@@ -327,7 +327,8 @@ def main():
                     elif not a.search:
                         entry["unpairedMsa"] = ""; entry["pairedMsa"] = ""; entry["templates"] = []
                     if tmpl_before:
-                        entry["templates"] = rcsb_templates(entry["sequence"], tmpl_before, entry_id, tmpl_raw)
+                        # (twenty hits, AF3 SI 2.4's: the trainer's recipe draws its four from them a step)
+                        entry["templates"] = rcsb_templates(entry["sequence"], tmpl_before, entry_id, tmpl_raw, rows=20)
                         print(f"chain {jid}: {len(entry['templates'])} templates released before {tmpl_before}")
                 elif kind == "rna" and not a.search:
                     entry["unpairedMsa"] = ""
@@ -358,7 +359,7 @@ def main():
     with open(os.path.join(a.out, "job.json"), "w") as f: json.dump(job, f, indent=1)
     with open(os.path.join(a.out, "truth.txt"), "w") as f: f.write("\n".join(truth) + "\n")
     cmd = [os.path.join(REPO, "cpp", "featurise", "af3-featurise"), os.path.join(a.out, "input"), "--no-weights",
-           f"--family={a.family}", f"--job={os.path.join(a.out, 'job.json')}"]
+           f"--family={a.family}", f"--job={os.path.join(a.out, 'job.json')}", "--template-slots=20"]
     if os.path.exists(a.ccd): cmd.append(f"--ccd={a.ccd}")
     # (the featuriser's ColabFold MMseqs2 search: the protein chains' alignments, and their template hits - every
     # chain's best four, which train-of3 then draws from per step; an entry with no protein chain has nothing to search)

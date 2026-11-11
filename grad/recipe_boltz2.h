@@ -70,6 +70,9 @@ struct Boltz2Recipe {
     valS.tail = valS.realign = true;
     trainS = valS; trainS.sMin = 4e-4; trainS.noiseScale = 1.0;
     trainS.drawScales = stepScales; trainS.nDraw = 6;
+    // (validation_step samples with the module's own diffusion_process_args, not predict's: sigma_min 4e-4, noise
+    // scale 1.0; the structure stage's step_scale 1.0 (structurev2.yaml), the confidence stage's the bundle's)
+    valS.sMin = 4e-4; valS.noiseScale = 1.0; if (structure) valS.stepScale = 1.0;
     return true;
   }
   // AdamW (weight_decay 0.003, weight_decay_exclude: no decay on a parameter whose name has "norm", "rel_pos",

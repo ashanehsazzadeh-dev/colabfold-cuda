@@ -102,7 +102,10 @@ struct TemplatePart { std::string text; bool hasChain = false; std::string chain
 inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
                          const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found) {
   Entries& E = out.entries;
-  const int TEMPLATES = 4;
+  // (--template-slots=N: a training entry's hits, more than the four slots a fold reads - train-of3 draws its four
+  // from them a step; the divisor stays the four slots, N_TEMPLATES)
+  const int N_TEMPLATES = 4;
+  const int TEMPLATES = args.option("template-slots").empty() ? N_TEMPLATES : std::max(N_TEMPLATES, std::atoi(args.option("template-slots").c_str()));
   int tokens = batch.tokens;
   // which token each chain's residue occupies (a modified residue or ligand shifts them)
   std::vector<int> tokenOfResidue(batch.chainOfResidue.size(), -1);
@@ -143,7 +146,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   };
   // --template=<file>:<chain>[@<query chain>], comma-separated slots, "+"-joined parts sharing one
   auto specs = splitNonEmpty(args.option("template"), ',');
-  if ((int)specs.size() > TEMPLATES) throw std::runtime_error("at most four template slots");
+  if ((int)specs.size() > TEMPLATES) throw std::runtime_error("at most " + std::to_string(TEMPLATES) + " template slots");
   for (size_t k = 0; k < specs.size(); ++k) {
     std::vector<TemplateSlot> parts;
     // "+": one structure placing several chains, which may speak across them; "&": each chain's own template packed
@@ -294,10 +297,10 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       }
       for (auto& v : meanFeatures) v = (float)((double)v / present.size());
     }
-    passes.push_back({TEMPLATES, false, 0, 0, true});
+    passes.push_back({N_TEMPLATES, false, 0, 0, true});
   } else {
     for (size_t k = 0; k < slots.size(); ++k) passes.push_back({1, true, k, 0, false});
-    int empty = TEMPLATES - (int)slots.size();
+    int empty = N_TEMPLATES - (int)slots.size();
     if (empty > 0 && D.templateGapWhereNoAtoms) passes.push_back({empty, false, 0, 21, false});   // (openbind0: every empty slot GAP)
     else if (empty > 0 && D.emptyTemplateAatype >= 0) {
       passes.push_back({1, false, 0, D.emptyTemplateAatype, false});
@@ -358,7 +361,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   // the template term's divisor: AF3 divides by every slot; chai-1 and boltz2 by the templates they have (boltz2's
   // template_mask.any(...).sum().clamp(min=1), its empty slots weighed zero) - by four, boltz2's one template reached the
   // trunk at a quarter of native's amplitude (export-model.mjs)
-  E.m("template.templates", D.chaiTemplates || D.templateVisibilityByCoverage ? std::max(1, (int)slots.size()) : TEMPLATES);
+  E.m("template.templates", D.chaiTemplates || D.templateVisibilityByCoverage ? std::max(1, std::min(N_TEMPLATES, (int)slots.size())) : N_TEMPLATES);
   E.m("template.featureWidth", width);
   E.flag("template.outerResidual", D.templateStackOuterResidual);
 }
@@ -382,7 +385,8 @@ inline Af3Export exportAf3(const Args& args) {
   if (haveJob) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     std::string text = readFile(args.option("job"));
-    Job job = jobFromJson(text, &jobTemplates);
+    const std::string slots = args.option("template-slots");
+    Job job = jobFromJson(text, &jobTemplates, slots.empty() ? 4 : (size_t)std::max(4, std::atoi(slots.c_str())));
     // every modelSeed, where the page folds the first: af3 runs each (--seeds)
     std::vector<double> seeds;
     {
