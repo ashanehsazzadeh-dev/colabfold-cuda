@@ -697,6 +697,7 @@ struct Dev {
   g::real *profile, *delMean, *seqMask, *pairMask, *pairMaskT, *bonds = nullptr, *orders = nullptr, *deletion, *msaMask;
   std::vector<g::af3::TemplateSlot> slots; int templates = 0;
   std::vector<void*> owned;
+  std::shared_ptr<void> recipeData;   // (a recipe's own per-example device state: Boltz-2's contact conditioning)
   template <class T> T* up(const std::vector<T>& h) {
     T* d; GK(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(T)));
     if (!h.empty()) GK(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
@@ -1213,6 +1214,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     tfm.flags = d.flags;
     tfS = g::af3::targetFeatForward(tfm, d.b, d.aatype, d.profile, d.delMean, a.tf);
     emS = g::af3::trunkEmbedForward(te, eb, a.tf, a.prevPair, a.prevSingle, a.zEmb, a.singles[0], a.msas[0]);
+    rec.pairInit(d, a.zEmb, n);   // (a recipe's own z_init term: Boltz-2's contact conditioning)
     GK(cudaMemcpyAsync(a.pairs[0], a.zEmb, nn * Cz * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
     tmS = g::af3::templateForward(tm, d.slots, d.templates, a.zEmb, d.pairMask, n, a.pairs[0]);
     memPhase("embed, templates");
@@ -1584,13 +1586,14 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     else if (moreThanFourSlots(e)) sampleTemplates(e, gen, firstFour);   // (a measurement: inference's top four)
     rS_.reset();
     const of3::Layout Lay = layoutOf(e);
-    typename Recipe::Ex ex = rec.begin(full, e, Lay);   // (the recipe's view of the example: its layouts, its confidence truth)
+    typename Recipe::Ex ex = rec.begin(full, e, Lay, gen, train && !fixed);   // (the recipe's view of the example: its layouts, its confidence truth)
     const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
     const int S = rec.msaRows(e);   // (the most rows a cycle draws: the buffers' size; d.S each cycle's)
     memPhase("step start");
     rPrep_.reset();
     Dev d; { g::Range r_("step.upload"); upload(d, e, padded, qblock, S); }
     d.flags.method = rec.methodId(full);   // (boltz2's method feature: the recipe's reading of the entry)
+    rec.upload(ex, d);
     memPhase("example uploaded");
     Acts a = makeActs(n, S, offloadPairs);
     memPhase("activations");
@@ -2011,6 +2014,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       g::real* dz = g::cloneR(dp, nn * Cz);
       g::af3::templateBackward(tm, d.slots, tmS, d.pairMask, dp, dz);
       g::real* dtf = g::ARENA.zeros((size_t)n * te.F);
+      rec.pairInitBackward(d, dz);
       g::af3::trunkEmbedBackward(te, eb, emS, a.tf, dz, dsg, dm, dtf, g::ARENA.zeros(nn * Cz), g::ARENA.zeros((size_t)n * Cs));
       g::add(dtf, dTf, (size_t)n * te.F);
       g::af3::targetFeatBackward(tfm, d.b, tfS, dtf);

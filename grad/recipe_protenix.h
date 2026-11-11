@@ -90,7 +90,8 @@ struct ProtenixRecipe : Of3Recipe {
   // (the crop's kind reaches the truth's permutation: a spatial crop's truth drops the molecules it does not hold)
   mutable bool lastSpatial = false;
   struct Ex : Of3Recipe::Ex { bool spatial = false; };
-  Ex begin(const Example& full, const Example&, const of3::Layout&) const {
+  void upload(Ex&, Dev&) const {}
+  Ex begin(const Example& full, const Example&, const of3::Layout&, std::mt19937_64&, bool) const {
     Ex x; x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0; x.spatial = lastSpatial; lastSpatial = false; return x;
   }
   // the truth's permutation (permutation.py permute_label_to_match_mini_rollout): Protenix's chain permutation -

@@ -44,6 +44,8 @@ build grad/test-of3loss -O2 grad/test_of3loss.cu
 build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
 build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
 build grad/test-boltz2crop -O2 grad/test_boltz2crop.cu
+build grad/test-boltz2contact -O2 grad/test_boltz2contact.cu
+build grad/test-boltz2contact-f64 -O2 -DGRAD_F64 grad/test_boltz2contact.cu
 build grad/test-protenixcrop -O2 grad/test_protenixcrop.cu
 build grad/test-protenixperm -O2 grad/test_protenixperm.cu
 build grad/test-droplines -O2 grad/test_droplines.cu
@@ -206,6 +208,13 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     if [ -d "$HOME/beta/boltz-cp/src/boltz/data/crop" ] && [ -x "$HOME/venv_boltz/bin/python" ]; then
       run env PYTHONPATH=$HOME/beta/boltz-cp/src "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_crop_oracle.py $cr $HOME/beta/boltz-cp
       run grad/test-boltz2crop --replay=$cr
+      # ...and its pocket / contact conditioning: the sampler against featurizerv2_train.py's under replayed draws, the
+      # ContactConditioning module against Boltz's own on the checkpoint, its gradient in float64
+      cc=grad/data/boltz2-contact
+      mkdir -p $cc && run grad/test-boltz2contact --input=$ks/input --out=$cc
+      run env PYTHONPATH=$HOME/beta/boltz-cp/src "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_contact_oracle.py $cc
+      run grad/test-boltz2contact --replay=$cc
+      run grad/test-boltz2contact-f64 --input=$ks/input --out=$cc-f64 --gradcheck
     else echo "== boltz2_crop_oracle.py: no jwohlwend/boltz cp checkout (~/beta/boltz-cp) or ~/venv_boltz here"; fi
   fi
   if [ $2 = af3 ] || [ $2 = boltz2 ]; then

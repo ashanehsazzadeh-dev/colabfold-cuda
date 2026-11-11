@@ -122,7 +122,11 @@ struct Of3Recipe {
     return ::cropTokens(base, L, budget, cw, gen, strategy);
   }
   struct Ex { bool confOn = false; std::vector<double> lossAtom; };   // (lossAtom: the disordered set's protein atoms)
-  Ex begin(const Example& full, const Example& e, const of3::Layout&) const {
+  // (a recipe's own z_init term, its device state and its gradient: none here - Boltz-2's contact conditioning)
+  void upload(Ex&, Dev&) const {}
+  void pairInit(Dev&, g::real*, int) const {}
+  void pairInitBackward(Dev&, const g::real*) const {}
+  Ex begin(const Example& full, const Example& e, const of3::Layout&, std::mt19937_64&, bool) const {
     Ex x;
     x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0 && full.set == "pdb";
     if (full.set == "disordered" && stage == "initial") {

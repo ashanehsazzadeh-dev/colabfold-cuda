@@ -18,6 +18,11 @@
 #include "boltz2loss.h"
 #include "boltz2sym.h"
 #include "boltz2crop.h"
+#include "boltz2contact.h"
+#include "boltz2contact.cuh"
+
+__global__ void contactSubK(g::real* z, const g::real* sub, size_t m) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < m) z[t] -= sub[t]; }
+__global__ void contactDiffAddK(g::real* g, const g::real* a, const g::real* b, size_t m) { size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < m) g[t] += a[t] - b[t]; }
 
 struct Boltz2Recipe {
   static constexpr const char* prog = "train-boltz2";
@@ -96,6 +101,17 @@ struct Boltz2Recipe {
       fprintf(stderr, "%s: --source carries no bfactor_module.bfactor ([bins, %d] and [bins])\n", prog, o.Cs); return false;
     }
     bfBins = (int)o.bm.params[bfB].n;
+    // the contact conditioning's tensors, by Boltz's names, the module reading the map's weights (gradients its own)
+    {
+      int k = 0;
+      g::forEachParam(cc, "contact_conditioning.", [&](const std::string& name, g::Param& p, size_t len, bool) {
+        const int i = o.bm.index(name);
+        if (i < 0 || o.bm.params[i].n != len) { fprintf(stderr, "%s: --source carries no %s [%zu]\n", prog, name.c_str(), len); exit(1); }
+        p.name = name; p.n = len; p.w = o.bm.params[i].w; p.g = dzeros(len); ccIdx[k++] = i;
+      });
+      cc0 = cc;
+      for (g::Param* p : {&cc0.unspecified, &cc0.unselected, &cc0.W, &cc0.b}) p->g = dzeros(p->n);
+    }
     if (!o.hasResolved) { fprintf(stderr, "%s: Boltz-2's confidence loss reads the resolved head, which this bundle lacks\n", prog); return false; }
     printf("Boltz-2's losses (boltz2loss.h): weight decay 0.003 on %d of %zu tensors, the B-factor head %d bins\n", decayed, o.ps.all.size(), bfBins);
     if (confidence) {
@@ -186,9 +202,56 @@ struct Boltz2Recipe {
     return keep;
   }
   // (the confidence head on every example of its stage - no resolution window; the confidence truth its own)
-  struct Ex { bool confOn = false; b2::Layout B; std::vector<double> xtC, gmC; };
-  Ex begin(const Example&, const Example& e, const of3::Layout& Lay) const {
-    Ex x; x.confOn = confidence; x.B = b2::makeLayout(Lay, e.names.data(), e.aatype.data(), e.isMod.data()); return x;
+  struct Ex { bool confOn = false; b2::Layout B; std::vector<double> xtC, gmC; std::shared_ptr<b2contact::Conditioning> cond; };
+  Ex begin(const Example&, const Example& e, const of3::Layout& Lay, std::mt19937_64& gen, bool draw) const {
+    Ex x; x.confOn = confidence; x.B = b2::makeLayout(Lay, e.names.data(), e.aatype.data(), e.isMod.data());
+    // the pocket / contact conditioning (featurizerv2_train.py process_token_features, boltz2contact.h: pocket 0.15,
+    // contact 0.15, cutoffs 4-20, geometric p 0.3) - in training, the structure stage's (structurev2.yaml); where
+    // Boltz's sampler raises (a chain with no resolved atom) its dataset serves another example, here this one
+    // unconditioned (counted)
+    if (draw && structure) {
+      std::vector<int> chain(e.n), mol(e.n); std::map<int, int> at;
+      for (int t = 0; t < e.n; ++t) {
+        if (!at.count(e.asym[t])) { const int k = (int)at.size(); at[e.asym[t]] = k; }
+        chain[t] = at[e.asym[t]]; mol[t] = Lay.ligand[t] ? 3 : Lay.dna[t] ? 1 : Lay.rna[t] ? 2 : 0;
+      }
+      const auto T = b2contact::tokens(e.n, e.dense, chain.data(), e.ri.data(), mol.data(), x.B.center, Lay.exists, e.xt, e.gm);
+      try {
+        auto c = std::make_shared<b2contact::Conditioning>(b2contact::sample(T, b2contact::Options{}, b2contact::engineRng(gen)));
+        if (c->conditioned()) { x.cond = c; ++conditioned; }
+      } catch (const std::exception&) { ++raised; }
+    }
+    return x;
+  }
+  // (the conditioning as z_init's last term, Boltz's ContactConditioning on the map's own tensors: where the port
+  // already adds encoding_unspecified to every pair, the module's output less that - so the shared tensor's gradient
+  // is its own pairs' alone; the module's gradients kept apart and added after the scatter)
+  mutable long conditioned = 0, raised = 0;
+  mutable g::ContactConditioning cc, cc0;      // (cc0: the all-unspecified input's, the port's own add, subtracted)
+  int ccIdx[6] = {-1, -1, -1, -1, -1, -1};
+  mutable bool ccStepped = false;
+  // (the two inputs on the device, reused - their buffers grow and are kept - and d.recipeData marking a conditioned example)
+  mutable g::ContactInput cin, cin0;
+  void upload(Ex& x, Dev& d) const {
+    if (!x.cond) return;
+    cin.upload(*x.cond);
+    b2contact::Conditioning none = *x.cond; std::fill(none.cls.begin(), none.cls.end(), (int)b2contact::UNSPECIFIED);
+    cin0.upload(none);
+    d.recipeData = std::make_shared<int>(1);
+  }
+  void pairInit(Dev& d, g::real* z, int n) const {
+    if (!d.recipeData) return;
+    g::Scratch sc;
+    const size_t m = (size_t)n * n * cc.C;
+    g::real* sub = g::ARENA.zeros(m);
+    g::contactForward(cc, cin, z);
+    g::contactForward(cc, cin0, sub);
+    contactSubK<<<g::blocks(m), 256, 0, STREAM>>>(z, sub, m);
+  }
+  void pairInitBackward(Dev& d, const g::real* dz) const {
+    if (!d.recipeData) return;
+    g::contactBackward(cc, cin, dz); g::contactBackward(cc0, cin0, dz);
+    ccStepped = true;
   }
   // the B-factor head on the trunk's single (bfactor_module, a Linear; its input not detached), on the host in float64 -
   // the trunk's cotangent returned for the backward, the head's own gradients kept for after the scatter
@@ -264,6 +327,16 @@ struct Boltz2Recipe {
   }
   // the B-factor head's own gradients, which no port tensor carries
   void afterScatter() {
+    if (ccStepped) {   // (the conditioning's gradients: cc's less cc0's, into the map's tensors)
+      g::Param* mine[4] = {&cc.unspecified, &cc.unselected, &cc.W, &cc.b};
+      g::Param* port[4] = {&cc0.unspecified, &cc0.unselected, &cc0.W, &cc0.b};
+      for (int k = 0; k < 4; ++k) {
+        contactDiffAddK<<<g::blocks(mine[k]->n), 256, 0, STREAM>>>(os->bm.params[ccIdx[k]].g, mine[k]->g, port[k]->g, mine[k]->n);
+        GK(cudaMemsetAsync(mine[k]->g, 0, mine[k]->n * sizeof(g::real), STREAM));
+        GK(cudaMemsetAsync(port[k]->g, 0, port[k]->n * sizeof(g::real), STREAM));
+      }
+      ccStepped = false;
+    }
     if (bfGradW.empty()) return;
     const std::pair<int, std::vector<double>*> heads[2] = {{bfW, &bfGradW}, {bfB, &bfGradB}};
     for (const auto& [i, h] : heads) {
@@ -275,7 +348,9 @@ struct Boltz2Recipe {
     }
     bfGradW.clear(); bfGradB.clear();
   }
-  std::string logExtra(const Losses& L) const { return ", B-factor " + std::to_string(L.bfactor).substr(0, 6); }
+  std::string logExtra(const Losses& L) const {
+    return ", B-factor " + std::to_string(L.bfactor).substr(0, 6) + (conditioned + raised ? ", conditioned " + std::to_string(conditioned) + " (" + std::to_string(raised) + " unconditioned where Boltz raises)" : "");
+  }
   // --smoke. The structure stage: the loss above its floor, the B-factor term out of it - the gate asks whether the
   // structure terms train - must halve. The confidence stage: a pretrained head's cross-entropy sits near a floor no
   // one knows, so the bar is a fall of a tenth - and every tensor outside the head (by name, not by the optimiser's
