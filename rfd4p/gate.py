@@ -25,8 +25,9 @@ here must not move: the designs this binary makes from these jobs at seed 0.
 gate_baseline.py) lands on another member of the distribution, so a moved number on a different card is a question,
 not a failure. --write re-records after a deliberate change - only then.
 
-The weights are RFD4-Proteina's (NVIDIA's, under NVIDIA's terms), as LocalFold publishes them: the int8 bundle
-(manifest.json, config.json, shards/), read from --int8=<dir>, else ~/.cache/localfold/model-rfd4p-int8.
+The weights are nvidia/RFD4-Proteina's (BSD 3-Clause, the Institute for Protein Design), as LocalFold's page reads
+them: the int8 bundle (manifest.json, config.json, shards/), read from --int8=<dir>, else
+~/.cache/localfold/model-rfd4p-int8 - fetched there the first time (cpp/featurise/fetch-weights rfd4p).
 """
 import glob
 import json
@@ -182,9 +183,10 @@ def main():
     write = "--write" in sys.argv
     only = option("only").split(",") if option("only") else None
     bundle = option("int8", os.path.expanduser("~/.cache/localfold/model-rfd4p-int8"))
+    if not option("int8"):    # (the default: fetched as a user's first run fetches it)
+        subprocess.run([os.path.join(REPO, "cpp", "featurise", "fetch-weights"), "rfd4p"], check=True)
     if not os.path.exists(os.path.join(bundle, "manifest.json")) or not glob.glob(os.path.join(bundle, "shards", "*.bin")):
-        sys.exit(f"no RFD4-Proteina int8 bundle at {bundle} (manifest.json and shards/): LocalFold publishes it, under "
-                 "NVIDIA's terms - name its directory with --int8=<dir>")
+        sys.exit(f"no RFD4-Proteina int8 bundle at {bundle} (manifest.json and shards/)")
     if not os.access(BINARY, os.X_OK):
         sys.exit(f"{os.path.relpath(BINARY, REPO)} is not built - bash build.sh rfd4p")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}

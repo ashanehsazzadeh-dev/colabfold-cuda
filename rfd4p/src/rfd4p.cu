@@ -2,13 +2,14 @@
 //
 //   cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>] [--out=<path>]
 //
-//   cf-rfd4p --job=<spec.json> --weights=<dir> [--int8=<bundle>] [--out=<design.pdb>]
+//   cf-rfd4p --job=<spec.json> [--int8=<bundle> | --weights=<dir>] [--weights-dir=<dir>] [--out=<design.pdb>]
 //
 // `<input dir>` is `rfd4p/export_input.mjs`'s `model.idx`/`model.bin`: the trunk's features for
 // one sampler step, which is the differential path. `--job=` is the whole thing in one process -
 // the spec read, the mmCIF featurised (`featurise/featurise.cpp`, linked in), the flow loop run and
 // a structure written. `--weights=` is `export_weights.mjs`'s float32 directory and `--int8=` the
-// published bundle through `Model::loadBundle`; `--oracle=` is the CPU reference's answer stage by
+// published bundle through `Model::loadBundle` - a `--job=` naming neither fetches that bundle into the weights
+// directory (cpp/featurise/fetch.h: `--weights-dir=`, else ~/.cache/localfold); `--oracle=` is the CPU reference's answer stage by
 // stage, and turns the first form into the differential that gates the port.
 //
 // 🔴 THIS HEADER SAID "WHAT THIS IS NOT, YET: A FOLD" LONG AFTER IT WAS ONE, and said the int8
@@ -23,6 +24,7 @@
 #include "../../cpp/rfd4p/src/generate.cuh"
 #include "../../cpp/rfd4p/src/metrics.h"
 #include "../../cpp/rfd4p/src/oracle.h"
+#include "../../cpp/featurise/fetch.h"
 #include "bundle.cuh"
 #include <fstream>
 #include <sys/stat.h>
@@ -930,7 +932,7 @@ int foldMain(int argc, char** argv) {
 // to disk because that is what the port reads and what a second run can reuse; what is gone is
 // the second process and the Node it needed.
 int jobMain(int argc, char** argv) {
-  std::string job, weights, int8, outDir;
+  std::string job, weights, int8, outDir, weightsDir;
   std::vector<std::string> keep;
   for (int i = 1; i < argc; ++i) {
     const std::string f = argv[i];
@@ -938,12 +940,23 @@ int jobMain(int argc, char** argv) {
     else if (!f.compare(0, 10, "--weights=")) { weights = f.substr(10); keep.push_back(f); }
     else if (!f.compare(0, 7, "--int8=")) { int8 = f.substr(7); keep.push_back(f); }
     else if (!f.compare(0, 11, "--work-dir=")) outDir = f.substr(11);
+    else if (!f.compare(0, 14, "--weights-dir=")) weightsDir = f.substr(14);
     else keep.push_back(f);
+  }
+  // (neither named: the published int8 bundle, fetched the first time - as every other port's --model is)
+  if (weights.empty() && int8.empty()) {
+    try {
+      int8 = lf::fetch::model(weightsDir.empty() ? lf::fetch::home() : weightsDir, "rfd4p").dirs[0];
+    } catch (const std::exception& e) {
+      fprintf(stderr, "%s\n", e.what());
+      return 1;
+    }
+    keep.push_back("--int8=" + int8);
   }
   if (outDir.empty()) outDir = job + ".featurised";
   // 🔴 THE FEATURISER READS THE PUBLISHED BUNDLE TOO, so `--int8=` alone is a whole design with no
   // float checkpoint - which is the difference between a run anybody can make and one that needs
-  // NVIDIA's weight terms accepted. Every table it wants is float32 in that bundle by the
+  // NVIDIA's whole float release downloaded. Every table it wants is float32 in that bundle by the
   // bundle's own rule: only the matrices are coded.
   std::vector<std::string> fargs = {"rfd4p-featurise", outDir, "--spec=" + job, "--generate",
                                     int8.empty() ? "--weights=" + weights : "--int8=" + int8};
@@ -999,7 +1012,7 @@ int main(int argc, char** argv) {
   }
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
     fprintf(stderr, "usage: cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>]\n"
-                    "       cf-rfd4p --job=<spec.json> --weights=<dir> [--out=<pdb>]\n");
+                    "       cf-rfd4p --job=<spec.json> [--int8=<bundle> | --weights=<dir>] [--weights-dir=<dir>] [--out=<pdb>]\n");
     return 1;
   }
   return foldMain(argc, argv);

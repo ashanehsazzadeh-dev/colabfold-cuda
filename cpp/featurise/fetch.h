@@ -278,6 +278,53 @@ inline std::string bundle(const std::string& root, const std::string& key) {
   return dest;
 }
 
+// ---------------------------------------------------------------- RFD4-Proteina's int8 bundle
+// The bundle LocalFold's page designs with: sokrypton/rfd4-proteina-webgpu's int8 export of nvidia/RFD4-Proteina
+// (BSD 3-Clause, the Institute for Protein Design, University of Washington), at the commit LocalFold's
+// model-rfd4p-int8/ was copied from - its manifest records byte offsets into these shards, so the pin is what keeps
+// the two agreeing. Into root/model-rfd4p-int8/ in the layout every port reads: config.json, shards/<file>, and
+// manifest.json last, with a .source as a bundle has.
+inline const std::string RFD4P_INT8 =
+    "https://raw.githubusercontent.com/sokrypton/rfd4-proteina-webgpu/7e93c47674eb04febff48c24e34388209f8718c3/weights/";
+inline std::string rfd4p(const std::string& root) {
+  std::string dest = root + "/model-rfd4p-int8", manifest = dest + "/manifest.json", source = dest + "/.source";
+  auto current = [&] { return exists(manifest) && (!exists(source) || readFile(source) == RFD4P_INT8); };
+  if (current()) return dest;
+  makeDirs(dest + "/shards");
+  Lock lock(dest);
+  if (current()) return dest;
+  if (exists(source) && readFile(source) != RFD4P_INT8) {
+    printf("  rfd4p: another revision is pinned; fetching it afresh\n"); fflush(stdout);
+    emptyBundleDir(dest + "/shards");
+    std::remove(manifest.c_str());
+  }
+  { FILE* f = fopen(source.c_str(), "wb"); if (!f) throw std::runtime_error("cannot write " + source);
+    fwrite(RFD4P_INT8.data(), 1, RFD4P_INT8.size(), f); fclose(f); }
+  download(RFD4P_INT8 + "int8/manifest.json", manifest + ".fetching");
+  Json m = parseJson(readFile(manifest + ".fetching"));
+  std::vector<std::pair<std::string, long long>> files;
+  if (const Json* shards = m.get("shards"))
+    for (auto& s : shards->a)
+      if (const Json* f = s.get("file")) files.push_back({f->s, s.get("bytes") ? (long long)s.get("bytes")->n : -1});
+  if (files.empty()) throw std::runtime_error(RFD4P_INT8 + "int8/manifest.json names no shards");
+  download(RFD4P_INT8 + "config.json", dest + "/config.json");
+  std::vector<std::function<void()>> jobs;
+  size_t present = 0;
+  for (auto& file : files) {
+    std::string f = file.first, path = dest + "/shards/" + f;      // (named, not bound: C++17 captures no binding)
+    long long bytes = file.second;
+    if (exists(path) && (bytes < 0 || fileSize(path) == bytes)) { ++present; continue; }
+    jobs.push_back([=] {
+      download(RFD4P_INT8 + "int8/" + f, path);
+      if (bytes >= 0 && fileSize(path) != bytes) throw std::runtime_error(f + ": " + std::to_string(fileSize(path)) + " bytes, not " + std::to_string(bytes));
+    });
+  }
+  inParallel(jobs, [&](size_t done) { printf("  rfd4p: shard (%zu/%zu)\n", present + done, files.size()); fflush(stdout); });
+  if (rename((manifest + ".fetching").c_str(), manifest.c_str()) != 0) throw std::runtime_error("cannot rename " + manifest);
+  printf("rfd4p -> %s\n", dest.c_str()); fflush(stdout);
+  return dest;
+}
+
 // ---------------------------------------------------------------- the CCD, whole
 // wwPDB's chemical component dictionary (every component, 51,000-odd, updated weekly), stored UNCOMPRESSED in
 // <root>/ccd/components.cif: a lookup in the plain file is ~0.1 s, where inflating the 114 MB .gz is ~3 s a run. A
@@ -314,7 +361,7 @@ inline const std::vector<std::string>& af3Models() {
 }
 inline std::string modelNames() {
   return "af3, boltz2, chai1, protenix2, intellifold2, rosettafold3, opendde, openbind0, mol1 (af3); model_1_ptm ... model_5_ptm, "
-         "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2 (ef2); bioemu2 (bioemu2)";
+         "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)
 inline std::string portOf(const std::string& name) {
@@ -324,6 +371,7 @@ inline std::string portOf(const std::string& name) {
   if ((monomer || multimer) && name[6] >= '1' && name[6] <= '5') return "af2";
   if (name == "ef2-fast-600m" || name == "ef2-fast-300m" || name == "ef2" || name == "ef2-fast") return "ef2";
   if (name == "bioemu2") return "bioemu2";
+  if (name == "rfd4p") return "rfd4p";
   throw std::runtime_error("no model " + name + ": " + modelNames());
 }
 inline ModelWeights model(const std::string& root, const std::string& name) {
@@ -343,6 +391,7 @@ inline ModelWeights model(const std::string& root, const std::string& name) {
     return w;
   }
   if (name == "bioemu2") return {"bioemu2", {blob(root, "bioemu2")}};     // (af3-any-model's blob, read as it is)
+  if (name == "rfd4p") return {"rfd4p", {rfd4p(root)}};
   if (name == "ef2-fast-600m") return {"ef2", {bundle(root, "ef2-fast-600m"), bundle(root, "esmc")}};
   if (name == "ef2-fast-300m") return {"ef2", {bundle(root, "ef2-fast-300m"), bundle(root, "esmc-300m")}};
   if (name == "ef2" || name == "ef2-fast") {       // biohub's released ESMFold2 and ESMFold2-Fast: exported locally
