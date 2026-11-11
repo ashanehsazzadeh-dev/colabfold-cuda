@@ -383,7 +383,14 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   homodimer, a DNA strand and two glycerols, the prediction's chains, glycerols and symmetric atoms swapped - whole and
   with one chain cropped away: the same atoms chosen, 298 of 418 and 156 of 276 taking another's truth, 9.3e-7 (boltz's
   float32 coordinates); watched failing with the atom swaps off (13 A). Boltz-2 reads its ligand alternatives from its
-  CCD pickles, which the oracle does not (the same alternatives go to both sides). Still not Boltz-2's: its crops and
+  CCD pickles, which the oracle does not (the same alternatives go to both sides). **And the rollout is Boltz-2's
+  sampler** (`AtomDiffusion.sample`), where it was AlphaFold 3's: its N levels then a 0 (`sample_schedule`), the noisy
+  copy rigid-aligned onto each answer before the step (`alignment_reverse_diff`; `rigidAlignK`, the inference port's
+  kernel, now over float64 positions too), and in training the checkpoint's `diffusion_process_args` - sigma_min 4e-4,
+  noise_scale 1.0, a step_scale drawn a rollout from `step_scale_random` (1.0-1.5); validation samples as Boltz-2
+  predicts (the bundle's 1e-4, 1.003, 1.5). The inference port is byte-identical through the kernel's change (6MRR,
+  boltz2); validation on 6MRR at step 0 reads lDDT 0.914 with Boltz-2's sampler and 0.915 with AF3's. Not emulated:
+  Boltz centres over its padded atoms too (up to 31 a window's padding). Still not Boltz-2's: its crops and
   its data - the
   training pipeline is not public ("coming soon" in its docs) - and its gradient clipping: OpenFold3's per example at
   norm 10 here, where the public configs (Boltz-1's, `scripts/train/configs/structure.yaml`) clip the accumulated

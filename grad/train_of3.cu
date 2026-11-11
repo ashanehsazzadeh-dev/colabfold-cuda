@@ -10,7 +10,7 @@
 //                 stack and MSA 0.15 on the pair-weighted averaging, fresh masks a step (--no-dropout: off)
 //   the trunk     1 + U{0..3} cycles, the gradient through the last; each cycle's MSA a fresh 1024 rows (the valid
 //                 rows in a random order, then invalid ones: MSAModuleEmbedder._subsample_all_msa)
-//   the rollout   AF3's sampler, 20 steps, one sample, no gradient; on it the truth's permutation (of3perm.h: which
+//   the rollout   AF3's sampler, 20 steps (--losses=boltz2: Boltz-2's, 20/50/200), one sample, no gradient; on it the truth's permutation (of3perm.h: which
 //                 copy of a repeated molecule, which naming of a symmetric component), used by every loss after; the
 //                 confidence head on it with every input detached (pLDDT, PDE, PAE, experimentally resolved)
 //   diffusion     --samples (48) noised copies of the augmented truth, sigma = 16 exp(-1.2 + 1.5 N(0, 1))
@@ -1244,14 +1244,29 @@ int main(int argc, char** argv) {
   }
 
   // ---- the sampler (the mini-rollout) and the confidence and diffusion steps
-  double gamma0 = 0.8, gammaMin = 1.0, noiseScale = 1.003, stepScale = 1.5, sMin = 4e-4, sMax = 160, rho = 7;
+  // (AF3's: its N + 1 levels; --losses=boltz2 samples as Boltz-2 does, AtomDiffusion.sample: N levels then a 0
+  // (tail), the noisy copy rigid-aligned onto each answer before the step (realign) - in training with the
+  // checkpoint's diffusion_process_args, sigma_min 4e-4, noise_scale 1.0 and a step_scale drawn from step_scale_random
+  // a rollout; in validation as Boltz-2 predicts, the bundle's constants)
+  struct Sampler { double gamma0 = 0.8, gammaMin = 1.0, noiseScale = 1.003, stepScale = 1.5, sMin = 4e-4, sMax = 160, rho = 7; bool tail = false, realign = false; };
+  Sampler af3S;
   {
     const std::string S = "trunk.dialect.sampler.";
     if (M.has(S + "gamma0")) {
-      gamma0 = M.meta(S + "gamma0"); gammaMin = M.meta(S + "gammaMin"); noiseScale = M.meta(S + "noiseScale");
-      stepScale = M.meta(S + "stepScale"); rho = M.meta(S + "rho"); sMin = M.meta(S + "sigmaMin"); sMax = M.meta(S + "sigmaMax");
+      af3S.gamma0 = M.meta(S + "gamma0"); af3S.gammaMin = M.meta(S + "gammaMin"); af3S.noiseScale = M.meta(S + "noiseScale");
+      af3S.stepScale = M.meta(S + "stepScale"); af3S.rho = M.meta(S + "rho"); af3S.sMin = M.meta(S + "sigmaMin"); af3S.sMax = M.meta(S + "sigmaMax");
     }
   }
+  Sampler valS = af3S, trainS = af3S;
+  if (boltzLoss) {
+    const std::string S = "trunk.dialect.sampler.";
+    if (!(M.has(S + "scheduleTail") && (int)M.meta(S + "scheduleTail") == 1 && M.flag("trunk.dialect.realignSampler"))) {
+      fprintf(stderr, "train-of3: --losses=boltz2 wants boltz2's sampler (scheduleTail 1, realignSampler) in the bundle's dialect\n"); return 1;
+    }
+    valS.tail = valS.realign = true;
+    trainS = valS; trainS.sMin = 4e-4; trainS.noiseScale = 1.0;
+  }
+  static const double boltzStepScales[6] = {1.0, 1.1, 1.2, 1.3, 1.4, 1.5};
   auto rotation = [](std::normal_distribution<double>& nd, std::mt19937_64& gen, double R[3][3]) {
     double q[4], qn = 0; for (double& v : q) { v = nd(gen); qn += v * v; } qn = sqrt(qn); for (double& v : q) v /= qn;
     const double Rm[3][3] = {{1 - 2 * (q[2] * q[2] + q[3] * q[3]), 2 * (q[1] * q[2] - q[0] * q[3]), 2 * (q[1] * q[3] + q[0] * q[2])},
@@ -1264,10 +1279,15 @@ int main(int argc, char** argv) {
   // on the device: each step's positions to the host and back stalled the device on the host 20 times a rollout; the
   // steps after the first two one CUDA graph, captured once and replayed: a step is ~1000 small kernels, and their
   // launches left the device idle ~a quarter of the rollout - 37 of 154 ms on the GH200 at 512 tokens)
-  auto rollout = [&](Dev& d, Acts& a, const Example& e, std::mt19937_64& gen, int nsteps) {
+  auto rollout = [&](Dev& d, Acts& a, const Example& e, std::mt19937_64& gen, int nsteps, const Sampler& sp) {
     std::normal_distribution<double> nd(0, 1);
     const size_t A = e.atoms();
-    auto level = [&](int k) { return noiseSchedule((double)k / nsteps, 16, sMin, sMax, rho); };
+    std::vector<double> levels(nsteps + 1, 0.0);
+    for (int k = 0; k <= nsteps; ++k)
+      if (!sp.tail) levels[k] = noiseSchedule((double)k / nsteps, 16, sp.sMin, sp.sMax, sp.rho);
+      else if (k < nsteps) levels[k] = noiseSchedule(nsteps == 1 ? 0.0 : (double)k / (nsteps - 1), 16, sp.sMin, sp.sMax, sp.rho);
+    auto level = [&](int k) { return levels[k]; };
+    const double stepScale = sp.stepScale > 0 ? sp.stepScale : boltzStepScales[gen() % 6];
     std::vector<double> xs(A * 3, 0);
     for (size_t i = 0; i < A; ++i) if (e.predMask[i] > 0) for (int p = 0; p < 3; ++p) xs[i * 3 + p] = level(0) * nd(gen);
     std::vector<RolloutStep> steps(nsteps);
@@ -1275,11 +1295,11 @@ int main(int argc, char** argv) {
     for (int k = 1; k <= nsteps; ++k) {
       RolloutStep& st = steps[k - 1];
       const double prev = level(k - 1), lv = level(k);
-      st.tHat = prev * (1 + (lv > gammaMin ? gamma0 : 0));
+      st.tHat = prev * (1 + (lv > sp.gammaMin ? sp.gamma0 : 0));
       double R[3][3]; rotation(nd, gen, R);
       for (int p = 0; p < 3; ++p) for (int c = 0; c < 3; ++c) st.R[p * 3 + c] = R[p][c];
       for (int p = 0; p < 3; ++p) st.tr[p] = nd(gen);
-      st.inj = noiseScale * sqrt(std::max(0.0, st.tHat * st.tHat - prev * prev));
+      st.inj = sp.noiseScale * sqrt(std::max(0.0, st.tHat * st.tHat - prev * prev));
       st.coef = stepScale * (lv - st.tHat) / st.tHat;
       double* nz = noise.data() + (size_t)(k - 1) * A * 3;
       for (size_t i = 0; i < A; ++i) if (e.predMask[i] > 0) for (int p = 0; p < 3; ++p) nz[i * 3 + p] = nd(gen);
@@ -1313,6 +1333,7 @@ int main(int argc, char** argv) {
       rolloutCentreK<<<1, 256, 0, g::STREAM>>>(xsD, maskD, (int)A, 1.0 / std::max<size_t>(live, 1), cenD);
       rolloutNoiseK<<<g::blocks(A), 256, 0, g::STREAM>>>(xsD, maskD, noiseD, cenD, stD, kD, (int)A, noisyD, xd);
       g::af3::denoiseStepForward(dn, d.b, pairC, encC, decC, a.singles[nPf], d.seqMask, xd, (g::real)steps[k - 1].tHat, od, k == 1, scalD);
+      if (sp.realign) rigidAlignK<<<1, 256, 0, g::STREAM>>>(noisyD, od, maskD, (int)A);
       rolloutUpdateK<<<g::blocks(A * 3), 256, 0, g::STREAM>>>(noisyD, od, stD, A * 3, xsD);
     };
     // (the first step makes the transformer's pair logits, and the second - the one the graph captures - runs eagerly
@@ -1572,9 +1593,11 @@ int main(int argc, char** argv) {
     {
       g::Scratch sc;
       g::Range r_("rollout");
-      // (Boltz-2's sampling_steps_random: the confidence head's rollout at 20, 50 or 200 steps, drawn a step)
+      // (Boltz-2's sampling_steps_random: the confidence head's rollout at 20, 50 or 200 steps, drawn a step, its step
+      // scale drawn too - fixed: 20 steps at 1.5)
       static const int boltzSteps[3] = {20, 50, 200};
-      xp = rollout(d, a, e, gen, boltzLoss && !fixed ? boltzSteps[gen() % 3] : 20);
+      Sampler sp = trainS; if (boltzLoss && !fixed) sp.stepScale = 0;
+      xp = rollout(d, a, e, gen, boltzLoss && !fixed ? boltzSteps[gen() % 3] : 20, sp);
       memPhase("rollout");
     }
     // the distogram: its loss on the host, its cotangent kept for the backward
@@ -2231,7 +2254,7 @@ int main(int argc, char** argv) {
       std::vector<double> scores, plddts;
       for (int s = 0; s < valSamples; ++s) {
         g::Scratch sc;
-        auto xp = rollout(d, a, e, gen, valSteps);
+        auto xp = rollout(d, a, e, gen, valSteps, valS);
         std::vector<double> xt, gm;
         of3::permuteTruth(full.perm, keep, xp, xt, gm, nullptr);
         scores.push_back(of3::lddt(Lay, xp, xt, gm));

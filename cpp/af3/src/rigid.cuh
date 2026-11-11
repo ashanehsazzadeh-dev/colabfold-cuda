@@ -82,15 +82,19 @@ inline void rigidAlign(std::vector<float>& x, const std::vector<float>& target, 
 }
 
 #ifdef __CUDACC__
+// (x and the target float in the samplers; train-of3's rollout aligns its float64 positions onto the denoiser's answer)
+template <typename TX, typename TT>
 __global__ void __launch_bounds__(256)
-rigidAlignK(float* __restrict__ xAll, const float* __restrict__ targetAll, const float* __restrict__ w, int n) {
+rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float* __restrict__ w, int n) {
   __shared__ double sRed[8][9];
   __shared__ double sCx[3], sCt[3], sR[9];
-  float* x = xAll + (size_t)blockIdx.x * n * 3;
-  const float* target = targetAll + (size_t)blockIdx.x * n * 3;
+  TX* x = xAll + (size_t)blockIdx.x * n * 3;
+  const TT* target = targetAll + (size_t)blockIdx.x * n * 3;
   int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
   double tot = 0, cx0 = 0, cx1 = 0, cx2 = 0, ct0 = 0, ct1 = 0, ct2 = 0;
-  float rx[16][3], rt[16][3], rw[16];
+  TX rx[16][3];
+  TT rt[16][3];
+  float rw[16];
   const bool reg = n <= 4096;
   if (reg) {
 #pragma unroll
@@ -99,8 +103,8 @@ rigidAlignK(float* __restrict__ xAll, const float* __restrict__ targetAll, const
       if (a >= n) break;
       float wa = w[a];
       rw[k] = wa;
-      float x0 = x[a * 3], x1 = x[a * 3 + 1], x2 = x[a * 3 + 2];
-      float t0 = target[a * 3], t1 = target[a * 3 + 1], t2 = target[a * 3 + 2];
+      TX x0 = x[a * 3], x1 = x[a * 3 + 1], x2 = x[a * 3 + 2];
+      TT t0 = target[a * 3], t1 = target[a * 3 + 1], t2 = target[a * 3 + 2];
       rx[k][0] = x0; rx[k][1] = x1; rx[k][2] = x2;
       rt[k][0] = t0; rt[k][1] = t1; rt[k][2] = t2;
       double dw = wa;
@@ -257,16 +261,16 @@ rigidAlignK(float* __restrict__ xAll, const float* __restrict__ targetAll, const
       int a = tx + k * 256;
       if (a >= n) break;
       double d0 = rx[k][0] - cx[0], d1 = rx[k][1] - cx[1], d2 = rx[k][2] - cx[2];
-      x[a * 3]     = (float)(d0 * r00 + d1 * r01 + d2 * r02 + ct[0]);
-      x[a * 3 + 1] = (float)(d0 * r10 + d1 * r11 + d2 * r12 + ct[1]);
-      x[a * 3 + 2] = (float)(d0 * r20 + d1 * r21 + d2 * r22 + ct[2]);
+      x[a * 3]     = (TX)(d0 * r00 + d1 * r01 + d2 * r02 + ct[0]);
+      x[a * 3 + 1] = (TX)(d0 * r10 + d1 * r11 + d2 * r12 + ct[1]);
+      x[a * 3 + 2] = (TX)(d0 * r20 + d1 * r21 + d2 * r22 + ct[2]);
     }
   } else {
     for (int a = tx; a < n; a += 256) {
       double d0 = x[a * 3] - cx[0], d1 = x[a * 3 + 1] - cx[1], d2 = x[a * 3 + 2] - cx[2];
-      x[a * 3]     = (float)(d0 * r00 + d1 * r01 + d2 * r02 + ct[0]);
-      x[a * 3 + 1] = (float)(d0 * r10 + d1 * r11 + d2 * r12 + ct[1]);
-      x[a * 3 + 2] = (float)(d0 * r20 + d1 * r21 + d2 * r22 + ct[2]);
+      x[a * 3]     = (TX)(d0 * r00 + d1 * r01 + d2 * r02 + ct[0]);
+      x[a * 3 + 1] = (TX)(d0 * r10 + d1 * r11 + d2 * r12 + ct[1]);
+      x[a * 3 + 2] = (TX)(d0 * r20 + d1 * r21 + d2 * r22 + ct[2]);
     }
   }
 }
