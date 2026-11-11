@@ -316,7 +316,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
 |---|---|---|
 | openbind0 | (above) | (above) |
 | af3 (`model-af3-full-f32`) | 3.2e-7, 1.3e-7 | 0.360 -> 0.121 |
-| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.307 -> 0.083 (Boltz-2's own losses; OpenFold3's read 0.331 -> 0.092) |
+| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.330 -> 0.075 (Boltz-2's structure stage; OpenFold3's losses read 0.331 -> 0.092); `--stage=confidence` 1.350 -> 1.135, the held tensors unchanged |
 
 - **AlphaFold 3** - its bundle is af3.bin's own parameters (no tensor tied, nothing derived but the Fourier embedding's
   constants and five zero tensors the input embedder's encoder never reads), so its tensors are the parameters as they
@@ -362,9 +362,22 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   the pLDDT target in float32, as Boltz has it, since an lDDT on a bin edge drops a bin there. 🔴 **An unresolved
   ligand atom's frame is undefined in Boltz-2 itself**: its distance row is all +inf, so its "nearest" atoms are an
   argsort's choice among equals; here it has none and is its own centre (the case keeps ligand atoms resolved, so
-  the oracle compares only what Boltz defines). With them, the checkpoint's `training_args`: diffusion 4, distogram
-  0.03, confidence 0.3 on every example (no resolution window), B-factor 0.001; 32 samples, max lr 1e-3, the
-  confidence rollout at 20, 50 or 200 steps; AdamW's decoupled weight decay 0.003 by Boltz-2's own names, less its
+  the oracle compares only what Boltz defines). 🔴 **With them, one of Boltz-2's TWO training stages, `--stage`** -
+  read off its training code, which is public after all: the `v2` branch of jwohlwend/boltz (`scripts/train/configs/
+  structurev2.yaml`, `src/boltz/data/module/trainingv2.py`, `data/crop/boltz.py`; the `cp` branch, "Fold-CP" context
+  parallelism, merges it and fixes its bugs - below). `structure`, the default (`structurev2.yaml`): diffusion 4,
+  distogram 0.03, B-factor 0.001, 32 samples, max lr 5e-4, and **no rollout and no confidence head at all** -
+  `Boltz2.forward` samples in training only where `confidence_prediction` is on, and that config has it off.
+  `confidence` (the released checkpoint's own `training_args`: `structure_prediction_training` false): every parameter
+  but `confidence_module`'s held - out of the optimiser, so never moved, decayed or clipped (4,583 of 5,035 tensors;
+  `out_token_feat_update`, the other name it keeps, is Boltz-1's and absent from Boltz-2) - the trunk run without a
+  gradient, no diffusion samples, distogram or B-factor; confidence 0.3 on every example (no resolution window), max lr
+  1e-3, the rollout at 20, 50 or 200 steps. 🔴 **THIS TRAINER MIXED THE TWO UNTIL 2026-11-11** - the structure losses at
+  the confidence stage's lr, rollout and weight, which is neither stage: the checkpoint's `training_args` were read as
+  "the recipe" when they are the last stage's. Smoke on 6MRR, 20 steps: the structure stage 0.330 -> 0.075 above the
+  floor; the confidence stage's loss 1.350 -> 1.135 with every held tensor byte-identical (its gate: a pretrained
+  head's cross-entropy has a floor nobody knows, so a fall of a tenth and the held bytes, the latter watched failing
+  with the hold removed). Both stages: AdamW's decoupled weight decay 0.003 by Boltz-2's own names, less its
   exclusions (`norm`, `rel_pos`, `.s_init`, `.z_init_`, `token_bonds`, `embed_atom_features`,
   `dist_bin_pairwise_embed`: 3,518 of 5,035 tensors decay); and the B-factor head trained - a Linear on the trunk's
   single the port has no tensor for, so its forward and gradients are the trainer's own, on the map's carried values,
@@ -390,14 +403,24 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   noise_scale 1.0, a step_scale drawn a rollout from `step_scale_random` (1.0-1.5); validation samples as Boltz-2
   predicts (the bundle's 1e-4, 1.003, 1.5). The inference port is byte-identical through the kernel's change (6MRR,
   boltz2); validation on 6MRR at step 0 reads lDDT 0.914 with Boltz-2's sampler and 0.915 with AF3's. Not emulated:
-  Boltz centres over its padded atoms too (up to 31 a window's padding). Still not Boltz-2's: its crops and
-  its data - the
-  training pipeline is not public ("coming soon" in its docs) - and its gradient clipping: OpenFold3's per example at
-  norm 10 here, where the public configs (Boltz-1's, `scripts/train/configs/structure.yaml`) clip the accumulated
-  batch of 128 at 10. Its dropout is the trainer's already: pair 0.25 in the trunk, the template stack and the
+  Boltz centres over its padded atoms too (up to 31 a window's padding). Still not Boltz-2's: its crops
+  (`BoltzCropper`: a neighbourhood of 0-40 tokens, at most 384 tokens and 3,456 atoms) and its data (RCSB 0.55 at
+  resolution <= 9 A and AFDB distillation 0.45 with its B-factors overridden; pocket and contact conditioning 0.15
+  each, single-sequence 0.05, templates off) - both in the `v2` branch now, and the cropper worth porting from `cp`'s
+  copy. Its gradient clipping is Lightning's `gradient_clip_val` 10 on a batch of one with no accumulation - the
+  trainer's per-example clip on one GPU; on several, Lightning clips after the average and this trainer before it.
+  🔴 **AND THE `v2` BRANCH IS BUGGY, AS REPORTED; `cp` FIXES WHAT FOLLOWS.** The cropper's neighbourhood loop
+  (`while new_tokens.size < neighborhood_size`) never ends when fewer tokens are left; the paired MSA's residue
+  types are written into the cached MSA in place; the taxonomy set is built of `(chain, sequence)` pairs and tested
+  for `(chain, row)`, so paired rows are never struck from the unpaired ones and appear twice - 🔴 **the same line is
+  in pip boltz 2.2.1's INFERENCE featuriser** (`featurizerv2.py:324`), so Boltz-2 folds with those rows duplicated; a
+  failing example retries `__getitem__(idx)` on the same index, recursing for ever, and a failing MSA returns example
+  0; every item draws from a fresh unseeded RNG; `grad_norm` is logged before the backward (the last step's); the
+  sample chunking and the PAE's resolved mask are wrong past one structure a batch. None reaches the loss functions
+  this trainer is held to: `v2`'s loss files are pip 2.2.1's byte for byte, and `cp` changes them only past one
+  sample or one structure a batch. Its dropout is the trainer's already: pair 0.25 in the trunk, the template stack and the
   confidence pairformer, MSA 0.15 and its pair 0.25 (the checkpoint's `msa_args`, `pairformer_args`,
-  `confidence_model_args`; the template module's default). The released checkpoint's last stage trained the confidence
-  module alone (`structure_prediction_training` false); this is the full recipe. `--source`'s set-up is 2.7 s: it read
+  `confidence_model_args`; the template module's default). `--source`'s set-up is 2.7 s: it read
   each port tensor's slice of the bundle through a table of the map expanded element by element, and kept the last
   eight - while a stacked tensor (64 pairformer blocks in one) is read a block at a time by dozens of port tensors in
   turn, so it rebuilt nearly every one (772.7 s). The runs are read straight from the map now, a port tensor a thread,

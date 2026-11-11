@@ -211,6 +211,10 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       else echo "== boltz2 --source: no map (the checkpoint ~/.boltz/boltz2_conf.ckpt, ~/beta/af3am-src or ~/.venv-lfjax missing)"; fi
     fi
     run grad/train-of3 --bundle=$1 --family=$2 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    # ...and Boltz-2's confidence stage: the head alone trained, every other tensor's bytes unchanged
+    if [ -n "$src" ]; then
+      run grad/train-of3 --bundle=$1 --family=$2 $src --stage=confidence --examples=$ex/example.txt --steps=20 --lr=1e-4 --warmup=1 --smoke
+    fi
   fi
 done
 run grad/test-atom-f64

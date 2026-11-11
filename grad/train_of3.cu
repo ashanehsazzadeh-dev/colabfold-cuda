@@ -10,7 +10,7 @@
 //                 stack and MSA 0.15 on the pair-weighted averaging, fresh masks a step (--no-dropout: off)
 //   the trunk     1 + U{0..3} cycles, the gradient through the last; each cycle's MSA a fresh 1024 rows (the valid
 //                 rows in a random order, then invalid ones: MSAModuleEmbedder._subsample_all_msa)
-//   the rollout   AF3's sampler, 20 steps (--losses=boltz2: Boltz-2's, 20/50/200), one sample, no gradient; on it the truth's permutation (of3perm.h: which
+//   the rollout   AF3's sampler, 20 steps (--losses=boltz2: Boltz-2's, 20/50/200, its confidence stage alone), one sample, no gradient; on it the truth's permutation (of3perm.h: which
 //                 copy of a repeated molecule, which naming of a symmetric component), used by every loss after; the
 //                 confidence head on it with every input detached (pLDDT, PDE, PAE, experimentally resolved)
 //   diffusion     --samples (48) noised copies of the augmented truth, sigma = 16 exp(-1.2 + 1.5 N(0, 1))
@@ -18,8 +18,11 @@
 //                 4 (w(t) mse + smooth LDDT) + bond, 0.03 distogram, 1e-4 each confidence term - the confidence terms
 //                 zero for a structure outside 0.1-4.0 A (or with no resolution), its head then left out of the step
 //                 - or, --losses=boltz2 (--family=boltz2 --source's default), Boltz-2's own (boltz2loss.h, held to boltz
-//                 2.2.1's functions by boltz2_loss_oracle.py): 4 (w(t) mse + smooth LDDT), 0.03 distogram, 0.3 the four
-//                 token-level confidence terms on every example, 0.001 its B-factor head; AdamW's 0.003 weight decay
+//                 2.2.1's functions by boltz2_loss_oracle.py), in one of its two stages (--stage): structure (the
+//                 default, structurev2.yaml): 4 (w(t) mse + smooth LDDT), 0.03 distogram, 0.001 its B-factor head, no
+//                 rollout and no confidence head, max lr 5e-4; confidence (the checkpoint's training_args): the trunk
+//                 and denoiser frozen and run without a gradient, 0.3 the four token-level confidence terms on every
+//                 example, max lr 1e-3; both AdamW's 0.003 weight decay
 //   the update    of3train.cuh: the example's gradient clipped to norm 10 and accumulated, Adam (0.9, 0.95) after
 //                 --batch examples with OpenFold3's warmup and decay, the EMA (0.999); --save / --resume
 //
@@ -32,13 +35,14 @@
 //   grad/train-of3 --bundle=model-openbind0-f32 --family=openbind0 --examples=<file> [--steps=N] [--batch=1]
 //       [--crop=384] [--samples=48] [--lr=1.8e-3] [--warmup=1000] [--bond=0] [--save=<ckpt>] [--save-every=N]
 //       [--resume=<ckpt>] [--seed=1] [--init=bundle|of3] [--tf32] [--bf16] [--bf16-confidence] [--mem] [--diffusion-saves=auto|keep|recompute] [--offload-pairs] [--transition-chunk=64] [--no-dropout] [--max-kept-saves=N] [--val=<file>] [--smoke]
-//       [--sample-batch=8|auto] [--losses=of3|boltz2]
+//       [--sample-batch=8|auto] [--losses=of3|boltz2] [--stage=structure|confidence]
 // --check-tc-bwd=k: the tcgen05 grid backward's gradients against bwdBf's (the example cropped)
 // --check-ckpt=k / --check-perm=k / --check-bf16=k / --check-chunk=k: the recomputation, the truth's permutation, the bf16 trunk and the chunked transitions held
 // to their references on example k.
 // --init=of3: OpenFold3's from-scratch initialisation instead of the bundle's weights.
 // --smoke: the gate's short run - before and after, on the first example whole and on fixed draws, the loss above its
-// floor (smooth LDDT's 0.196 a weight) must halve.
+// floor (smooth LDDT's 0.196 a weight) must halve (--stage=confidence: the confidence loss fall by a tenth, and every
+// held tensor keep its bytes).
 #include <array>
 #include <cstring>
 #include <fstream>
@@ -767,6 +771,7 @@ int main(int argc, char** argv) {
   int maxKept = 1 << 30;   // --max-kept-saves=N: at most N pairformer blocks' saves kept past the forward (0: every block recomputed - OpenFold3's blocks_per_ckpt 1, the memory-minimal arm)
   double lrMax = 1.8e-3, bondWeight = 0; long warmup = 1000;
   std::string losses;            // --losses=of3|boltz2 (boltz2: --family=boltz2 --source's default)
+  std::string stage;             // --stage=structure|confidence: Boltz-2's two training stages (--losses=boltz2)
   bool samplesSet = false, lrSet = false;
   for (int i = 1; i < argc; ++i) {
     auto opt = [&](const char* k) { const size_t l = strlen(k); return !strncmp(argv[i], k, l) ? argv[i] + l : nullptr; };
@@ -784,6 +789,7 @@ int main(int argc, char** argv) {
     else if (auto v = opt("--seed=")) seed = (unsigned)atoi(v);
     else if (auto v = opt("--lr=")) { lrMax = atof(v); lrSet = true; }
     else if (auto v = opt("--losses=")) losses = v;
+    else if (auto v = opt("--stage=")) stage = v;
     else if (auto v = opt("--warmup=")) warmup = atol(v);
     else if (auto v = opt("--bond=")) bondWeight = atof(v);
     else if (auto v = opt("--save=")) savePath = v;
@@ -822,16 +828,22 @@ int main(int argc, char** argv) {
     else { fprintf(stderr, "train-of3: unknown argument %s\n", argv[i]); return 1; }
   }
   if (examplesPath.empty()) { fprintf(stderr, "train-of3: --examples=<file> is required\n"); return 1; }
-  // Boltz-2's own losses (boltz2loss.h) where Boltz-2's own parameters are trained, OpenFold3's elsewhere; with them its
-  // training_args' 32 diffusion samples and max lr 1e-3 (each still a flag)
+  // Boltz-2's own losses (boltz2loss.h) where Boltz-2's own parameters are trained, OpenFold3's elsewhere - in one of
+  // its two stages (jwohlwend/boltz branch v2's scripts/train): structure, structurev2.yaml's - every parameter but the
+  // confidence head's, 32 diffusion samples, max lr 5e-4, no rollout; confidence, the checkpoint's training_args
+  // (structure_prediction_training false) - the confidence head alone, max lr 1e-3 (each still a flag)
   if (losses.empty()) losses = family == "boltz2" && !sourceDir.empty() ? "boltz2" : "of3";
   if (losses != "of3" && losses != "boltz2") { fprintf(stderr, "train-of3: --losses=%s: of3 or boltz2\n", losses.c_str()); return 1; }
   if (losses == "boltz2" && (family != "boltz2" || sourceDir.empty())) {
     fprintf(stderr, "train-of3: --losses=boltz2 trains Boltz-2's own parameters: it needs --family=boltz2 and --source=<map>\n"); return 1;
   }
   const bool boltzLoss = losses == "boltz2";
+  if (!boltzLoss && !stage.empty()) { fprintf(stderr, "train-of3: --stage is Boltz-2's (--losses=boltz2)\n"); return 1; }
+  if (boltzLoss && stage.empty()) stage = "structure";
+  if (boltzLoss && stage != "structure" && stage != "confidence") { fprintf(stderr, "train-of3: --stage=%s: structure or confidence\n", stage.c_str()); return 1; }
+  const bool boltzStructure = boltzLoss && stage == "structure", boltzConfidence = boltzLoss && stage == "confidence";
   if (boltzLoss && !samplesSet) samples = 32;
-  if (boltzLoss && !lrSet) lrMax = 1e-3;
+  if (boltzLoss && !lrSet) lrMax = boltzStructure ? 5e-4 : 1e-3;
   std::vector<std::string> lines;
   {
     std::ifstream f(examplesPath); std::string l;
@@ -1356,8 +1368,9 @@ int main(int argc, char** argv) {
 
   struct Losses { double mse = 0, bond = 0, lddt = 0, diffusion = 0, distogram = 0, plddt = 0, pde = 0, pae = 0, resolved = 0, bfactor = 0, total = 0; };
   of3::DiffusionWeights DW; DW.bond = bondWeight;
-  // (--losses=boltz2: the checkpoint's training_args - diffusion 4, distogram 0.03, confidence 0.3, B-factor 0.001)
-  const double distWeight = 3e-2, confWeight = boltzLoss ? 0.3 : 1e-4, bfWeight = 1e-3;
+  // (--losses=boltz2: diffusion 4, distogram 0.03, B-factor 0.001 in the structure stage; confidence 0.3 in the
+  // confidence stage, the checkpoint's training_args - structurev2.yaml's 1e-4 weighs a head it does not run)
+  const double distWeight = 3e-2, confWeight = boltzConfidence ? 0.3 : 1e-4, bfWeight = 1e-3;
   const b2::DiffusionWeights B2W{};
   if (boltzLoss && bondWeight != 0) { fprintf(stderr, "train-of3: --bond is OpenFold3's term; Boltz-2 trains without one (add_bond_loss false)\n"); return 1; }
   // --init=of3: OpenFold3's initialisation in place of the bundle's weights (linear_init_config.py and Linear's
@@ -1461,6 +1474,13 @@ int main(int argc, char** argv) {
   memPhase("optimizer");
   // the Fourier noise embeddings are held, never trained (a buffer in OpenFold3; requires_grad off in Boltz-2)
   for (size_t i = 0; i < optPs.all.size(); ++i) if (optPs.all[i]->name.find("fourier") != std::string::npos) opt.frozen[i] = 1;
+  // (Boltz-2's confidence stage: every parameter but confidence_module's requires_grad off and out of the optimiser -
+  // boltz2.py's __init__ and configure_optimizers - so never moved, decayed or clipped)
+  if (boltzConfidence) {
+    int held = 0;
+    for (size_t i = 0; i < optPs.all.size(); ++i) if (!confSource[i]) { opt.frozen[i] = 1; ++held; }
+    printf("Boltz-2's confidence stage: %d of %zu tensors held, the confidence head's %zu trained\n", held, optPs.all.size(), optPs.all.size() - held);
+  }
   if (!resumePath.empty()) {
     opt.load(optPs, resumePath); if (fromSource) bm.gather();
     printf("resumed %s at step %ld\n", resumePath.c_str(), opt.step);
@@ -1541,19 +1561,23 @@ int main(int argc, char** argv) {
     memPhase("example uploaded");
     Acts a = makeActs(n, S, offloadPairs);
     memPhase("activations");
-    // (Boltz-2 trains its confidence head on every example: no resolution window)
-    const bool confOn = boltzLoss || (full.resolution >= 0.1 && full.resolution <= 4.0 && (full.set == "pdb"));
+    // (Boltz-2 trains its confidence head on every example of its confidence stage, no resolution window, and runs it
+    // in neither of its stages' other: the structure stage samples no rollout, the confidence stage trains no structure -
+    // no diffusion samples, distogram, B-factor or trunk backward)
+    const bool confOn = boltzLoss ? boltzConfidence : (full.resolution >= 0.1 && full.resolution <= 4.0 && (full.set == "pdb"));
+    const bool rollOut = !boltzStructure, structureLosses = !boltzConfidence, trunkGrad = train && structureLosses;
+    if (!structureLosses) nSamples = 0;
     // the trunk
     // (model.py: the recycle count from a generator every rank shares - the same number on every rank a step)
     std::mt19937_64 synced(seed * 1000003ull + (uint64_t)stepIndex);
     const int c = fixed ? 4 : 1 + (int)(synced() % (uint64_t)(maxRecycles + 1));
-    const int pfKeep = train && !fixed && ckpt && !a.off ? std::min({pfSeen.keep, nPf, maxKept}) : 0;
+    const int pfKeep = trunkGrad && !fixed && ckpt && !a.off ? std::min({pfSeen.keep, nPf, maxKept}) : 0;
     cycles(d, a, c, [&] { drawMsa(d, e, gen); }, pfKeep);
     const auto t1 = now();
     // Boltz-2's B-factor head on the trunk's single (bfactor_module, a Linear; its input not detached), on the host in
     // float64 - the trunk's cotangent kept for the backward, the head's own gradients for after bm.scatter
     g::real* bfDs = nullptr;
-    if (boltzLoss) {
+    if (boltzStructure) {
       const auto sH = g::host(a.singles[nPf], (size_t)n * Cs);
       const auto wH = g::host(bm.params[bfW].w, bm.params[bfW].n), bH = g::host(bm.params[bfB].w, bfBins);
       std::vector<double> lg((size_t)n * bfBins), gl(lg.size(), 0);
@@ -1590,7 +1614,7 @@ int main(int argc, char** argv) {
     // noised, scored and binned against the truth as featurised: AtomDiffusion.forward takes feats["coords"], the
     // distogram target is binned in the featuriser)
     std::vector<double> xtC, gmC;
-    {
+    if (rollOut) {
       g::Scratch sc;
       g::Range r_("rollout");
       // (Boltz-2's sampling_steps_random: the confidence head's rollout at 20, 50 or 200 steps, drawn a step, its step
@@ -1609,6 +1633,17 @@ int main(int argc, char** argv) {
     GK(cudaMemcpyAsync(hLog, a.logits, nn * dh.bins * sizeof(g::real), cudaMemcpyDeviceToHost, STREAM));
     GK(cudaEventRecord(distCopied, STREAM));
     std::future<void> distFuture;
+    auto distogramLaunch = [&] {
+      if (!structureLosses) return;
+      distFuture = std::async(std::launch::async, [&, hLog, bins = dh.bins] {
+        GK(cudaEventSynchronize(distCopied));
+        std::vector<double> gd(nn * bins, 0);
+        L.distogram = boltzLoss ? b2::distogramLoss(B2, e.xt, e.gm, hLog, bins, distWeight, gd.data())
+                                : of3::distogramLoss(Lay, e.xt, e.gm, hLog, bins, distWeight, gd.data());
+        g::real* dst = pinned[9].get(gd.size());
+        of3::rowsInParallel(gd.size(), [&](size_t i0, size_t i1) { for (size_t j = i0; j < i1; ++j) dst[j] = (g::real)gd[j]; return 0.0; });
+      });
+    };
     auto distogramReady = [&] {
       if (!distFuture.valid()) return;
       distFuture.get();
@@ -1619,7 +1654,7 @@ int main(int argc, char** argv) {
     // them the head again, with its saves, and its backward (confidenceStep) - its forward is ~50 ms of the device at
     // 512 tokens, the losses ~430 ms of the host the device used to wait out
     std::vector<g::real> betaH(n * 3, 0);
-    for (int t = 0; t < n; ++t) if (e.pbSlot[t] >= 0) for (int p = 0; p < 3; ++p) betaH[t * 3 + p] = xp[((size_t)t * e.dense + e.pbSlot[t]) * 3 + p];
+    if (rollOut) for (int t = 0; t < n; ++t) if (e.pbSlot[t] >= 0) for (int p = 0; p < 3; ++p) betaH[t * 3 + p] = xp[((size_t)t * e.dense + e.pbSlot[t]) * 3 + p];
     g::af3::ConfidenceBatch cb{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders};
     // the head's forward (saves kept in the caller's scratch); its logits into o
     auto confidenceRun = [&](g::af3::ConfidenceLogits& o) {
@@ -1633,7 +1668,8 @@ int main(int argc, char** argv) {
       return cs;
     };
     std::future<void> confFuture;
-    {
+    if (!rollOut) distogramLaunch();
+    else {
       // the logits to pinned host memory by the stream (in order before anything after them reuses their arena), the
       // losses' thread waiting on that copy's event, its gradients narrowed into pinned memory beside it - the device
       // waited ~100 ms on the pageable copies and ~70 on the conversions
@@ -1656,14 +1692,7 @@ int main(int argc, char** argv) {
           b2::symmetryTruth(gtPerm, keep, xp, standard, gen, xtC, gmC);
         }
         else of3::permuteTruth(gtPerm, keep, xp, e.xt, e.gm, nullptr); }
-      distFuture = std::async(std::launch::async, [&, hLog, bins = dh.bins] {
-        GK(cudaEventSynchronize(distCopied));
-        std::vector<double> gd(nn * bins, 0);
-        L.distogram = boltzLoss ? b2::distogramLoss(B2, e.xt, e.gm, hLog, bins, distWeight, gd.data())
-                                : of3::distogramLoss(Lay, e.xt, e.gm, hLog, bins, distWeight, gd.data());
-        g::real* dst = pinned[9].get(gd.size());
-        of3::rowsInParallel(gd.size(), [&](size_t i0, size_t i1) { for (size_t j = i0; j < i1; ++j) dst[j] = (g::real)gd[j]; return 0.0; });
-      });
+      distogramLaunch();
       const double w = confOn ? confWeight : 0;
       confFuture = std::async(std::launch::async, [&, hPl, hPde, hPae, hRs, nPl, nPd, nRs, w] {
         GK(cudaEventSynchronize(confCopied));
@@ -1767,7 +1796,7 @@ int main(int argc, char** argv) {
     // (auto, after a first step: no measuring chunk - the last step's bytes a sample, scaled to this one's atoms,
     // plan every chunk, and whether the saves are kept, before the first)
     bool planned = false;
-    if (autoSB && sbSeen.atoms) {
+    if (autoSB && sbSeen.atoms && nSamples) {
       const double sc = (double)A / sbSeen.atoms;
       const size_t rm = room(g::ARENA.at);
       const size_t free = rm > sbSeen.shared * sc ? rm - (size_t)(sbSeen.shared * sc) : 0;
@@ -1892,7 +1921,7 @@ int main(int argc, char** argv) {
     }
     // a chunk's own cost and its shared bytes, from the narrowest and the widest chunks (their times less the replays
     // in them, their bytes less the kept saves) - where they differ; else the shared bytes as last measured
-    if (autoSB) {
+    if (autoSB && !timed.empty()) {
       GK(cudaStreamSynchronize(STREAM));
       dn.run.timed = nullptr;
       int lo = 0, hi = 0;
@@ -1922,7 +1951,7 @@ int main(int argc, char** argv) {
     widestBatch = widest; diffKept = keepDiff;
     // (the pairformer's kept blocks for the next step: the memory this one's peak left unused, where the chunk plan
     // was its widest; where it was not - the blocks kept took what the samples would have - half as many)
-    if (train && !fixed && ckpt && !a.off && pfSeen.perNN > 0) {
+    if (trunkGrad && !fixed && ckpt && !a.off && pfSeen.perNN > 0) {
       if (autoSB && (widest < nSamples || (!keepDiff && diffSaves == 0))) pfSeen.keep /= 2;
       else {
         size_t freeB, total; GK(cudaMemGetInfo(&freeB, &total));
@@ -1942,7 +1971,7 @@ int main(int argc, char** argv) {
     sl.release();
     const auto t3 = now();
     // the backward: the distogram's and the denoiser's gradients into the trunk, block by block
-    if (train) {
+    if (trunkGrad) {
       auto eb = embedBatch(d);
       g::real *dp = g::ARENA.zeros(nn * Cz), *dsg = g::ARENA.zeros((size_t)n * Cs);
       g::af3::distogramBackward(dh, a.pairs[nMsa + nPf], n, dLog, dp);
@@ -2296,14 +2325,28 @@ int main(int argc, char** argv) {
   auto measure = [&](const char* tag) {
     std::mt19937_64 fixedGen(12345);
     auto [L, confOn] = runExample(examples[0], false, true, 4, fixedGen);
-    // (Boltz-2's confidence and B-factor terms out of it: at 0.3 a term its pretrained confidence head is most of the
-    // loss and is not what the gate asks about - it asks whether the structure terms train)
-    const double above = L.total - DW.lddt * lddtFloor - (boltzLoss ? confWeight * (L.plddt + L.pde + L.pae + L.resolved) + bfWeight * L.bfactor : 0);
+    // (Boltz-2's structure stage: its B-factor term out of it - the gate asks whether the structure terms train; its
+    // confidence stage: the confidence terms alone, which have no floor)
+    const double above = boltzConfidence ? L.total : L.total - DW.lddt * lddtFloor - (boltzStructure ? bfWeight * L.bfactor : 0);
     printf("%s loss %.4f (diffusion %.4f: mse %.4f, smooth lddt %.4f, bond %.4f; distogram %.4f; pLDDT %.3f PDE %.3f PAE %.3f resolved %.3f; B-factor %.3f)\n",
            tag, L.total, L.diffusion, L.mse, L.lddt, L.bond, L.distogram, L.plddt, L.pde, L.pae, L.resolved, L.bfactor);
     return above;
   };
   const double before = smoke ? measure("before ") : 0;
+  // (Boltz-2's confidence stage: the bytes of every tensor outside the confidence head - by name, not by the optimiser's
+  // hold, which is what the gate checks - and training must leave them exactly as they were)
+  auto heldDigest = [&] {
+    uint64_t h = 1469598103934665603ull; std::vector<g::real> w;
+    for (size_t i = 0; i < optPs.all.size(); ++i) {
+      if (confSource[i]) continue;
+      w.resize(optPs.all[i]->n);
+      GK(cudaMemcpy(w.data(), optPs.all[i]->w, w.size() * sizeof(g::real), cudaMemcpyDeviceToHost));
+      const unsigned char* b = (const unsigned char*)w.data();
+      for (size_t k = 0; k < w.size() * sizeof(g::real); ++k) h = (h ^ b[k]) * 1099511628211ull;
+    }
+    return h;
+  };
+  const uint64_t heldBefore = smoke && boltzConfidence ? heldDigest() : 0;
   // ---- training
   // (the bundle's device copy was read once, into the parameters, and by the composition check: given back, as is the
   // scratch af3's runTrunk drew from its pool)
@@ -2372,6 +2415,14 @@ int main(int argc, char** argv) {
   }
   if (smoke) {
     const double after = measure("after  ");
+    if (boltzConfidence) {
+      // (the confidence stage: a pretrained head's cross-entropy sits near a floor no one knows, so the bar is a fall
+      // of a tenth - and every held tensor the bytes it started with)
+      const bool held = heldDigest() == heldBefore, fell = after < 0.9 * before;
+      printf("the confidence loss: %.4f -> %.4f; the held tensors %s\n", before, after, held ? "unchanged" : "CHANGED");
+      printf("%s\n", held && fell ? "PASS" : !held ? "FAIL: a held tensor moved" : "FAIL: the confidence loss did not fall by a tenth");
+      return held && fell ? 0 : 1;
+    }
     printf("above the floor: %.4f -> %.4f\n", before, after);
     const bool ok = after < 0.5 * before;
     printf("%s\n", ok ? "PASS" : "FAIL: the loss above its floor did not halve");
