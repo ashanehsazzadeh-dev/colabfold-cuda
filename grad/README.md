@@ -316,7 +316,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
 |---|---|---|
 | openbind0 | (above) | (above) |
 | af3 (`model-af3-full-f32`) | 3.2e-7, 1.3e-7 | 0.360 -> 0.121 |
-| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.331 -> 0.092 |
+| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.307 -> 0.083 (Boltz-2's own losses; OpenFold3's read 0.331 -> 0.092) |
 
 - **AlphaFold 3** - its bundle is af3.bin's own parameters (no tensor tied, nothing derived but the Fourier embedding's
   constants and five zero tensors the input embedder's encoder never reads), so its tensors are the parameters as they
@@ -347,10 +347,33 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   holds (`requires_grad` off: the noise embedding and both contact encodings) are frozen. Read only for their values:
   the contact conditioning and the cyclic row (no constraint, no cyclic chain here), and the restype rows 0 (padding)
   and 32 (DN) - 🔴 this bundle predates the converter's `boltz2_dn_*` tensors, so a DNA `N` folds with the wrong row.
-  Still OpenFold3's: the losses (Boltz-2's confidence is per token, `token_level_confidence`; its weights are diffusion
-  4, distogram 0.03, confidence 0.3, B-factor 0.001 - all in the checkpoint's `training_args`), the optimiser's weight
-  decay (AdamW 0.003, Boltz's exclusions), the B-factor head (not in the bundle; carried by the map, untrained), and
-  the crops - Boltz-2's training data pipeline is not public ("coming soon" in its docs).
+  **And it trains on Boltz-2's own losses** (`boltz2loss.h`, `--losses=boltz2`, the default with `--source`), held by
+  `test-boltz2loss` + `boltz2_loss_oracle.py` to **boltz 2.2.1's own loss functions**, imported and called
+  (`AtomDiffusion.compute_loss`, `distogram_loss`, `confidence_loss` at token level with `alpha_pae` 1,
+  `bfactor_loss_fn`) on the kitchen sink featurised for boltz2: pLDDT, PDE and PAE to 1e-9..1e-12, the distogram,
+  resolved and B-factor terms to ~5e-8, the diffusion terms to 1.3e-7 (Boltz's alignment takes its SVD in float32);
+  the selections (each token's distogram and centre atom, its frame) compared one by one, and watched failing with
+  OpenFold3's nucleotide frame put back (18 tokens) and with OpenFold3's count-normalised mse (6.14 against 0.98).
+  Where they are not OpenFold3's: the mse a WEIGHTED mean (/ 3 sum w), no bond term; the distogram 63 edges
+  linspace(2, 22) with the diagonal out; the confidence per token - pLDDT, PDE, resolved and B-factor on the DISTOGRAM
+  atom (CB), pLDDT against the CENTRE atoms (CA, C1') of resolved polymer tokens, PAE to each token's frame centre in
+  Boltz's frames ((N, CA, C); a nucleotide's (C1', C3', C4') centred on C3'; none for UNK or a modified amino acid,
+  whose atoms are its first; a ligand atom's nearest two same-chain atoms), resolved with class 0 the RESOLVED one;
+  the pLDDT target in float32, as Boltz has it, since an lDDT on a bin edge drops a bin there. 🔴 **An unresolved
+  ligand atom's frame is undefined in Boltz-2 itself**: its distance row is all +inf, so its "nearest" atoms are an
+  argsort's choice among equals; here it has none and is its own centre (the case keeps ligand atoms resolved, so
+  the oracle compares only what Boltz defines). With them, the checkpoint's `training_args`: diffusion 4, distogram
+  0.03, confidence 0.3 on every example (no resolution window), B-factor 0.001; 32 samples, max lr 1e-3, the
+  confidence rollout at 20, 50 or 200 steps; AdamW's decoupled weight decay 0.003 by Boltz-2's own names, less its
+  exclusions (`norm`, `rel_pos`, `.s_init`, `.z_init_`, `token_bonds`, `embed_atom_features`,
+  `dist_bin_pairwise_embed`: 3,518 of 5,035 tensors decay); and the B-factor head trained - a Linear on the trunk's
+  single the port has no tensor for, so its forward and gradients are the trainer's own, on the map's carried values,
+  its cotangent into the trunk. The truth file carries each atom's B-factor (make_of3_example.py writes a sixth column;
+  one without it masks the loss out) and the truth's permutation carries it with its atom. Still not Boltz-2's: its
+  symmetry correction (OpenFold3's permutation is used, before every loss), its crops and its data - the training
+  pipeline is not public ("coming soon" in its docs). The released checkpoint's last stage trained the confidence
+  module alone (`structure_prediction_training` false); this is the full recipe. 🔴 `--source`'s set-up expands the
+  converter's map element by element on one thread: ~15 minutes before the first step.
 
 
 

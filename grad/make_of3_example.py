@@ -13,9 +13,9 @@ sequence (_entity_poly_seq, so an unresolved residue is in the job and masked in
 modified residue its parent's letter with the component as a modification; every other chain a ligand of its
 components in order. The chain ids in the job are A, B, ... in that order.
 
-The truth: one line an atom, `chain residue name x y z` - chain the job's chain index from 1 (the batch's asymId),
+The truth: one line an atom, `chain residue name x y z b` - chain the job's chain index from 1 (the batch's asymId),
 residue the label_seq_id (a polymer) or the component's place in its ligand chain from 1 - the first altloc, and only
-atoms with occupancy above zero (OpenFold3's resolved mask).
+atoms with occupancy above zero (OpenFold3's resolved mask); b the deposited B-factor (Boltz-2's B-factor head trains on it).
 
 Without --a3m-dir or --search every chain folds from its own sequence (an empty alignment); --a3m-dir=<dir> reads
 <dir>/<label_asym_id>.a3m for a protein chain where one exists; --search lets the featuriser run its MMseqs2 search (alignments and template hits).
@@ -338,7 +338,7 @@ def main():
                     for atom in res:
                         if atom.altloc not in ("\0", "A") or atom.occ <= 0: continue
                         p = atom.pos
-                        truth.append(f"{index} {res.label_seq} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f}")
+                        truth.append(f"{index} {res.label_seq} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {atom.b_iso:.2f}")
                         heavy[-1].append((p.x, p.y, p.z))
             else:
                 codes = [res.name for res in sub]
@@ -349,7 +349,7 @@ def main():
                     for atom in res:
                         if atom.altloc not in ("\0", "A") or atom.occ <= 0: continue
                         p = atom.pos
-                        truth.append(f"{index} {k} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f}")
+                        truth.append(f"{index} {k} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {atom.b_iso:.2f}")
                         heavy[-1].append((p.x, p.y, p.z))
     job = {"name": os.path.basename(a.cif).split(".")[0], "modelSeeds": [1], "sequences": sequences,
            "dialect": "alphafold3", "version": 2}

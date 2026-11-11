@@ -37,6 +37,7 @@ struct PermInput {
   std::vector<char> ligand;
   std::vector<std::string> name;           // [n * dense], "" where no atom
   std::vector<double> xt, gm;
+  std::vector<double> bf;                  // the truth's B-factors (empty: none), carried with the atoms they belong to
   // a component's symmetric namings (perms.txt): (asym, residue) -> namings, the first the identity's order
   std::map<std::pair<int, int>, std::vector<std::vector<std::string>>> perms;
 };
@@ -57,7 +58,8 @@ inline std::array<double, 3> applyRigid(const Rigid& r, const std::array<double,
 // The permuted truth for a prediction over tokens `keep` (indices into the whole entry, ascending) with positions
 // `xp` in the crop's dense layout: xtOut/gmOut in that layout. `report` (optional) gets the chain matching.
 inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
-                         std::vector<double>& xtOut, std::vector<double>& gmOut, std::string* report = nullptr) {
+                         std::vector<double>& xtOut, std::vector<double>& gmOut, std::string* report = nullptr,
+                         std::vector<double>* bfOut = nullptr) {
   const int m = (int)keep.size(), D = P.dense;
   auto gtCentre = [&](int t) { const int a = P.centre[t]; return std::array<double, 3>{P.xt[a * 3], P.xt[a * 3 + 1], P.xt[a * 3 + 2]}; };
   auto gtRes = [&](int t) { return P.centre[t] >= 0 && P.gm[P.centre[t]] > 0; };
@@ -171,6 +173,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   }
   // ---- each component's naming: the automorphism nearest the aligned prediction over the resolved atoms
   xtOut.assign((size_t)m * D * 3, 0); gmOut.assign((size_t)m * D, 0);
+  if (bfOut) bfOut->assign((size_t)m * D, 0);
   std::map<std::pair<int, int>, std::vector<int>> comps;   // a predicted component (asym, residue) -> crop tokens
   for (int k = 0; k < m; ++k) comps[{P.asym[keep[k]], P.ri[keep[k]]}].push_back(k);
   for (auto& [key, ks] : comps) {
@@ -216,6 +219,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
       if (it == gtSlot.end()) continue;
       for (int c = 0; c < 3; ++c) xtOut[ps * 3 + c] = P.xt[it->second * 3 + c];
       gmOut[ps] = P.gm[it->second];
+      if (bfOut && !P.bf.empty()) (*bfOut)[ps] = P.bf[it->second];
     }
   }
   if (report) {

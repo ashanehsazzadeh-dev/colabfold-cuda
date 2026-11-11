@@ -39,6 +39,7 @@ build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/test-of3loss -O2 grad/test_of3loss.cu
+build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
 build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu
 build grad/test-plm -O2 grad/test_plm.cu
 build grad/test-plm-f64 -O2 -DGRAD_F64 grad/test_plm.cu
@@ -152,7 +153,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     ex=grad/data/of3-6mrr
     mkdir -p $ex
     awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
-           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8) }' \
+           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
       fixtures/6mrr-crystal.pdb > $ex/truth.txt
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
     run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --check-ckpt=0 --smoke
@@ -177,11 +178,20 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   # the same training on AlphaFold 3's own parameters (the bundle is af3.bin's, nothing derived), and on Boltz-2's:
   # its bundle is af3-any-model's converter's work, so the parameters stepped are Boltz-2's own behind it (--source,
   # make_boltz2_map.py; the map needs the Boltz-2 checkpoint, a sokrypton/alphafold3 checkout and ~/.venv-lfjax)
+  # Boltz-2's own losses (boltz2loss.h) on the kitchen sink featurised for it, against boltz 2.2.1's own loss functions
+  # imported and called (~/venv_boltz: pip install boltz)
+  if [ $2 = boltz2 ]; then
+    ks=grad/data/boltz2-kitchen-sink
+    [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
+    mkdir -p $ks/case && run grad/test-boltz2loss --input=$ks/input --out=$ks/case
+    if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_loss_oracle.py $ks/case
+    else echo "== boltz2_loss_oracle.py: no boltz at ~/venv_boltz here"; fi
+  fi
   if [ $2 = af3 ] || [ $2 = boltz2 ]; then
     ex=grad/data/train-6mrr-$2
     mkdir -p $ex
     awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
-           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8) }' \
+           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
       fixtures/6mrr-crystal.pdb > $ex/truth.txt
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
     src=""

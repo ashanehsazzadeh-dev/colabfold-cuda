@@ -17,6 +17,9 @@
 //   the losses    of3loss.h, held to a transcription of openfold3/core/loss (of3_loss_oracle.py, 1e-14):
 //                 4 (w(t) mse + smooth LDDT) + bond, 0.03 distogram, 1e-4 each confidence term - the confidence terms
 //                 zero for a structure outside 0.1-4.0 A (or with no resolution), its head then left out of the step
+//                 - or, --losses=boltz2 (--family=boltz2 --source's default), Boltz-2's own (boltz2loss.h, held to boltz
+//                 2.2.1's functions by boltz2_loss_oracle.py): 4 (w(t) mse + smooth LDDT), 0.03 distogram, 0.3 the four
+//                 token-level confidence terms on every example, 0.001 its B-factor head; AdamW's 0.003 weight decay
 //   the update    of3train.cuh: the example's gradient clipped to norm 10 and accumulated, Adam (0.9, 0.95) after
 //                 --batch examples with OpenFold3's warmup and decay, the EMA (0.999); --save / --resume
 //
@@ -25,11 +28,11 @@
 // - the composition this file writes, against the port's - and every example's recomputed atom windows to the
 // featuriser's own (the windows a crop rebuilds are the same function).
 //
-//   nvcc -O2 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/train-of3 grad/train_of3.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O2 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/train-of3 grad/train_of3.cu -lcublas -lcublasLt -ldl -lcurand -lnccl
 //   grad/train-of3 --bundle=model-openbind0-f32 --family=openbind0 --examples=<file> [--steps=N] [--batch=1]
 //       [--crop=384] [--samples=48] [--lr=1.8e-3] [--warmup=1000] [--bond=0] [--save=<ckpt>] [--save-every=N]
 //       [--resume=<ckpt>] [--seed=1] [--init=bundle|of3] [--tf32] [--bf16] [--bf16-confidence] [--mem] [--diffusion-saves=auto|keep|recompute] [--offload-pairs] [--transition-chunk=64] [--no-dropout] [--max-kept-saves=N] [--val=<file>] [--smoke]
-//       [--sample-batch=8|auto]
+//       [--sample-batch=8|auto] [--losses=of3|boltz2]
 // --check-tc-bwd=k: the tcgen05 grid backward's gradients against bwdBf's (the example cropped)
 // --check-ckpt=k / --check-perm=k / --check-bf16=k / --check-chunk=k: the recomputation, the truth's permutation, the bf16 trunk and the chunked transitions held
 // to their references on example k.
@@ -58,6 +61,7 @@
 #include "af3embed.cuh"
 #include "af3tmpl.cuh"
 #include "of3loss.h"
+#include "boltz2loss.h"
 #include "of3perm.h"
 #include "of3train.cuh"
 #include "boltz2source.cuh"
@@ -147,6 +151,7 @@ struct Example {
   struct Slot { double repeat = 0; std::vector<int> aatype, bin, fidx; std::vector<float> pb, uv, bb, fval; bool geo = false; int K = 0; };
   std::vector<Slot> slots; int templates = 0, featureWidth = 0;
   std::vector<double> xt, gm;                  // the truth [atoms * 3] and its resolved mask [atoms]
+  std::vector<double> bf;                      // the truth's B-factors [atoms] (0 where the truth file has none)
   std::string permsPath, confsPath, set = "pdb";
   // OpenFold3's fresh conformers (make_of3_example.py's conformers.txt: RDKit ETKDGv3 runs, random seeds, per component):
   // a component instance (asym, residue) -> its code, and a code -> conformers, each atom name -> position
@@ -252,14 +257,20 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
       }
     }
   }
-  // the truth: `chain residue name x y z`, chain the asymId, residue the residueIndex, name the slot's
+  // the truth: `chain residue name x y z [b]`, chain the asymId, residue the residueIndex, name the slot's, b its
+  // B-factor (make_of3_example.py writes it; an older truth file has none, and Boltz-2's B-factor loss then masks it out)
   {
     std::ifstream f(e.truthPath);
     if (!f) { fprintf(stderr, "cannot read %s\n", e.truthPath.c_str()); exit(1); }
-    std::map<std::tuple<int, int, std::string>, std::array<double, 3>> at;
-    int c, r; std::string nm; double x, y, z;
-    while (f >> c >> r >> nm >> x >> y >> z) at[{c, r, nm}] = {x, y, z};
-    e.xt.assign(A * 3, 0); e.gm.assign(A, 0);
+    std::map<std::tuple<int, int, std::string>, std::array<double, 4>> at;
+    for (std::string line; std::getline(f, line);) {
+      std::istringstream ls(line);
+      int c, r; std::string nm; double x, y, z, b = 0;
+      if (!(ls >> c >> r >> nm >> x >> y >> z)) continue;
+      ls >> b;
+      at[{c, r, nm}] = {x, y, z, b};
+    }
+    e.xt.assign(A * 3, 0); e.gm.assign(A, 0); e.bf.assign(A, 0);
     int found = 0, wanted = 0;
     for (int t = 0; t < n; ++t)
       for (int k = 0; k < e.dense; ++k) {
@@ -270,6 +281,7 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
         auto it = at.find({e.asym[t], e.ri[t], name});
         if (it == at.end()) continue;
         for (int q = 0; q < 3; ++q) e.xt[i * 3 + q] = it->second[q];
+        e.bf[i] = it->second[3];
         e.gm[i] = 1; ++found;
       }
     printf("example %s: %d tokens, %d of %d atoms resolved, %d MSA rows, %zu template slot(s)%s\n", e.input.c_str(), n, found,
@@ -279,7 +291,7 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
   // what the truth's permutation reads (of3perm.h): the whole entry's molecules, centres, names and symmetric namings
   {
     of3::PermInput& P = e.perm;
-    P.n = n; P.dense = e.dense; P.ent = e.ent; P.sym = e.sym; P.asym = e.asym; P.ri = e.ri; P.xt = e.xt; P.gm = e.gm;
+    P.n = n; P.dense = e.dense; P.ent = e.ent; P.sym = e.sym; P.asym = e.asym; P.ri = e.ri; P.xt = e.xt; P.gm = e.gm; P.bf = e.bf;
     const of3::Layout L = of3::makeLayout(n, e.dense, e.predMask.data(), e.names.data(), e.isDna.data(), e.isRna.data(),
                                           e.isLigand.data(), e.isMod.data(), e.asym.data(), nullptr);
     P.molTok.assign(n, 0); P.centre.assign(n, -1); P.ligand.assign(n, 0);
@@ -369,7 +381,7 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   o.pbSlot = tok(e.pbSlot, 1);
   o.refPos = tok(e.refPos, (size_t)D * 3); o.refMask = tok(e.refMask, D); o.refCharge = tok(e.refCharge, D);
   o.predMask = tok(e.predMask, D); o.refElement = tok(e.refElement, D); o.names = tok(e.names, (size_t)D * 4); o.uid = tok(e.uid, D);
-  o.xt = tok(e.xt, (size_t)D * 3); o.gm = tok(e.gm, D);
+  o.xt = tok(e.xt, (size_t)D * 3); o.gm = tok(e.gm, D); o.bf = tok(e.bf, D);
   if (!whole) return o;     // (per token and per atom alone: what a crop reads to choose)
   if (!e.bonds.empty()) o.bonds = pair(e.bonds, 1);
   if (!e.orders.empty()) o.orders = pair(e.orders, 1);
@@ -587,7 +599,7 @@ static of3::PermInput subsetPerm(const of3::PermInput& P, const std::vector<int>
     o.centre.push_back(P.centre[t] < 0 ? -1 : P.centre[t] - t * P.dense + (int)(o.ent.size() - 1) * P.dense);
     for (int s = 0; s < P.dense; ++s) {
       const size_t i = (size_t)t * P.dense + s;
-      o.name.push_back(P.name[i]); o.gm.push_back(P.gm[i]);
+      o.name.push_back(P.name[i]); o.gm.push_back(P.gm[i]); if (!P.bf.empty()) o.bf.push_back(P.bf[i]);
       for (int q = 0; q < 3; ++q) o.xt.push_back(P.xt[i * 3 + q]);
     }
   }
@@ -753,13 +765,15 @@ int main(int argc, char** argv) {
   std::string valPath; int valEvery = 0, valSamples = 5, valSteps = 200, valCrop = 1536; unsigned seed = 1; bool smoke = false, ckpt = true;
   int maxKept = 1 << 30;   // --max-kept-saves=N: at most N pairformer blocks' saves kept past the forward (0: every block recomputed - OpenFold3's blocks_per_ckpt 1, the memory-minimal arm)
   double lrMax = 1.8e-3, bondWeight = 0; long warmup = 1000;
+  std::string losses;            // --losses=of3|boltz2 (boltz2: --family=boltz2 --source's default)
+  bool samplesSet = false, lrSet = false;
   for (int i = 1; i < argc; ++i) {
     auto opt = [&](const char* k) { const size_t l = strlen(k); return !strncmp(argv[i], k, l) ? argv[i] + l : nullptr; };
     if (auto v = opt("--bundle=")) bundle = v;
     else if (auto v = opt("--family=")) family = v;
     else if (auto v = opt("--examples=")) examplesPath = v;
     else if (auto v = opt("--steps=")) steps = atoi(v);
-    else if (auto v = opt("--samples=")) samples = atoi(v);
+    else if (auto v = opt("--samples=")) { samples = atoi(v); samplesSet = true; }
     else if (auto v = opt("--sample-batch=")) sampleBatch = !strcmp(v, "auto") ? 0 : std::max(1, atoi(v));
     else if (auto v = opt("--diffusion-saves=")) diffSaves = !strcmp(v, "keep") ? 1 : !strcmp(v, "recompute") ? 2 : 0;
     else if (auto v = opt("--max-recycles=")) maxRecycles = std::max(0, atoi(v));
@@ -767,7 +781,8 @@ int main(int argc, char** argv) {
     else if (auto v = opt("--batch=")) batch = std::max(1, atoi(v));
     else if (auto v = opt("--crop=")) crop = atoi(v);
     else if (auto v = opt("--seed=")) seed = (unsigned)atoi(v);
-    else if (auto v = opt("--lr=")) lrMax = atof(v);
+    else if (auto v = opt("--lr=")) { lrMax = atof(v); lrSet = true; }
+    else if (auto v = opt("--losses=")) losses = v;
     else if (auto v = opt("--warmup=")) warmup = atol(v);
     else if (auto v = opt("--bond=")) bondWeight = atof(v);
     else if (auto v = opt("--save=")) savePath = v;
@@ -806,6 +821,16 @@ int main(int argc, char** argv) {
     else { fprintf(stderr, "train-of3: unknown argument %s\n", argv[i]); return 1; }
   }
   if (examplesPath.empty()) { fprintf(stderr, "train-of3: --examples=<file> is required\n"); return 1; }
+  // Boltz-2's own losses (boltz2loss.h) where Boltz-2's own parameters are trained, OpenFold3's elsewhere; with them its
+  // training_args' 32 diffusion samples and max lr 1e-3 (each still a flag)
+  if (losses.empty()) losses = family == "boltz2" && !sourceDir.empty() ? "boltz2" : "of3";
+  if (losses != "of3" && losses != "boltz2") { fprintf(stderr, "train-of3: --losses=%s: of3 or boltz2\n", losses.c_str()); return 1; }
+  if (losses == "boltz2" && (family != "boltz2" || sourceDir.empty())) {
+    fprintf(stderr, "train-of3: --losses=boltz2 trains Boltz-2's own parameters: it needs --family=boltz2 and --source=<map>\n"); return 1;
+  }
+  const bool boltzLoss = losses == "boltz2";
+  if (boltzLoss && !samplesSet) samples = 32;
+  if (boltzLoss && !lrSet) lrMax = 1e-3;
   std::vector<std::string> lines;
   {
     std::ifstream f(examplesPath); std::string l;
@@ -1307,9 +1332,12 @@ int main(int argc, char** argv) {
     return xs;
   };
 
-  struct Losses { double mse = 0, bond = 0, lddt = 0, diffusion = 0, distogram = 0, plddt = 0, pde = 0, pae = 0, resolved = 0, total = 0; };
+  struct Losses { double mse = 0, bond = 0, lddt = 0, diffusion = 0, distogram = 0, plddt = 0, pde = 0, pae = 0, resolved = 0, bfactor = 0, total = 0; };
   of3::DiffusionWeights DW; DW.bond = bondWeight;
-  const double distWeight = 3e-2, confWeight = 1e-4;
+  // (--losses=boltz2: the checkpoint's training_args - diffusion 4, distogram 0.03, confidence 0.3, B-factor 0.001)
+  const double distWeight = 3e-2, confWeight = boltzLoss ? 0.3 : 1e-4, bfWeight = 1e-3;
+  const b2::DiffusionWeights B2W{};
+  if (boltzLoss && bondWeight != 0) { fprintf(stderr, "train-of3: --bond is OpenFold3's term; Boltz-2 trains without one (add_bond_loss false)\n"); return 1; }
   // --init=of3: OpenFold3's initialisation in place of the bundle's weights (linear_init_config.py and Linear's
   // schemes): default LeCun and relu He fan-in truncated normals, gating and final zeros (a gating bias 1, an
   // adaptive-zero gate's bias -2), LayerNorms 1 and 0, the Fourier embedding N(0, 1) and U(0, 1). Each weight's kind
@@ -1384,6 +1412,30 @@ int main(int argc, char** argv) {
   std::vector<char> confSource(optPs.all.size(), 0);
   for (size_t i = 0; i < optPs.all.size(); ++i) confSource[i] = !optPs.all[i]->name.compare(0, 18, "confidence_module.");
   g::Of3Optimizer opt; opt.maxLr = lrMax; opt.warmup = warmup; opt.init(optPs);
+  // --losses=boltz2: Boltz-2's AdamW (weight_decay 0.003, weight_decay_exclude: no decay on a parameter whose name has
+  // "norm", "rel_pos", ".s_init", ".z_init_", "token_bonds", "embed_atom_features" or "dist_bin_pairwise_embed"), and its
+  // B-factor head - bfactor_module, a Linear on the trunk's single that the port does not have: the map carries it
+  int bfW = -1, bfB = -1, bfBins = 0;
+  if (boltzLoss) {
+    std::vector<g::real> wd(optPs.all.size(), 0);
+    int decayed = 0;
+    for (size_t i = 0; i < optPs.all.size(); ++i) {
+      const std::string& nm = optPs.all[i]->name;
+      bool exclude = false;
+      for (const char* k : {"norm", "rel_pos", ".s_init", ".z_init_", "token_bonds", "embed_atom_features", "dist_bin_pairwise_embed"})
+        exclude = exclude || nm.find(k) != std::string::npos;
+      if (!exclude) { wd[i] = (g::real)3e-3; ++decayed; }
+    }
+    opt.setDecay(wd);
+    bfW = bm.index("bfactor_module.bfactor.weight"); bfB = bm.index("bfactor_module.bfactor.bias");
+    if (bfW < 0 || bfB < 0 || bm.params[bfW].n != bm.params[bfB].n * (size_t)Cs) {
+      fprintf(stderr, "train-of3: --source=%s carries no bfactor_module.bfactor ([bins, %d] and [bins])\n", sourceDir.c_str(), Cs); return 1;
+    }
+    bfBins = (int)bm.params[bfB].n;
+    if (!ch.hasResolved) { fprintf(stderr, "train-of3: Boltz-2's confidence loss reads the resolved head, which this bundle lacks\n"); return 1; }
+    printf("Boltz-2's losses (boltz2loss.h): weight decay 0.003 on %d of %zu tensors, the B-factor head %d bins\n", decayed, optPs.all.size(), bfBins);
+  }
+  std::vector<double> bfGradW, bfGradB;   // (the B-factor head's gradients this example, added after bm.scatter)
   memPhase("optimizer");
   // the Fourier noise embeddings are held, never trained (a buffer in OpenFold3; requires_grad off in Boltz-2)
   for (size_t i = 0; i < optPs.all.size(); ++i) if (optPs.all[i]->name.find("fourier") != std::string::npos) opt.frozen[i] = 1;
@@ -1458,6 +1510,7 @@ int main(int argc, char** argv) {
     if (!fixed) { sampleTemplates(e, gen); augmentConformers(e, gen); }
     rS_.reset();
     const of3::Layout Lay = layoutOf(e);
+    const b2::Layout B2 = boltzLoss ? b2::makeLayout(Lay, e.names.data(), e.aatype.data(), e.isMod.data()) : b2::Layout{};
     const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
     const int S = std::min(1024, e.P);
     memPhase("step start");
@@ -1466,7 +1519,8 @@ int main(int argc, char** argv) {
     memPhase("example uploaded");
     Acts a = makeActs(n, S, offloadPairs);
     memPhase("activations");
-    const bool confOn = full.resolution >= 0.1 && full.resolution <= 4.0 && (full.set == "pdb");
+    // (Boltz-2 trains its confidence head on every example: no resolution window)
+    const bool confOn = boltzLoss || (full.resolution >= 0.1 && full.resolution <= 4.0 && (full.set == "pdb"));
     // the trunk
     // (model.py: the recycle count from a generator every rank shares - the same number on every rank a step)
     std::mt19937_64 synced(seed * 1000003ull + (uint64_t)stepIndex);
@@ -1474,12 +1528,47 @@ int main(int argc, char** argv) {
     const int pfKeep = train && !fixed && ckpt && !a.off ? std::min({pfSeen.keep, nPf, maxKept}) : 0;
     cycles(d, a, c, [&] { drawMsa(d, e, gen); }, pfKeep);
     const auto t1 = now();
+    // Boltz-2's B-factor head on the trunk's single (bfactor_module, a Linear; its input not detached), on the host in
+    // float64 - the trunk's cotangent kept for the backward, the head's own gradients for after bm.scatter
+    g::real* bfDs = nullptr;
+    if (boltzLoss) {
+      const auto sH = g::host(a.singles[nPf], (size_t)n * Cs);
+      const auto wH = g::host(bm.params[bfW].w, bm.params[bfW].n), bH = g::host(bm.params[bfB].w, bfBins);
+      std::vector<double> lg((size_t)n * bfBins), gl(lg.size(), 0);
+      for (int t = 0; t < n; ++t)
+        for (int k = 0; k < bfBins; ++k) {
+          double v = bH[k];
+          for (int q = 0; q < Cs; ++q) v += (double)sH[(size_t)t * Cs + q] * wH[(size_t)k * Cs + q];
+          lg[(size_t)t * bfBins + k] = v;
+        }
+      L.bfactor = b2::bfactorLoss(B2, e.bf, lg.data(), bfBins, bfWeight, gl.data());
+      if (train) {
+        bfGradW.assign(wH.size(), 0); bfGradB.assign(bfBins, 0);
+        std::vector<double> ds((size_t)n * Cs, 0);
+        for (int t = 0; t < n; ++t)
+          for (int k = 0; k < bfBins; ++k) {
+            const double gk = gl[(size_t)t * bfBins + k];
+            if (gk == 0) continue;
+            bfGradB[k] += gk;
+            for (int q = 0; q < Cs; ++q) {
+              ds[(size_t)t * Cs + q] += gk * wH[(size_t)k * Cs + q];
+              bfGradW[(size_t)k * Cs + q] += gk * sH[(size_t)t * Cs + q];
+            }
+          }
+        std::vector<g::real> dr(ds.begin(), ds.end());
+        bfDs = d.zeros(dr.size());
+        GK(cudaMemcpyAsync(bfDs, dr.data(), dr.size() * sizeof(g::real), cudaMemcpyHostToDevice, STREAM));
+        GK(cudaStreamSynchronize(STREAM));
+      }
+    }
     // the mini-rollout, and on it the truth's permutation (model.py: before every loss of the step)
     std::vector<double> xp;
     {
       g::Scratch sc;
       g::Range r_("rollout");
-      xp = rollout(d, a, e, gen, 20);
+      // (Boltz-2's sampling_steps_random: the confidence head's rollout at 20, 50 or 200 steps, drawn a step)
+      static const int boltzSteps[3] = {20, 50, 200};
+      xp = rollout(d, a, e, gen, boltzLoss && !fixed ? boltzSteps[gen() % 3] : 20);
       memPhase("rollout");
     }
     // the distogram: its loss on the host, its cotangent kept for the backward
@@ -1532,11 +1621,12 @@ int main(int argc, char** argv) {
       GK(cudaEventRecord(confCopied, STREAM));
       // the truth's permutation on the rollout (model.py: before every loss of the step) - on the host while the
       // device runs the head's forward, which reads the rollout and not the truth; then the losses that read both
-      { g::Range rp_("permute"); of3::permuteTruth(gtPerm, keep, xp, e.xt, e.gm, nullptr); }
+      { g::Range rp_("permute"); of3::permuteTruth(gtPerm, keep, xp, e.xt, e.gm, nullptr, &e.bf); }
       distFuture = std::async(std::launch::async, [&, hLog, bins = dh.bins] {
         GK(cudaEventSynchronize(distCopied));
         std::vector<double> gd(nn * bins, 0);
-        L.distogram = of3::distogramLoss(Lay, e.xt, e.gm, hLog, bins, distWeight, gd.data());
+        L.distogram = boltzLoss ? b2::distogramLoss(B2, e.xt, e.gm, hLog, bins, distWeight, gd.data())
+                                : of3::distogramLoss(Lay, e.xt, e.gm, hLog, bins, distWeight, gd.data());
         g::real* dst = pinned[9].get(gd.size());
         of3::rowsInParallel(gd.size(), [&](size_t i0, size_t i1) { for (size_t j = i0; j < i1; ++j) dst[j] = (g::real)gd[j]; return 0.0; });
       });
@@ -1544,10 +1634,17 @@ int main(int argc, char** argv) {
       confFuture = std::async(std::launch::async, [&, hPl, hPde, hPae, hRs, nPl, nPd, nRs, w] {
         GK(cudaEventSynchronize(confCopied));
         std::vector<double> gPl(nPl, 0), gPde(nPd, 0), gPae(nPd, 0), gRs(nRs, 0);
-        L.plddt = of3::plddtLoss(Lay, xp, e.xt, e.gm, hPl, ch.PB, w, gPl.data());
-        L.pde = of3::pdeLoss(Lay, xp, e.xt, e.gm, hPde, ch.NB, w, gPde.data());
-        L.pae = of3::paeLoss(Lay, xp, e.xt, e.gm, hPae, ch.NB, w, gPae.data());
-        if (nRs) L.resolved = of3::resolvedLoss(Lay, e.gm, hRs, w, gRs.data());
+        if (boltzLoss) {      // (token level: each token's logits at its slot 0 of the bundle's tiled heads)
+          L.plddt = b2::plddtLoss(B2, xp, e.xt, e.gm, hPl, ch.PB, (size_t)ch.dense * ch.PB, w, gPl.data());
+          L.pde = b2::pdeLoss(B2, xp, e.xt, e.gm, hPde, ch.NB, w, gPde.data());
+          L.pae = b2::paeLoss(B2, xp, e.xt, e.gm, hPae, ch.NB, w, gPae.data());
+          L.resolved = b2::resolvedLoss(B2, e.gm, hRs, (size_t)ch.dense * 2, w, gRs.data());
+        } else {
+          L.plddt = of3::plddtLoss(Lay, xp, e.xt, e.gm, hPl, ch.PB, w, gPl.data());
+          L.pde = of3::pdeLoss(Lay, xp, e.xt, e.gm, hPde, ch.NB, w, gPde.data());
+          L.pae = of3::paeLoss(Lay, xp, e.xt, e.gm, hPae, ch.NB, w, gPae.data());
+          if (nRs) L.resolved = of3::resolvedLoss(Lay, e.gm, hRs, w, gRs.data());
+        }
         const std::vector<double>* src[4] = {&gPl, &gPde, &gPae, &gRs};
         for (int i = 0; i < 4; ++i) {
           g::real* dst = pinned[4 + i].get(src[i]->size());
@@ -1585,7 +1682,7 @@ int main(int argc, char** argv) {
     size_t nRes = 0; for (size_t i = 0; i < A; ++i) nRes += e.gm[i] > 0;
     // (the disordered set: OpenFold3's loss_token_mask, protein tokens alone in the mse and smooth LDDT)
     std::vector<double> lossAtom;
-    if (full.set == "disordered") {
+    if (full.set == "disordered" && !boltzLoss) {
       lossAtom.assign(A, 0);
       for (int t = 0; t < n; ++t) if (!e.isDna[t] && !e.isRna[t] && !e.isLigand[t]) for (int k = 0; k < e.dense; ++k) lossAtom[(size_t)t * e.dense + k] = 1;
     }
@@ -1709,11 +1806,16 @@ int main(int argc, char** argv) {
         const g::real* xh = hOut + (size_t)k * A * 3;
         std::vector<double> xp(xh, xh + A * 3), dx(A * 3, 0);
         const auto tl = std::chrono::steady_clock::now();
-        auto D = of3::diffusionLoss(Lay, xp, e.xt, e.gm, sig[k], DW, &dx, 1.0 / nSamples,
-                                    [&](double sc_, std::vector<double>* g) { if (train && g) sl.addGrad(k, sc_, *g); return sl.value(k); },
-                                    lossAtom.empty() ? nullptr : &lossAtom);
+        auto smooth = [&](double sc_, std::vector<double>* g) { if (train && g) sl.addGrad(k, sc_, *g); return sl.value(k); };
+        if (boltzLoss) {      // (Boltz-2's diffusion_loss_weight 4 on each sample's w(sigma) mse + smooth LDDT)
+          auto D = b2::diffusionLoss(B2, xp, e.xt, e.gm, sig[k], B2W, &dx, 4.0 / nSamples, smooth);
+          L.mse += D.mse / nSamples; L.lddt += D.lddt / nSamples; L.diffusion += 4 * D.total / nSamples;
+        } else {
+          auto D = of3::diffusionLoss(Lay, xp, e.xt, e.gm, sig[k], DW, &dx, 1.0 / nSamples, smooth,
+                                      lossAtom.empty() ? nullptr : &lossAtom);
+          L.mse += D.mse / nSamples; L.bond += D.bond / nSamples; L.lddt += D.lddt / nSamples; L.diffusion += D.total / nSamples;
+        }
         tLoss += msOf(tl, std::chrono::steady_clock::now());
-        L.mse += D.mse / nSamples; L.bond += D.bond / nSamples; L.lddt += D.lddt / nSamples; L.diffusion += D.total / nSamples;
         g::real* r = hDx + (size_t)k * A * 3;
         for (size_t i = 0; i < A * 3; ++i) r[i] = (g::real)dx[i];
         GK(cudaMemcpyAsync(dxd[k], r, A * 3 * sizeof(g::real), cudaMemcpyHostToDevice, STREAM));
@@ -1802,7 +1904,7 @@ int main(int argc, char** argv) {
     }
     distogramReady();
     confidenceStep();
-    L.total = L.diffusion + distWeight * L.distogram + (confOn ? confWeight * (L.plddt + L.pde + L.pae + L.resolved) : 0);
+    L.total = L.diffusion + distWeight * L.distogram + (confOn ? confWeight * (L.plddt + L.pde + L.pae + L.resolved) : 0) + bfWeight * L.bfactor;
     sl.release();
     const auto t3 = now();
     // the backward: the distogram's and the denoiser's gradients into the trunk, block by block
@@ -1811,6 +1913,7 @@ int main(int argc, char** argv) {
       g::real *dp = g::ARENA.zeros(nn * Cz), *dsg = g::ARENA.zeros((size_t)n * Cs);
       g::af3::distogramBackward(dh, a.pairs[nMsa + nPf], n, dLog, dp);
       g::add(dp, dTp, nn * Cz); g::add(dsg, dTs, (size_t)n * Cs);
+      if (bfDs) g::add(dsg, bfDs, (size_t)n * Cs);
       pairIn(a, nMsa + nPf - 1);
       for (int k = nPf; k-- > 0;) {
         g::Scratch sc;
@@ -2159,9 +2262,11 @@ int main(int argc, char** argv) {
   auto measure = [&](const char* tag) {
     std::mt19937_64 fixedGen(12345);
     auto [L, confOn] = runExample(examples[0], false, true, 4, fixedGen);
-    const double above = L.total - DW.lddt * lddtFloor;
-    printf("%s loss %.4f (diffusion %.4f: mse %.4f, smooth lddt %.4f, bond %.4f; distogram %.4f; pLDDT %.3f PDE %.3f PAE %.3f resolved %.3f)\n",
-           tag, L.total, L.diffusion, L.mse, L.lddt, L.bond, L.distogram, L.plddt, L.pde, L.pae, L.resolved);
+    // (Boltz-2's confidence and B-factor terms out of it: at 0.3 a term its pretrained confidence head is most of the
+    // loss and is not what the gate asks about - it asks whether the structure terms train)
+    const double above = L.total - DW.lddt * lddtFloor - (boltzLoss ? confWeight * (L.plddt + L.pde + L.pae + L.resolved) + bfWeight * L.bfactor : 0);
+    printf("%s loss %.4f (diffusion %.4f: mse %.4f, smooth lddt %.4f, bond %.4f; distogram %.4f; pLDDT %.3f PDE %.3f PAE %.3f resolved %.3f; B-factor %.3f)\n",
+           tag, L.total, L.diffusion, L.mse, L.lddt, L.bond, L.distogram, L.plddt, L.pde, L.pae, L.resolved, L.bfactor);
     return above;
   };
   const double before = smoke ? measure("before ") : 0;
@@ -2186,13 +2291,25 @@ int main(int argc, char** argv) {
     const auto run = runExample(examples[std::min(pick, examples.size() - 1)], true, false, samples, rng);
     const Losses& L = run.first; const bool confOn = run.second;
     if (fromSource) bm.scatter();
+    if (boltzLoss && !bfGradW.empty()) {   // (the B-factor head's own gradients, which no port tensor carries)
+      const std::pair<int, std::vector<double>*> heads[2] = {{bfW, &bfGradW}, {bfB, &bfGradB}};
+      for (const auto& [i, h] : heads) {
+        std::vector<g::real> r(h->begin(), h->end());
+        g::real* tmp = g::ARENA.get(r.size());
+        GK(cudaMemcpyAsync(tmp, r.data(), r.size() * sizeof(g::real), cudaMemcpyHostToDevice, STREAM));
+        g::add(bm.params[i].g, tmp, r.size());
+        GK(cudaStreamSynchronize(STREAM));
+      }
+      bfGradW.clear(); bfGradB.clear();
+    }
     const double norm = opt.clipAndAccumulate(optPs, [&](size_t i) { return !confOn && (fromSource ? confSource[i] != 0 : i >= confFrom); });
     bool stepped = false;
     if (++inBatch == batch) { opt.apply(optPs, comm.get()); if (fromSource) bm.gather(); inBatch = 0; stepped = true; }
     cudaEventRecord(e1, STREAM); CK(cudaStreamSynchronize(STREAM));
     float ms; cudaEventElapsedTime(&ms, e0, e1);
-    printf("step %4d  loss %.4f (diffusion %.4f, distogram %.4f, confidence %.3f%s)  |grad| %.3e%s  %.0f ms\n", step, L.total, L.diffusion,
-           L.distogram, L.plddt + L.pde + L.pae + L.resolved, confOn ? "" : " off", norm,
+    printf("step %4d  loss %.4f (diffusion %.4f, distogram %.4f, confidence %.3f%s%s)  |grad| %.3e%s  %.0f ms\n", step, L.total, L.diffusion,
+           L.distogram, L.plddt + L.pde + L.pae + L.resolved, confOn ? "" : " off",
+           boltzLoss ? (", B-factor " + std::to_string(L.bfactor).substr(0, 6)).c_str() : "", norm,
            stepped ? (std::string("  lr ") + std::to_string(opt.lastLr).substr(0, 8)).c_str() : "", ms);
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::stop(45); }
     if (rank == 0 && !savePath.empty() && saveEvery > 0 && stepped && opt.step % saveEvery == 0) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }

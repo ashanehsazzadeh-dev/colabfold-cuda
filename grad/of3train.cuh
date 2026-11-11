@@ -5,7 +5,9 @@
 //                         norm over the parameters that example ENABLES - a sample whose confidence losses all weigh
 //                         zero leaves the confidence head out, of the norm and of the count) and added to an
 //                         accumulator; at the step each parameter's sum divided by how many examples it took part in
-//   Adam                  torch.optim.Adam, betas (0.9, 0.95), eps 1e-8, no weight decay
+//   Adam                  torch.optim.Adam, betas (0.9, 0.95), eps 1e-8, no weight decay - or AdamW's decoupled decay
+//                         a tensor (`decay`, setDecay: Boltz-2's 0.003 with its exclusions, train-of3 --losses=boltz2),
+//                         w (1 - lr wd) before the step as torch.optim.AdamW applies it
 //   AlphaFoldLRScheduler  lr = base + step / warmup * max through the warmup (1000 steps from 0), max on the plateau,
 //                         max * 0.95^(floor((step - 50000) / 50000) + 1) past step 50000; max 1.8e-3
 //   EMA                   after each step, ema -= (1 - 0.999) (ema - w), every parameter
@@ -68,18 +70,19 @@ __global__ void scaleAddAllK(const OptTab* __restrict__ tab, const uint2* __rest
   const size_t end = (t.n < (size_t)c.y + OPT_CHUNK ? t.n : (size_t)c.y + OPT_CHUNK);
   for (size_t i = (size_t)c.y + threadIdx.x; i < end; i += blockDim.x) t.acc[i] += coef * t.g[i];
 }
-__global__ void adamAllK(const OptTab* __restrict__ tab, const uint2* __restrict__ chunks, const real* __restrict__ invs, real lr, real b1,
-                         real b2, real eps, real c1, real c2, real decay) {
+__global__ void adamAllK(const OptTab* __restrict__ tab, const uint2* __restrict__ chunks, const real* __restrict__ invs,
+                         const real* __restrict__ wds, real lr, real b1, real b2, real eps, real c1, real c2, real decay) {
   const uint2 c = chunks[blockIdx.x];
   const real inv = invs[c.x];
   if (inv < 0) return;                                  // (frozen)
   const OptTab& t = tab[c.x];
+  const real keep = 1 - lr * wds[c.x];                  // (AdamW: the weight decayed first)
   const size_t end = (t.n < (size_t)c.y + OPT_CHUNK ? t.n : (size_t)c.y + OPT_CHUNK);
   for (size_t i = (size_t)c.y + threadIdx.x; i < end; i += blockDim.x) {
     const real g = t.acc[i] * inv;
     const real mt = b1 * t.m[i] + (1 - b1) * g, vt = b2 * t.v[i] + (1 - b2) * g * g;
     t.m[i] = mt; t.v[i] = vt;
-    const real w = t.w[i] - lr * (mt / c1) / (sqrt(vt / c2) + eps);
+    const real w = t.w[i] * keep - lr * (mt / c1) / (sqrt(vt / c2) + eps);
     t.w[i] = w;
     t.ema[i] -= (1 - decay) * (t.ema[i] - w);
     t.acc[i] = 0;
@@ -96,8 +99,8 @@ struct Of3Optimizer {
   std::vector<char> frozen;              // a buffer in OpenFold3 (the Fourier noise embedding): never updated, never clipped
   int examples = 0;
   double* norm = nullptr;
-  OptTab* tab = nullptr; uint2* chunks = nullptr; unsigned char* onD = nullptr; real* invD = nullptr; unsigned nChunks = 0;
-  std::vector<unsigned char> onH; std::vector<real> invH;
+  OptTab* tab = nullptr; uint2* chunks = nullptr; unsigned char* onD = nullptr; real* invD = nullptr; real* decayD = nullptr; unsigned nChunks = 0;
+  std::vector<unsigned char> onH; std::vector<real> invH, decay;    // decay: each parameter's weight decay (0: Adam's)
   double lastNorm = 0, lastLr = 0;
   // m, v, the accumulator and the EMA each one allocation, every parameter's at its offset (64-element aligned): four
   // slabs instead of a cudaMalloc a tensor (3760 of them in OpenBind-0, each rounded up - 2 GB of rounding over the
@@ -126,6 +129,12 @@ struct Of3Optimizer {
     GK(cudaMalloc(&chunks, ch.size() * sizeof(uint2))); GK(cudaMemcpy(chunks, ch.data(), ch.size() * sizeof(uint2), cudaMemcpyHostToDevice));
     GK(cudaMalloc(&onD, ps.all.size())); GK(cudaMalloc(&invD, ps.all.size() * sizeof(real)));
     onH.resize(ps.all.size()); invH.resize(ps.all.size());
+    GK(cudaMalloc(&decayD, ps.all.size() * sizeof(real)));
+    setDecay(std::vector<real>(ps.all.size(), 0));
+  }
+  void setDecay(const std::vector<real>& wd) {
+    decay = wd;
+    GK(cudaMemcpy(decayD, decay.data(), decay.size() * sizeof(real), cudaMemcpyHostToDevice));
   }
   double lr(long s) const {
     if (s <= warmup) return baseLr + (double)s / warmup * maxLr;
@@ -164,7 +173,7 @@ struct Of3Optimizer {
       participation[i] = 0;
     }
     GK(cudaMemcpyAsync(invD, invH.data(), invH.size() * sizeof(real), cudaMemcpyHostToDevice, STREAM));
-    adamAllK<<<nChunks, 256, 0, STREAM>>>(tab, chunks, invD, (real)lastLr, (real)b1, (real)b2, (real)eps, c1, c2, (real)emaDecay);
+    adamAllK<<<nChunks, 256, 0, STREAM>>>(tab, chunks, invD, decayD, (real)lastLr, (real)b1, (real)b2, (real)eps, c1, c2, (real)emaDecay);
     examples = 0;
   }
   // ---- a checkpoint: "LFCKPT1", the step, then per parameter its name, length and four arrays (w, m, v, ema)
