@@ -25,11 +25,12 @@ struct ProtenixRecipe : Of3Recipe {
   static constexpr const char* defaultFamily = "protenix2";
   // (train.py: the loss averaged over the step's examples and ranks, its gradient clipped once - every head in the
   // graph, so a zeroed head still steps; the recycle count from RandomState(current_step))
-  ProtenixRecipe() { valCycles = 10; samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; clipAfterMean = true; cyclesPerStep = true;
+  ProtenixRecipe() { batch = 1; valCycles = 10; samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; clipAfterMean = true; cyclesPerStep = true;
     conditioningProb = 1; confidenceEmbProb = 1; noisedUnresolved = 1;
     conformerPool = false; }   // (ccd.py: one cached conformer a component, rotated and moved each featurisation)   // (condition_ / confidence_embedding_drop_rate 0)
 
-  bool arg(const char*) { return false; }   // (no --bond: Protenix's base training weighs it 0)
+  bool arg(const char*) { return false; }   // (no --bond or --stage: Protenix's base training)
+  // (the stage stays OpenFold3's initial: Protenix's base training has no others here)
   bool configure(const std::string& family, bool) {
     if (family != "protenix2") { fprintf(stderr, "%s: Protenix's recipe trains protenix2 (Protenix-v2): --family=protenix2\n", prog); return false; }
     return true;
@@ -51,6 +52,10 @@ struct ProtenixRecipe : Of3Recipe {
     std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
     std::shuffle(p.begin(), p.end(), gen); if (l > 4) p.resize(4); return p;
   }
+  // the data (dataset.py, configs_data.py): no mixture across sets here (its training command names weightedPDB
+  // alone); a chain or interface's weight divided by its copies in the assembly, and none involving an ion sampled
+  double setWeight(const std::string&) const { return -1; }
+  double lineWeight(const Example& e) const { return e.ion ? 0 : e.weight / e.copies; }
   bool chainCrop(const Example&) const { return false; }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
     std::vector<int> centre(base.n);

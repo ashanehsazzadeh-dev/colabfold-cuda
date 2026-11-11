@@ -22,7 +22,7 @@
 struct Boltz2Recipe {
   static constexpr const char* prog = "train-boltz2";
   static constexpr const char* defaultFamily = "boltz2";
-  int samples = 32, maxRecycles = 3; long warmup = 1000; double maxLr = 5e-4;   // (recycling_steps, lr_warmup_no_steps)
+  int samples = 32, maxRecycles = 3, crop = 384, batch = 1; long warmup = 1000; double maxLr = 5e-4;   // (recycling_steps, lr_warmup_no_steps, max_tokens, batch_size)
   double confidenceDropout = 0.25;   // (confidence_model_args' pairformer dropout)
   bool dropoutLines = true;          // (layers/dropout.py get_dropout_mask: one draw a row, z[:, :, 0:1, 0:1])
   // (torch's AdamW skipping a grad-None parameter; Lightning's clip of the step's mean gradient; ema.py's warm_start;
@@ -105,6 +105,21 @@ struct Boltz2Recipe {
   // (the structure stage samples no rollout; the confidence stage trains no structure - no diffusion samples, distogram,
   // B-factor or trunk backward)
   bool rollOut() const { return confidence; }
+  // the data mix (structurev2.yaml): RCSB 0.55, AFDB distillation 0.45 (set=afdb); a line by its own (AF3-style)
+  // weight, as the ClusterSampler gives one
+  double setWeight(const std::string& set) const { return set == "pdb" ? 0.55 : set == "afdb" ? 0.45 : 0; }
+  double lineWeight(const Example& e) const { return e.weight; }
+  // the method feature (featurizerv2_train.py, const.method_types_ids): AFDB for the distillation set
+  // (override_method), else the entry's method, "other" (4) for one it lacks or the table does not name
+  int methodId(const Example& e) const {
+    if (e.set == "afdb") return 5;
+    static const std::map<std::string, int> ids = {{"md", 0}, {"x-ray_diffraction", 1}, {"electron_microscopy", 2},
+      {"solution_nmr", 3}, {"solid-state_nmr", 4}, {"neutron_diffraction", 4}, {"electron_crystallography", 4},
+      {"fiber_diffraction", 4}, {"powder_diffraction", 4}, {"infrared_spectroscopy", 4}, {"fluorescence_transfer", 4},
+      {"epr", 4}, {"theoretical_model", 4}, {"solution_scattering", 4}, {"other", 4}};
+    auto it = ids.find(e.method);
+    return it == ids.end() ? 4 : it->second;
+  }
   bool structureLosses() const { return structure; }
 
   // the MSA (featurizerv2_train.py process_msa_features / construct_paired_msa, structurev2.yaml max_seqs 8192,

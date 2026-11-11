@@ -35,7 +35,8 @@ struct AtomSum {
   Param res, prof, mol, method, mod, dnRes, dnProf;     // [31, C], [32, C], [4, C], [M, C], [2, C], [C], [C]
   bool dn = false;
 };
-struct TokenFlags { const int *isDna, *isRna, *isLigand, *isModified; };   // (each may be null: false everywhere)
+struct TokenFlags { const int *isDna, *isRna, *isLigand, *isModified; int method = 1; };   // (each may be null: false everywhere;
+// method: boltz2's method feature row, const.method_types_ids - X-ray 1, the inference default)
 __global__ void atomSumK(real* tf, const int* aatype, const real* profile, const real* delMean, TokenFlags fl,
                          const real* wRes, const real* wProf, const real* wMol, const real* wMethod, const real* wMod,
                          const real* dnRes, const real* dnProf, int tokens, int C) {
@@ -50,7 +51,7 @@ __global__ void atomSumK(real* tf, const int* aatype, const real* profile, const
   bool dna = fl.isDna && fl.isDna[token];
   if (dnRes && dna) v += (a == 30 ? dnRes[c] : 0) + profile[token * 31 + 30] * dnProf[c];
   int mol = fl.isLigand && fl.isLigand[token] ? 3 : fl.isRna && fl.isRna[token] ? 2 : dna ? 1 : 0;
-  v += wMol[mol * C + c] + wMethod[1 * C + c] + wMod[(fl.isModified && fl.isModified[token] ? 1 : 0) * C + c];
+  v += wMol[mol * C + c] + wMethod[(size_t)fl.method * C + c] + wMod[(fl.isModified && fl.isModified[token] ? 1 : 0) * C + c];
   tf[t] += v;
 }
 // one thread a (table row, channel) over the tokens: the residue, molecule, method, modified and DN tables
@@ -76,7 +77,7 @@ __global__ void atomSumBwdK(const real* d, const int* aatype, const real* profil
   }
   if (k < 31) gRes[(size_t)k * C + c] += acc;
   else if (k < 35) gMol[(size_t)(k - 31) * C + c] += acc;
-  else if (k == 35) gMethod[(size_t)1 * C + c] += acc;
+  else if (k == 35) gMethod[(size_t)fl.method * C + c] += acc;
   else if (k < 38) gMod[(size_t)(k - 36) * C + c] += acc;
   else if (gDnRes) (k == 38 ? gDnRes : gDnProf)[c] += acc;
 }

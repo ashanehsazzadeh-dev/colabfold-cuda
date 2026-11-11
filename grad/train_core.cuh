@@ -157,6 +157,8 @@ struct Example {
   std::vector<double> xt, gm;                  // the truth [atoms * 3] and its resolved mask [atoms]
   std::vector<double> bf;                      // the truth's B-factors [atoms] (0 where the truth file has none)
   std::string permsPath, confsPath, set = "pdb";
+  int copies = 1; bool ion = false;            // (the datapoint's copies in the entry, and whether an ion is in it)
+  std::string method;                          // (the entry's experimental method, make_of3_example.py's)
   // OpenFold3's fresh conformers (make_of3_example.py's conformers.txt: RDKit ETKDGv3 runs, random seeds, per component):
   // a component instance (asym, residue) -> its code, and a code -> conformers, each atom name -> position
   std::map<std::pair<int, int>, std::string> componentOf;
@@ -194,8 +196,11 @@ static void applyFields(Example& e, const std::string& line) {
     else if (k == "conformers") e.confsPath = v;
     else if (k == "set") {
       e.set = v;
-      if (v != "pdb" && v != "monomer" && v != "rna" && v != "disordered") { fprintf(stderr, "example %s: set=%s is not pdb, monomer, rna or disordered\n", e.input.c_str(), v.c_str()); exit(1); }
+      if (v != "pdb" && v != "monomer" && v != "rna" && v != "disordered" && v != "afdb") { fprintf(stderr, "example %s: set=%s is not pdb, monomer, rna, disordered or afdb\n", e.input.c_str(), v.c_str()); exit(1); }
     }
+    else if (k == "copies") e.copies = std::max(1, atoi(v.c_str()));
+    else if (k == "ion") e.ion = atoi(v.c_str()) != 0;
+    else if (k == "method") e.method = v;
     else { fprintf(stderr, "example %s: unknown field %s\n", e.input.c_str(), kv.c_str()); exit(1); }
   }
 }
@@ -369,6 +374,7 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   // (the crop's arrays only: a copy of the whole entry first would move its pair arrays, gigabytes on a large one)
   Example o;
   o.input = e.input; o.truthPath = e.truthPath; o.resolution = e.resolution; o.weight = e.weight; o.preferred = e.preferred;
+  o.copies = e.copies; o.ion = e.ion; o.method = e.method;
   o.dense = e.dense; o.profW = e.profW; o.P = e.P; o.templates = e.templates; o.permsPath = e.permsPath; o.set = e.set;
   o.confsPath = e.confsPath; o.componentOf = e.componentOf; o.conformers = e.conformers;
   o.slots.resize(e.slots.size());
@@ -807,7 +813,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   int sampleBatch = 8;   // the diffusion samples a denoiser pass (--sample-batch; 0, --sample-batch=auto: as many as the room holds)
   int maxRecycles = -1;  // a step runs 1 + U{0..max} cycles (--max-recycles; the recipe's: OpenFold3's num_recycles 3)
   int checkBatch = -1;
-  int steps = 30, samples = 48, batch = 1, crop = 384, saveEvery = 0, checkCkpt = -1, checkPerm = -1, checkBf16 = -1, checkConfs = -1, checkChunk = -1, checkTcBwd = -1; std::string init = "bundle";
+  int steps = 30, samples = 48, batch = -1, crop = -1, saveEvery = 0, checkCkpt = -1, checkPerm = -1, checkBf16 = -1, checkConfs = -1, checkChunk = -1, checkTcBwd = -1; std::string init = "bundle";
   bool dropout = true, dropInFixed = false, bf16Trunk = false, bf16Confidence = false, offloadPairs = false;
   double transitionChunkM = 64;
   int world = 1, rank = 0; std::string dp = "nccl", rendezvous;      // data parallel (of3dist.cuh)
@@ -874,6 +880,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   if (!rec.configure(family, !sourceDir.empty())) return 1;
   if (!samplesSet) samples = rec.samples;
   if (!lrSet) lrMax = rec.maxLr;
+  if (crop < 0) crop = rec.crop;
+  // (the recipe's global batch - OpenFold3's 256, 8 devices x 32 nodes - over the ranks)
+  if (batch < 0) batch = std::max(1, rec.batch / std::max(1, world));
   // (the recipe's precision - float32 throughout unless --bf16 / --bf16-confidence; --fp32 says so outright)
   if (!precisionSet) { bf16Trunk = rec.bf16Trunk; bf16Confidence = rec.bf16Confidence; }
 #ifdef GRAD_F64
@@ -1563,6 +1572,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     memPhase("step start");
     rPrep_.reset();
     Dev d; { g::Range r_("step.upload"); upload(d, e, padded, qblock, S); }
+    d.flags.method = rec.methodId(full);   // (boltz2's method feature: the recipe's reading of the entry)
     memPhase("example uploaded");
     Acts a = makeActs(n, S, offloadPairs);
     memPhase("activations");
@@ -2245,7 +2255,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       const of3::Layout Lay = layoutOf(e);
       const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
       const int Sv = rec.msaRows(e);
-      Dev d; upload(d, e, padded, qblock, Sv);
+      Dev d; upload(d, e, padded, qblock, Sv); d.flags.method = rec.methodId(full);
       if (rec.pairedFlags) { d.pairedRow = (unsigned char*)d.zeros(((size_t)Sv + sizeof(g::real)) / sizeof(g::real)); d.flagPaired = true; }
       Acts a = makeActs(n, d.S, offloadPairs);
       cycles(d, a, rec.valCycles, [&] { putMsa(d, e, rec.cycleRows(e, gen, Sv)); });
@@ -2308,16 +2318,36 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   for (auto& sg : M.segs) if (sg.bundle && sg.device) { GK(cudaFree(sg.device)); sg.device = nullptr; }
   trimPool();
   memPhase("training starts");
-  std::vector<double> cum; double totalW = 0;
-  for (auto& e : examples) { totalW += e.weight; cum.push_back(totalW); }
+  // the draw: a dataset by the recipe's mixture (setWeight: OpenFold3's weighted-pdb 0.5, monomer distillation 0.5,
+  // disordered 0.02, RNA 0.05; the sets the examples hold, renormalised; a negative weight - Protenix's - no mixture,
+  // every line by its own), then a line within it by the recipe's lineWeight
+  std::map<std::string, std::vector<size_t>> bySet; std::map<std::string, std::vector<double>> cumOf;
+  bool mixed = false;
+  for (size_t i = 0; i < examples.size(); ++i) {
+    const double w = rec.lineWeight(examples[i]);
+    if (!(w > 0)) continue;
+    const std::string s = rec.setWeight(examples[i].set) < 0 ? std::string("*") : examples[i].set;
+    mixed = mixed || s != "*";
+    bySet[s].push_back(i); cumOf[s].push_back((cumOf[s].empty() ? 0 : cumOf[s].back()) + w);
+  }
+  std::vector<std::string> sets; std::vector<double> setCum;
+  for (auto& [s, idx] : bySet) {
+    const double w = s == "*" ? 1.0 : rec.setWeight(s);
+    if (w > 0) { sets.push_back(s); setCum.push_back((setCum.empty() ? 0 : setCum.back()) + w); }
+  }
+  if (sets.empty()) { fprintf(stderr, "%s: no example the recipe would draw (its set and line weights all zero)\n", PROG); return 1; }
+  if (mixed) { printf("datasets:"); for (size_t k = 0; k < sets.size(); ++k) printf(" %s %.3f (%zu)", sets[k].c_str(), (setCum[k] - (k ? setCum[k - 1] : 0)) / setCum.back(), bySet[sets[k]].size()); printf("\n"); }
   int inBatch = 0;
   if (profileStep) prof::init();
   for (int step = 0; step < steps; ++step) {
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::start(); }
     stepIndex = opt.step * batch + inBatch;
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventRecord(e0, STREAM);
-    const double u = std::uniform_real_distribution<double>(0, totalW)(rng);
-    const size_t pick = std::lower_bound(cum.begin(), cum.end(), u) - cum.begin();
+    const double us = std::uniform_real_distribution<double>(0, setCum.back())(rng);
+    const std::string& set = sets[std::min(sets.size() - 1, (size_t)(std::lower_bound(setCum.begin(), setCum.end(), us) - setCum.begin()))];
+    const auto& cum = cumOf[set];
+    const double u = std::uniform_real_distribution<double>(0, cum.back())(rng);
+    const size_t pick = bySet[set][std::min(cum.size() - 1, (size_t)(std::lower_bound(cum.begin(), cum.end(), u) - cum.begin()))];
     ps.zeroGrad();
     const auto run = runExample(examples[std::min(pick, examples.size() - 1)], true, false, samples, rng);
     const Losses& L = run.first; const bool confOn = run.second;

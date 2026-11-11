@@ -163,7 +163,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
            n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
       fixtures/6mrr-crystal.pdb > $ex/truth.txt
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
-    run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --check-ckpt=0 --smoke
+    run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --check-ckpt=0 --smoke
     # the batched diffusion samples against one at a time: the same function to 1e-14 in float64, a reordering in float32
     run grad/train-of3-f64 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
     run grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
@@ -177,7 +177,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     else echo "== the truth's permutation: no ~/venv (gemmi, RDKit) here"; fi
     # data parallel (of3dist.cuh), two ranks sharing this GPU through the file transport: their weights must stay one set
     rdv=$(mktemp -d /dev/shm/of3-rdv-XXXX)
-    for r in 0 1; do grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=2 --samples=2 --lr=1e-4 --warmup=1 \
+    for r in 0 1; do grad/train-of3 --bundle=$1 --family=$2 --examples=$ex/example.txt --steps=2 --samples=2 --lr=1e-4 --warmup=1 --batch=1 \
       --world=2 --rank=$r --dp=files --rendezvous=$rdv > /dev/null 2> $rdv.r$r & done
     wait; grep -h "checksum" $rdv.r0 $rdv.r1; grep -q "OUT OF SYNC" $rdv.r0 $rdv.r1 && fail=1; grep -q "in sync" $rdv.r0 || fail=1
     rm -rf $rdv $rdv.r0 $rdv.r1
@@ -225,7 +225,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       else echo "== boltz2 --source: no map (the checkpoint ~/.boltz/boltz2_conf.ckpt, ~/beta/af3am-src or ~/.venv-lfjax missing)"; fi
     fi
     # (OpenFold3's recipe on the family's parameters - Boltz-2's own behind its bundle with --source)
-    run grad/train-of3 --bundle=$1 --family=$2 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-of3 --bundle=$1 --family=$2 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --batch=1 --smoke
     # ...and Boltz-2's recipe (train-boltz2): its structure stage, then its confidence stage - the head alone trained,
     # every other tensor's bytes unchanged
     if [ -n "$src" ]; then

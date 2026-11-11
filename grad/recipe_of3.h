@@ -14,7 +14,12 @@
 struct Of3Recipe {
   static constexpr const char* prog = "train-of3";
   static constexpr const char* defaultFamily = "openbind0";
-  int samples = 48, maxRecycles = 3; long warmup = 1000; double maxLr = 1.8e-3;
+  int samples = 48, maxRecycles = 3, crop = 384, batch = 256; long warmup = 1000; double maxLr = 1.8e-3;   // (batch: the global one)
+  // --stage (examples/training_yamls): initial (the default) - crop 384, 48 samples, smooth LDDT 4, bond 0, the
+  // disordered set's diffusion terms protein-only; finetune1 / finetune2 - crops 640 / 768, 32 samples, bond 4,
+  // smooth LDDT 0, the disordered set's whole (disable_non_protein_diffusion_weights false), disordered 0.01 / 0.02;
+  // finetune3 (train_confidence_only) - the confidence heads alone on weighted-pdb, crop 768, PAE at 1e-4
+  std::string stage = "initial";
   double confidenceDropout = 0.25;   // (the confidence head's pairformer, as every pairformer-style stack)
   bool dropoutLines = false;         // (OpenFold's DropoutRowwise / Columnwise masks)
   // (of3train.cuh's rules, all OpenFold3's off: grad_manager's per-sample clip and participation mean, a zeroed gradient
@@ -31,14 +36,44 @@ struct Of3Recipe {
   of3::DiffusionWeights DW;
 
   bool arg(const char* a) {
-    if (!strncmp(a, "--bond=", 7)) { DW.bond = atof(a + 7); return true; }
+    if (!strncmp(a, "--bond=", 7)) { DW.bond = atof(a + 7); bondSet = true; return true; }
+    if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
     return false;
   }
-  bool configure(const std::string&, bool) { return true; }
+  bool bondSet = false;
+  bool configure(const std::string&, bool) {
+    if (stage == "initial") return true;
+    if (stage != "finetune1" && stage != "finetune2" && stage != "finetune3") {
+      fprintf(stderr, "%s: --stage=%s: initial, finetune1, finetune2 or finetune3\n", prog, stage.c_str()); return false;
+    }
+    crop = stage == "finetune1" ? 640 : 768;
+    if (stage != "finetune3") { samples = 32; DW.lddt = 0; if (!bondSet) DW.bond = 4; }
+    return true;
+  }
+  // (finetune3: the confidence heads alone train - every other tensor held - and no structure loss)
+  bool structureLosses() const { return stage != "finetune3"; }
+  double setWeight(const std::string& set) const {
+    if (stage == "finetune3") return set == "pdb" ? 1.0 : 0.0;
+    if (set == "pdb") return 0.5;
+    if (set == "monomer") return 0.5;          // (long 0.495 + short 0.005 monomer distillation)
+    if (set == "disordered") return stage == "finetune1" ? 0.01 : 0.02;
+    if (set == "rna") return 0.05;
+    return 0;
+  }
+  double lineWeight(const Example& e) const { return e.weight; }
+  int methodId(const Example&) const { return 1; }
   bool samplers(Sampler&, Sampler&) { return true; }
-  bool optimizer(const OptimizerSetup&) { return true; }
+  bool optimizer(const OptimizerSetup& o) {
+    if (stage != "finetune3") return true;
+    int held = 0;
+    for (size_t i = 0; i < o.ps.all.size(); ++i) {
+      const std::string& nm = o.ps.all[i]->name;
+      if (nm.compare(0, 11, "confidence.") && nm.compare(0, 18, "confidence_module.")) { o.opt.frozen[i] = 1; ++held; }
+    }
+    printf("OpenFold3's finetune3 (train_confidence_only): %d of %zu tensors held\n", held, o.ps.all.size());
+    return true;
+  }
   bool rollOut() const { return true; }
-  bool structureLosses() const { return true; }
 
   // ---- the MSA. The step's (subsample_main, sample_processing/msa.py - before the cycles, after the crop): each chain's
   // main MSA - its rows past the paired block, a residue of it aligned - cut to k ~ U{1..N} of its N rows, chosen at
@@ -90,7 +125,7 @@ struct Of3Recipe {
   Ex begin(const Example& full, const Example& e, const of3::Layout&) const {
     Ex x;
     x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0 && full.set == "pdb";
-    if (full.set == "disordered") {
+    if (full.set == "disordered" && stage == "initial") {
       x.lossAtom.assign(e.atoms(), 0);
       for (int t = 0; t < e.n; ++t) if (!e.isDna[t] && !e.isRna[t] && !e.isLigand[t]) for (int k = 0; k < e.dense; ++k) x.lossAtom[(size_t)t * e.dense + k] = 1;
     }

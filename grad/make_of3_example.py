@@ -287,6 +287,7 @@ def main():
 
     sequences, truth = [], []
     kinds, heavy = [], []    # each job chain's molecule type, and its resolved heavy atoms (for the interfaces)
+    ents, ions = [], []      # each job chain's entity, and whether it is an ion (a ligand chain of one heavy atom)
     components = []          # (chain index, residue index, component code): what the permutations are written for
     ids = chain_ids()
     # label_asym_id chains (a gemmi subchain is one), polymers first and then the rest, each in file order: the
@@ -331,7 +332,7 @@ def main():
                 elif kind == "rna" and not a.search:
                     entry["unpairedMsa"] = ""
                 sequences.append({kind: entry})
-                kinds.append("nuc" if kind in ("dna", "rna") else "prot"); heavy.append([])
+                kinds.append("nuc" if kind in ("dna", "rna") else "prot"); heavy.append([]); ents.append(ent.name); ions.append(False)
                 for pos in sorted(mons): components.append((index, pos, mons[pos]))
                 for res in sub:
                     if res.label_seq is None: continue
@@ -343,7 +344,8 @@ def main():
             else:
                 codes = [res.name for res in sub]
                 sequences.append({"ligand": {"id": jid, "ccdCodes": codes}})
-                kinds.append("ligand"); heavy.append([])
+                kinds.append("ligand"); heavy.append([]); ents.append(ent.name)
+                ions.append(len(codes) == 1 and sum(1 for at in sub[0] if at.element.name != "H") == 1)
                 for k, res in enumerate(sub, start=1):
                     components.append((index, k, res.name))
                     for atom in res:
@@ -360,7 +362,9 @@ def main():
     if os.path.exists(a.ccd): cmd.append(f"--ccd={a.ccd}")
     # (the featuriser's ColabFold MMseqs2 search: the protein chains' alignments, and their template hits - every
     # chain's best four, which train-of3 then draws from per step; an entry with no protein chain has nothing to search)
-    if a.search and "prot" in kinds: cmd += ["--search"] + ([] if a.rcsb_templates else ["--search-templates"])
+    # (templates only with --rcsb-templates: the search's own hits carry no release-date cutoff, and a training
+    # entry's templates must predate it - AF3 SI 2.4)
+    if a.search and "prot" in kinds: cmd += ["--search"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
     if r.returncode: sys.exit(r.returncode)
@@ -380,6 +384,9 @@ def main():
         for chain, res, code in components:
             p = perm_of.get(code)
             if p: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
+    # the experimental method (Boltz-2's method feature, const.method_types_ids: lower case, spaces as underscores)
+    methods = block.find_values("_exptl.method")
+    method = str(methods[0]).strip("'\"").lower().replace(" ", "_") if methods else ""
     # the resolution, which gates the confidence losses (OpenFold3: 0.1 to 4.0 A, none outside or without one)
     res = st.resolution if st.resolution and st.resolution > 0 else None
     # the datapoints (AF3 SI 2.5.1, OpenFold3's WeightedPDBDataset): every chain, and every pair of chains with heavy
@@ -387,21 +394,28 @@ def main():
     import numpy as np
     base = (f"{os.path.abspath(os.path.join(a.out, 'input'))} {os.path.abspath(os.path.join(a.out, 'truth.txt'))}"
             + (f" resolution={res:.2f}" if res else "") + f" perms={os.path.abspath(os.path.join(a.out, 'perms.txt'))} conformers={os.path.abspath(os.path.join(a.out, 'conformers.txt'))}"
-            + f" set={a.set}")
+            + f" set={a.set}" + (f" method={method}" if method else ""))
     a_of = {"prot": 3.0, "nuc": 3.0, "ligand": 1.0}
+    # (each datapoint's copies - the chains of its entity, or the contacting chain pairs of its entity pair - and
+    # whether an ion is in it: Protenix divides a weight by the first and never samples the second, dataset.py)
     lines = []
     if a.whole:
         lines.append(base)
     else:
         for i, k in enumerate(kinds):
-            if heavy[i]: lines.append(f"{base} preferred={i + 1} weight={0.5 / a.n_clust * a_of[k]:.4g}")
+            if heavy[i]: lines.append(f"{base} preferred={i + 1} weight={0.5 / a.n_clust * a_of[k]:.4g} copies={ents.count(ents[i])} ion={int(ions[i])}")
         xyz = [np.array(h) if h else np.zeros((0, 3)) for h in heavy]
+        faces = []
         for i in range(len(kinds)):
             for j in range(i + 1, len(kinds)):
                 if not len(xyz[i]) or not len(xyz[j]): continue
                 d = np.sqrt(((xyz[i][:, None, :] - xyz[j][None, :, :]) ** 2).sum(-1)).min()
-                if d < 5.0:
-                    lines.append(f"{base} preferred={i + 1},{j + 1} weight={1.0 / a.n_clust * (a_of[kinds[i]] + a_of[kinds[j]]):.4g}")
+                if d < 5.0: faces.append((i, j))
+        pair_of = lambda i, j: tuple(sorted((ents[i], ents[j])))
+        for i, j in faces:
+            copies = sum(1 for p, q in faces if pair_of(p, q) == pair_of(i, j))
+            lines.append(f"{base} preferred={i + 1},{j + 1} weight={1.0 / a.n_clust * (a_of[kinds[i]] + a_of[kinds[j]]):.4g}"
+                         f" copies={copies} ion={int(ions[i] or ions[j])}")
     with open(os.path.join(a.out, "example.txt"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"{len(sequences)} chains, {len(truth)} resolved atoms -> {a.out}")
