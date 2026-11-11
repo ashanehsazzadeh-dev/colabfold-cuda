@@ -365,8 +365,9 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   watched failing without the tie-break noise (569) and with metals kept (1 of 137 contiguous). Still OpenFold3's: the
   truth's permutation (`of3perm.h`; Protenix's is its own chain and atom permutation, matched to the mini-rollout too -
   not yet held to it) and the sampler (AF3's, the bundle's, as Protenix's inference). Not emulated: Adam's coupled
-  `weight_decay` 1e-8, and the scheduler's first decay one step later than Protenix's. 🔴 **Protenix's README says the
-  Protenix-v2 WEIGHTS are proprietary** ("not released under any open-source license"); the code is Apache 2.0.
+  `weight_decay` 1e-8, and the scheduler's first decay one step later than Protenix's. Protenix's README now calls the
+  Protenix-v2 weights proprietary; they were first released fully open, and that release is the one used here -
+  cleared by the user's lawyers (2026-11-11). The code is Apache 2.0.
 - **Boltz-2** - composed here too: its target_feat (the encoder's columns plus six token tables, `targetFeatAtomOnly`)
   and its fused template features (each slot's sparse feature rows, cropped with the rest; training's template draw
   keeps k = U{0..l} of the real slots whole, the rest weighing zero - a fused row carries both residues' restypes
