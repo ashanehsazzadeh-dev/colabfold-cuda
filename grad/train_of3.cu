@@ -291,7 +291,7 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
   // what the truth's permutation reads (of3perm.h): the whole entry's molecules, centres, names and symmetric namings
   {
     of3::PermInput& P = e.perm;
-    P.n = n; P.dense = e.dense; P.ent = e.ent; P.sym = e.sym; P.asym = e.asym; P.ri = e.ri; P.xt = e.xt; P.gm = e.gm; P.bf = e.bf;
+    P.n = n; P.dense = e.dense; P.ent = e.ent; P.sym = e.sym; P.asym = e.asym; P.ri = e.ri; P.xt = e.xt; P.gm = e.gm;
     const of3::Layout L = of3::makeLayout(n, e.dense, e.predMask.data(), e.names.data(), e.isDna.data(), e.isRna.data(),
                                           e.isLigand.data(), e.isMod.data(), e.asym.data(), nullptr);
     P.molTok.assign(n, 0); P.centre.assign(n, -1); P.ligand.assign(n, 0);
@@ -599,7 +599,7 @@ static of3::PermInput subsetPerm(const of3::PermInput& P, const std::vector<int>
     o.centre.push_back(P.centre[t] < 0 ? -1 : P.centre[t] - t * P.dense + (int)(o.ent.size() - 1) * P.dense);
     for (int s = 0; s < P.dense; ++s) {
       const size_t i = (size_t)t * P.dense + s;
-      o.name.push_back(P.name[i]); o.gm.push_back(P.gm[i]); if (!P.bf.empty()) o.bf.push_back(P.bf[i]);
+      o.name.push_back(P.name[i]); o.gm.push_back(P.gm[i]);
       for (int q = 0; q < 3; ++q) o.xt.push_back(P.xt[i * 3 + q]);
     }
   }
@@ -1563,6 +1563,10 @@ int main(int argc, char** argv) {
     }
     // the mini-rollout, and on it the truth's permutation (model.py: before every loss of the step)
     std::vector<double> xp;
+    // (--losses=boltz2: the permutation is the CONFIDENCE head's truth alone - Boltz-2 corrects symmetry for its
+    // confidence losses (get_true_coordinates) and noises, scores and bins the diffusion and distogram against the truth
+    // as featurised: AtomDiffusion.forward takes feats["coords"], the distogram target is binned in the featuriser)
+    std::vector<double> xtC, gmC;
     {
       g::Scratch sc;
       g::Range r_("rollout");
@@ -1621,7 +1625,8 @@ int main(int argc, char** argv) {
       GK(cudaEventRecord(confCopied, STREAM));
       // the truth's permutation on the rollout (model.py: before every loss of the step) - on the host while the
       // device runs the head's forward, which reads the rollout and not the truth; then the losses that read both
-      { g::Range rp_("permute"); of3::permuteTruth(gtPerm, keep, xp, e.xt, e.gm, nullptr, &e.bf); }
+      { g::Range rp_("permute"); if (boltzLoss) of3::permuteTruth(gtPerm, keep, xp, xtC, gmC, nullptr);
+        else of3::permuteTruth(gtPerm, keep, xp, e.xt, e.gm, nullptr); }
       distFuture = std::async(std::launch::async, [&, hLog, bins = dh.bins] {
         GK(cudaEventSynchronize(distCopied));
         std::vector<double> gd(nn * bins, 0);
@@ -1635,10 +1640,10 @@ int main(int argc, char** argv) {
         GK(cudaEventSynchronize(confCopied));
         std::vector<double> gPl(nPl, 0), gPde(nPd, 0), gPae(nPd, 0), gRs(nRs, 0);
         if (boltzLoss) {      // (token level: each token's logits at its slot 0 of the bundle's tiled heads)
-          L.plddt = b2::plddtLoss(B2, xp, e.xt, e.gm, hPl, ch.PB, (size_t)ch.dense * ch.PB, w, gPl.data());
-          L.pde = b2::pdeLoss(B2, xp, e.xt, e.gm, hPde, ch.NB, w, gPde.data());
-          L.pae = b2::paeLoss(B2, xp, e.xt, e.gm, hPae, ch.NB, w, gPae.data());
-          L.resolved = b2::resolvedLoss(B2, e.gm, hRs, (size_t)ch.dense * 2, w, gRs.data());
+          L.plddt = b2::plddtLoss(B2, xp, xtC, gmC, hPl, ch.PB, (size_t)ch.dense * ch.PB, w, gPl.data());
+          L.pde = b2::pdeLoss(B2, xp, xtC, gmC, hPde, ch.NB, w, gPde.data());
+          L.pae = b2::paeLoss(B2, xp, xtC, gmC, hPae, ch.NB, w, gPae.data());
+          L.resolved = b2::resolvedLoss(B2, gmC, hRs, (size_t)ch.dense * 2, w, gRs.data());
         } else {
           L.plddt = of3::plddtLoss(Lay, xp, e.xt, e.gm, hPl, ch.PB, w, gPl.data());
           L.pde = of3::pdeLoss(Lay, xp, e.xt, e.gm, hPde, ch.NB, w, gPde.data());

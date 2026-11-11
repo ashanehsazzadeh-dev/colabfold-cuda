@@ -369,9 +369,13 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   `dist_bin_pairwise_embed`: 3,518 of 5,035 tensors decay); and the B-factor head trained - a Linear on the trunk's
   single the port has no tensor for, so its forward and gradients are the trainer's own, on the map's carried values,
   its cotangent into the trunk. The truth file carries each atom's B-factor (make_of3_example.py writes a sixth column;
-  one without it masks the loss out) and the truth's permutation carries it with its atom. Still not Boltz-2's: its
-  symmetry correction (OpenFold3's permutation is used, before every loss), its crops and its data - the training
-  pipeline is not public ("coming soon" in its docs). The released checkpoint's last stage trained the confidence
+  one without it masks the loss out). 🔴 **The truth's permutation reaches the confidence losses alone**, as Boltz-2's
+  symmetry correction does (`get_true_coordinates`, for `confidence_loss`): it noises, scores and bins the diffusion
+  and distogram against the truth as featurised (`AtomDiffusion.forward` takes `feats["coords"]`; the distogram target
+  is binned in the featuriser), where OpenFold3 permutes before every loss - and this trainer did so for Boltz-2 too
+  until 2026-11-11. Still not Boltz-2's: the confidence truth is chosen by OpenFold3's permutation where Boltz-2 takes
+  the symmetric naming of best lDDT against each sample (`minimum_lddt_symmetry_coords`), its crops and its data - the
+  training pipeline is not public ("coming soon" in its docs). The released checkpoint's last stage trained the confidence
   module alone (`structure_prediction_training` false); this is the full recipe. `--source`'s set-up is 2.7 s: it read
   each port tensor's slice of the bundle through a table of the map expanded element by element, and kept the last
   eight - while a stacked tensor (64 pairformer blocks in one) is read a block at a time by dozens of port tensors in
