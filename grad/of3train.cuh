@@ -6,7 +6,7 @@
 //                         zero leaves the confidence head out, of the norm and of the count) and added to an
 //                         accumulator; at the step each parameter's sum divided by how many examples it took part in
 //   Adam                  torch.optim.Adam, betas (0.9, 0.95), eps 1e-8, no weight decay - or AdamW's decoupled decay
-//                         a tensor (`decay`, setDecay: Boltz-2's 0.003 with its exclusions, train-of3 --losses=boltz2),
+//                         a tensor (`decay`, setDecay: Boltz-2's 0.003 with its exclusions, train-boltz2, recipe_boltz2.h),
 //                         w (1 - lr wd) before the step as torch.optim.AdamW applies it
 //   AlphaFoldLRScheduler  lr = base + step / warmup * max through the warmup (1000 steps from 0), max on the plateau,
 //                         max * 0.95^(floor((step - 50000) / 50000) + 1) past step 50000; max 1.8e-3

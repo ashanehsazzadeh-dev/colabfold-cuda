@@ -1,0 +1,82 @@
+// OpenFold3's training recipe (openfold3/projects/of3_all_atom), for train_core.cuh - grad/train-of3. The network, the
+// sample batching, the optimiser and the checkpoints are the core's; this is what OpenFold3 decides about them:
+//   the crop      its dataset settings (dataset_configs.py): the distillation sets (monomer, rna) 0.25 contiguous /
+//                 0.75 spatial with no chain crop, the others the core's 0.2 / 0.4 / 0.4 after a chain crop
+//   the rollout   AF3's sampler as the bundle has it, 20 steps; on it the truth's permutation (of3perm.h: which copy of
+//                 a repeated molecule, which naming of a symmetric component), used by every loss after
+//   the losses    of3loss.h, held to a transcription of openfold3/core/loss (of3_loss_oracle.py, 1e-14):
+//                 4 (w(t) mse + smooth LDDT) + bond (--bond, 0), 0.03 distogram, 1e-4 each confidence term - the
+//                 confidence terms zero for a structure outside 0.1-4.0 A (or with no resolution) or not from the PDB,
+//                 its head then left out of the step; the disordered set's diffusion terms over protein alone
+//   the update    Adam (0.9, 0.95), max lr 1.8e-3, no weight decay
+#pragma once
+
+struct Of3Recipe {
+  static constexpr const char* prog = "train-of3";
+  static constexpr const char* defaultFamily = "openbind0";
+  int samples = 48; double maxLr = 1.8e-3;
+  static constexpr double distWeight = 3e-2, confWeight = 1e-4;
+  of3::DiffusionWeights DW;
+
+  bool arg(const char* a) {
+    if (!strncmp(a, "--bond=", 7)) { DW.bond = atof(a + 7); return true; }
+    return false;
+  }
+  bool configure(const std::string&, bool) { return true; }
+  bool samplers(Sampler&, Sampler&) { return true; }
+  bool optimizer(const OptimizerSetup&) { return true; }
+  bool rollOut() const { return true; }
+  bool structureLosses() const { return true; }
+
+  CropPlan cropPlan(const Example& full) const {
+    if (full.set == "monomer" || full.set == "rna") return CropPlan{CropWeights{0.25, 0.75, 0.0}, false};
+    return CropPlan{};
+  }
+  struct Ex { bool confOn = false; std::vector<double> lossAtom; };   // (lossAtom: the disordered set's protein atoms)
+  Ex begin(const Example& full, const Example& e, const of3::Layout&) const {
+    Ex x;
+    x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0 && full.set == "pdb";
+    if (full.set == "disordered") {
+      x.lossAtom.assign(e.atoms(), 0);
+      for (int t = 0; t < e.n; ++t) if (!e.isDna[t] && !e.isRna[t] && !e.isLigand[t]) for (int k = 0; k < e.dense; ++k) x.lossAtom[(size_t)t * e.dense + k] = 1;
+    }
+    return x;
+  }
+  g::real* trunkSingleHead(Ex&, const Example&, Dev&, const g::real*, int, bool, Losses&) { return nullptr; }
+  int rolloutSteps(bool, std::mt19937_64&, Sampler&) const { return 20; }
+  // (model.py: the permuted truth before every loss of the step - in place, so the distogram and diffusion read it too)
+  void confidenceTruth(Ex&, const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp, Example& e,
+                       std::mt19937_64&) const {
+    of3::permuteTruth(P, keep, xp, e.xt, e.gm, nullptr);
+  }
+  double distogramLoss(const Ex&, const Example& e, const of3::Layout& Lay, const g::real* lg, int bins, double* gd) const {
+    return of3::distogramLoss(Lay, e.xt, e.gm, lg, bins, distWeight, gd);
+  }
+  // lg: pLDDT, PDE, PAE, resolved (null where the head has none); g the same four's gradients
+  void confidenceLosses(const Ex&, const Example& e, const of3::Layout& Lay, const g::af3::ConfidenceHead& ch,
+                        const std::vector<double>& xp, const g::real* const lg[4], double w, std::vector<double>* const gr[4], Losses& L) const {
+    L.plddt = of3::plddtLoss(Lay, xp, e.xt, e.gm, lg[0], ch.PB, w, gr[0]->data());
+    L.pde = of3::pdeLoss(Lay, xp, e.xt, e.gm, lg[1], ch.NB, w, gr[1]->data());
+    L.pae = of3::paeLoss(Lay, xp, e.xt, e.gm, lg[2], ch.NB, w, gr[2]->data());
+    if (lg[3]) L.resolved = of3::resolvedLoss(Lay, e.gm, lg[3], w, gr[3]->data());
+  }
+  std::vector<double> lddtMask(const Ex& x, const Example& e) const {
+    std::vector<double> m(e.gm); if (!x.lossAtom.empty()) for (size_t i = 0; i < m.size(); ++i) m[i] *= x.lossAtom[i];
+    return m;
+  }
+  void diffusionLoss(const Ex& x, const Example& e, const of3::Layout& Lay, const std::vector<double>& xp, double sigma,
+                     std::vector<double>& dx, int nSamples, const std::function<double(double, std::vector<double>*)>& smooth,
+                     Losses& L) const {
+    auto D = of3::diffusionLoss(Lay, xp, e.xt, e.gm, sigma, DW, &dx, 1.0 / nSamples, smooth, x.lossAtom.empty() ? nullptr : &x.lossAtom);
+    L.mse += D.mse / nSamples; L.bond += D.bond / nSamples; L.lddt += D.lddt / nSamples; L.diffusion += D.total / nSamples;
+  }
+  double total(const Losses& L, bool confOn) const {
+    return L.diffusion + distWeight * L.distogram + (confOn ? confWeight * (L.plddt + L.pde + L.pae + L.resolved) : 0);
+  }
+  void afterScatter() {}
+  std::string logExtra(const Losses&) const { return ""; }
+  // --smoke: the loss above its floor (smooth LDDT's, at its weight) must halve
+  double smokeAbove(const Losses& L, double lddtFloor) const { return L.total - DW.lddt * lddtFloor; }
+  void smokeStart() {}
+  int smokeEnd(double, double) { return -1; }   // (-1: the core's verdict)
+};

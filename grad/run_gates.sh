@@ -37,6 +37,7 @@ build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
+build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/test-of3loss -O2 grad/test_of3loss.cu
 build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
@@ -210,10 +211,13 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       if [ -f $map/model.idx ]; then src=--source=$map
       else echo "== boltz2 --source: no map (the checkpoint ~/.boltz/boltz2_conf.ckpt, ~/beta/af3am-src or ~/.venv-lfjax missing)"; fi
     fi
+    # (OpenFold3's recipe on the family's parameters - Boltz-2's own behind its bundle with --source)
     run grad/train-of3 --bundle=$1 --family=$2 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
-    # ...and Boltz-2's confidence stage: the head alone trained, every other tensor's bytes unchanged
+    # ...and Boltz-2's recipe (train-boltz2): its structure stage, then its confidence stage - the head alone trained,
+    # every other tensor's bytes unchanged
     if [ -n "$src" ]; then
-      run grad/train-of3 --bundle=$1 --family=$2 $src --stage=confidence --examples=$ex/example.txt --steps=20 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-boltz2 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=20 --lr=1e-4 --warmup=1 --smoke
     fi
   fi
 done

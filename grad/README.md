@@ -59,7 +59,16 @@ Every CUDA model's forward now has a backward here; what is not is said in each 
 constant input to the denoiser, a template's geometry and a sampler's coordinates take no gradient).
 
 Also: AdamW (`adam.cuh`); `train-af2-smoke` - real weights perturbed 10% and trained back, loss 918 -> 14.7 in 60
-steps. `train-of3` - **OpenFold3's training, in CUDA** (OpenBind-0 is OpenFold3 v0.5.0, so the recipe is its own, read from
+steps. 🔴 **Training is one core and a recipe per method, each its own binary** (2026-11-11): `train_core.cuh` holds
+what every method shares - the network composed from the bundle, the example's preparation, the step, the sample
+batching and memory planning, the optimiser, the checkpoints, data parallelism, validation - as a template over a
+recipe, which decides only what is the method's: its crop settings, the rollout's sampler and steps, the truth each loss
+reads, the losses and their weights, which parameters train, its learning rate, its smoke gate's question.
+`train-of3` is OpenFold3's recipe (`recipe_of3.h`), `train-boltz2` Boltz-2's (`recipe_boltz2.h`, below); each takes
+only its own flags (`--bond` the first, `--stage` the second) and refuses the other's by name. There is no AlphaFold 3
+recipe - DeepMind never published its training - so AF3's parameters train by OpenFold3's. The split moved no number:
+the smoke runs read as they did, 6MRR af3 0.3598 -> 0.1206, boltz2 0.330 -> 0.075 and 1.350 -> 1.135.
+`train-of3` - **OpenFold3's training, in CUDA** (OpenBind-0 is OpenFold3 v0.5.0, so the recipe is its own, read from
 aqlaboratory/openfold-3 at `~/beta/of3-src`): the family's whole training network composed from its bundle (target_feat,
 the trunk embedder, the template term - which weighs even with no template, its padded slots' restype zero being a
 one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the confidence head) and trained as
@@ -308,15 +317,15 @@ from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding
   rollout of 5 x 200 steps, each sample's truth permuted, all-atom lDDT (mean, best, the confidence head's top-ranked).
   The pretrained bundle reads 0.831 on 6MRR and 0.846 on 5K9P from their sequences alone.
 
-**The other AF3-lineage families through train-of3** (`--family=`): OpenFold3's recipe, so far, on another family's
-network. The composition check (the trunk against af3's runTrunk, pass 0 and three recycled passes) and the smoke
+**The other AF3-lineage families through train-of3** (`--family=`): OpenFold3's recipe on another family's network -
+and Boltz-2's own through `train-boltz2`. The composition check (the trunk against af3's runTrunk, pass 0 and three recycled passes) and the smoke
 gate (6MRR, 20 steps: the loss above its floor must halve):
 
 | family | trunk against the port (pair, single) | loss above its floor, 20 steps |
 |---|---|---|
 | openbind0 | (above) | (above) |
 | af3 (`model-af3-full-f32`) | 3.2e-7, 1.3e-7 | 0.360 -> 0.121 |
-| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.330 -> 0.075 (Boltz-2's structure stage; OpenFold3's losses read 0.331 -> 0.092); `--stage=confidence` 1.350 -> 1.135, the held tensors unchanged |
+| boltz2 (`model-boltz2-f32`, `--source`) | 4.0e-7, 6.7e-7 | 0.330 -> 0.075 (`train-boltz2`, its structure stage; `train-of3`'s OpenFold3 losses read 0.331 -> 0.092); `train-boltz2 --stage=confidence` 1.350 -> 1.135, the held tensors unchanged |
 
 - **AlphaFold 3** - its bundle is af3.bin's own parameters (no tensor tied, nothing derived but the Fourier embedding's
   constants and five zero tensors the input embedder's encoder never reads), so its tensors are the parameters as they
@@ -347,7 +356,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   holds (`requires_grad` off: the noise embedding and both contact encodings) are frozen. Read only for their values:
   the contact conditioning and the cyclic row (no constraint, no cyclic chain here), and the restype rows 0 (padding)
   and 32 (DN) - 🔴 this bundle predates the converter's `boltz2_dn_*` tensors, so a DNA `N` folds with the wrong row.
-  **And it trains on Boltz-2's own losses** (`boltz2loss.h`, `--losses=boltz2`, the default with `--source`), held by
+  **And `train-boltz2` trains it on Boltz-2's own losses** (`boltz2loss.h`, in `recipe_boltz2.h`), held by
   `test-boltz2loss` + `boltz2_loss_oracle.py` to **boltz 2.2.1's own loss functions**, imported and called
   (`AtomDiffusion.compute_loss`, `distogram_loss`, `confidence_loss` at token level with `alpha_pae` 1,
   `bfactor_loss_fn`) on the kitchen sink featurised for boltz2: pLDDT, PDE and PAE to 1e-9..1e-12, the distogram,
@@ -362,7 +371,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   the pLDDT target in float32, as Boltz has it, since an lDDT on a bin edge drops a bin there. 🔴 **An unresolved
   ligand atom's frame is undefined in Boltz-2 itself**: its distance row is all +inf, so its "nearest" atoms are an
   argsort's choice among equals; here it has none and is its own centre (the case keeps ligand atoms resolved, so
-  the oracle compares only what Boltz defines). 🔴 **With them, one of Boltz-2's TWO training stages, `--stage`** -
+  the oracle compares only what Boltz defines). 🔴 **With them, one of Boltz-2's TWO training stages, `train-boltz2 --stage`** -
   read off its training code, which is public after all: the `v2` branch of jwohlwend/boltz (`scripts/train/configs/
   structurev2.yaml`, `src/boltz/data/module/trainingv2.py`, `data/crop/boltz.py`; the `cp` branch, "Fold-CP" context
   parallelism, merges it and fixes its bugs - below). `structure`, the default (`structurev2.yaml`): diffusion 4,

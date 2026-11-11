@@ -1,4 +1,4 @@
-"""Boltz-2's own parameters behind the bundle the port reads, for train-of3 --source.
+"""Boltz-2's own parameters behind the bundle the port reads, for train-boltz2 --source (and train-of3 --source).
 
 The bundle (model-boltz2-f32) is af3-any-model's converter (converters/boltz2.py) applied to Boltz-2's checkpoint, and
 the converter is not a renaming: it copies one tensor into several (the trunk's relative encoding into the diffusion
