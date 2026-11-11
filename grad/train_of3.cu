@@ -62,6 +62,7 @@
 #include "af3tmpl.cuh"
 #include "of3loss.h"
 #include "boltz2loss.h"
+#include "boltz2sym.h"
 #include "of3perm.h"
 #include "of3train.cuh"
 #include "boltz2source.cuh"
@@ -1563,9 +1564,10 @@ int main(int argc, char** argv) {
     }
     // the mini-rollout, and on it the truth's permutation (model.py: before every loss of the step)
     std::vector<double> xp;
-    // (--losses=boltz2: the permutation is the CONFIDENCE head's truth alone - Boltz-2 corrects symmetry for its
-    // confidence losses (get_true_coordinates) and noises, scores and bins the diffusion and distogram against the truth
-    // as featurised: AtomDiffusion.forward takes feats["coords"], the distogram target is binned in the featuriser)
+    // (--losses=boltz2: the symmetry correction is the CONFIDENCE head's truth alone, and Boltz-2's own - boltz2sym.h,
+    // chain and atom swaps by lDDT against the sample (minimum_lddt_symmetry_coords); the diffusion and distogram are
+    // noised, scored and binned against the truth as featurised: AtomDiffusion.forward takes feats["coords"], the
+    // distogram target is binned in the featuriser)
     std::vector<double> xtC, gmC;
     {
       g::Scratch sc;
@@ -1625,7 +1627,11 @@ int main(int argc, char** argv) {
       GK(cudaEventRecord(confCopied, STREAM));
       // the truth's permutation on the rollout (model.py: before every loss of the step) - on the host while the
       // device runs the head's forward, which reads the rollout and not the truth; then the losses that read both
-      { g::Range rp_("permute"); if (boltzLoss) of3::permuteTruth(gtPerm, keep, xp, xtC, gmC, nullptr);
+      { g::Range rp_("permute"); if (boltzLoss) {
+          std::vector<std::string> standard(e.n);
+          for (int t = 0; t < e.n; ++t) standard[t] = b2::standardName(e.aatype[t], e.isDna[t] > 0, e.isLigand[t] > 0, e.isMod[t] > 0);
+          b2::symmetryTruth(gtPerm, keep, xp, standard, gen, xtC, gmC);
+        }
         else of3::permuteTruth(gtPerm, keep, xp, e.xt, e.gm, nullptr); }
       distFuture = std::async(std::launch::async, [&, hLog, bins = dh.bins] {
         GK(cudaEventSynchronize(distCopied));

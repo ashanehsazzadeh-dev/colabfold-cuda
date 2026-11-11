@@ -1,0 +1,6 @@
+{"name": "boltz2-symmetry", "modelSeeds": [1], "dialect": "alphafold3", "version": 2,
+ "sequences": [
+  {"protein": {"id": ["A", "B"], "sequence": "MADEFYKLGDEFYWAK"}},
+  {"dna": {"id": "C", "sequence": "ACGTAC"}},
+  {"ligand": {"id": ["D", "E"], "ccdCodes": ["GOL"]}}
+ ]}

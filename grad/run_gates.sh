@@ -40,6 +40,7 @@ build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/test-of3loss -O2 grad/test_of3loss.cu
 build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
+build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
 build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu
 build grad/test-plm -O2 grad/test_plm.cu
 build grad/test-plm-f64 -O2 -DGRAD_F64 grad/test_plm.cu
@@ -186,6 +187,11 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     mkdir -p $ks/case && run grad/test-boltz2loss --input=$ks/input --out=$ks/case
     if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_loss_oracle.py $ks/case
     else echo "== boltz2_loss_oracle.py: no boltz at ~/venv_boltz here"; fi
+    # ...and its symmetry correction for the confidence losses, against boltz's minimum_lddt_symmetry_coords
+    sy=grad/data/boltz2-symmetry
+    [ -d $sy/input ] || cpp/featurise/af3-featurise $sy/input --no-weights --family=$2 --job=fixtures/boltz2sym/job.json > /dev/null
+    mkdir -p $sy/case && run grad/test-boltz2sym --input=$sy/input --out=$sy/case
+    if [ -x "$HOME/venv_boltz/bin/python" ]; then run "$HOME/venv_boltz/bin/python" -W ignore grad/boltz2_sym_oracle.py $sy/case; fi
   fi
   if [ $2 = af3 ] || [ $2 = boltz2 ]; then
     ex=grad/data/train-6mrr-$2

@@ -373,8 +373,18 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   symmetry correction does (`get_true_coordinates`, for `confidence_loss`): it noises, scores and bins the diffusion
   and distogram against the truth as featurised (`AtomDiffusion.forward` takes `feats["coords"]`; the distogram target
   is binned in the featuriser), where OpenFold3 permutes before every loss - and this trainer did so for Boltz-2 too
-  until 2026-11-11. Still not Boltz-2's: the confidence truth is chosen by OpenFold3's permutation where Boltz-2 takes
-  the symmetric naming of best lDDT against each sample (`minimum_lddt_symmetry_coords`), its crops and its data - the
+  until 2026-11-11. **And the confidence truth is chosen as Boltz-2 chooses it** (`boltz2sym.h`, its
+  `minimum_lddt_symmetry_coords`): the chain swaps (`get_chain_symmetries`: a product over the crop's chains of the
+  same-entity, same-size chains, the first 1000, the permutations, 100 at most) by lDDT against the sample, then
+  greedily each residue's and molecule's atom swaps - a standard residue by Boltz-2's own table alone (ASP, GLU, PHE,
+  TYR, a nucleotide's OP1/OP2; not ARG or the others perms.txt also lists), a ligand or modified residue by its
+  perms.txt alternatives. Held by `test-boltz2sym` + `boltz2_sym_oracle.py` to boltz's own `get_chain_symmetries` and
+  `minimum_lddt_symmetry_coords` (the residue swaps from its `const.ref_symmetries`) on `fixtures/boltz2sym` - a
+  homodimer, a DNA strand and two glycerols, the prediction's chains, glycerols and symmetric atoms swapped - whole and
+  with one chain cropped away: the same atoms chosen, 298 of 418 and 156 of 276 taking another's truth, 9.3e-7 (boltz's
+  float32 coordinates); watched failing with the atom swaps off (13 A). Boltz-2 reads its ligand alternatives from its
+  CCD pickles, which the oracle does not (the same alternatives go to both sides). Still not Boltz-2's: its crops and
+  its data - the
   training pipeline is not public ("coming soon" in its docs) - and its gradient clipping: OpenFold3's per example at
   norm 10 here, where the public configs (Boltz-1's, `scripts/train/configs/structure.yaml`) clip the accumulated
   batch of 128 at 10. Its dropout is the trainer's already: pair 0.25 in the trunk, the template stack and the
