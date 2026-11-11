@@ -14,10 +14,15 @@
 // factors, the softmax-invariant LayerNorm offsets, the B-factor head); then the sources are gathered back and must
 // reproduce every port tensor (copies and constants to the bit, products to their rounding).
 #pragma once
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace grad {
@@ -92,6 +97,7 @@ struct Boltz2Source {
   // ports: the training graph's parameters (their names the walk's, their w the bundle's values as loaded);
   // walk: the weight walk's lines for the bundle; dir: make_boltz2_map.py's output
   void init(const Params& ports, const std::vector<std::string>& walk, const std::string& dir) {
+    const auto t0 = std::chrono::steady_clock::now();
     M.load(dir);
     std::vector<std::string> all;
     { std::ifstream f(dir + "/names.txt"); std::string s; while (std::getline(f, s)) if (!s.empty()) all.push_back(s); }
@@ -118,27 +124,39 @@ struct Boltz2Source {
     std::vector<std::vector<size_t>> byTensor(nb);
     for (size_t r = 0; r < nr; ++r) byTensor[RR[r * 9]].push_back(r);
     struct E { int kind; float k; long long a, b; };
-    // (a stacked tensor is read once per block: kept - shared, since a product holds two at once)
-    std::map<int, std::shared_ptr<std::vector<E>>> cache;
-    auto bundle = [&](const std::string& nmB) -> std::shared_ptr<std::vector<E>> {
+    // a bundle tensor's elements read straight from its runs - sorted by their first element, disjoint - rather than
+    // expanded into a table of them: a stacked tensor (all 64 pairformer blocks in one) is read a block at a time by
+    // dozens of port tensors in turn, and a table of the last few was rebuilt for nearly every one (~15 minutes)
+    struct BT { std::vector<size_t> first, run; size_t extent = 0; };
+    std::vector<BT> bt(nb);
+    for (int t = 0; t < nb; ++t) {
+      std::vector<size_t> rs = byTensor[t];
+      std::sort(rs.begin(), rs.end(), [&](size_t x, size_t y) { return RR[x * 9 + 1] < RR[y * 9 + 1]; });
+      BT& b = bt[t];
+      for (size_t r : rs) {
+        const size_t f = (size_t)RR[r * 9 + 1], c = (size_t)RR[r * 9 + 2];
+        if (!b.first.empty() && f < b.extent) { fprintf(stderr, "boltz2 source: %s: overlapping runs in the map\n", all[t].c_str()); exit(1); }
+        b.first.push_back(f); b.run.push_back(r); b.extent = std::max(b.extent, f + c);
+      }
+    }
+    auto element = [&](size_t r, size_t j) {          // run r's j-th element
+      const int* q = RR + r * 9;   // tensor, first, count, kind, a, afirst, astep, b, bfirst
+      E e{q[3], KK[r], -1, -1};
+      if (q[3] >= 1) e.a = (long long)offset[q[4]] + q[5] + (long long)j * q[6];
+      if (q[3] == 2) e.b = (long long)offset[q[7]] + q[8] + (long long)j * BS[r];
+      return e;
+    };
+    auto at = [&](int t, long long i) -> E {             // (no run: a zero, as the table's default was)
+      const BT& b = bt[t];
+      auto u = std::upper_bound(b.first.begin(), b.first.end(), (size_t)i);
+      if (u == b.first.begin()) return E{};
+      const size_t k = (size_t)(u - b.first.begin()) - 1, r = b.run[k];
+      return (size_t)i < b.first[k] + (size_t)RR[r * 9 + 2] ? element(r, (size_t)i - b.first[k]) : E{};
+    };
+    auto tensorId = [&](const std::string& nmB) {
       auto it = bundleId.find(nmB);
       if (it == bundleId.end()) { fprintf(stderr, "boltz2 source: the walk reads %s, which the map does not cover\n", nmB.c_str()); exit(1); }
-      auto c = cache.find(it->second);
-      if (c != cache.end()) return c->second;
-      if (cache.size() > 8) cache.erase(cache.begin());
-      auto sp = std::make_shared<std::vector<E>>(); cache[it->second] = sp;
-      std::vector<E>& v = *sp;
-      for (size_t r : byTensor[it->second]) {
-        const int* q = RR + r * 9;   // tensor, first, count, kind, a, afirst, astep, b, bfirst
-        if ((size_t)q[1] + q[2] > v.size()) v.resize((size_t)q[1] + q[2]);
-        for (int j = 0; j < q[2]; ++j) {
-          E e{q[3], KK[r], -1, -1};
-          if (q[3] >= 1) e.a = (long long)offset[q[4]] + q[5] + (long long)j * q[6];
-          if (q[3] == 2) e.b = (long long)offset[q[7]] + q[8] + (long long)j * BS[r];
-          v[q[1] + j] = e;
-        }
-      }
-      return sp;
+      return it->second;
     };
     // the walk's lines by port name
     std::map<std::string, std::vector<std::string>> lines;
@@ -147,6 +165,7 @@ struct Boltz2Source {
       if (kind == 'm') continue;
       lines[nmP].push_back(l);
     }
+    uint64_t fp = 1469598103934665603ull;   // (the runs' fingerprint: the same map and walk give the same runs)
     std::vector<SourceRun> host, others;  // (others: the walk's tensors the graph does not read - their values only)
     size_t covered = 0;
     std::set<std::string> loaded;
@@ -164,17 +183,29 @@ struct Boltz2Source {
     }
     std::vector<Param*> todo(ports.all.begin(), ports.all.end());
     for (auto& q : extra) todo.push_back(&q);
-    for (Param* P : todo) {
-      const bool trains = loaded.count(P->name) > 0;
+    // each port tensor's runs on its own thread (they read the map and the walk, and write nothing shared), then appended
+    // in the tensors' order - the same runs, in the same order, as one thread made
+    struct Out { SourceRun run; size_t p0; float k; };
+    std::vector<std::vector<Out>> outs(todo.size());
+    auto compose = [&](size_t ti) {
+      Param* P = todo[ti];
+      std::vector<Out>& out = outs[ti];
       auto it = lines.find(P->name);
       std::vector<E> d(P->n, E{0, 0.f, -1, -1});
       for (const std::string& l : it->second) {
         std::istringstream in(l); char kind; std::string nmP; in >> kind >> nmP;
         if (kind == 'b') {
           std::string src; size_t first, n; in >> src >> first >> n;
-          const auto bp = bundle(src); const auto& b = *bp;
-          if (n != P->n || first + n > b.size()) { fprintf(stderr, "boltz2 source: %s: a slice the map cannot hold\n", nmP.c_str()); exit(1); }
-          for (size_t i = 0; i < n; ++i) d[i] = b[first + i];
+          const int t = tensorId(src); const BT& b = bt[t];
+          if (n != P->n || first + n > b.extent) { fprintf(stderr, "boltz2 source: %s: a slice the map cannot hold\n", nmP.c_str()); exit(1); }
+          // (the runs over [first, first + n), in order; a gap between them zeros)
+          size_t k = (size_t)(std::upper_bound(b.first.begin(), b.first.end(), first) - b.first.begin());
+          if (k > 0) --k;
+          for (size_t i = 0; i < n; ++i) d[i] = E{};
+          for (; k < b.first.size() && b.first[k] < first + n; ++k) {
+            const size_t r = b.run[k], f = b.first[k], c = (size_t)RR[r * 9 + 2];
+            for (size_t j = f < first ? first - f : 0; j < c && f + j < first + n; ++j) d[f + j - first] = element(r, j);
+          }
         } else if (kind == 'z') {
         } else if (kind == 'c') {
           size_t n; in >> n; for (size_t i = 0; i < n; ++i) { float v; in >> v; d[i] = E{0, v, -1, -1}; }
@@ -184,19 +215,19 @@ struct Boltz2Source {
           for (int k = 0; k < rank; ++k) in >> dims[k];
           in >> dst; for (int k = 0; k < rank; ++k) in >> ds[k];
           const int nsrc = op == 'o' ? 0 : op == 'x' ? 2 : 1;
-          std::shared_ptr<std::vector<E>> src[2];
+          int src[2] = {-1, -1};
           std::string sn[2];
           for (int q = 0; q < nsrc; ++q) { in >> sn[q] >> off[q]; for (int k = 0; k < rank; ++k) in >> ss[q][k]; }
-          for (int q = 0; q < nsrc; ++q) src[q] = bundle(sn[q]);
+          for (int q = 0; q < nsrc; ++q) src[q] = tensorId(sn[q]);
           if (op == 'i') { fprintf(stderr, "boltz2 source: %s is an integer view, not a parameter\n", nmP.c_str()); exit(1); }
           size_t total = 1; for (int k = 0; k < rank; ++k) total *= dims[k];
           for (size_t o = 0; o < total; ++o) {
             size_t r = o; long long dd = dst, a = off[0], c = off[1];
             for (int k = rank - 1; k >= 0; --k) { long long i = (long long)(r % dims[k]); r /= dims[k]; dd += i * ds[k]; a += i * ss[0][k]; c += i * ss[1][k]; }
             E v{0, 1.f, -1, -1};
-            if (op == 'v') v = (*src[0])[a];
+            if (op == 'v') v = at(src[0], a);
             else if (op == 'x') {           // (a constant scales the other side; two copies make a product)
-              E x = (*src[0])[a], y = (*src[1])[c];
+              E x = at(src[0], a), y = at(src[1], c);
               if (x.kind == 0 && y.kind == 0) v = E{0, x.k * y.k, -1, -1};
               else if (x.kind == 0 || y.kind == 0) { v = x.kind ? x : y; v.k *= x.kind ? y.k : x.k; }
               else if (x.kind == 1 && y.kind == 1) v = E{2, x.k * y.k, x.a, y.a};
@@ -233,10 +264,28 @@ struct Boltz2Source {
           ++rows;
           if ((size_t)rows * s.n >= (1u << 16)) break;      // (a block's share of work)
         }
-        (trains ? host : others).push_back(SourceRun{P->w + s.p0, P->g ? P->g + s.p0 : nullptr, (unsigned)rows, (unsigned)s.n, pRow, s.a, aRow, s.as, s.b, bRow, s.bs, (real)s.k, s.kind});
+        out.push_back({SourceRun{P->w + s.p0, P->g ? P->g + s.p0 : nullptr, (unsigned)rows, (unsigned)s.n, pRow, s.a, aRow, s.as, s.b, bRow, s.bs, (real)s.k, s.kind}, s.p0, s.k});
         q += rows;
       }
-      if (trains) covered += P->n;
+    };
+    {
+      std::atomic<size_t> next{0};
+      std::vector<std::thread> pool;
+      const unsigned T = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+      for (unsigned t = 0; t < T; ++t) pool.emplace_back([&] { for (size_t ti; (ti = next++) < todo.size();) compose(ti); });
+      for (auto& th : pool) th.join();
+    }
+    for (size_t ti = 0; ti < todo.size(); ++ti) {
+      const bool trains = loaded.count(todo[ti]->name) > 0;
+      for (const Out& o : outs[ti]) {
+        const SourceRun& R = o.run;
+        const long long f[] = {(long long)ti, (long long)o.p0, (long long)R.rows, (long long)R.cols, R.pRow, R.a0, R.aRow, R.aCol, R.b0, R.bRow, R.bCol, R.kind};
+        for (long long x : f) { fp ^= (uint64_t)x; fp *= 1099511628211ull; }
+        uint32_t kb; memcpy(&kb, &o.k, 4); fp ^= kb; fp *= 1099511628211ull;
+        (trains ? host : others).push_back(R);
+      }
+      if (trains) covered += todo[ti]->n;
+      std::vector<Out>().swap(outs[ti]);
     }
     nRuns = (unsigned)host.size();
     const unsigned nOther = (unsigned)others.size();
@@ -275,9 +324,11 @@ struct Boltz2Source {
     for (auto& q : extra) GK(cudaFree(q.w));
     size_t nmEl = 0; for (auto& p : params) nmEl += p.n;
     printf("boltz2 source: %d Boltz-2 tensors (%.1f M parameters) behind %zu port tensors (%.1f M elements) in %u runs; "
-           "the port rebuilt from them: %llu elements differ%s (and %zu walk tensors the graph does not read: values only)\n",
+           "the port rebuilt from them: %llu elements differ%s (and %zu walk tensors the graph does not read: values only); "
+           "runs %016llx, %.1f s\n",
            nm, nmEl / 1e6, ports.all.size(), covered / 1e6, nRuns, nb2,
-           nb2 ? (" (worst " + std::to_string(wd) + ")").c_str() : "", extra.size());
+           nb2 ? (" (worst " + std::to_string(wd) + ")").c_str() : "", extra.size(), (unsigned long long)fp,
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     for (auto& q : extra) printf("  (not read by the graph: %s)\n", q.name.c_str());
     if (nb2) exit(1);
   }

@@ -372,8 +372,11 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   one without it masks the loss out) and the truth's permutation carries it with its atom. Still not Boltz-2's: its
   symmetry correction (OpenFold3's permutation is used, before every loss), its crops and its data - the training
   pipeline is not public ("coming soon" in its docs). The released checkpoint's last stage trained the confidence
-  module alone (`structure_prediction_training` false); this is the full recipe. 🔴 `--source`'s set-up expands the
-  converter's map element by element on one thread: ~15 minutes before the first step.
+  module alone (`structure_prediction_training` false); this is the full recipe. `--source`'s set-up is 2.7 s: it read
+  each port tensor's slice of the bundle through a table of the map expanded element by element, and kept the last
+  eight - while a stacked tensor (64 pairformer blocks in one) is read a block at a time by dozens of port tensors in
+  turn, so it rebuilt nearly every one (772.7 s). The runs are read straight from the map now, a port tensor a thread,
+  the same runs in the same order (a fingerprint of them, printed beside the count, is the same either way).
 
 
 
