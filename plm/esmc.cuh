@@ -12,6 +12,7 @@
 // bundle, or ESM-C 6B's resident int8 codes); its float32 building blocks are ef2's ops.cuh.
 #pragma once
 #include "../ef2/src/ops.cuh"
+#include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
 
 __global__ void embedK(const int* __restrict__ ids, const float* __restrict__ table, float* __restrict__ x, int rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -220,6 +221,29 @@ inline void towerGemm(const float* X, const std::string& w, float* Y, size_t row
   else gemm(X, Cw(w), Y, rows, in, out, beta, 0, 0, alpha);
 }
 
+// --fast and ONE chain (every query attends every key): the attention as af3's flash kernel - f16 operands, f32
+// accumulation, the scores never written - where it was two f32 SGEMMs round a softmax of [heads, R, R] f32 scores in
+// memory (ESM-C 6B at 1,026 rows: 168 MB of scores a layer, moved four times, in 80 layers). flashGrid reads a
+// [q | k | v | gate] row of 4C a position and a bias: the gate at f16's largest (sigmoid of it is 1.0 in f32) and a
+// single zero bias row read at stride 0 by every head and query. Not byte-identical to the f32 path: biohub's own
+// model runs ESM-C in bf16 on CUDA. Several chains (keys of another chain excluded) keep the f32 path.
+// LOCALFOLD_ESMC_FLASH=0 keeps the f32 path everywhere.
+inline LF_TLS bool ESMC_ONE_CHAIN = false;
+inline bool esmcFlash() {
+  static const bool on = !getenv("LOCALFOLD_ESMC_FLASH") || atoi(getenv("LOCALFOLD_ESMC_FLASH")) != 0;
+  return on;
+}
+__global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ qkv,
+                              half* __restrict__ qkvg, size_t R, int C) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= R * (size_t)C) return;
+  size_t pos = i / C; int c = (int)(i - pos * C);
+  half* row = qkvg + pos * 4 * (size_t)C;
+  row[c] = __float2half(q[i]);
+  row[C + c] = __float2half(k[i]);
+  row[2 * C + c] = __float2half(qkv[pos * 3 * (size_t)C + 2 * C + c]);
+  row[3 * C + c] = __float2half(65504.f);
+}
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,
                       bool preAttnNorm = false) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
@@ -248,6 +272,15 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(q, (int)R, e.heads, C);
     ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(k, (int)R, e.heads, C);
   }
+  if (useHalf && ESMC_ONE_CHAIN && esmcFlash() && C == e.heads * 64) {
+    half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
+    esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
+    half* zeroBias = scratch<half>("esmc.zerobias", R + 256);
+    CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
+    half* ctxh = scratch<half>("esmc.ctxh", R * C);
+    flashGrid<half>(qkvg, zeroBias, 0, nullptr, ctxh, (int)R, e.heads, 64, 0, 1, false, 0.125f);
+    towerGemmPre(ctxh, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);
+  } else {
   float* ctx = scratch<float>("esmc.ctx", R * C);
   // v stays in the packed buffer (row stride 3C); q and k were normalised out to stride C
   {
@@ -267,6 +300,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     }
   }
   towerGemm(ctx, B + "attn_out/weights", x, R, C, C, 1.f, 1.f / e.residualScale);   // x + f(x) / sqrt(layers / 36)
+  }
   float* h = scratch<float>("esmc.h", R * 2 * e.ffn);
   if (useHalf) {
     half* xnh = scratch<half>("esmc.xnh", R * C);
@@ -290,6 +324,16 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
 inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::function<void(int, const float*)>& onState,
                       float* shimXn = nullptr, const float* shimScale = nullptr, const float* shimOffset = nullptr) {
   size_t R = e.rows; int C = e.model;
+  ESMC_ONE_CHAIN = false;
+  {
+    cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
+    if (capturing == cudaStreamCaptureStatusNone && R > 0 && esmcFlash()) {
+      std::vector<int> h(R);
+      CK(cudaMemcpyAsync(h.data(), seq, R * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
+      CK(cudaStreamSynchronize(STREAM));
+      ESMC_ONE_CHAIN = std::all_of(h.begin(), h.end(), [&](int v) { return v == h[0]; });
+    }
+  }
   float* x = scratch<float>("esmc.x", R * C);
   embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W("c/embed/weights"), x, (int)R, C);
   bool useHalf = (FAST && TOWER16) || M.isResident("c/blocks/0/qkv/weightsT");
