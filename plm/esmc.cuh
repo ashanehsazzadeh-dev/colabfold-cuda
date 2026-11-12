@@ -60,18 +60,29 @@ __global__ void esmcRopeTableK(float2* __restrict__ cosSin, int rows) {
 }
 // Fused LayerNorm(q; q_norm) + LayerNorm(k; k_norm) + RoPE(q, k) over C = heads * 64 (MAX_K = 2 * heads).
 // Lane d = 0..31 owns both h * 64 + d (step 2*h) and h * 64 + 32 + d (step 2*h + 1), so RoPE pairs stay in-lane.
-template <int MAX_K>
+// PACK: flash's f16 row [q | k | v | gate] of 4C a position instead (packed, as esmcPackQkvgK would make it): a third
+// slice of the grid (blockIdx.y 2) copies v beside q and k and sets the gate
+template <int MAX_K, bool PACK = false>
 __global__ void __launch_bounds__(256, 2)
 qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __restrict__ kOut,
             size_t rows, const float* __restrict__ qScale, const float* __restrict__ kScale,
-            const float2* __restrict__ cosSin, float eps) {
+            const float2* __restrict__ cosSin, float eps, half* __restrict__ packed = nullptr) {
   constexpr int C = MAX_K * 32, HEADS = MAX_K / 2;
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
   int isK = blockIdx.y;
+  if constexpr (PACK) {
+    if (isK == 2) {
+      const float* vr = qkv + row * (3 * C) + 2 * C;
+      half* pr = packed + row * (4 * (size_t)C);
+      #pragma unroll 4
+      for (int c = lane; c < C; c += 32) { pr[2 * C + c] = __float2half(__ldg(vr + c)); pr[3 * C + c] = __float2half(65504.f); }
+      return;
+    }
+  }
   const float* xr = qkv + row * (3 * C) + isK * C;
-  float* yr = (isK ? kOut : qOut) + row * C;
+  float* yr = PACK ? nullptr : (isK ? kOut : qOut) + row * C;
   const float* scale = isK ? kScale : qScale;
   float xv[MAX_K];
   float s = 0;
@@ -98,8 +109,14 @@ qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __re
     int c0 = h * 64 + lane, c1 = c0 + 32;
     float a = (xv[2 * h] - mean) * inv * __ldg(scale + c0);
     float b = (xv[2 * h + 1] - mean) * inv * __ldg(scale + c1);
-    yr[c0] = a * cs.x - b * cs.y;
-    yr[c1] = a * cs.y + b * cs.x;
+    if constexpr (PACK) {
+      half* pr = packed + row * (4 * (size_t)C) + isK * C;
+      pr[c0] = __float2half(a * cs.x - b * cs.y);
+      pr[c1] = __float2half(a * cs.y + b * cs.x);
+    } else {
+      yr[c0] = a * cs.x - b * cs.y;
+      yr[c1] = a * cs.y + b * cs.x;
+    }
   }
 }
 // softmax over a score row, keys of another chain (sequence id) excluded; one warp (32 lanes) per (head, query) row
@@ -262,7 +279,16 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   float* q = scratch<float>("esmc.q", R * C); float* k = scratch<float>("esmc.k", R * C);
   const float* qScale = Cw(B + "q_norm/scale");
   const float* kScale = Cw(B + "k_norm/scale");
-  if (cosSin && C == 960 && e.heads == 15) {
+  const bool flashHere = useHalf && ESMC_ONE_CHAIN && esmcFlash() && C == e.heads * 64;
+  bool packedQkvg = false;
+  if (flashHere && cosSin && (C == 960 || C == 1152 || C == 2560)) {
+    half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
+    dim3 g((unsigned)((R + 7) / 8), 3);
+    if (C == 960) qkNormRopeK<30, true><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+    else if (C == 1152) qkNormRopeK<36, true><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+    else qkNormRopeK<80, true><<<g, 256, 0, STREAM>>>(qkv, nullptr, nullptr, R, qScale, kScale, cosSin, 1e-5f, qkvg);
+    packedQkvg = true;
+  } else if (cosSin && C == 960 && e.heads == 15) {
     qkNormRopeK<30><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(qkv, q, k, R, qScale, kScale, cosSin, 1e-5f);
   } else if (cosSin && C == 1152 && e.heads == 18) {
     qkNormRopeK<36><<<dim3((unsigned)((R + 7) / 8), 2), 256, 0, STREAM>>>(qkv, q, k, R, qScale, kScale, cosSin, 1e-5f);
@@ -274,7 +300,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   }
   if (useHalf && ESMC_ONE_CHAIN && esmcFlash() && C == e.heads * 64) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
-    esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
+    if (!packedQkvg) esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
     half* zeroBias = scratch<half>("esmc.zerobias", R + 256);
     CK(cudaMemsetAsync(zeroBias, 0, (R + 256) * sizeof(half), STREAM));
     half* ctxh = scratch<half>("esmc.ctxh", R * C);
