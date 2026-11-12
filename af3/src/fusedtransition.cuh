@@ -472,7 +472,11 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
       if (const char* e = getenv("LOCALFOLD_FT_FORM")) return atoi(e) == 1;
       int dev, perSm = 0; CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-      return (size_t)perSm >= 3 * ((size_t)64 * (128 + 8) * 2 + 2 * ftStage<128, 16>());
+      // ...and where an SM holds ONE block of the two-tile form (59 KB: a GB10's 100 KB an SM), the one-tile form's two
+      // (42 KB each): AF3's SwiGLU transition, OpenBind-0 with 1,536 rows on the DGX Spark, trunk 4763 -> 4703 ms at 512
+      // tokens and 19072 -> 18713 at 1024, byte-identical (the 16-warp form AF2's ReLU takes on sm_12x: 4734 / 18742)
+      const size_t twoTile = (size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16>();
+      return (size_t)perSm >= 3 * ((size_t)64 * (128 + 8) * 2 + 2 * ftStage<128, 16>()) || (size_t)perSm < 2 * (twoTile + 1024);
     }();
     if (oneTile) fusedTransitionAt<4, RELU, 1, 16>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
     else fusedTransitionAt<4, RELU, 2, 16>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
