@@ -83,8 +83,44 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
 // the language model's pair term for pair rows [i0, i0 + b) (i of [T, T, pair]), from the per-token states
 // s [T, P]: join, the pair MLP, its LayerNorm - in blocks of `bi` rows, the size languageModel uses
 inline int lmPairBlock(int T, int P) { return std::max(1, std::min(T, (int)(((size_t)32 << 20) / ((size_t)T * 2 * P)))); }
+// --fast: the join and the pair MLP's hidden rows in bf16 into bf16 GEMMs (f32 accumulation), where the f32 form wrote
+// the [rows, 2P] join and the [rows, P] hidden rows in f32. bf16, not f16: ESM-C 6B's states make join products past
+// f16's 65504 (the f16 form folded 6MRR to NaN on the 6B model and passed ef2/gate.py's 600M). The output, its bias and
+// LayerNorm stay f32. LOCALFOLD_LM_PAIR16=0 keeps the f32 form.
+__global__ void pairJoinBfK(const float* __restrict__ s, __nv_bfloat16* __restrict__ out, int T, int i0, int bi, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)bi * T * C) return;
+  int c = (int)(t % C); size_t ij = t / C; int i = i0 + (int)(ij / T), j = (int)(ij % T);
+  float a = __ldg(s + (size_t)i * C + c), b = __ldg(s + (size_t)j * C + c);
+  out[ij * 2 * C + c] = __float2bfloat16(a * b);
+  out[ij * 2 * C + C + c] = __float2bfloat16(a - b);
+}
+__global__ void biasGeluBfK(__nv_bfloat16* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < rows * C) y[t] = __float2bfloat16(geluF(__bfloat162float(y[t]) + __ldg(b + t % C)));
+}
+inline bool lmPair16() {
+  static const bool on = !getenv("LOCALFOLD_LM_PAIR16") || atoi(getenv("LOCALFOLD_LM_PAIR16")) != 0;
+  return on;
+}
 inline void lmPairRows(const float* s, int T, int P, int i0, int b, float* o) {
   int bi = lmPairBlock(T, P);
+  if (FAST && lmPair16()) {
+    using B16 = __nv_bfloat16;
+    B16* joinB = scratch<B16>("shim.joinbf", (size_t)bi * T * 2 * P); B16* hidB = scratch<B16>("shim.hidbf", (size_t)bi * T * P);
+    size_t cells = (size_t)b * T;
+    const float one = 1.f, zero = 0.f;
+    pairJoinBfK<<<blocks(cells * P), 256, 0, STREAM>>>(s, joinB, T, i0, b, P);
+    // (row-major [rows, in] x [in, out]: column-major out x rows, as gemm() and the transition's second GEMM call it)
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, P, (int)cells, 2 * P, &one, Wbf(shimKey("lm/pair_mlp_1/weights")), CUDA_R_16BF, P,
+                    joinB, CUDA_R_16BF, 2 * P, &zero, hidB, CUDA_R_16BF, P, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    biasGeluBfK<<<blocks(cells * P), 256, 0, STREAM>>>(hidB, Cw("lm/pair_mlp_1/bias"), cells, P);
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, P, (int)cells, P, &one, Wbf(shimKey("lm/pair_mlp_2/weights")), CUDA_R_16BF, P,
+                    hidB, CUDA_R_16BF, P, &zero, o, CUDA_R_32F, P, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    addBias(o, Cw("lm/pair_mlp_2/bias"), cells, P);
+    layerNorm(o, o, cells, P, Cw("lm/pair_norm/scale"), Cw("lm/pair_norm/offset"));
+    return;
+  }
   float* join = scratch<float>("shim.join", (size_t)bi * T * 2 * P); float* hid = scratch<float>("shim.hid", (size_t)bi * T * P);
   size_t cells = (size_t)b * T;
   size_t nVec = (P & 3) == 0 ? cells * (size_t)(P >> 2) : cells * P;
