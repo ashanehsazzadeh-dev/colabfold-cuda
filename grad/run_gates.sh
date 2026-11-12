@@ -266,7 +266,10 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   if [ $2 = protenix2 ]; then
     ks=grad/data/protenix2-kitchen-sink
     [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
-    mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case
+    # (its one covalent ligand-polymer bond, the job's A1 CA - G1 CHA: the heme's chain G is asymId 7 - for Protenix's
+    # own bond loss)
+    echo "1 1 CA 7 1 CHA" > $ks/bonds.txt
+    mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case --bonds=$ks/bonds.txt
     cr=grad/data/protenix2-crop
     mkdir -p $cr && run grad/test-protenixcrop --input=$ks/input --out=$cr
     if [ -d "$HOME/beta/protenix-src/protenix" ] && [ -x "$HOME/venv_protenix/bin/python" ]; then
@@ -287,6 +290,21 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
     run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
     run grad/train-protenix-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
+    # ...and its fine-tuning stages on 6OIM trimmed (grad/fixtures/6oim-trim.cif.zst: KRAS G12C's residues 1-45 and
+    # sotorasib, covalent on Cys12 - 86 tokens, so the float64 step fits; make_of3_example.py's bonds, the one into the
+    # job and the bond loss's file): each stage's smoke - the bond stages 60 steps, since one bond's gradient, weighted
+    # (sigma^2 + 16^2) / (16 sigma)^2, spikes past the clip at a small noise level (Protenix's own, its loss to 1e-14)
+    # and 20 steps do not halve it - and the bond stage's and the confidence-only stage's whole step against central
+    # differences
+    ko=grad/data/protenix2-6oim
+    [ -f $ko/example.txt ] || { mkdir -p $ko && zstd -dqf grad/fixtures/6oim-trim.cif.zst -o $ko/6oim-trim.cif &&
+                                "$HOME/venv/bin/python" grad/make_of3_example.py $ko/6oim-trim.cif $ko --family=$2 --whole > /dev/null; }
+    for st in finetune1 finetune2; do
+      run grad/train-protenix --bundle=$1 --examples=$ko/example.txt --stage=$st --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    done
+    run grad/train-protenix --bundle=$1 --examples=$ko/example.txt --stage=finetune3 --steps=20 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-protenix-f64 --bundle=$1 --examples=$ko/example.txt --stage=finetune1 --steps=0 --check-step=0
+    run grad/train-protenix-f64 --bundle=$1 --examples=$ko/example.txt --stage=finetune3 --steps=0 --check-step=0
     run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
 done

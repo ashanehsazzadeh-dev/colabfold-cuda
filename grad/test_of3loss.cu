@@ -4,21 +4,26 @@
 // line-by-line transcription of openfold3/core/loss in torch, to hold them to.
 //
 //   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-of3loss grad/test_of3loss.cu -lcublas -lcublasLt -ldl -lcurand
-//   grad/test-of3loss --input=<featurised dir> --out=<dir>
+//   grad/test-of3loss --input=<featurised dir> --out=<dir> [--bonds=<bonds.txt>]
+//
+// and Protenix's own two (pxloss.h), for protenix_loss_reference.py: its bond loss over --bonds= (make_of3_example.py's
+// format, the case's covalent ligand-polymer bonds), its PAE over its own frames
 //   python grad/of3_loss_oracle.py <dir>
 #include <fstream>
 #include <random>
 #include "../af3/src/common.cuh"
 #include "of3loss.h"
+#include "pxloss.h"
 
 static void put(const std::string& path, const std::vector<double>& v) {
   std::ofstream f(path, std::ios::binary); f.write((const char*)v.data(), v.size() * 8);
 }
 
 int main(int argc, char** argv) {
-  std::string input, out;
+  std::string input, out, bondsPath;
   for (int i = 1; i < argc; ++i) {
-    if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
+    if (!strncmp(argv[i], "--bonds=", 8)) bondsPath = argv[i] + 8;
+    else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
   }
   if (input.empty() || out.empty()) { fprintf(stderr, "--input= and --out= are required\n"); return 1; }
@@ -120,5 +125,27 @@ int main(int argc, char** argv) {
   put(out + "/dx.bin", dx); put(out + "/gDg.bin", gDg); put(out + "/gPl.bin", gPl); put(out + "/gPde.bin", gPde); put(out + "/gPae.bin", gPae); put(out + "/gRs.bin", gRs);
   put(out + "/values.bin", {D.mse, D.bond, D.lddt, D.total, dg, pl, pde, pae, rs, t, (double)n, (double)dense});
   put(out + "/dx0.bin", dx0); put(out + "/values0.bin", {D0.mse, D0.lddt, D0.total});
+  // Protenix's own: the bond loss (scale 1: its gradient that of the noise-weighted value) and the PAE
+  {
+    px::Bonds pb;
+    if (!bondsPath.empty())
+      pb = px::resolve(bondsPath, n, dense, M.f("batch.predDenseAtomMask"), M.i("batch.refAtomNameChars"), M.i("batch.features.asymId"),
+                       M.i("batch.features.residueIndex"));
+    std::vector<double> gB(A * 3, 0), pairs;
+    const auto B = px::loss(pb, x, xt, gm, t, 16, 1, &gB);
+    for (const auto& p : pb) { pairs.push_back(p[0]); pairs.push_back(p[1]); }
+    const auto F = px::frames(L, M.i("batch.refAtomNameChars"), M.f("batch.refPos"), M.f("batch.refMask"), M.i("batch.refSpaceUid"));
+    std::vector<double> gPx(lPae.size(), 0);
+    const double pxPae = px::paeLoss(F, n, x, xt, gm, lPae.data(), K, 1, gPx.data());
+    int framed = 0; for (int i = 0; i < n; ++i) framed += F.has[i];
+    printf("Protenix's own: %zu ligand-polymer bonds, bond %.6f (x w(sigma) %.6f); %d of %d tokens framed, pae %.6f\n", pb.size(), B.mean,
+           B.weighted, framed, n, pxPae);
+    put(out + "/pxBonds.bin", pairs); put(out + "/gPxBond.bin", gB); put(out + "/gPxPae.bin", gPx);
+    put(out + "/pxValues.bin", {B.mean, B.weighted, pxPae, (double)framed});
+    const float* rp = M.f("batch.refPos"); const float* rm = M.f("batch.refMask"); const int* ru = M.i("batch.refSpaceUid");
+    put(out + "/refPos.bin", std::vector<double>(rp, rp + A * 3)); put(out + "/refMask.bin", std::vector<double>(rm, rm + A));
+    const int* re = M.i("batch.refElement");
+    put(out + "/uid.bin", std::vector<double>(ru, ru + A)); put(out + "/element.bin", std::vector<double>(re, re + A));
+  }
   return 0;
 }

@@ -7,8 +7,10 @@ AtomArray built from the case.
 
     PYTHONPATH=<Protenix checkout> ~/venv_protenix/bin/python grad/protenix_loss_reference.py <case dir>
 
-Protenix's base training weighs PAE and the bond term zero (alpha_pae 0, alpha_bond 0: its fine-tuning stages turn
-them on), so neither is compared; the diffusion terms are the case's with the bond term off (dx0, values0).
+The diffusion terms are the case's with OpenFold3's bond term off (dx0, values0): Protenix's base training weighs the
+bond term zero, and its fine-tuning stages turn on its OWN bond loss and, in the last, its own PAE - both compared here
+against pxloss.h's (test-of3loss --bonds=): BondLoss.sparse_forward over the case's ligand-polymer bonds, and PAELoss
+over the frames Protenix's own Featurizer.get_token_frame builds from the case's reference conformer.
 """
 import sys
 
@@ -16,10 +18,12 @@ import biotite.structure as struc
 import numpy as np
 import torch
 
-from protenix.data.constants import STD_RESIDUES
+from protenix.data.constants import STD_RESIDUES, get_all_elems
+from protenix.data.core.featurizer import Featurizer
 from protenix.data.core.parser import AddAtomArrayAnnot
-from protenix.model.loss import (DistogramLoss, ExperimentallyResolvedLoss, MSELoss, PDELoss, PLDDTLoss, SmoothLDDTLoss,
-                                 compute_lddt_mask)
+from protenix.data.tokenizer import AtomArrayTokenizer
+from protenix.model.loss import (BondLoss, DistogramLoss, ExperimentallyResolvedLoss, MSELoss, PAELoss, PDELoss, PLDDTLoss,
+                                 SmoothLDDTLoss, compute_lddt_mask)
 
 torch.set_default_dtype(torch.float64)
 D = sys.argv[1]
@@ -111,6 +115,35 @@ l.backward(); check("pde", vals[6], l.item(), 1e-6); grad_check("d pde / d logit
 lg = torch.tensor(flat(rd("lRs"), 2), requires_grad=True)
 l = ExperimentallyResolvedLoss(eps=EPS)(logits=lg[None], coordinate_mask=gm)
 l.backward(); check("resolved", vals[8], l.item(), 1e-6); grad_check("d resolved / d logits", flat(rd("gRs"), 2), lg.grad.numpy(), 1e-6)
+
+# ---- Protenix's own bond loss (alpha_bond: its fine-tuning stages 1 and 2) and PAE (alpha_pae: stage 3)
+pv = rd("pxValues")
+slot_at = {s: a for a, s in enumerate(slots)}
+pairs = rd("pxBonds").astype(int).reshape(-1, 2)
+bm = torch.zeros(A, A)
+for i, j in pairs: bm[slot_at[i], slot_at[j]] = bm[slot_at[j], slot_at[i]] = 1
+xv = x.clone().requires_grad_(True)
+l = BondLoss(eps=EPS).sparse_forward(pred_coordinate=xv[None], true_coordinate=xt, distance_mask=gm[:, None] * gm[None, :],
+                                     bond_mask=bm, per_sample_scale=T([wt]))
+l.backward()
+print(f"  ({len(pairs)} ligand-polymer bonds)")
+check("bond (x w(sigma))", pv[1], l.item(), 1e-9); grad_check("d bond / d x", flat(rd("gPxBond"), 3), xv.grad.numpy(), 1e-9)
+# (the frames: Protenix's tokenizer on the case's atoms, its get_token_frame on the case's reference conformer)
+arr.element = np.array([get_all_elems()[z - 1] for z in flat(np.fromfile(f"{D}/element.bin", dtype=np.float64), 1)[:, 0].astype(int)])
+arr.set_annotation("ref_space_uid", flat(np.fromfile(f"{D}/uid.bin", dtype=np.float64), 1)[:, 0].astype(int))
+ref_pos = flat(rd("refPos"), 3); ref_mask = flat(rd("refMask"), 1)[:, 0]
+tokens = AtomArrayTokenizer(arr).get_token_array()
+assert len(tokens) == n, f"{len(tokens)} Protenix tokens for {n}"
+tokens = Featurizer.get_token_frame(tokens, arr, ref_pos, ref_mask)
+has = torch.tensor(np.array(tokens.get_annotation("has_frame"), dtype=bool))
+fai = torch.tensor(np.array(tokens.get_annotation("frame_atom_index"), dtype=np.int64))
+print(f"  ({int(has.sum())} of {n} tokens framed; pxloss.h {int(pv[3])})")
+lg = torch.tensor(rd("lPae").reshape(n, n, 64), requires_grad=True)
+l = PAELoss(min_bin=0, max_bin=32, no_bins=64, eps=EPS)(logits=lg[None], pred_coordinate=x[None], true_coordinate=xt, coordinate_mask=gm,
+                                                       frame_atom_index=fai, rep_atom_mask=T(arr.centre_atom_mask.astype(float)), has_frame=has)
+l.backward()
+check("pae", pv[2], l.item(), 1e-6); grad_check("d pae / d logits", rd("gPxPae").reshape(n, n, 64), lg.grad.numpy(), 1e-6)
+if int(has.sum()) != int(pv[3]): print("  the framed tokens differ"); worst = max(worst, 2)
 ok = worst < 1
 print(f"worst {worst:.2e} of each bar  {'PASS' if ok else 'FAIL'}")
 sys.exit(0 if ok else 1)

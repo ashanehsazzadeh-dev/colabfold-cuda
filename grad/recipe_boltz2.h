@@ -36,6 +36,7 @@ struct Boltz2Recipe {
   double conditioningProb = 1, confidenceEmbProb = 1;   // (no conditioning dropped)
   bool bf16Trunk = true, bf16Confidence = false;   // (the trunk bf16, as recipe_of3.h says why)
   bool conformerPool = true;   // (featurizerv2_train.py: a random conformer of the molecule's a residue)
+  bool trunkEval = false;
   int noisedUnresolved = 2;   // (centred on the resolved atoms, then on every real one, all noised)
   std::string stage = "structure";
   bool structure = true, confidence = false;

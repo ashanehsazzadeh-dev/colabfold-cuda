@@ -32,6 +32,7 @@ struct Of3Recipe {
   // 6MRR, 10.5x on 1BRS; the confidence head float32 unless --bf16-confidence; --fp32 for float32 throughout)
   bool bf16Trunk = true, bf16Confidence = false;
   bool conformerPool = true;   // (a fresh conformer a featurisation: one of the example's pool)
+  bool trunkEval = false;      // (the trunk stacks' dropout off in training - Protenix's confidence-only stage)
   int noisedUnresolved = 0;   // (an unresolved atom's noisy input 0: xl_noisy * atom_mask; see the core's noising)
   static constexpr double distWeight = 3e-2, confWeight = 1e-4;
   of3::DiffusionWeights DW;
@@ -74,7 +75,7 @@ struct Of3Recipe {
       const std::string& nm = o.ps.all[i]->name;
       if (nm.compare(0, 11, "confidence.") && nm.compare(0, 18, "confidence_module.")) { o.opt.frozen[i] = 1; ++held; }
     }
-    printf("OpenFold3's finetune3 (train_confidence_only): %d of %zu tensors held\n", held, o.ps.all.size());
+    printf("finetune3 (train_confidence_only): %d of %zu tensors held\n", held, o.ps.all.size());
     return true;
   }
   bool rollOut() const { return true; }

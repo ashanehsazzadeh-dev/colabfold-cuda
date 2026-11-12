@@ -67,6 +67,7 @@
 #include "af3tmpl.cuh"
 #include "of3loss.h"
 #include "of3perm.h"
+#include "pxloss.h"
 #include "of3train.cuh"
 #include "boltz2source.cuh"
 
@@ -157,7 +158,8 @@ struct Example {
   std::vector<Slot> slots; int templates = 0, featureWidth = 0;
   std::vector<double> xt, gm;                  // the truth [atoms * 3] and its resolved mask [atoms]
   std::vector<double> bf;                      // the truth's B-factors [atoms] (0 where the truth file has none)
-  std::string permsPath, confsPath, set = "pdb";
+  std::string permsPath, confsPath, bondsPath, set = "pdb";
+  px::Bonds atomBonds;                     // (bonds=: the covalent ligand-polymer bonds, atom slots - pxloss.h)
   int copies = 1; bool ion = false;            // (the datapoint's copies in the entry, and whether an ion is in it)
   std::string method;                          // (the entry's experimental method, make_of3_example.py's)
   // OpenFold3's fresh conformers (make_of3_example.py's conformers.txt: RDKit ETKDGv3 runs, random seeds, per component):
@@ -195,6 +197,7 @@ static void applyFields(Example& e, const std::string& line) {
     else if (k == "preferred") { std::stringstream ss(v); std::string x; while (std::getline(ss, x, ',')) e.preferred.push_back(atoi(x.c_str())); }
     else if (k == "perms") e.permsPath = v;
     else if (k == "conformers") e.confsPath = v;
+    else if (k == "bonds") e.bondsPath = v;
     else if (k == "set") {
       e.set = v;
       if (v != "pdb" && v != "monomer" && v != "rna" && v != "disordered" && v != "afdb") { fprintf(stderr, "example %s: set=%s is not pdb, monomer, rna, disordered or afdb\n", e.input.c_str(), v.c_str()); exit(1); }
@@ -300,6 +303,7 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
            wanted, e.P, e.slots.size(), e.resolution > 0 ? (", resolution " + std::to_string(e.resolution).substr(0, 4) + " A").c_str() : ", no resolution");
     if (found < wanted / 4) { fprintf(stderr, "%s: the truth names %d of the batch's %d atoms - not this input's structure?\n", e.truthPath.c_str(), found, wanted); exit(1); }
   }
+  if (!e.bondsPath.empty()) e.atomBonds = px::resolve(e.bondsPath, n, e.dense, e.predMask.data(), e.names.data(), e.asym.data(), e.ri.data());
   // what the truth's permutation reads (of3perm.h): the whole entry's molecules, centres, names and symmetric namings
   {
     of3::PermInput& P = e.perm;
@@ -377,7 +381,7 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   o.input = e.input; o.truthPath = e.truthPath; o.resolution = e.resolution; o.weight = e.weight; o.preferred = e.preferred;
   o.copies = e.copies; o.ion = e.ion; o.method = e.method;
   o.dense = e.dense; o.profW = e.profW; o.P = e.P; o.templates = e.templates; o.permsPath = e.permsPath; o.set = e.set;
-  o.confsPath = e.confsPath; o.componentOf = e.componentOf; o.conformers = e.conformers;
+  o.confsPath = e.confsPath; o.componentOf = e.componentOf; o.conformers = e.conformers; o.bondsPath = e.bondsPath;
   o.slots.resize(e.slots.size());
   for (size_t k = 0; k < e.slots.size(); ++k) { o.slots[k].repeat = e.slots[k].repeat; o.slots[k].geo = e.slots[k].geo; o.slots[k].K = e.slots[k].K; }
   o.featureWidth = e.featureWidth;
@@ -395,6 +399,7 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   o.refPos = tok(e.refPos, (size_t)D * 3); o.refMask = tok(e.refMask, D); o.refCharge = tok(e.refCharge, D);
   o.predMask = tok(e.predMask, D); o.refElement = tok(e.refElement, D); o.names = tok(e.names, (size_t)D * 4); o.uid = tok(e.uid, D);
   o.xt = tok(e.xt, (size_t)D * 3); o.gm = tok(e.gm, D); o.bf = tok(e.bf, D);
+  o.atomBonds = px::subset(e.atomBonds, e.n, D, keep);
   if (!whole) return o;     // (per token and per atom alone: what a crop reads to choose)
   if (!e.bonds.empty()) o.bonds = pair(e.bonds, 1);
   if (!e.orders.empty()) o.orders = pair(e.orders, 1);
@@ -1533,9 +1538,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   // a whole row i - or column j, or MSA row - every position and channel of it alike)
   auto setDropout = [&](bool on, uint64_t base) {
     const bool lines = rec.dropoutLines;
-    for (auto& b : pf) { b.dropRate = on ? 0.25f : 0; b.dropLines = lines; }
-    for (auto& b : msaB) { b.dropRate = on ? 0.15f : 0; b.dropLines = lines; b.pairHalf.dropRate = on ? 0.25f : 0; b.pairHalf.dropLines = lines; }
-    for (auto& b : tm.blocks) { b.dropRate = on ? 0.25f : 0; b.dropLines = lines; }
+    // (the recipe's trunkEval: the trunk stacks in eval while the head trains - Protenix's train_confidence_only)
+    const bool tOn = on && !rec.trunkEval;
+    for (auto& b : pf) { b.dropRate = tOn ? 0.25f : 0; b.dropLines = lines; }
+    for (auto& b : msaB) { b.dropRate = tOn ? 0.15f : 0; b.dropLines = lines; b.pairHalf.dropRate = tOn ? 0.25f : 0; b.pairHalf.dropLines = lines; }
+    for (auto& b : tm.blocks) { b.dropRate = tOn ? 0.25f : 0; b.dropLines = lines; }
     for (size_t k = 0; k < ch.blocks.size(); ++k) {
       ch.blocks[k].dropRate = on ? (float)rec.confidenceDropout : 0; ch.blocks[k].dropLines = lines; ch.blocks[k].dropSeed = base * 1000 + 400 + k;
     }

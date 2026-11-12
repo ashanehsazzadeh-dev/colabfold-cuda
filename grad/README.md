@@ -146,7 +146,8 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   Protenix's coupled `weight_decay` 1e-8 and its scheduler's first decay a step earlier; Boltz-2's sampler raising on a
   chain with no resolved atom serves another example there and trains this one unconditioned here. Smoke runs after
   it all: openbind0 0.481 -> 0.206, af3 0.362 -> 0.114, boltz2 0.439 -> 0.071 (structure) and 1.350 -> 1.127
-  (confidence), protenix2 0.422 -> 0.142.
+  (confidence), protenix2 0.422 -> 0.142. Protenix's fine-tuning stages (below): finetune1 0.726 -> 0.181, finetune2
+  0.727 -> 0.230 (60 steps), finetune3 the confidence loss 0.0011 -> 0.0009, every other tensor held.
 `train-of3` - **OpenFold3's training, in CUDA** (OpenBind-0 is OpenFold3 v0.5.0, so the recipe is its own, read from
 aqlaboratory/openfold-3 at `~/beta/of3-src`): the family's whole training network composed from its bundle (target_feat,
 the trunk embedder, the template term - which weighs even with no template, its padded slots' restype zero being a
@@ -429,7 +430,7 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   different (it counts boundaries 2.3125-21.6875 where OpenFold3 takes the nearest centre over 2-22) and are the same
   partition. Watched failing with OpenFold3's distogram edges put on Protenix's side (gradient 0.64) and pLDDT's
   nucleotide radius at 15 A (1.22). What is Protenix's own, in `recipe_protenix.h`: PAE and the bond term weighed ZERO
-  (`alpha_pae` 0, `alpha_bond` 0 - its fine-tuning stages turn them on, and those are not ported); the confidence terms
+  in its base training (`alpha_pae` 0, `alpha_bond` 0 - its fine-tuning stages, below, turn them on); the confidence terms
   on any example with a resolution of 0.1-4.0 A, whatever its set (no distillation or disordered-set rules); 1 + U{0..9}
   cycles (N_cycle 10, drawn U{1..N_cycle}); the confidence head's pairformer undropped (`pairformer_dropout` 0, where
   OpenFold3's is 0.25 - the core asks its recipe now); 64 diffusion samples (protenix-v2's `diffusion_batch_size`); max
@@ -446,7 +447,37 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   candidate of lowest mean per-molecule RMSD kept only if it beats the unpermuted, a spatial crop's truth dropping what
   it does not hold), then its atom permutation; `test-protenixperm` + `protenix_perm_oracle.py` call Protenix's own
   `chain_permutation.run` and `atom_permutation.run`: 16 of 16 cases exact, watched failing with the revert rule off.
-  A molecule is a chain here (Protenix joins covalently bonded chains into one). Still AF3's: the sampler (the bundle's,
+  A molecule is a chain here (Protenix joins covalently bonded chains into one).
+  **Its fine-tuning stages** (`--stage=finetune1|finetune2|finetune3`, the table in Protenix's
+  `docs/training_inference_instructions.md` with `configs_base.py`'s weights): finetune1 / finetune2 crop 640 / 768 with
+  32 diffusion samples, smooth LDDT off and **its own bond loss** on at alpha_diffusion x alpha_bond = 4; finetune3 is
+  `train_confidence_only` - crop 768, the confidence head alone trained (222 of 3770 tensors; the head detaches its
+  inputs, `stop_gradient`), the trunk in eval (`trunkEval`: its dropout off), no diffusion or distogram loss, and **its
+  own PAE** on (alpha_pae 1). The table gives nothing else, so the learning rate, warmup and cycles stay the base's.
+  Both losses are Protenix's, not OpenFold3's (`pxloss.h`): the bond loss is over the structure's covalent
+  ligand-polymer ATOM bonds (OpenFold3's / AF3's eq. 5 takes every atom pair of a bonded token pair), a sample's mean
+  squared length error weighted by its noise level, the samples meaned (`BondLoss.sparse_forward`); the PAE takes each
+  token's frame FIXED by the input - (N, CA, C), (C1', C3', C4') where OpenFold3 orders C3', C1', C4', and an atomised
+  token's atom with its two nearest in its reference space's conformer (OpenFold3 chooses those per structure), none
+  under three atoms, a masked one or within 25 degrees of a line (`get_token_frame`) - and bins the squared error against
+  squared boundaries. `protenix_loss_reference.py` holds both to Protenix's own classes on the kitchen sink (its
+  heme's covalent bond; the frames built by Protenix's own tokenizer and `get_token_frame` from the case's conformer):
+  the bond loss 1.7e-14 and its gradient 8.2e-15, the PAE 1.1e-14 and its gradient 1.2e-16, 325 of 330 tokens framed on
+  both sides (OpenFold3's PAE reads 5.985 against 5.996 on the same case). **The bonds come from the example
+  builder**, which never carried one: `make_of3_example.py` reads `_struct_conn`'s covalent bonds (covale*, disulf,
+  modres - Protenix's; no metalc) between atoms the truth keeps, drops the asymmetric inter-chain ones (AF3 SI 5.1,
+  Protenix's `remove_asymmetric_polymer_ligand_bonds`), writes those with a ligand side into the job's
+  `bondedAtomPairs` - so the input's `token_bonds` carry a covalent ligand for EVERY recipe now, where the training
+  inputs had none - and a non-ion ligand's bond to a polymer into `bonds.txt` (`bonds=` on the example line, resolved
+  to atom slots and carried through the crop). 6OIM (KRAS G12C, sotorasib on Cys12): the one bond, its Mg's metalc
+  links left out; 8XPY: 29 bonds, 21 into the job (glycans), one Asn-NAG into the loss; 6LU7's inhibitor is a polymer
+  entity, so its four are polymer-polymer and in neither. The asymmetric filter is not yet exercised by a case. Whole
+  step against central differences in float64 on 6OIM trimmed to residues 1-45 and the inhibitor (86 tokens;
+  `grad/fixtures/6oim-trim.cif.zst`, gemmi's own write of the cut): finetune1 23 tensors worst 3.0e-7, finetune3 15
+  tensors worst 1.2e-7. One bond's gradient, weighted (sigma^2 + 16^2) / (16 sigma)^2, spikes to |grad| 46-203 against
+  the clip of 10 at a small noise level - Protenix's own behaviour - so the bond stages' smokes take 60 steps (0.726 ->
+  0.181 and 0.727 -> 0.230; the bond's error 0.50 -> 0.03); 20 do not halve it.
+  Still AF3's: the sampler (the bundle's,
   as Protenix's inference). Not emulated: Adam's coupled
   `weight_decay` 1e-8, and the scheduler's first decay one step later than Protenix's. Protenix's README now calls the
   Protenix-v2 weights proprietary; they were first released fully open, and that release is the one used here -

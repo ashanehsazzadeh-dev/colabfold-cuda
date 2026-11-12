@@ -5,8 +5,9 @@
 //   the losses    OpenFold3's (of3loss.h) - held to Protenix's own loss functions by protenix_loss_reference.py:
 //                 the diffusion terms to 1.8e-8 (Protenix aligns in float32), the heads to 1e-11 - at Protenix's base
 //                 weights: 4 (w(t) mse + smooth LDDT), 0.03 distogram, 1e-4 pLDDT, PDE and resolved, PAE and the bond
-//                 term ZERO (alpha_pae 0, alpha_bond 0: its fine-tuning stages turn them on); the confidence terms
-//                 on any example whose resolution is 0.1-4.0 A, whatever its set
+//                 term ZERO (alpha_pae 0, alpha_bond 0); the confidence terms on any example whose resolution is
+//                 0.1-4.0 A, whatever its set. Its fine-tuning stages (--stage=, below) turn the bond term on - its
+//                 own, over the covalent ligand-polymer bonds (pxloss.h) - and in the last the PAE
 //   the crop      Protenix's (protenixcrop.h, CropData): around the sampled chain or interface (the example's
 //                 preferred=, else every chain), contiguous / spatial / spatial-interface 0.2 / 0.4 / 0.4, ligands
 //                 kept whole, metal ions out of a contiguous crop; no chain crop
@@ -22,6 +23,7 @@
 #include "recipe_of3.h"
 #include "protenixcrop.h"
 #include "protenixperm.h"
+#include "pxloss.h"
 
 struct ProtenixRecipe : Of3Recipe {
   static constexpr const char* prog = "train-protenix";
@@ -32,11 +34,37 @@ struct ProtenixRecipe : Of3Recipe {
     conditioningProb = 1; confidenceEmbProb = 1; noisedUnresolved = 1;
     conformerPool = false; }   // (ccd.py: one cached conformer a component, rotated and moved each featurisation)   // (condition_ / confidence_embedding_drop_rate 0)
 
-  bool arg(const char*) { return false; }   // (no --bond or --stage: Protenix's base training)
-  // (the stage stays OpenFold3's initial: Protenix's base training has no others here)
+  // the stages (docs/training_inference_instructions.md's table; configs_base.py's loss weights): --stage=initial (the
+  // base training), finetune1 / finetune2 (crop 640 / 768, 32 diffusion samples, the bond loss on at alpha_diffusion x
+  // alpha_bond = 4 and smooth LDDT off) and finetune3 (train_confidence_only: crop 768, the confidence head alone
+  // trained - every other tensor held, the trunk in eval, no diffusion or distogram loss - and the PAE term on, alpha_pae 1).
+  // The table gives no other change (learning rate, warmup, cycles): those stay the base's, --lr and the rest to override
+  double bondWeight = 0;       // (alpha_diffusion * alpha_bond: Protenix's own bond loss, pxloss.h)
+  bool paeOn = false;          // (alpha_pae)
+  bool arg(const char* a) {
+    if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
+    return false;
+  }
   bool configure(const std::string& family, bool) {
     if (family != "protenix2") { fprintf(stderr, "%s: Protenix's recipe trains protenix2 (Protenix-v2): --family=protenix2\n", prog); return false; }
+    if (stage == "initial") return true;
+    if (stage != "finetune1" && stage != "finetune2" && stage != "finetune3") {
+      fprintf(stderr, "%s: --stage=%s: initial, finetune1, finetune2 or finetune3\n", prog, stage.c_str()); return false;
+    }
+    crop = stage == "finetune1" ? 640 : 768;
+    if (stage != "finetune3") { samples = 32; DW.lddt = 0; bondWeight = 4; }
+    else { paeOn = true; trunkEval = true; }
     return true;
+  }
+  // (alpha_diffusion 4 x alpha_bond over the structure's covalent ligand-polymer bonds, each sample's weighted by its
+  // noise level and the samples meaned - on top of OpenFold3's terms, whose own bond term stays off)
+  void diffusionLoss(const Ex& x, const Example& e, const of3::Layout& Lay, const std::vector<double>& xp, double sigma,
+                     std::vector<double>& dx, int nSamples, const std::function<double(double, std::vector<double>*)>& smooth,
+                     Losses& L) const {
+    Of3Recipe::diffusionLoss(x, e, Lay, xp, sigma, dx, nSamples, smooth, L);
+    if (bondWeight == 0 || e.atomBonds.empty()) return;
+    const auto b = px::loss(e.atomBonds, xp, e.xt, e.gm, sigma, DW.sigmaData, bondWeight / nSamples, &dx);
+    L.bond += b.mean / nSamples; L.diffusion += bondWeight * b.weighted / nSamples;
   }
   // the MSA (pairformer.py MSAModule.forward, model/utils.py sample_msa_feature_dict_random_without_replacement): every
   // cycle k ~ U{1..N} of the N rows, a random permutation's first k (the query among them, or not), at most 16384
@@ -102,12 +130,14 @@ struct ProtenixRecipe : Of3Recipe {
                        std::mt19937_64& gen) const {
     pxperm::permuteTruth(P, keep, xp, e.xt, e.gm, gen, x.spatial, nullptr);
   }
-  // (alpha_pae 0: no PAE term, its gradient none)
+  // (alpha_pae 0 but in finetune3, where it is 1: otherwise no PAE term, its gradient none)
   void confidenceLosses(const Ex&, const Example& e, const of3::Layout& Lay, const g::af3::ConfidenceHead& ch,
                         const std::vector<double>& xp, const g::real* const lg[4], double w, std::vector<double>* const gr[4], Losses& L) const {
     L.plddt = of3::plddtLoss(Lay, xp, e.xt, e.gm, lg[0], ch.PB, w, gr[0]->data());
     L.pde = of3::pdeLoss(Lay, xp, e.xt, e.gm, lg[1], ch.NB, w, gr[1]->data());
-    L.pae = 0;
+    // (its own PAE: the frames fixed by the input, pxloss.h - not OpenFold3's)
+    L.pae = paeOn ? px::paeLoss(px::frames(Lay, e.names.data(), e.refPos.data(), e.refMask.data(), e.uid.data()), e.n, xp, e.xt, e.gm,
+                                lg[2], ch.NB, w, gr[2]->data()) : 0;
     if (lg[3]) L.resolved = of3::resolvedLoss(Lay, e.gm, lg[3], w, gr[3]->data());
   }
 };

@@ -17,6 +17,11 @@ The truth: one line an atom, `chain residue name x y z b` - chain the job's chai
 residue the label_seq_id (a polymer) or the component's place in its ligand chain from 1 - the first altloc, and only
 atoms with occupancy above zero (OpenFold3's resolved mask); b the deposited B-factor (Boltz-2's B-factor head trains on it).
 
+The covalent bonds: _struct_conn's covale*, disulf and modres (no metalc) between atoms the truth keeps, the asymmetric
+inter-chain ones dropped (AF3 SI 5.1) - those with a ligand side into the job's bondedAtomPairs (the input's token
+bonds), and a non-ion ligand's to a polymer into <out dir>/bonds.txt, `chain residue name chain residue name` in the
+truth's keys (Protenix's bond loss, grad/pxloss.h; `bonds=` on the example line).
+
 Without --a3m-dir or --search every chain folds from its own sequence (an empty alignment); --a3m-dir=<dir> reads
 <dir>/<label_asym_id>.a3m for a protein chain where one exists; --search lets the featuriser run its MMseqs2 search (alignments and template hits).
 """
@@ -289,6 +294,7 @@ def main():
     kinds, heavy = [], []    # each job chain's molecule type, and its resolved heavy atoms (for the interfaces)
     ents, ions = [], []      # each job chain's entity, and whether it is an ion (a ligand chain of one heavy atom)
     components = []          # (chain index, residue index, component code): what the permutations are written for
+    jids, where = [], {}     # each job chain's id; a residue (label_asym_id, seqid, name) -> (chain index, residue key)
     ids = chain_ids()
     # label_asym_id chains (a gemmi subchain is one), polymers first and then the rest, each in file order: the
     # featuriser orders a job's chains that way, and the truth's chain index is the batch's asymId
@@ -301,6 +307,7 @@ def main():
             label = sub.subchain_id()
             jid = next(ids)
             index = len(sequences) + 1
+            jids.append(jid)
             if ent.entity_type == gemmi.EntityType.Polymer:
                 pt = ent.polymer_type
                 kind = ("protein" if pt in (gemmi.PolymerType.PeptideL, gemmi.PolymerType.PeptideD)
@@ -337,6 +344,7 @@ def main():
                 for pos in sorted(mons): components.append((index, pos, mons[pos]))
                 for res in sub:
                     if res.label_seq is None: continue
+                    where[(res.subchain, str(res.seqid), res.name)] = (index, res.label_seq)
                     for atom in res:
                         if atom.altloc not in ("\0", "A") or atom.occ <= 0: continue
                         p = atom.pos
@@ -349,13 +357,53 @@ def main():
                 ions.append(len(codes) == 1 and sum(1 for at in sub[0] if at.element.name != "H") == 1)
                 for k, res in enumerate(sub, start=1):
                     components.append((index, k, res.name))
+                    where[(res.subchain, str(res.seqid), res.name)] = (index, k)
                     for atom in res:
                         if atom.altloc not in ("\0", "A") or atom.occ <= 0: continue
                         p = atom.pos
                         truth.append(f"{index} {k} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {atom.b_iso:.2f}")
                         heavy[-1].append((p.x, p.y, p.z))
+    # the covalent bonds (_struct_conn: covale*, disulf, modres - Protenix's rewrite_biotite.py; no metalc) between atoms
+    # the truth keeps, the asymmetric inter-chain ones gone (AF3 SI 5.1, Protenix's remove_asymmetric_polymer_ligand_bonds)
+    kept = {(int(c), int(r_), nm) for c, r_, nm, *_ in (line.split() for line in truth)}
+    bonds = []
+    for conn in st.connections:
+        if not (conn.type in (gemmi.ConnectionType.Covale, gemmi.ConnectionType.Disulf) or conn.name.startswith("modres")):
+            continue
+        ends = []
+        for p in (conn.partner1, conn.partner2):
+            cra = model.find_cra(p, ignore_segment=True)
+            w = where.get((cra.residue.subchain, str(cra.residue.seqid), cra.residue.name)) if cra.residue and cra.atom else None
+            if w is None or (w[0], w[1], cra.atom.name) not in kept: break
+            ends.append((w[0], w[1], cra.atom.name, cra.residue.name))
+        if len(ends) == 2 and ends[0][:3] != ends[1][:3]: bonds.append(tuple(ends))
+    polymer = lambda c: kinds[c - 1] != "ligand"
+    inter = [b for b in bonds if b[0][0] != b[1][0] and (polymer(b[0][0]) or polymer(b[1][0]))]
+    copies, partners = {}, {}
+    for (c1, r1, a1, n1), (c2, r2, a2, n2) in inter:
+        e1, e2 = ents[c1 - 1], ents[c2 - 1]; key = tuple(sorted([e1, e2]))
+        copies.setdefault((key, e1), set()).add(c1); copies.setdefault((key, e2), set()).add(c2)
+        partners.setdefault(((e1, r1, n1, a1), e2), set()).add(c2); partners.setdefault(((e2, r2, n2, a2), e1), set()).add(c1)
+    asymmetric = set()
+    for b in inter:
+        (c1, r1, a1, n1), (c2, r2, a2, n2) = b
+        e1, e2 = ents[c1 - 1], ents[c2 - 1]; key = tuple(sorted([e1, e2]))
+        k = min(len(copies[(key, e1)]), len(copies[(key, e2)]))
+        (pc, pr, pa, pn), (lc, *_) = (b[1], b[0]) if not polymer(c1) else (b[0], b[1])
+        if len(partners[((ents[pc - 1], pr, pn, pa), ents[lc - 1])]) != k: asymmetric.add(b)
+    bonds = [b for b in bonds if b not in asymmetric]
+    # (into the job, where a ligand is a side - AF3 reads token bonds there alone; and the bond loss's file: a ligand that
+    # is not an ion to a polymer, Protenix's get_ligand_polymer_bond_mask)
+    pairs = [[[jids[c - 1], r_, nm] for c, r_, nm, _ in b] for b in bonds if not (polymer(b[0][0]) and polymer(b[1][0]))]
+    with open(os.path.join(a.out, "bonds.txt"), "w") as f:
+        for b in bonds:
+            (c1, r1, a1, _), (c2, r2, a2, _) = b
+            if polymer(c1) != polymer(c2) and not ions[(c1 if not polymer(c1) else c2) - 1]:
+                f.write(f"{c1} {r1} {a1} {c2} {r2} {a2}\n")
+    print(f"{len(bonds)} covalent bonds ({len(asymmetric)} asymmetric left out), {len(pairs)} into the job")
     job = {"name": os.path.basename(a.cif).split(".")[0], "modelSeeds": [1], "sequences": sequences,
            "dialect": "alphafold3", "version": 2}
+    if pairs: job["bondedAtomPairs"] = pairs
     with open(os.path.join(a.out, "job.json"), "w") as f: json.dump(job, f, indent=1)
     with open(os.path.join(a.out, "truth.txt"), "w") as f: f.write("\n".join(truth) + "\n")
     cmd = [os.path.join(REPO, "cpp", "featurise", "af3-featurise"), os.path.join(a.out, "input"), "--no-weights",
@@ -395,6 +443,7 @@ def main():
     import numpy as np
     base = (f"{os.path.abspath(os.path.join(a.out, 'input'))} {os.path.abspath(os.path.join(a.out, 'truth.txt'))}"
             + (f" resolution={res:.2f}" if res else "") + f" perms={os.path.abspath(os.path.join(a.out, 'perms.txt'))} conformers={os.path.abspath(os.path.join(a.out, 'conformers.txt'))}"
+            + f" bonds={os.path.abspath(os.path.join(a.out, 'bonds.txt'))}"
             + f" set={a.set}" + (f" method={method}" if method else ""))
     a_of = {"prot": 3.0, "nuc": 3.0, "ligand": 1.0}
     # (each datapoint's copies - the chains of its entity, or the contacting chain pairs of its entity pair - and
