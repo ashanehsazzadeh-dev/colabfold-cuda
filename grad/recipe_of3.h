@@ -187,4 +187,11 @@ struct Of3Recipe {
   void smokeStart() {}
   bool smokeOnTraining() const { return false; }
   int smokeEnd(double, double) { return -1; }   // (-1: the core's verdict)
+  // (a recipe's draw-time input: the mirror image's probability (an example's mirror=), the residues it atomises at
+  // random (re-featurised, featuriser=); and prepare, its view of an example as it loads - its truth's masks, what its
+  // line must carry: false leaves the example out - RF3's alone)
+  double mirrorProb(const Example&) const { return 0; }
+  bool atomizes(const Example&) const { return false; }
+  std::string atomizeDraw(const Example&, std::mt19937_64&) const { return ""; }
+  bool prepare(Example&) const { return true; }
 };

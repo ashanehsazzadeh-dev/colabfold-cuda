@@ -11,6 +11,7 @@
 // and Protenix's own two (pxloss.h), for protenix_loss_reference.py: its bond loss over --bonds= (make_of3_example.py's
 // format, the case's covalent ligand-polymer bonds), its PAE over its own frames
 //   python grad/of3_loss_oracle.py <dir>
+#include <algorithm>
 #include <fstream>
 #include <random>
 #include "../af3/src/common.cuh"
@@ -18,6 +19,7 @@
 #include "pxloss.h"
 #include "rf3loss.h"
 #include "rf3sym.h"
+#include "rf3chiral.cuh"
 
 static void put(const std::string& path, const std::vector<double>& v) {
   std::ofstream f(path, std::ios::binary); f.write((const char*)v.data(), v.size() * 8);
@@ -176,11 +178,75 @@ int main(int argc, char** argv) {
     }
     const auto start = rf3::noiseStart(L, std::vector<int>(as, as + n), xt, gmS);
     put(out + "/gmS.bin", gmS); put(out + "/rf3Start.bin", start);
+    // RF3's crop cap (rf3::capAtoms) on three crops: every token about a spatial crop's centre token, every token about
+    // the mean of their centres (a truth with every atom resolved: one unresolved centre makes every distance NaN, whose
+    // order numpy leaves to its sort), and two tokens in three about a ligand atom's token
+    {
+      int total = 0; for (size_t i = 0; i < A; ++i) total += L.exists[i];
+      std::vector<int> all(n); for (int t = 0; t < n; ++t) all[t] = t;
+      std::vector<int> some; for (int t = 0; t < n; ++t) if (t % 3) some.push_back(t);
+      auto cA = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
+      int prot = -1, ligt = -1;
+      for (int t = 0; t < n; ++t) {
+        if (prot < 0 && L.protein[t] && cA(t) >= 0 && gm[cA(t)] > 0) prot = t;
+        if (L.ligand[t] && t % 3 && cA(t) >= 0 && gm[cA(t)] > 0) ligt = t;
+      }
+      const std::vector<double> full(A, 1.0);
+      std::vector<double> cases{3};
+      auto one = [&](const std::vector<int>& keep, int centre, bool useFull, int maxA) {
+        const auto out = rf3::capAtoms(L, keep, centre, xt, useFull ? full : gm, maxA);
+        cases.insert(cases.end(), {(double)maxA, (double)centre, (double)useFull, (double)keep.size()});
+        cases.insert(cases.end(), keep.begin(), keep.end());
+        cases.push_back((double)out.size()); cases.insert(cases.end(), out.begin(), out.end());
+        return out.size();
+      };
+      const size_t a1 = one(all, prot, false, total / 2), a2 = one(all, -1, true, total / 3), a3 = one(some, ligt, false, total / 4);
+      printf("RF3's crop cap: %d atoms, cut to %zu / %zu / %zu of %d / %d / %zu tokens\n", total, a1, a2, a3, n, n, some.size());
+      put(out + "/capCases.bin", cases);
+    }
+    // RF3's chirality term (rf3chiral.cuh, the denoiser's input) on the case's prediction scaled as a noisy sample is
+    // (1/16) and on the truth's, with the input's centres and ideal angles
+    if (M.has("chiral.centers")) {
+      const int count = (int)M.meta("chiral.count"); const int* cc = M.i("chiral.centers"); const float* ang = M.f("chiral.angles");
+      std::vector<int> centres(cc, cc + (size_t)count * 4), offsets(A + 1, 0), entries((size_t)count * 4);
+      for (int v : centres) offsets[v + 1]++;
+      for (size_t i = 0; i < A; ++i) offsets[i + 1] += offsets[i];
+      std::vector<int> fill(offsets.begin(), offsets.end() - 1);
+      for (size_t i = 0; i < centres.size(); ++i) entries[fill[centres[i]]++] = (int)i;
+      std::vector<double> angles(ang, ang + count), pos(2 * A * 3);
+      for (size_t i = 0; i < A * 3; ++i) { pos[i] = x[i] / 16; pos[A * 3 + i] = xt[i] / 16; }
+      auto dev = [](const auto& v) { using T = typename std::decay_t<decltype(v)>::value_type; T* d; cudaMalloc(&d, std::max<size_t>(v.size(), 1) * sizeof(T));
+                                     cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice); return d; };
+      double *dp = dev(pos), *da = dev(angles), *dg; int *dc = dev(centres), *dof = dev(offsets), *den = dev(entries);
+      cudaMalloc(&dg, pos.size() * sizeof(double));
+      rf3c::chiralGradK<double><<<(unsigned)((2 * A + 255) / 256), 256>>>(dp, dc, da, dof, den, A, 2 * A, dg);
+      std::vector<double> gch(pos.size());
+      cudaMemcpy(gch.data(), dg, gch.size() * sizeof(double), cudaMemcpyDeviceToHost);
+      printf("RF3's chirality term: %d centres, on 2 samples\n", count);
+      std::vector<double> cen(centres.begin(), centres.end());
+      put(out + "/chPos.bin", pos); put(out + "/chCentres.bin", cen); put(out + "/chAngles.bin", angles); put(out + "/chGrad.bin", gch);
+    }
     // RF3's confidence losses (rf3loss.h) - its frames the polymers' by name and --frames='s (rf3_frames.py) for the
     // atomised tokens - on the case's prediction and truth, 50 / 64 / 64 / 2 bins
     if (!framesPath.empty()) {
       std::vector<std::array<int, 4>> lf;
       { std::ifstream f(framesPath); std::array<int, 4> q; while (f >> q[0] >> q[1] >> q[2] >> q[3]) lf.push_back(q); }
+      {   // (the port's own frames, rf3::atomFrames, against atomworks' - rf3_frames.py's - every one)
+        auto mine = rf3::atomFrames(n, dense, M.f("batch.predDenseAtomMask"), M.i("batch.refElement"), M.i("batch.features.asymId"),
+                                    M.i("batch.isLigand"), M.i("batch.isModified"), M.has("batch.bondMatrix") ? M.f("batch.bondMatrix") : nullptr);
+        auto theirs = lf;
+        std::sort(mine.begin(), mine.end()); std::sort(theirs.begin(), theirs.end());
+        size_t off = 0; for (size_t k = 0; k < std::min(mine.size(), theirs.size()); ++k) off += mine[k] != theirs[k];
+        const bool same = mine.size() == theirs.size() && off == 0;
+        printf("RF3's atom frames, rf3::atomFrames against atomworks': %zu and %zu framed, %zu differ  %s\n", mine.size(), theirs.size(), off,
+               same ? "PASS" : "FAIL");
+        if (!same) {
+          for (size_t k = 0; k < std::min(mine.size(), theirs.size()); ++k)
+            if (mine[k] != theirs[k]) { printf("  token %d: ours %d %d %d, atomworks' %d %d %d\n", mine[k][0], mine[k][1], mine[k][2], mine[k][3],
+                                               theirs[k][1], theirs[k][2], theirs[k][3]); if (--off == 0 || k > 20) break; }
+          return 1;
+        }
+      }
       const auto F = rf3::frames(L, M.i("batch.refAtomNameChars"), lf);
       auto lPl50 = gauss(A * 50), lRs2 = gauss(A * 2), lPde64 = gauss((size_t)n * n * 64), lPae64 = gauss((size_t)n * n * 64);
       std::vector<double> g1(lPl50.size(), 0), g2(lPde64.size(), 0), g3(lPae64.size(), 0), g4(lRs2.size(), 0);

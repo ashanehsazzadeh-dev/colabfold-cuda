@@ -5,7 +5,11 @@ in-order draw - each asserted, PASS or FAIL.
     ~/venv/bin/python grad/test_data_pipeline.py <work dir> [--bundle=model-openbind0-f32]
 
   - --distillation: a predicted model of one chain (a PDB file - OpenFold3's monomer format - and an mmCIF) is one whole
-    line, set= its kind, no resolution (the confidence losses off), every truth B-factor 0; a complex refuses.
+    line, set= its kind, no resolution (the confidence losses off), the truth's B-factor column the model's own (its
+    pLDDT: RF3 masks by it); a complex refuses.
+  - rosettafold3: featuriser= (its arguments make the input again - the builder checks) and, with --mirror, mirror=: the
+    mirror image's truth the entry's through z atom for atom, every residue but a glycine a D form (or MIRn) in its
+    job; 7M5W (DNA) no mirror image.
   - alignments: 1BRS with each chain's <label>.a3m and <label>.uniprot.a3m (UniProt headers, one species shared by both
     proteins and one by each protein's copies alone) pairs by species - paired rows past the query - and the same
     without the .uniprot.a3m files pairs nothing.
@@ -60,10 +64,35 @@ for kind, src in (("monomer", os.path.join(REPO, "fixtures", "6mrr-crystal.pdb")
     lines = open(os.path.join(out, "example.txt")).read().split("\n")[:-1] if rc == 0 else []
     b = [float(l.split()[6]) for l in open(os.path.join(out, "truth.txt"))] if rc == 0 else []
     check(f"{kind} from {os.path.basename(src)}", rc == 0 and len(lines) == 1 and f"set={kind}" in lines[0]
-          and "resolution=" not in lines[0] and "preferred=" not in lines[0] and b and max(b) == 0,
+          and "resolution=" not in lines[0] and "preferred=" not in lines[0] and b and max(b) > 0,
           f"{len(lines)} line(s), {len(b)} truth atoms" if rc == 0 else log.strip().splitlines()[-1])
 rc, log = build(unzst("7m5w.cif"), os.path.join(work, "d-bad"), "--family=openbind0", "--distillation=monomer")
 check("a complex refuses", rc != 0 and "wants one protein chain" in log)
+
+# ---- RF3's lines: featuriser=, and the mirror image
+print("rosettafold3:")
+import json
+out = os.path.join(work, "r-1brs")
+rc, log = build(unzst("1brs.cif"), out, "--family=rosettafold3", "--whole", "--mirror")
+line = open(os.path.join(out, "example.txt")).read() if rc == 0 else ""
+check("featuriser= and mirror=", rc == 0 and " featuriser=" in line and " mirror=" in line and "the input again" in log,
+      "" if rc == 0 else log.strip().splitlines()[-1])
+if rc == 0:
+    key = lambda l: tuple(l.split()[:3])
+    t0 = {key(l): l.split() for l in open(os.path.join(out, "truth.txt"))}
+    t1 = {key(l): l.split() for l in open(os.path.join(out, "mirror", "truth.txt"))}
+    through_z = t0.keys() == t1.keys() and all(abs(float(t1[k][5]) + float(t0[k][5])) < 1e-3 and t1[k][3:5] == t0[k][3:5] for k in t0)
+    check("the mirror's truth through z", through_z, f"{len(t0)} and {len(t1)} atoms")
+    job = json.load(open(os.path.join(out, "mirror", "job.json")))
+    d_forms = True
+    for entry in job["sequences"]:
+        e = entry.get("protein")
+        if not e: continue
+        mods = {m["ptmPosition"]: m["ptmType"] for m in e.get("modifications", [])}
+        d_forms = d_forms and all((p in mods) == (c != "G") for p, c in enumerate(e["sequence"], start=1))
+    check("every residue but glycine a D form", d_forms)
+rc, log = build(unzst("7m5w.cif"), os.path.join(work, "r-7m5w"), "--family=rosettafold3", "--whole", "--mirror")
+check("no mirror image with DNA", rc == 0 and "no mirror image" in log and " mirror=" not in open(os.path.join(work, "r-7m5w", "example.txt")).read())
 
 # ---- alignments: species pairing from <label>.uniprot.a3m
 print("alignments:")

@@ -89,6 +89,11 @@ struct Af3Export {
   int tokens = 0;
   std::vector<std::string> said;   // what the JavaScript exporter prints (the worker reads template coverage off it)
   std::string searchA3m;           // one chain's searched alignment, as the search returned it (search.a3m)
+  // a complex's searched alignment as the featuriser read it - its paired block (when there is one), its unpaired and
+  // the unpaired rows its profile takes (search.paired.a3m, search.unpaired.a3m, search.profile.a3m): --searched=<dir>
+  // reads them, or a monomer's search.a3m, back as the same alignment (train-rf3 re-featurises an entry per draw)
+  bool searchBlocks = false, searchHasPaired = false;
+  std::string searchPaired, searchUnpaired, searchProfile;
 };
 
 // The exporter's template stage: --template slots and the job's own templates, each part by buildTemplate (every
@@ -477,6 +482,22 @@ inline Af3Export exportAf3(const Args& args) {
       }
     }
   }
+  // --searched=<dir>: a search an earlier featurisation saved there (featuriseAf3Into), read back as that search set it
+  if (!args.option("searched").empty()) {
+    if (alignment.present || jobAlignment || args.has("search") || args.has("search-templates"))
+      throw std::runtime_error("--searched and another alignment both name the MSA");
+    const std::string dir = args.option("searched");
+    alignment.present = true;
+    std::ifstream probe(dir + "/search.unpaired.a3m");
+    if (!probe) alignment.single = readFile(dir + "/search.a3m");
+    else {
+      alignment.blocks = true;
+      alignment.hasPaired = std::ifstream(dir + "/search.paired.a3m").good();
+      if (alignment.hasPaired) alignment.paired = readFile(dir + "/search.paired.a3m");
+      alignment.hasUnpaired = true; alignment.unpaired = readFile(dir + "/search.unpaired.a3m");
+      alignment.hasUnpairedProfile = true; alignment.unpairedProfile = readFile(dir + "/search.profile.a3m");
+    }
+  }
   // --search: the protein chains' alignments from the ColabFold MMseqs2 server, the page's client and merge
   SearchState found;
   if (args.has("search") || args.has("search-templates")) {
@@ -505,6 +526,8 @@ inline Af3Export exportAf3(const Args& args) {
       alignment.hasUnpairedProfile = true; alignment.unpairedProfile = many.merged.unpairedProfile;
       found.hits = many.hits;
       out.searchA3m = many.merged.a3m;      // (a complex's merged alignment, paired block first, as the page keeps it)
+      out.searchBlocks = true; out.searchHasPaired = many.merged.hasPaired;
+      out.searchPaired = many.merged.paired; out.searchUnpaired = many.merged.unpaired; out.searchProfile = many.merged.unpairedProfile;
     }
     found.searched = true;
     char took[64];
@@ -548,6 +571,12 @@ inline Af3Export exportAf3(const Args& args) {
                                components.get(parts[0])});
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
+  // --atomize=<position>@<chain>,...: rf3's training atomises standard residues at random (train-rf3)
+  for (auto& spec : splitNonEmpty(args.option("atomize"), ',')) {
+    if (!D.atomizeLigandBonded) throw std::runtime_error("--atomize: " + familyName + " does not atomise a standard residue");
+    auto parts = splitOn(spec, '@');
+    o.atomize.push_back({parts.size() > 1 ? (int)jsParseFloat(parts[1]) : 0, (int)jsParseFloat(parts[0])});
+  }
 
   // af3BatchFromA3m: the rows (AF3's whole pool: the trunk draws a pass's own - msa_draw.h), then featuriseProtein with
   // the dialect's conventions

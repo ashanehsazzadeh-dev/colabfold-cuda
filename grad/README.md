@@ -155,10 +155,11 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   so the float rounding and torch's float32 `linspace` edges - reproduced exactly - decide the bin); PDE on the
   representative atoms; PAE over RF2's frames (`rigid_from_3_points`, the ideal-angle turn included; (N, CA, C),
   (O4', C1', C2'), an atomised token's from RF2AA's rule); experimentally resolved. **An atomised token's frame** is
-  RF2AA's choice among the 3-atom bond paths through it by element priority, whose ties fall to Python's set order - so
-  it is computed by atomworks' own `get_rf2aa_atom_frames` (`rf3_frames.py`, in `~/venv_rf3`) on each chain's atomised
-  tokens and their token bonds, written beside the example (`frames=`) and carried through the crop; RF3 takes its
-  frames after its crop, these the whole molecule's - the same unless a crop cuts a ligand. A molecule is a chain and
+  RF2AA's choice among the 3-atom bond paths through it by element priority, whose ties fall to Python's set order -
+  ported with that order (`rf3::atomFrames`: CPython 3.12's tuple hash and set table reproduced; insertion order instead
+  changes 64 of 400 frames on an all-atomised 6OIM) and computed on each crop, as RF3 takes them after its crop; held to
+  atomworks' own `get_rf2aa_atom_frames` (`rf3_frames.py`, the oracle) on the kitchen sink (296 frames) and on 6OIM
+  trimmed with every residue atomised (399): exact. A molecule is a chain and
   an entity's instances must have the same atoms (keyed by entity and atom count), as RF3's atom arrays assume. **Two
   lookups had read the model's view where they wanted the job's**: rf3's featuriser renames an atomised atom to its
   element (C25 to C, its `atomizedElementNames`) and moves an atomised residue bonded to a ligand into the ligand's
@@ -172,10 +173,47 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   symmetric atoms swapped (the same automorphism groups to both). The stage's smoke judges the training losses (its
   targets are its own rollouts at 1-4 cycles where the fixed measurement runs 4, so the measured loss rises as the head
   learns the training mix: 6.13 -> 9.91 measured while the training steps fell): 12.32 -> 10.03 over 20 steps on 6MRR,
-  the held tensors byte for byte; the whole step against central differences 26 tensors worst 1.3e-7. **Not yet**:
-  the crop's 5000-atom cap; mirroring and random atomisation (2% each); its chirality feature into the trainer's
-  denoiser (a ligand example trains without it); the monomer distillation's pLDDT < 70 mask (the example builder zeroes
-  a model's B-factors).
+  the held tensors byte for byte; the whole step against central differences 26 tensors worst 1.3e-7. **Its draws**, RF3's training route (`rf3/data/pipelines.py`):
+  a line's **mirror image** 2% of the time (RandomlyMirrorInputs; never an entry with a nucleic acid, nor the
+  nucleic-acid complex set) - built once by `make_of3_example.py --mirror` (`mirror/`: the truth through z; each amino
+  acid its D form from the CCD, glycine itself; any other residue or ligand of 3 atoms or more its mirror image, its CCD
+  entry with z negated and R/S swapped under `MIR0`, `MIR1`, ... - RF3's renamed `L:0`; its conformers through z under
+  the mirror's codes) and drawn by `mirror=`, the drawn line's datapoint (preferred chain or interface, weight) kept;
+  then each standard residue **atomised** at 2% (RandomAtomizeResidues, before the crop) - the entry re-featurised by
+  the featuriser itself, `af3-featurise --atomize=position@chain,...` (rf3's atomisation of a standard residue, as it
+  atomises one bonded to a ligand, in its own chain), from the arguments that made it (`featuriser=`, checked by the
+  builder to make the input again; a search's alignment saved by the featuriser, `search.paired/unpaired/profile.a3m`,
+  and read back with `--searched=` - 1BRS's six-chain search made again exactly), loaded on a thread of its own (M is
+  thread-local); ~0.2 s a draw on 6OIM. A crop past **5000 atoms** keeps the tokens nearest its centre while their atoms
+  fit (`rf3::capAtoms`, `max_atoms_in_crop`; a spatial crop's centre atom, else the mean of the kept tokens' centres) -
+  held to atomworks' `resize_crop_info_if_too_many_atoms` on three crops of the kitchen sink, the same tokens; an
+  unresolved centre's NaN distance numpy's argsort orders as its own unstable sort does (by size and platform), here last
+  in crop order, so a contiguous crop with one unresolved centre keeps its tokens in crop order. **The truth's masks**
+  (`prepare`, as an example loads): monomer distillation's atoms of pLDDT below 70 unresolved (SetOccToZeroOnBfactor -
+  the builder keeps a predicted model's B-factor column now, and Boltz-2's recipe zeroes every predicted set's, as it did
+  AFDB's), and a polymer residue with an unresolved frame atom (N, CA, C; C1', C3', C4') unresolved whole
+  (MaskPolymerResiduesWithUnresolvedFrameAtoms) - an entry RF3 would strip of every chain left out, one it would strip
+  of some refused. **The denoiser's chirality term**, per sample from the positions it scales: RF3's closed form
+  (`calc_ddihedralmse_dxyz` with its eps placements and transposes, `rf3chiral.cuh`; RF3's own function 1.1e-15 on the
+  kitchen sink's 45 centres; not differentiated, RF3 detaching it - the denoiser's float64 gradcheck holds it at the
+  unperturbed positions for that reason, 827 tensors worst 9.8e-5) over **RF3's centres**: atomworks' RDKit centres
+  per component (GetRDKitChiralCenters + AddAF3ChiralFeatures, 3 or 12 plane pairs signed by a generated conformer;
+  `rf3_chirals.py`, `chirals=`), mapped by atom name onto each draw's residues however they are tokenised, kept where a
+  crop keeps their four atoms. The featuriser's centres (af3-any-model's: an unatomised standard residue's Calpha, Ile and
+  Thr's Cbeta) are a subset - checked on every load - and lose a ligand's (6OIM's inhibitor) and every atomised
+  residue's, which atomisation and a mirror image make most of; atomworks has no molecule for a renamed mirror image
+  (`MIR0`), so it has none, as in RF3. Every resolved centre's sign agrees with its truth's dihedral: 6OIM 99 of 99, its
+  mirror 96 of 96 (D forms), 6MRR and its mirror 213 of 213. (The inference port's term - cuda/af3's `chiralGradK`, a
+  forward difference - is 6.5e-3 from RF3's closed form on 6MRR's 213 centres; its denoiser output 9.5e-5 from the
+  trainer's.) **The PAE** is RF3's formula in double: RF3's own run in float64 1e-15 from it; its float32 run (a frame's
+  BLAS products) moves a pair's error across a bin edge now and then - 6.5e-6 of the loss on the all-atomised 6OIM, 1e-11
+  on the kitchen sink - which the gate reports beside it. And **the trunk's kept pairformer saves** (how many blocks'
+  saves a step keeps past the forward, learned from the last step's spare memory) start again from none on a step larger
+  than the one that set them: a count taken at 91 tokens kept at a mirror image's 387 ran the A100 out of memory, and a
+  dataset of mixed sizes could too. Measured: 6MRR's smoke 1.25 -> 0.874 over 60 steps, its whole step 23 tensors worst
+  2.2e-6, bf16 3.4x its TF32 control; eight steps drawing the mirror image at 0.5 and atomising at 0.2 (re-featurised
+  each draw); 6OIM's confidence smoke 11.78 -> 10.36, its whole step 26 tensors worst 2.4e-8. Not gated: a mirror
+  image's float64 whole step (every residue but a glycine atomised, ~500 tokens, past 40 GB in float64).
 - **the whole step, against central differences** (`--check-step=k`, a float64 build, all three in the gate): example k's
   training step as the trainer composes it - the recipe's draws, conditioning drops, MSA rows, its own heads (Boltz-2's
   B-factor head, its contact conditioning through the source map) - the structure losses against every tensor but the
@@ -212,9 +250,10 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   own code: OpenFold3's three distillation sets, Boltz-2's AFDB set, Protenix's MSA assembly. **Distillation**:
   `--distillation=monomer|rna|afdb` builds a PREDICTED model of one chain (an mmCIF, or a PDB file - OpenFold3's monomer
   set is relaxed PDB files - its residues its sequence) as one whole line of that set: no resolution, so the confidence
-  losses are off as all three turn them off; every atom resolved; the truth's B-factors 0, since a model's B-factor
-  column is its pLDDT, which none of the three reads (OpenFold3 and Protenix ignore it; Boltz-2's `filter_by_plddt` is 0);
-  a complex refuses. None of the three filters these sets by pLDDT, length or cluster in its code - whatever made the
+  losses are off as all three turn them off; every atom resolved; the truth's B-factor column the model's own - its
+  pLDDT, which none of the three reads (OpenFold3 and Protenix ignore it; Boltz-2's `filter_by_plddt` is 0, and
+  `train-boltz2` zeroes a predicted set's) and RF3 masks by (below 70 unresolved, its monomer distillation); a complex
+  refuses. None of the three filters these sets by pLDDT, length or cluster in its code - whatever made the
   lists is upstream of the repositories - so neither does this. **Boltz-2's AFDB B-factor**: its featuriser zeroes it
   (`override_bfactor`), masking the B-factor loss; `train-boltz2` read an AFDB line's B-factor column (its pLDDT) as a
   target, and zeroes it now - the same 6MRR line 2.51 as `set=pdb`, 0 as `set=afdb`. **OpenFold3's
@@ -253,7 +292,10 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   line an interface (chains with heavy atoms within 5 A), each weighted as AF3 SI 2.5.1's Algorithm 1 weighs it,
   (w_chain 0.5 or w_interface 1) / N_clust x (3 n_prot + 3 n_nuc + 1 n_ligand), and naming it `preferred` for the crop.
   `--examples=<file>` lists them (`input truth [resolution=X] [weight=W] [preferred=i[,j]] [perms=P] [set=S]`), drawn by
-  weight; lines naming one input share one load. `set=` is OpenFold3's dataset (`dataset_configs.py`): `pdb` (the
+  weight; lines naming one input share one load. For rosettafold3 the builder adds `featuriser=` (the featuriser's
+  arguments, which train-rf3 re-runs to atomise residues at random), `--mirror` adds `mirror=` (the mirror image, RF3's
+  RandomlyMirrorInputs), and `grad/rf3_chirals.py` (in `~/venv_rf3`) adds `chirals=` (RF3's chirality centres) to the
+  entry's lines and its mirror image's. `set=` is OpenFold3's dataset (`dataset_configs.py`): `pdb` (the
   weighted PDB set), `monomer`/`rna` (the distillation sets: no confidence losses, no chain crop, crops 0.25 contiguous
   0.75 spatial) and `disordered` (no confidence losses, the mse and smooth LDDT over protein tokens alone, the
   alignment still over every resolved atom).

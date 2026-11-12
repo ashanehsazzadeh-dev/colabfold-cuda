@@ -175,8 +175,26 @@ int main(int argc, char** argv) {
     ref = denoise(devF(tsH), devF(tpH), devF(tfH), devF(smH), devF(xH), (float)sigma);
     CK(cudaStreamSynchronize(STREAM));
   }
-  // rf3's chirality term: the port's, of these positions, handed to this denoiser as the constant it takes
-  if (e.hasChiral) b.chiral = devReal(scratch<float>("enc.chiralGrads", atoms * 3), atoms * 3);
+  // rf3's chirality term: this denoiser computes RF3's closed form (rf3chiral.cuh) from the positions it scales, where
+  // the port takes a forward difference of the same function - the two terms side by side, then the denoisers
+  if (e.hasChiral) {
+    const int count = (int)M.meta("chiral.count"); const int* cc = M.i("chiral.centers");
+    std::vector<int> centres(cc, cc + (size_t)count * 4), offsets(atoms + 1, 0), entries((size_t)count * 4);
+    for (int v : centres) offsets[v + 1]++;
+    for (size_t i = 0; i < atoms; ++i) offsets[i + 1] += offsets[i];
+    std::vector<int> fill(offsets.begin(), offsets.end() - 1);
+    for (size_t i = 0; i < centres.size(); ++i) entries[fill[centres[i]]++] = (int)i;
+    auto upI = [](const std::vector<int>& v) { int* d; GK(cudaMalloc(&d, std::max<size_t>(v.size(), 1) * 4)); GK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice)); return d; };
+    const float* ang = M.f("chiral.angles");
+    b.chCentres = upI(centres); b.chOffsets = upI(offsets); b.chEntries = upI(entries);
+    b.chAngles = devReal(std::vector<double>(ang, ang + count)); b.chAtoms = atoms;
+    std::vector<double> xs(xH); for (double& v : xs) v /= std::sqrt(sigma * sigma + 256.0);
+    g::ARENA.reset();
+    const auto mine = g::host(g::af3::chiralTerm(b, devReal(xs)), atoms * 3);
+    const auto port = hostF(scratch<float>("enc.chiralGrads", atoms * 3), atoms * 3);
+    std::vector<float> a1(mine.begin(), mine.end());
+    printf("  rf3's chirality term (%d centres): RF3's closed form against the port's forward difference %.3e\n", count, g::relRms(a1, port));
+  }
   auto ds = g::af3::denoiseForward(m, b, ts, tp, tf, sm, x, (g::real)sigma, ri, ti, asym, ent, sym, out);
   CK(cudaStreamSynchronize(STREAM));
   if (getenv("GRAD_STAGES")) {      // where a disagreement starts
@@ -275,6 +293,12 @@ int main(int argc, char** argv) {
   gc.add("in/targetFeat", tf, dtf, (size_t)n * c.F);
   gc.add("in/x", x, dx, atoms * 3);
   for (auto* p : ps.all) gc.add(*p);
+  // (rf3's chirality term held at the unperturbed positions, scaled as the encoder scales them: RF3 detaches it, so
+  // the analytic gradient through x leaves it out, and the differences must too)
+  if (e.hasChiral) {
+    std::vector<double> xs(xH); for (double& v : xs) v /= std::sqrt(sigma * sigma + 256.0);
+    b.chFrom = devReal(xs);
+  }
   gc.output(out, ct, atoms * 3);
   failed += gc.run([&] {
     g::ARENA.reset();

@@ -265,39 +265,51 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   fi
   # RoseTTAFold3's recipe (train-rf3, recipe_rf3.h): its losses against RF3's own (foundry's af3_losses.py, imported and
   # called, in ~/venv_rf3 with foundry and atomworks installed) on the kitchen sink featurised for it - the diffusion
-  # loss with its smooth LDDT pairs, the 65-class distogram, and the noise start against atomworks' placement
-  # functions; then on 6MRR its structure stage: the smoke (60 steps: 20 do not halve it on the int5 bundle), the whole
-  # step against central differences in float64, and the bf16 trunk against a TF32 control
+  # loss with its smooth LDDT pairs, the 65-class distogram, the noise start against atomworks' placement functions,
+  # the crop cap against resize_crop_info_if_too_many_atoms, the denoiser's chirality term against
+  # calc_chiral_grads_flat_impl, the atomised tokens' frames (rf3::atomFrames) against atomworks' get_rf2aa_atom_frames,
+  # the confidence losses against ConfidenceLoss, the symmetry resolution against its two modules - and the frames and
+  # PAE again on 6OIM trimmed with every residue atomised (as random atomisation and a mirror image make them: 64 of
+  # its 400 frames turn on the Python set's order). Then 6MRR's structure stage and 6OIM's confidence stage, each built
+  # with its mirror image and RF3's chirality centres (make_of3_example.py --mirror, rf3_chirals.py)
   if [ $2 = rosettafold3 ]; then
-    ks=grad/data/rf3-kitchen-sink
-    [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
-    # (and its confidence stage's: the atomised tokens' frames by atomworks' own get_rf2aa_atom_frames, the confidence
-    # losses against ConfidenceLoss, the symmetry resolution against its two modules on a prediction with copies swapped)
     if [ -x "$HOME/venv_rf3/bin/python" ]; then
-      "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_frames.py $ks > /dev/null
+      P3="$HOME/venv_rf3/bin/python -W ignore"
+      ks=grad/data/rf3-kitchen-sink
+      [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
+      $P3 grad/rf3_frames.py $ks > /dev/null
       mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case --frames=$ks/frames.txt
-      run "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_loss_reference.py $ks/case
-    else echo "== rf3_loss_reference.py: no ~/venv_rf3 (foundry and atomworks) here"; fi
-    ex=grad/data/train-6mrr-$2
-    mkdir -p $ex
-    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
-           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
-      fixtures/6mrr-crystal.pdb > $ex/truth.txt
-    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
-    run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
-    run grad/train-rf3-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
-    run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
-    # its confidence stage on 6OIM trimmed (a covalent ligand: its frames rf3_frames.py's): the smoke (on the training
-    # losses - its targets are its own 1-4-cycle rollouts, where the fixed measurement runs 4 - and the held tensors byte
-    # for byte) and the whole step against central differences, two rollout samples
-    if [ -x "$HOME/venv_rf3/bin/python" ]; then
-      ko=grad/data/rf3-6oim
-      [ -f $ko/example.txt ] || { mkdir -p $ko && zstd -dqf grad/fixtures/6oim-trim.cif.zst -o $ko/6oim-trim.cif &&
-                                  "$HOME/venv/bin/python" grad/make_of3_example.py $ko/6oim-trim.cif $ko --family=$2 --whole > /dev/null &&
-                                  "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_frames.py $ko > /dev/null; }
+      run $P3 grad/rf3_loss_reference.py $ks/case
+      # (the two training examples: 6MRR from its crystal, 6OIM trimmed from its mmCIF)
+      ex=grad/data/rf3-6mrr ko=grad/data/rf3-6oim
+      [ -f $ex/example.txt ] && grep -q chirals= $ex/example.txt ||
+        { rm -rf $ex && "$HOME/venv/bin/python" grad/make_of3_example.py fixtures/6mrr-crystal.pdb $ex --family=$2 --whole --mirror > /dev/null &&
+          $P3 grad/rf3_chirals.py $ex > /dev/null && $P3 grad/rf3_chirals.py $ex/mirror > /dev/null; }
+      [ -f $ko/example.txt ] && grep -q chirals= $ko/example.txt ||
+        { rm -rf $ko && mkdir -p $ko && zstd -dqf grad/fixtures/6oim-trim.cif.zst -o $ko/6oim-trim.cif &&
+          "$HOME/venv/bin/python" grad/make_of3_example.py $ko/6oim-trim.cif $ko --family=$2 --whole --mirror > /dev/null &&
+          $P3 grad/rf3_chirals.py $ko > /dev/null && $P3 grad/rf3_chirals.py $ko/mirror > /dev/null; }
+      ka=grad/data/rf3-6oim-atomised
+      [ -d $ka/input ] || cpp/featurise/af3-featurise $ka/input --no-weights --family=$2 --job=$ko/job.json --ccd=ccd/components.cif \
+        --atomize=$(seq -s, 1 45 | sed 's/,/@0,/g')@0 > /dev/null
+      $P3 grad/rf3_frames.py $ka > /dev/null
+      mkdir -p $ka/case && run grad/test-of3loss --input=$ka/input --out=$ka/case --frames=$ka/frames.txt
+      run $P3 grad/rf3_loss_reference.py $ka/case
+      # 6MRR's structure stage: the smoke (60 steps: 20 do not halve it on the int5 bundle), the whole step against
+      # central differences in float64 (the denoiser's chirality term over its 213 centres among it), the bf16 trunk
+      # against a TF32 control, and eight steps with the mirror image and random atomisation drawn far more often than
+      # RF3's 2% (re-featurised each draw), so both paths run. (Not the mirror image's float64 step: every residue but
+      # a glycine atomised, it is ~500 tokens, past a float64 whole step on 40 GB.)
+      run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-rf3-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
+      run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
+      run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=8 --samples=4 --lr=1e-4 --warmup=1 --mirror-prob=0.5 --atomize-prob=0.2
+      # its confidence stage on 6OIM trimmed (a covalent ligand; its atomised tokens framed on each crop): the smoke (on
+      # the training losses - its targets are its own 1-4-cycle rollouts, where the fixed measurement runs 4 - and the
+      # held tensors byte for byte) and the whole step against central differences, two rollout samples
       run grad/train-rf3 --bundle=$1 --examples=$ko/example.txt --stage=confidence --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
       run grad/train-rf3-f64 --bundle=$1 --examples=$ko/example.txt --stage=confidence --samples=2 --steps=0 --check-step=0
-    fi
+    else echo "== train-rf3: no ~/venv_rf3 (foundry and atomworks) here - its oracles and its chirality centres"; fi
   fi
   # Mol-1's recipe (train-mol1, recipe_mol1.h: Protenix's, Mol-1 being its fork), its PairMixer trunk composed by the
   # core: the composition check against cuda/af3's runTrunk, the smoke and the bf16 trunk against a TF32 control on 6MRR
@@ -362,7 +374,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   fi
 done
 # the training data pipeline: make_of3_example.py's distillation lines (a predicted model - a PDB file and an mmCIF -
-# one whole line, no resolution, B-factors 0; a complex refused) and its alignments (1BRS paired by species from each
+# one whole line, no resolution, the model's B-factor column kept; a complex refused; RF3's featuriser= and mirror image) and its alignments (1BRS paired by species from each
 # chain's .uniprot.a3m, and not without them), and train-of3's in-order draw of the monomer distillation set with its
 # position kept beside the checkpoint
 if [ -x "$HOME/venv/bin/python" ] && [ -d model-openbind0-f32 ]; then

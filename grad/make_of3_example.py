@@ -23,7 +23,17 @@ bonds), and a non-ion ligand's to a polymer into <out dir>/bonds.txt, `chain res
 truth's keys (Protenix's bond loss, grad/pxloss.h; `bonds=` on the example line).
 
 --distillation=monomer|rna|afdb: the file is a PREDICTED model of one chain (an mmCIF or a PDB file) - one whole line
-of that set, no resolution, the truth's B-factors 0 (a model's B-factor column is its pLDDT).
+of that set, no resolution, the truth's B-factor column the model's own - its pLDDT, which RF3 masks its monomer
+distillation by (below 70 unresolved) and Boltz-2's B-factor head never reads (recipe_boltz2.h zeroes a predicted set's).
+
+--family=rosettafold3 adds featuriser= to the lines: <out dir>/featurise.args, the featuriser's arguments that made
+input/ (a search's alignment read back with --searched=), checked here to make the input again - train-rf3 re-featurises
+an entry per draw to atomise residues at random. --mirror (rosettafold3) adds mirror=: <out dir>/mirror/, the entry's
+mirror image as RF3's RandomlyMirrorInputs makes one - the truth through z, each amino acid its D form (CCD; glycine
+itself), any other residue or ligand of 3 atoms or more its mirror image (its CCD entry with z negated and R/S swapped,
+named MIR0, MIR1, ... in mirror/components.cif) - with its own input, truth, conformers (negated, under the mirror's
+codes) and featuriser; none for an entry with a nucleic acid, which RF3 never mirrors. Then, for rosettafold3, run
+grad/rf3_chirals.py (~/venv_rf3: atomworks) on <out dir> and on <out dir>/mirror for chirals=.
 
 Without --a3m-dir or --search every chain folds from its own sequence (an empty alignment); --a3m-dir=<dir> reads
 <dir>/<label_asym_id>.a3m for a protein or RNA chain where one exists, and <label_asym_id>.uniprot.a3m beside a protein
@@ -250,6 +260,128 @@ def af3_filter(subs):
     return [x for k, x in enumerate(keep) if k not in drop]
 
 
+def read_input(d):
+    """a featurised input's entries: name -> (kind, values or a meta's text)"""
+    import numpy as np
+    blob = open(os.path.join(d, "model.bin"), "rb").read()
+    out = {}
+    for line in open(os.path.join(d, "model.idx")).read().splitlines():
+        p = line.split()
+        if len(p) < 3: continue
+        if p[0] == "m": out[p[1]] = ("m", p[2])
+        else: out[p[1]] = (p[0], blob[4 * int(p[2]): 4 * (int(p[2]) + int(p[3]))])
+    return out
+
+
+def write_featuriser_args(cmd, out):
+    """<out>/featurise.args: the featuriser's arguments, {out} its output directory and a search read back from the input
+    (--searched=) - then run into a scratch directory and held to the input entry for entry (a search's template hits
+    aside: train-rf3 draws no template)"""
+    import tempfile
+    inp = cmd[1]
+    args = [cmd[0], "{out}"] + [f"--searched={inp}" if x == "--search" else x for x in cmd[2:]]
+    with open(os.path.join(out, "featurise.args"), "w") as f: f.write("\n".join(args) + "\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run([tmp if x == "{out}" else x for x in args], capture_output=True, text=True)
+        if r.returncode: sys.exit(f"featurise.args does not run: {r.stderr.strip()}")
+        mine, again = read_input(inp), read_input(tmp)
+    keep = lambda k: not k.startswith("template.")
+    differ = sorted(k for k in set(mine) | set(again) if keep(k) and mine.get(k) != again.get(k))
+    if differ: sys.exit(f"featurise.args makes a different input: {', '.join(differ[:8])}")
+    print(f"featurise.args: the input again, {sum(1 for k in mine if keep(k))} entries the same")
+
+
+
+D_FORM = {"ALA": "DAL", "SER": "DSN", "CYS": "DCY", "PRO": "DPR", "VAL": "DVA", "THR": "DTH", "LEU": "DLE", "ILE": "DIL",
+          "ASN": "DSG", "ASP": "DAS", "MET": "MED", "GLN": "DGN", "GLU": "DGL", "LYS": "DLY", "HIS": "DHI", "PHE": "DPN",
+          "ARG": "DAR", "TYR": "DTY", "TRP": "DTR", "GLY": "GLY"}   # (atomworks mirror_transform.py MIROR_IMAGE_MAPPING)
+THREE = {"A": "ALA", "R": "ARG", "N": "ASN", "D": "ASP", "C": "CYS", "Q": "GLN", "E": "GLU", "G": "GLY", "H": "HIS", "I": "ILE",
+         "L": "LEU", "K": "LYS", "M": "MET", "F": "PHE", "P": "PRO", "S": "SER", "T": "THR", "W": "TRP", "Y": "TYR", "V": "VAL",
+         "X": "UNK"}
+
+
+def mirrored_block(doc, block, name):
+    """a CCD entry's mirror image under `name`: its coordinates (model and ideal) through z, its R and S swapped"""
+    b = doc.add_copied_block(block)
+    b.name = name
+    b.set_pair("_chem_comp.id", name)
+    for tag in ("_chem_comp_atom.comp_id", "_chem_comp_bond.comp_id"):
+        col = b.find_values(tag)
+        for i in range(len(col)): col[i] = name
+    for tag in ("_chem_comp_atom.model_Cartesian_Ndb_z", "_chem_comp_atom.pdbx_model_Cartesian_Ndb_ideal_z"):
+        col = b.find_values(tag)
+        for i in range(len(col)):
+            if col[i] not in ("?", "."): col[i] = f"{-float(col[i]):.3f}"
+    col = b.find_values("_chem_comp_atom.pdbx_stereo_config")
+    for i in range(len(col)): col[i] = {"R": "S", "S": "R"}.get(col[i], col[i])
+
+
+def build_mirror(a, job, truth, cmd):
+    """RF3's RandomlyMirrorInputs, made once: <out>/mirror/ (see --mirror)"""
+    import copy
+    d = os.path.join(a.out, "mirror"); os.makedirs(d, exist_ok=True)
+    heavy = lambda blk: sum(1 for t in blk.find_values("_chem_comp_atom.type_symbol") if t.strip().upper() not in ("H", "D"))
+    job = copy.deepcopy(job)
+    need, renamed = set(), {}
+    codes = set()     # (one scan of the CCD for every code the job names)
+    for entry in job["sequences"]:
+        kind, e = next(iter(entry.items()))
+        codes.update(m["ptmType"] for m in e.get("modifications", []))
+        codes.update(THREE.get(c, "UNK") for c in e.get("sequence", "")); codes.update(e.get("ccdCodes", []))
+    blocks = ccd_blocks(a.ccd, sorted(c for c in codes if c not in D_FORM) + sorted(set(D_FORM.values())))
+    def mirror_code(code):
+        if code in D_FORM: return D_FORM[code]
+        blk = blocks.get(code)
+        if blk is None: sys.exit(f"--mirror: {code} is not in {a.ccd}")
+        if heavy(blk) < 3: return code
+        if code not in renamed: renamed[code] = f"MIR{len(renamed)}"
+        return renamed[code]
+    for entry in job["sequences"]:
+        kind, e = next(iter(entry.items()))
+        if kind == "protein":
+            given = {m["ptmPosition"]: m["ptmType"] for m in e.get("modifications", [])}
+            mods = []
+            for pos, letter in enumerate(e["sequence"], start=1):
+                code = mirror_code(given.get(pos, THREE.get(letter, "UNK")))
+                if code != "GLY": mods.append({"ptmType": code, "ptmPosition": pos}); need.add(code)
+            e["modifications"] = mods
+        elif kind == "ligand":
+            e["ccdCodes"] = [mirror_code(c) for c in e["ccdCodes"]]; need.update(e["ccdCodes"])
+        else:
+            sys.exit(f"--mirror: a {kind} chain - RF3 never mirrors an entry with a nucleic acid")
+    doc = gemmi.cif.Document()
+    for code in sorted(c for c in need if c not in renamed.values()): doc.add_copied_block(blocks[code])
+    for code, name in renamed.items(): mirrored_block(doc, blocks[code], name)
+    doc.write_file(os.path.join(d, "components.cif"))
+    with open(os.path.join(d, "job.json"), "w") as f: json.dump(job, f, indent=1)
+    with open(os.path.join(d, "truth.txt"), "w") as f:
+        for line in truth:
+            c, r_, nm, x, y, z, b = line.split()
+            f.write(f"{c} {r_} {nm} {x} {y} {-float(z):.3f} {b}\n")
+    with open(os.path.join(a.out, "conformers.txt")) as fi, open(os.path.join(d, "conformers.txt"), "w") as fo:
+        for line in fi:
+            p = line.split()
+            # (each component under its mirror image's code - a D form, MIRn, or its own - and every conformer through z)
+            if p[0] == "component": fo.write(f"component {p[1]} {p[2]} {mirror_code(p[3])}\n")
+            elif p[0] == "conformer": fo.write(f"conformer {mirror_code(p[1])} {p[2]} {p[3]}\n")
+            else: fo.write(f"{p[0]} {p[1]} {p[2]} {-float(p[3]):.3f}\n")
+    import shutil
+    for name in ("perms.txt", "bonds.txt"): shutil.copy(os.path.join(a.out, name), os.path.join(d, name))
+    inp = cmd[1]
+    mc = [cmd[0], os.path.abspath(os.path.join(d, "input"))]
+    for x in cmd[2:]:
+        if x.startswith("--job="): x = f"--job={os.path.abspath(os.path.join(d, 'job.json'))}"
+        elif x.startswith("--ccd="): x = f"--ccd={os.path.abspath(os.path.join(d, 'components.cif'))}"
+        elif x == "--search": x = f"--searched={inp}"
+        mc.append(x)
+    r = subprocess.run(mc, capture_output=True, text=True)
+    if r.returncode: sys.exit(f"--mirror: the featuriser: {r.stderr.strip()}")
+    write_featuriser_args(mc, d)
+    print(f"mirror image: {len(renamed)} component(s) mirrored ({', '.join(f'{k} as {v}' for k, v in renamed.items()) or 'none'}) -> {d}")
+    return d
+
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cif"); ap.add_argument("out")
@@ -263,18 +395,21 @@ def main():
     ap.add_argument("--distillation", choices=["monomer", "rna", "afdb"],
                     help="the file is a PREDICTED model of one chain (mmCIF or PDB): OpenFold3's protein (monomer) or RNA (rna) "
                          "monomer distillation, Boltz-2's AFDB distillation (afdb) - set= that, one whole line, no "
-                         "resolution (the confidence losses off), the truth's B-factors 0 (a model's B-factor column is its "
-                         "pLDDT, which none of the three references reads)")
+                         "resolution (the confidence losses off), the truth's B-factor column the model's pLDDT (RF3 masks by "
+                         "it; Boltz-2's recipe zeroes it)")
     ap.add_argument("--set", default="pdb", choices=["pdb", "monomer", "rna", "disordered", "afdb"],
                     help="OpenFold3's dataset the entry belongs to: its loss weights and crops (dataset_configs.py)")
     ap.add_argument("--n-clust", type=float, default=1.0,
                     help="the entry's cluster size, AF3 SI 2.5.1's N_clust (OpenFold3 counts the datapoints in a 40%%-identity cluster)")
     ap.add_argument("--whole", action="store_true", help="one line for the entry, no preferred chain or interface")
+    ap.add_argument("--mirror", action="store_true",
+                    help="(rosettafold3) the entry's mirror image beside it, mirror/ - RF3's RandomlyMirrorInputs draws it")
     ap.add_argument("--af3-filters", action="store_true",
                     help="AF3 SI 2.5.4's training-set filters: crystallisation aids, polymer chains of under 4 resolved "
                          "residues, all-unknown chains and clashing chains removed (as OpenFold3's cleanup does)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    if a.mirror and a.family != "rosettafold3": sys.exit("--mirror: RF3's (--family=rosettafold3)")
     if a.distillation:
         a.set, a.whole = a.distillation, True
         if a.af3_filters or a.rcsb_templates: sys.exit("--distillation: a predicted model takes no AF3 filters and no RCSB templates")
@@ -384,7 +519,7 @@ def main():
                     for atom in res:
                         if atom.altloc not in ("\0", "A") or atom.occ <= 0: continue
                         p = atom.pos
-                        truth.append(f"{index} {res.label_seq} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {0 if a.distillation else atom.b_iso:.2f}")
+                        truth.append(f"{index} {res.label_seq} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {atom.b_iso:.2f}")
                         heavy[-1].append((p.x, p.y, p.z))
             else:
                 codes = [res.name for res in sub]
@@ -442,9 +577,9 @@ def main():
     if pairs: job["bondedAtomPairs"] = pairs
     with open(os.path.join(a.out, "job.json"), "w") as f: json.dump(job, f, indent=1)
     with open(os.path.join(a.out, "truth.txt"), "w") as f: f.write("\n".join(truth) + "\n")
-    cmd = [os.path.join(REPO, "cpp", "featurise", "af3-featurise"), os.path.join(a.out, "input"), "--no-weights",
-           f"--family={a.family}", f"--job={os.path.join(a.out, 'job.json')}", "--template-slots=20"]
-    if os.path.exists(a.ccd): cmd.append(f"--ccd={a.ccd}")
+    cmd = [os.path.join(REPO, "cpp", "featurise", "af3-featurise"), os.path.abspath(os.path.join(a.out, "input")), "--no-weights",
+           f"--family={a.family}", f"--job={os.path.abspath(os.path.join(a.out, 'job.json'))}", "--template-slots=20"]
+    if os.path.exists(a.ccd): cmd.append(f"--ccd={os.path.abspath(a.ccd)}")
     # (the featuriser's ColabFold MMseqs2 search: the protein chains' alignments, and their template hits - every
     # chain's best four, which train-of3 then draws from per step; an entry with no protein chain has nothing to search)
     # (templates only with --rcsb-templates: the search's own hits carry no release-date cutoff, and a training
@@ -453,6 +588,7 @@ def main():
     r = subprocess.run(cmd, capture_output=True, text=True)
     sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
     if r.returncode: sys.exit(r.returncode)
+    if a.family == "rosettafold3": write_featuriser_args(cmd, a.out)
     # the symmetric-atom permutations of every component that has any (AF3 SI 4.2: the truth's atoms renamed to the
     # prediction's best match), `chain residue identity-names | permuted-names | ...`
     blocks = ccd_blocks(a.ccd, sorted({c for _, _, c in components})) if os.path.exists(a.ccd) else {}
@@ -478,10 +614,19 @@ def main():
     # the datapoints (AF3 SI 2.5.1, OpenFold3's WeightedPDBDataset): every chain, and every pair of chains with heavy
     # atoms within 5 A, each weighted (w_type / N_clust) (3 n_prot + 3 n_nuc + 1 n_ligand) and preferred by the crop
     import numpy as np
-    base = (f"{os.path.abspath(os.path.join(a.out, 'input'))} {os.path.abspath(os.path.join(a.out, 'truth.txt'))}"
-            + (f" resolution={res:.2f}" if res else "") + f" perms={os.path.abspath(os.path.join(a.out, 'perms.txt'))} conformers={os.path.abspath(os.path.join(a.out, 'conformers.txt'))}"
-            + f" bonds={os.path.abspath(os.path.join(a.out, 'bonds.txt'))}"
-            + f" set={a.set}" + (f" method={method}" if method else ""))
+    def line_of(d):
+        return (f"{os.path.abspath(os.path.join(d, 'input'))} {os.path.abspath(os.path.join(d, 'truth.txt'))}"
+                + (f" resolution={res:.2f}" if res else "") + f" perms={os.path.abspath(os.path.join(d, 'perms.txt'))} conformers={os.path.abspath(os.path.join(d, 'conformers.txt'))}"
+                + f" bonds={os.path.abspath(os.path.join(d, 'bonds.txt'))}"
+                + f" set={a.set}" + (f" method={method}" if method else "")
+                + (f" featuriser={os.path.abspath(os.path.join(d, 'featurise.args'))}" if a.family == "rosettafold3" else ""))
+    base = line_of(a.out)
+    if a.mirror:
+        if "nuc" in kinds: print("no mirror image: RF3 never mirrors an entry with a nucleic acid")
+        else:
+            md = build_mirror(a, job, truth, cmd)
+            with open(os.path.join(md, "example.txt"), "w") as f: f.write(line_of(md) + "\n")
+            base += f" mirror={os.path.abspath(os.path.join(md, 'example.txt'))}"
     a_of = {"prot": 3.0, "nuc": 3.0, "ligand": 1.0}
     # (each datapoint's copies - the chains of its entity, or the contacting chain pairs of its entity pair - and
     # whether an ion is in it: Protenix divides a weight by the first and never samples the second, dataset.py)

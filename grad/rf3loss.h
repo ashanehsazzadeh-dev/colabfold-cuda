@@ -10,7 +10,10 @@
 #pragma once
 #include <array>
 #include <cmath>
+#include <algorithm>
+#include <limits>
 #include <map>
+#include <string>
 #include "of3loss.h"
 
 namespace rf3 {
@@ -105,6 +108,169 @@ inline int binOf(double v, double maxValue, int n) {
   int b = 0; for (int k = 0; k < n - 1; ++k) b += w + (maxValue - 2 * w) * k / (n - 2) <= v;
   return b;
 }
+// RF3's crop cap (atomworks crop.py resize_crop_info_if_too_many_atoms, max_atoms_in_crop 5000), after either crop and
+// with none: past maxAtoms atoms, the tokens nearest the crop's centre atom - a spatial crop's (its centre token's centre
+// atom), else the mean of the kept tokens' centres - while their atoms fit. A token's centre its centre atom (CA, C1',
+// an atomised token's own); an unresolved one's distance is NaN, which numpy's argsort puts last in an order of its own
+// (unstable, by size and platform): here last in crop order - and so, a mean taken over one, every token in crop order.
+// keep ascending; atomsIn (optional) the crop's atoms before
+inline std::vector<int> capAtoms(const of3::Layout& L, const std::vector<int>& keep, int centre, const std::vector<double>& xt,
+                                 const std::vector<double>& gm, int maxAtoms, int* atomsIn = nullptr) {
+  const int D = L.dense;
+  auto count = [&](int t) { int k = 0; for (int q = 0; q < D; ++q) k += L.exists[(size_t)t * D + q]; return k; };
+  int atoms = 0; for (int t : keep) atoms += count(t);
+  if (atomsIn) *atomsIn = atoms;
+  if (atoms <= maxAtoms) return keep;
+  auto cAtom = [&](int t) { return L.atomized[t] ? L.start[t] : L.lddtRep[t]; };
+  auto resolved = [&](int t) { const int a = cAtom(t); return a >= 0 && gm[a] > 0; };
+  double c[3] = {0, 0, 0}; bool cOk = true;
+  if (centre >= 0) { for (int q = 0; q < 3; ++q) c[q] = xt[(size_t)cAtom(centre) * 3 + q]; }
+  else for (int t : keep) { if (!resolved(t)) { cOk = false; break; } for (int q = 0; q < 3; ++q) c[q] += xt[(size_t)cAtom(t) * 3 + q] / keep.size(); }
+  std::vector<std::pair<double, size_t>> by;
+  for (size_t k = 0; k < keep.size(); ++k) {
+    double d = std::numeric_limits<double>::infinity();
+    if (cOk && resolved(keep[k])) {
+      d = 0; for (int q = 0; q < 3; ++q) { const double e = xt[(size_t)cAtom(keep[k]) * 3 + q] - c[q]; d += e * e; }
+      d = std::sqrt(d);
+    }
+    by.push_back({d, k});
+  }
+  std::stable_sort(by.begin(), by.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  std::vector<char> in(keep.size(), 0); int used = 0;
+  for (const auto& [d, k] : by) {
+    const int na = count(keep[k]);
+    if (used + na > maxAtoms) break;
+    used += na; in[k] = 1;
+  }
+  std::vector<int> out; for (size_t k = 0; k < keep.size(); ++k) if (in[k]) out.push_back(keep[k]);
+  return out;
+}
+
+// RF2AA's atom frames (atomworks atom_frames.py AddAtomFrames / get_rf2aa_atom_frames), for the atomised tokens: each
+// chain's atomised tokens one molecule, its graph their token bonds, nodes and edges in token order; every path of
+// three bonded atoms, each oriented first < last, made unique by a Python set - and the set's order is the tie-break
+// among equal priorities (sorted() is stable over it), so CPython 3.12's is reproduced here: the tuple's xxHash-style
+// hash and the set's open-addressed table (LINEAR_PROBES 9, PERTURB_SHIFT 5, resized at fill*5 >= mask*3 to used*4).
+// An atom's frame the first by its two other atoms' element priorities (sorted, FRAME_PRIORITY_TO_ATOM, ATM for an
+// element RF2AA does not code) among the paths through it as their centre, else among those it ends; none when it is
+// in none. Returns (token, a, b, c) - the tokens of the frame's atoms - for each framed atomised token. Held to
+// atomworks' own function (rf3_frames.py) by test-of3loss --frames=.
+namespace py312 {
+inline uint64_t tupleHash(const std::array<int, 3>& t) {
+  const uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P5 = 2870177450012600261ull;
+  uint64_t acc = P5;
+  for (int v : t) {
+    uint64_t lane = (uint64_t)(int64_t)(v == -1 ? -2 : v);
+    acc += lane * P2; acc = (acc << 31) | (acc >> 33); acc *= P1;
+  }
+  acc += (uint64_t)3 ^ (P5 ^ 3527539ull);
+  if (acc == ~0ull) return 1546275796ull;
+  return acc;
+}
+// set(list): the distinct items in the set's iteration order
+inline std::vector<std::array<int, 3>> setOrder(const std::vector<std::array<int, 3>>& items) {
+  struct E { bool used = false; uint64_t h = 0; std::array<int, 3> k{}; };
+  std::vector<E> table(8); size_t fill = 0;
+  auto insertClean = [](std::vector<E>& tb, const E& e) {
+    const size_t mask = tb.size() - 1; size_t perturb = e.h, i = e.h & mask;
+    while (true) {
+      if (!tb[i].used) { tb[i] = e; return; }
+      if (i + 9 <= mask) for (size_t j = 1; j <= 9; ++j) if (!tb[i + j].used) { tb[i + j] = e; return; }
+      perturb >>= 5; i = (i * 5 + 1 + perturb) & mask;
+    }
+  };
+  for (const auto& k : items) {
+    const uint64_t h = tupleHash(k);
+    const size_t mask = table.size() - 1; size_t perturb = h, i = h & mask;
+    bool present = false, placed = false;
+    while (!present && !placed) {
+      const size_t probes = i + 9 <= mask ? 9 : 0;
+      for (size_t j = 0; j <= probes; ++j) {
+        E& e = table[i + j];
+        if (!e.used) { e.used = true; e.h = h; e.k = k; placed = true; break; }
+        if (e.h == h && e.k == k) { present = true; break; }
+      }
+      if (present || placed) break;
+      perturb >>= 5; i = (i * 5 + 1 + perturb) & mask;
+    }
+    if (present) continue;
+    if (++fill * 5 < mask * 3) continue;
+    size_t size = 8; while (size <= fill * 4) size <<= 1;
+    std::vector<E> nt(size);
+    for (const auto& e : table) if (e.used) insertClean(nt, e);
+    table.swap(nt);
+  }
+  std::vector<std::array<int, 3>> out;
+  for (const auto& e : table) if (e.used) out.push_back(e.k);
+  return out;
+}
+}  // namespace py312
+
+// the element's frame priority (z the atomic number, the input's refElement)
+inline int framePriority(int z) {
+  static const char* SYM[] = {"H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
+    "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc",
+    "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb",
+    "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr",
+    "Ra", "Ac", "Th", "Pa", "U"};
+  static const std::vector<std::string> PRIORITY = {"F", "Cl", "Br", "I", "O", "S", "Se", "Te", "N", "P", "As", "Sb", "C", "Si", "Sn",
+    "Pb", "B", "Al", "Zn", "Hg", "Cu", "Au", "Ni", "Pd", "Pt", "Co", "Rh", "Ir", "Pr", "Fe", "Ru", "Os", "Mn", "Re", "Cr", "Mo", "W", "V",
+    "U", "Tb", "Y", "Be", "Mg", "Ca", "Li", "K", "ATM"};
+  const std::string s = z >= 1 && z <= 92 ? SYM[z - 1] : "ATM";
+  for (size_t k = 0; k < PRIORITY.size(); ++k) if (PRIORITY[k] == s) return (int)k;
+  return (int)PRIORITY.size() - 1;
+}
+
+// tokens' atomised flags (a ligand's or a modified residue's: one atom a token), asym, element, bond matrix [n * n]
+inline std::vector<std::array<int, 4>> atomFrames(int n, int dense, const float* predMask, const int* element, const int* asym,
+                                                  const int* isLigand, const int* isMod, const float* bonds) {
+  std::vector<std::array<int, 4>> out;
+  std::vector<int> chains;
+  for (int t = 0; t < n; ++t) if (isLigand[t] || isMod[t]) chains.push_back(asym[t]);
+  std::sort(chains.begin(), chains.end()); chains.erase(std::unique(chains.begin(), chains.end()), chains.end());
+  for (int c : chains) {
+    std::vector<int> toks; for (int t = 0; t < n; ++t) if (asym[t] == c && (isLigand[t] || isMod[t])) toks.push_back(t);
+    const int m = (int)toks.size();
+    std::vector<int> pri(m);
+    for (int a = 0; a < m; ++a) {
+      int live = -1, count = 0;
+      for (int k = 0; k < dense; ++k) if (predMask[(size_t)toks[a] * dense + k] > 0) { live = k; ++count; }
+      if (count != 1) { fprintf(stderr, "rf3::atomFrames: token %d, an atomised token of %d atoms\n", toks[a], count); exit(1); }
+      pri[a] = framePriority(element[(size_t)toks[a] * dense + live]);
+    }
+    // (networkx: nodes in the order an edge first names them, each node's neighbours in edge order)
+    std::vector<int> nodes; std::vector<std::vector<int>> adj(m); std::vector<char> seen(m, 0);
+    for (int a = 0; a < m; ++a) for (int b = a + 1; b < m; ++b) {
+      if (!bonds || !(bonds[(size_t)toks[a] * n + toks[b]] > 0)) continue;
+      if (!seen[a]) { seen[a] = 1; nodes.push_back(a); }
+      if (!seen[b]) { seen[b] = 1; nodes.push_back(b); }
+      adj[a].push_back(b); adj[b].push_back(a);
+    }
+    std::vector<std::array<int, 3>> paths;
+    for (int u : nodes) for (int v : adj[u]) for (int w : adj[v]) {
+      if (w == u) continue;
+      paths.push_back(u < w ? std::array<int, 3>{u, v, w} : std::array<int, 3>{w, v, u});
+    }
+    const auto frames = py312::setOrder(paths);
+    for (int a = 0; a < m; ++a) {
+      std::vector<std::array<int, 3>> with;
+      for (const auto& f : frames) if (f[1] == a) with.push_back(f);
+      if (with.empty()) for (const auto& f : frames) if (f[0] == a || f[1] == a || f[2] == a) with.push_back(f);
+      if (with.empty()) continue;
+      std::vector<std::vector<int>> key;
+      for (const auto& f : with) {
+        std::vector<int> p; for (int x : f) if (x != a) p.push_back(pri[x]);
+        std::sort(p.begin(), p.end()); key.push_back(p);
+      }
+      std::vector<size_t> order(with.size()); for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return key[x] < key[y]; });
+      const auto& f = with[order[0]];
+      out.push_back({toks[a], toks[f[0]], toks[f[1]], toks[f[2]]});
+    }
+  }
+  return out;
+}
+
 // each token's frame (atom_frames.py AddPolymerFrameIndices / AddAtomFrames, frames.py get_frames): three atom slots
 // - (N, CA, C), (O4', C1', C2'), or an atomised token's chosen bonded triple (has false where it has none) - and the
 // atom every frame expresses (CA, C1', the atomised token's own: the faux atom-36's slot 1)

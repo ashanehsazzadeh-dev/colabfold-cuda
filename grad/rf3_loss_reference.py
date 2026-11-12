@@ -11,9 +11,11 @@ imported and called - not a transcription - with autograd for every gradient, ag
   - the noise start (rf3::noiseStart): atomworks' place_unresolved_token_atoms_on_token_representative_atom and
     place_unresolved_token_on_closest_resolved_token_in_sequence on the case's atoms, whole tokens and a chain out
   - ConfidenceLoss (confidence_loss.yaml: pLDDT 50, PAE and PDE 64 to 32, resolved 2), the frames ours put in its form
+  - calc_chiral_grads_flat_impl, the denoiser's chirality term, on the case's prediction and truth
   - SubunitSymmetryResolution then ResidueSymmetryResolution on a prediction with the heme's copies and some residues'
     symmetric atoms swapped, the same automorphism groups to both
 """
+import os
 import sys
 
 import numpy as np
@@ -96,6 +98,46 @@ e = float(np.abs(mine - ref).max())
 worst = max(worst, e / 1e-12)
 print(f"  noise start            {moved} unresolved atoms placed, worst |difference| {e:.1e}")
 
+# ---- the crop cap: atomworks' own resize_crop_info_if_too_many_atoms on the case's crops, the atom array the noise
+# start's (a token a residue, an atomised one by atom), its coordinates the truth's - NaN where unresolved
+if os.path.exists(f"{D}/capCases.bin"):
+    from atomworks.ml.transforms.crop import resize_crop_info_if_too_many_atoms
+    cc = rd("capCases"); at_ = 1; bad = 0
+    for _ in range(int(cc[0])):
+        mx, centre, use_full, nk = int(cc[at_]), int(cc[at_ + 1]), bool(cc[at_ + 2]), int(cc[at_ + 3]); at_ += 4
+        keep = cc[at_:at_ + nk].astype(int); at_ += nk
+        no = int(cc[at_]); mine = cc[at_ + 1:at_ + 1 + no].astype(int); at_ += 1 + no
+        a2 = arr.copy(); co = xt.numpy().copy()
+        if not use_full: co[~gm.numpy()] = np.nan
+        a2.coord = co
+        tok_np = tok_of.numpy()
+        info = {"crop_token_idxs": keep, "crop_atom_idxs": np.where(np.isin(tok_np, keep))[0]}
+        if centre >= 0:
+            cen = [i for i in np.where(tok_np == centre)[0] if atomized[centre] or a2.atom_name[i] in ("CA", "C1'")]
+            info["crop_center_atom_idx"] = cen[0]
+        ref = resize_crop_info_if_too_many_atoms(info, a2, mx)["crop_token_idxs"]
+        same = len(ref) == len(mine) and (np.sort(ref) == mine).all()
+        bad += not same
+        print(f"  crop cap               {nk} tokens, {mx} atoms at most: ours {len(mine)}, atomworks' {len(ref)}  {'same' if same else 'DIFFERENT'}")
+    worst = max(worst, bad * 1e9)
+
+# ---- the chirality term: RF3's own calc_chiral_grads_flat_impl (the denoiser's input, rf3chiral.cuh) on two samples -
+# the case's prediction and truth at 1/16 - with the input's centres and ideal angles, in float64
+import os
+if os.path.exists(f"{D}/chGrad.bin"):
+    from rf3.loss.loss import calc_chiral_grads_flat_impl
+    pos = torch.tensor(rd("chPos").reshape(2, n * dense, 3))
+    cen = torch.tensor(rd("chCentres").astype(np.int64).reshape(-1, 4)); ang = torch.tensor(rd("chAngles"))
+    ref = calc_chiral_grads_flat_impl(pos.clone(), cen, ang, False).detach().nan_to_num().numpy()
+    mine = rd("chGrad").reshape(2, n * dense, 3)
+    worst_ch = 0.0
+    for k in range(2):
+        e = float(np.sqrt(np.sum((mine[k] - ref[k]) ** 2) / max(np.sum(ref[k] ** 2), 1e-300)))
+        worst_ch = max(worst_ch, e)
+    worst = max(worst, worst_ch / 1e-9)
+    print(f"  chirality term         {len(cen)} centres, 2 samples, {int((np.abs(ref).sum(-1) > 0).sum())} atom rows "
+          f"non-zero, relRMS {worst_ch:.2e}")
+
 # ---- the confidence losses: RF3's own ConfidenceLoss (confidence_loss.yaml's settings) on the case's prediction, truth and
 # logits, the frames ours (rf3_frames.py's atomised ones, by name the polymers') put in its own form
 import os
@@ -146,10 +188,21 @@ if os.path.exists(f"{D}/rf3Conf.bin"):
                          "exp_resolved": lrs[None].reshape(1, -1, 2)},
                     {"X_gt_L": xg[None], "crd_mask_L": gm[None], "seq": seq, "is_real_atom": is_real, "atom_frames": torch.tensor(atom_frames).long(),
                      "frame_atom_idxs": frame_idx, "rep_atom_idxs": rep_idx})
-    for name, mine, key in (("pLDDT", cv[0], "plddt_loss"), ("PDE", cv[1], "pde_loss"), ("PAE", cv[2], "pae_loss"), ("resolved", cv[3], "exp_resolved_loss")):
+    for name, mine, key in (("pLDDT", cv[0], "plddt_loss"), ("PDE", cv[1], "pde_loss"), ("resolved", cv[3], "exp_resolved_loss")):
         check(name, mine, float(parts[key]), 1e-6)
+    pae32 = float(parts["pae_loss"])
     torch.set_default_dtype(torch.float64)
     tot.backward()
+    # (the PAE is RF3's formula in double here: held to RF3's own run in float64; its float32 run - a frame's BLAS
+    # products, on CPU here and otherwise on a GPU - moves an error across a bin edge now and then, reported beside it)
+    lpa64 = torch.tensor(rd("lPae64").reshape(n, n, 64), requires_grad=True)
+    xg64 = xt.clone(); xg64[~gm] = float("nan")
+    li64 = {"seq": seq, "atom_frames": torch.tensor(atom_frames).long()}
+    binned, lg64, valid = cl.calc_pae(li64, x[None], torch.nan_to_num(xg64)[None], gm[None], lpa64[None], frame_idx)
+    pae64 = (cl.cce(lg64, binned) * valid).sum() / (valid.sum() + cl.eps)     # (its forward's two lines after calc_pae)
+    pae64.backward()
+    check("PAE", cv[2], float(pae64), 1e-9)
+    print(f"  (PAE, RF3 in float32   C++ {cv[2]:.10f}  RF3 {pae32:.10f}  rel {abs(cv[2] - pae32) / abs(pae32):.2e} - its precision's floor)")
     def back(g, K):   # (its [I, NHEAVY, K] gradient onto our dense slots)
         out = np.zeros((A, K))
         for a_ in range(A): out[a_] = g[tok_of[a_], a_ - first[tok_of[a_]]].numpy()
@@ -157,7 +210,7 @@ if os.path.exists(f"{D}/rf3Conf.bin"):
     grad_check("d pLDDT / d logits", flat(rd("gPl50"), 50), back(lpl.grad, 50), 1e-6)
     grad_check("d resolved / d logits", flat(rd("gRs2"), 2), back(lrs.grad, 2), 1e-6)
     grad_check("d PDE / d logits", rd("gPde64").reshape(n, n, 64), lpd.grad.numpy(), 1e-6)
-    grad_check("d PAE / d logits", rd("gPae64").reshape(n, n, 64), lpa.grad.numpy(), 1e-6)
+    grad_check("d PAE / d logits", rd("gPae64").reshape(n, n, 64), lpa64.grad.numpy(), 1e-9)
 
 # ---- the symmetry resolution: RF3's own SubunitSymmetryResolution and ResidueSymmetryResolution on the same
 # prediction (the heme's copies and some residues' symmetric atoms swapped) and the same automorphism groups

@@ -55,6 +55,9 @@ struct FeaturiseOptions {
   bool ligandMsaUnk = false;                      // boltz2: a ligand token's MSA query row the protein UNK, not the gap
   bool proteinOnlyMsa = false, zeroDeletions = false, profileOverAllRows = false;   // boltz2 (rf3: the first): featurise.js
   bool atomizeLigandBonded = false, declaredBondCharge = false;   // rosettafold3 (atomworks): featurise.js
+  // (chain, position): standard residues atomised as rosettafold3 atomises one for its ligand bond, in their own chain -
+  // RF3's training (atomworks' RandomAtomizeResidues; train-rf3 through af3-featurise --atomize)
+  std::vector<std::pair<int, int>> atomize;
   bool modifiedTerminalLast = false;              // esmfold2: a modified residue keeps its leaving atoms only as the chain's last
   int terminalAtoms = 0;                         // 0 the AF3 rule, 1 none (false), 2 a nucleotide's only ("nucleic")
   bool duplicateQueryRow = false, msaCoversNucleic = false;
@@ -343,7 +346,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   for (auto& m : o.modifications) modificationOf[{m.chain, m.position}] = &m;
   // rf3 atomises a standard residue a declared bond ties to a ligand, from its CCD entry (featurise.js)
   std::vector<FeaturiseOptions::Mod> standardMods;
-  standardMods.reserve(o.bonds.size());
+  standardMods.reserve(o.bonds.size() + o.atomize.size());
   struct Bonded { int chain, position, ligand; };
   std::vector<Bonded> ligandBonded;
   if (o.atomizeLigandBonded)
@@ -362,6 +365,17 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       standardMods.push_back({p.asym, p.residue, c});
       modificationOf[{p.asym, p.residue}] = &standardMods.back();
     }
+  for (auto& [chain, position] : o.atomize) {
+    if (chain < 0 || chain >= (int)chains.size() || position < 1 || position > (int)chains[chain].size())
+      throw std::runtime_error("--atomize: no residue " + std::to_string(position) + " in chain " + std::to_string(chain));
+    if (modificationOf.count({chain, position})) continue;
+    std::string code = standardCode(kinds[chain], chains[chain][position - 1]);
+    if (code.empty()) throw std::runtime_error("--atomize: residue " + std::to_string(position) + " of chain " + std::to_string(chain) + " is not a standard one");
+    Component c = parseCcdComponent(standardComponentTexts().at(code));
+    c.standard = true;
+    standardMods.push_back({chain, position, c});
+    modificationOf[{chain, position}] = &standardMods.back();
+  }
 
   struct Residue { char code; std::string kind; bool terminal; bool modified; Component modification; int tokens; };
   std::vector<Residue> residues;

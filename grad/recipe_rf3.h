@@ -24,9 +24,17 @@
 //                 and a 20-step rollout of D samples (--samples, 48) without gradient, the head on each; on each its
 //                 own truth symmetry resolution (rf3sym.h: subunits, then residues) and its own losses, weight 1 each
 //                 (rf3loss.h: pLDDT 15 A every type, a token's own pairs out; PDE; PAE over RF2's frames - an
-//                 atomised token's from rf3_frames.py, frames= on the line; resolved), the samples meaned
-// Not here yet: the crop's 5000-atom cap; mirroring and random atomisation (2% each); the chirality feature into the
-// denoiser.
+//                 atomised token's RF2AA's, rf3::atomFrames on each crop; resolved), the samples meaned
+//   the draws    each line's mirror image 2% of the time (RandomlyMirrorInputs: never with a nucleic acid; mirror=,
+//                make_of3_example.py --mirror's - the truth through z, amino acids their D forms, a ligand of 3 atoms or
+//                more its mirror image), then each standard residue atomised at 2% (RandomAtomizeResidues, before the
+//                crop: the entry re-featurised with af3-featurise --atomize, featuriser=); a crop past 5000 atoms cut to
+//                the tokens nearest its centre (rf3::capAtoms, max_atoms_in_crop)
+//   the truth    monomer distillation's atoms of pLDDT below 70 unresolved, and a polymer residue with an unresolved
+//                frame atom unresolved whole (prepare)
+//   chirality    the denoiser's chirality term from each sample's positions, RF3's closed form (rf3chiral.cuh), over
+//                RF3's centres - atomworks' RDKit centres by component (rf3_chirals.py, chirals=), ligands' and
+//                atomised residues' with the rest, where the featuriser's are an unatomised standard residue's alone
 #pragma once
 #include "recipe_of3.h"
 #include "rf3loss.h"
@@ -42,6 +50,9 @@ struct Rf3Recipe : Of3Recipe {
   }
   bool arg(const char* a) {
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
+    // (a test's arms: the draw-time probabilities, RF3's 0.02 each, raised so a short run reaches both paths)
+    if (!strncmp(a, "--mirror-prob=", 14)) { mirrorP = atof(a + 14); return true; }
+    if (!strncmp(a, "--atomize-prob=", 15)) { atomizeP = atof(a + 15); return true; }
     return false;
   }
   bool confidence = false;
@@ -78,7 +89,10 @@ struct Rf3Recipe : Of3Recipe {
   void confidenceLosses(const Ex&, const Example& e, const of3::Layout& Lay, const g::af3::ConfidenceHead& ch,
                         const std::vector<double>& xp, const g::real* const lg[4], double w, std::vector<double>* const gr[4], Losses& L) const {
     if (ch.PB != 50 || ch.NB != 64 || !lg[3]) { fprintf(stderr, "%s: RF3's confidence head has pLDDT 50, PAE/PDE 64 and resolved bins\n", prog); exit(1); }
-    const auto F = rf3::frames(Lay, e.names.data(), e.ligFrames);
+    // (the atomised tokens' frames on the crop, as RF3 takes them after its crop - rf3::atomFrames, atomworks' rule)
+    const auto lig = rf3::atomFrames(e.n, e.dense, e.predMask.data(), e.refElement.data(), e.asym.data(), e.isLigand.data(), e.isMod.data(),
+                                     e.bonds.empty() ? nullptr : e.bonds.data());
+    const auto F = rf3::frames(Lay, e.names.data(), lig);
     L.plddt = rf3::plddtLoss(Lay, xp, e.xt, e.gm, lg[0], ch.PB, w, gr[0]->data());
     L.pde = rf3::pdeLoss(Lay, xp, e.xt, e.gm, lg[1], ch.NB, w, gr[1]->data());
     L.pae = rf3::paeLoss(F, e.n, xp, e.xt, e.gm, lg[2], ch.NB, w, gr[2]->data());
@@ -113,11 +127,94 @@ struct Rf3Recipe : Of3Recipe {
   }
   bool inOrder(const std::string&) const { return false; }   // (distillation sets sampled uniformly)
   bool chainCrop(const Example&) const { return false; }
+  static constexpr int maxAtoms = 5000;   // (datasets/base.yaml max_atoms_in_crop)
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
     CropWeights cw{1.0 / 3, 2.0 / 3, 0.0};
     if (base.set != "pdb") cw = CropWeights{0.25, 0.75, 0.0};
     else if (base.preferred.size() == 2) cw = CropWeights{0.0, 0.0, 1.0};
-    return ::cropTokens(base, L, budget, cw, gen, strategy);
+    int centre = -1;
+    std::vector<int> keep = ::cropTokens(base, L, budget, cw, gen, strategy, &centre);
+    // atomworks' resize_crop_info_if_too_many_atoms, after either crop (and with none): rf3::capAtoms
+    int atoms = 0;
+    std::vector<int> out = rf3::capAtoms(L, keep, centre, base.xt, base.gm, maxAtoms, &atoms);
+    if (out.size() < keep.size()) {
+      int used = 0; for (int t : out) for (int k = 0; k < base.dense; ++k) used += L.exists[(size_t)t * base.dense + k];
+      strategy += " (" + std::to_string(atoms) + " atoms, cut to " + std::to_string(used) + ")";
+    }
+    return out;
+  }
+  // RF3's draw-time input (rf3/data/pipelines.py, training route): RandomlyMirrorInputs(0.02) - the structure mirrored
+  // through z, its amino acids their D forms and a ligand of 3 atoms or more its mirror image, never with a nucleic acid
+  // in it (and na_complex_distillation's mirror_prob 0) - then RandomAtomizeResidues(0.02): each standard residue (the
+  // twenty amino acids, A C G U, DA DC DG DT - after a mirror image, glycine alone) atomised at 2%, before the crop
+  double mirrorP = 0.02, atomizeP = 0.02;   // (datasets/base.yaml mirror_prob, atomization_prob)
+  double mirrorProb(const Example& e) const {
+    if (e.set == "nacomplex" || e.set == "rna") return 0;
+    for (int t = 0; t < e.n; ++t) if (e.isDna[t] || e.isRna[t]) return 0;
+    return mirrorP;
+  }
+  bool atomizes(const Example&) const { return true; }
+  std::string atomizeDraw(const Example& e, std::mt19937_64& gen) const {
+    std::uniform_real_distribution<double> U(0, 1);
+    std::string spec;
+    for (int t = 0; t < e.n; ++t) {
+      const int a = e.aatype[t];
+      const bool standard = !e.isLigand[t] && !e.isMod[t] && ((a >= 0 && a < 20) || (a >= 22 && a <= 29));
+      if (!standard || !(U(gen) < atomizeP)) continue;
+      spec += (spec.empty() ? "" : ",") + std::to_string(e.ri[t]) + "@" + std::to_string(e.keyAsym[t] - 1);
+    }
+    return spec;
+  }
+  // the truth's masks as RF3's pipeline makes them: monomer distillation's atoms of pLDDT below 70 unresolved
+  // (SetOccToZeroOnBfactor(70): the model's B-factor column, which make_of3_example.py keeps), and every polymer residue
+  // with an unresolved frame atom (N, CA, C; C1', C3', C4') unresolved whole (MaskPolymerResiduesWithUnresolvedFrameAtoms).
+  // Between them RF3 removes a chain left with nothing resolved, or a polymer with fewer than 4 residues resolved - here
+  // an entry all of whose chains that removes is left out (false), and one it would remove some of is refused
+  bool prepare(Example& e) const {
+    if (e.chiralsPath.empty()) {   // (RF3's chirality centres, ligands' and atomised residues' with the rest: the featuriser has a subset)
+      fprintf(stderr, "%s: %s: no chirals= (grad/rf3_chirals.py, RF3's chirality centres)\n", prog, e.input.c_str());
+      exit(1);
+    }
+    const int D = e.dense;
+    if (e.set == "monomer") for (size_t i = 0; i < e.atoms(); ++i) if (e.gm[i] > 0 && e.bf[i] < 70.0) e.gm[i] = 0;
+    std::map<int, std::set<int>> resolvedRes; std::map<int, bool> polymer, anyAtom;
+    for (int t = 0; t < e.n; ++t) {
+      const int c = e.keyAsym[t];
+      polymer[c] = polymer[c] || !e.isLigand[t];
+      bool any = false; for (int k = 0; k < D; ++k) any = any || e.gm[(size_t)t * D + k] > 0;
+      anyAtom[c] = anyAtom[c] || any;
+      if (any) resolvedRes[c].insert(e.ri[t]);
+    }
+    int gone = 0;
+    for (auto& [c, p] : polymer) gone += !anyAtom[c] || (p && resolvedRes[c].size() < 4);
+    if (gone == (int)polymer.size()) {
+      printf("%s: left out - RF3 removes each of its %d chains (nothing resolved, or a polymer under 4 residues resolved%s)\n",
+             e.input.c_str(), gone, e.set == "monomer" ? ", pLDDT 70 and up" : "");
+      return false;
+    }
+    if (gone) {
+      fprintf(stderr, "%s: RF3 removes %d of its chains (nothing resolved, or a polymer under 4 residues resolved): build it without them\n",
+              e.input.c_str(), gone);
+      exit(1);
+    }
+    std::map<std::pair<int, int>, std::vector<size_t>> residue;   // (chain, residue) -> its atoms, polymer tokens'
+    for (int t = 0; t < e.n; ++t) {
+      if (e.isLigand[t]) continue;
+      for (int k = 0; k < D; ++k) if (e.predMask[(size_t)t * D + k] > 0) residue[{e.keyAsym[t], e.ri[t]}].push_back((size_t)t * D + k);
+    }
+    for (auto& [key, atoms] : residue) {
+      const int t0 = (int)(atoms[0] / D);
+      const bool nucleic = e.isDna[t0] || e.isRna[t0];
+      bool bad = false;
+      for (size_t i : atoms) {
+        std::string nm; for (int q = 0; q < 4; ++q) { const int ch = e.idNames[i * 4 + q]; if (ch > 0) nm += (char)(ch + 32); }
+        const bool frame = nucleic ? (nm == "C1'" || nm == "C3'" || nm == "C4'") : (nm == "N" || nm == "CA" || nm == "C");
+        bad = bad || (frame && !(e.gm[i] > 0));
+      }
+      if (bad) for (size_t i : atoms) e.gm[i] = 0;
+    }
+    e.perm.gm = e.gm;
+    return true;
   }
   void msaStep(Example&, std::mt19937_64&) const {}
   static constexpr bool pairedFlags = true;

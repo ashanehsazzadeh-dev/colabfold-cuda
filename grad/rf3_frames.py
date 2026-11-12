@@ -1,14 +1,14 @@
 """RoseTTAFold3's frames for atomised tokens (its PAE's: atomworks' get_rf2aa_atom_frames, RF2AA's rule - each atom's
 frame a path of three bonded atoms through it, chosen by the atoms' element priority), computed by atomworks' own
-function for a featurised input, for train-rf3's confidence stage (rf3loss.h's Frames).
+function for a featurised input: the oracle rf3loss.h's port (rf3::atomFrames, which train-rf3 computes on each crop)
+is held to by test-of3loss --frames=.
 
-    ~/venv_rf3/bin/python grad/rf3_frames.py <example dir>      (its input/ and example.txt, make_of3_example.py's)
+    ~/venv_rf3/bin/python grad/rf3_frames.py <example dir>      (its input/, make_of3_example.py's)
 
 Each chain's atomised tokens (ligands, modified residues - one atom a token) are one molecule (RF3's pn_unit), its
 graph the input's token bonds between them (the components' own and the declared links between them), nodes in token
 order; an atom's element its RF2AA code. Writes <example dir>/frames.txt - `token a b c`, the whole input's token
-indices of an atomised token and its frame's three, none for an atom with no frame - and adds frames= to example.txt's
-lines. RF3 takes the frames after its crop; these are the whole molecule's, the same unless a crop cuts it.
+indices of an atomised token and its frame's three, none for an atom with no frame.
 """
 import os
 import sys
@@ -52,8 +52,4 @@ for c in sorted(set(asym.tolist())):
         if (fr[a] == np.array([[0, 1]] * 3)).all(): continue      # (no frame)
         lines.append(f"{toks[a]} " + " ".join(str(toks[a + int(o)]) for o in offs))
 with open(os.path.join(d, "frames.txt"), "w") as f: f.write("\n".join(lines) + ("\n" if lines else ""))
-ex = os.path.join(d, "example.txt")
-if os.path.exists(ex):
-    out = [l if " frames=" in l else f"{l} frames={os.path.abspath(os.path.join(d, 'frames.txt'))}" for l in open(ex).read().splitlines() if l]
-    open(ex, "w").write("\n".join(out) + "\n")
 print(f"{len(lines)} atomised tokens framed -> {os.path.join(d, 'frames.txt')}")

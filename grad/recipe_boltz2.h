@@ -313,9 +313,11 @@ struct Boltz2Recipe {
         lg[(size_t)t * bfBins + k] = v;
       }
     // (the AFDB set's B-factors zeroed - featurizerv2_train.py's override_bfactor, bfactor * 0.0 - so its loss masks
-    // every token: an AFDB model's B-factor column is its pLDDT, not a B-factor)
-    const std::vector<double> none(e.set == "afdb" ? e.bf.size() : 0, 0.0);
-    L.bfactor = b2::bfactorLoss(x.B, e.set == "afdb" ? none : e.bf, lg.data(), bfBins, bfWeight, gl.data());
+    // every token: an AFDB model's B-factor column is its pLDDT, not a B-factor; and so every predicted set's, whose
+    // column make_of3_example.py keeps for RF3's pLDDT mask)
+    const bool predicted = e.set != "pdb";
+    const std::vector<double> none(predicted ? e.bf.size() : 0, 0.0);
+    L.bfactor = b2::bfactorLoss(x.B, predicted ? none : e.bf, lg.data(), bfBins, bfWeight, gl.data());
     if (!train) return nullptr;
     bfGradW.assign(wH.size(), 0); bfGradB.assign(bfBins, 0);
     std::vector<double> ds((size_t)n * Cs, 0);
@@ -423,6 +425,13 @@ struct Boltz2Recipe {
   }
   void smokeStart() { if (confidence) heldBefore = heldDigest(); }
   bool smokeOnTraining() const { return false; }
+  // (a recipe's draw-time input: the mirror image's probability (an example's mirror=), the residues it atomises at
+  // random (re-featurised, featuriser=); and prepare, its view of an example as it loads - its truth's masks, what its
+  // line must carry: false leaves the example out - RF3's alone)
+  double mirrorProb(const Example&) const { return 0; }
+  bool atomizes(const Example&) const { return false; }
+  std::string atomizeDraw(const Example&, std::mt19937_64&) const { return ""; }
+  bool prepare(Example&) const { return true; }
   int smokeEnd(double before, double after) {
     if (!confidence) return -1;
     const bool held = heldDigest() == heldBefore, fell = after < 0.9 * before;

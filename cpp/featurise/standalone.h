@@ -52,6 +52,11 @@ inline void featuriseAf3Into(const Args& args, const std::string& dir) {
   fetch::makeDirs(dir);
   if (!out.pdb.empty()) writeText(dir + "/template.pdb", out.pdb);
   if (!out.searchA3m.empty()) writeText(dir + "/search.a3m", out.searchA3m);
+  if (out.searchBlocks) {
+    if (out.searchHasPaired) writeText(dir + "/search.paired.a3m", out.searchPaired);
+    writeText(dir + "/search.unpaired.a3m", out.searchUnpaired);
+    writeText(dir + "/search.profile.a3m", out.searchProfile);
+  }
   out.entries.write(dir);
   printf("%zu entries, %.0f MiB, tokens %d\n", out.entries.list.size(), out.entries.words() * 4 / 1048576.0, out.tokens);
   fflush(stdout);

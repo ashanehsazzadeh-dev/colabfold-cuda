@@ -44,6 +44,9 @@
 // --smoke: the gate's short run - before and after, on the first example whole and on fixed draws, the recipe's
 // measure: the loss above its floor (smooth LDDT's 0.196 a weight) must halve, unless the recipe asks otherwise.
 #include <array>
+#include <filesystem>
+#include <sys/wait.h>
+#include <fcntl.h>
 #include <cstring>
 #include <fstream>
 #include <future>
@@ -165,9 +168,16 @@ struct Example {
   std::vector<Slot> slots; int templates = 0, featureWidth = 0;
   std::vector<double> xt, gm;                  // the truth [atoms * 3] and its resolved mask [atoms]
   std::vector<double> bf;                      // the truth's B-factors [atoms] (0 where the truth file has none)
-  std::string permsPath, confsPath, bondsPath, framesPath, set = "pdb";
-  std::vector<std::array<int, 4>> ligFrames;   // (frames=: RF3's atomised tokens' frames, token a b c - rf3_frames.py)
+  std::string permsPath, confsPath, bondsPath, set = "pdb";
+  // (the line it was loaded from; featuriser=: the featuriser's arguments that made its input, one a line with {out} its
+  // directory - an entry re-featurised per draw, train-rf3's random atomisation; mirror=: the line of its mirror image,
+  // make_of3_example.py --mirror's - loaded beside it, RF3's mirroring draws it)
+  std::string line, featArgs, mirrorPath;
+  std::string chiralsPath;   // (chirals=: RF3's chirality centres by component and atom name, rf3_chirals.py's)
+  std::shared_ptr<const Example> mirror;
   px::Bonds atomBonds;                     // (bonds=: the covalent ligand-polymer bonds, atom slots - pxloss.h)
+  // (rf3's chirality centres - the input's chiral.centers and chiral.angles: four atom slots and the ideal signed angle)
+  std::vector<std::array<int, 4>> chiral; std::vector<float> chiralAngle; bool chiralIn = false;
   int copies = 1; bool ion = false;            // (the datapoint's copies in the entry, and whether an ion is in it)
   std::string method;                          // (the entry's experimental method, make_of3_example.py's)
   // OpenFold3's fresh conformers (make_of3_example.py's conformers.txt: RDKit ETKDGv3 runs, random seeds, per component):
@@ -206,7 +216,9 @@ static void applyFields(Example& e, const std::string& line) {
     else if (k == "perms") e.permsPath = v;
     else if (k == "conformers") e.confsPath = v;
     else if (k == "bonds") e.bondsPath = v;
-    else if (k == "frames") e.framesPath = v;
+    else if (k == "featuriser") e.featArgs = v;
+    else if (k == "mirror") e.mirrorPath = v;
+    else if (k == "chirals") e.chiralsPath = v;
     else if (k == "set") {
       e.set = v;
       if (v != "pdb" && v != "monomer" && v != "rna" && v != "disordered" && v != "afdb" && v != "nacomplex") { fprintf(stderr, "example %s: set=%s is not pdb, monomer, rna, disordered, afdb or nacomplex\n", e.input.c_str(), v.c_str()); exit(1); }
@@ -217,8 +229,9 @@ static void applyFields(Example& e, const std::string& line) {
     else { fprintf(stderr, "example %s: unknown field %s\n", e.input.c_str(), kv.c_str()); exit(1); }
   }
 }
-static Example loadExample(const std::string& line, bool padded, bool qblock) {
+static Example loadExample(const std::string& line, bool padded, bool qblock, bool quiet = false) {
   Example e;
+  e.line = line;
   { std::istringstream ls(line); ls >> e.input >> e.truthPath; }
   applyFields(e, line);
   for (auto it = M.index.begin(); it != M.index.end();) {
@@ -316,17 +329,17 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
         e.bf[i] = it->second[3];
         e.gm[i] = 1; ++found;
       }
-    printf("example %s: %d tokens, %d of %d atoms resolved, %d MSA rows, %zu template slot(s)%s\n", e.input.c_str(), n, found,
+    if (!quiet) printf("example %s: %d tokens, %d of %d atoms resolved, %d MSA rows, %zu template slot(s)%s\n", e.input.c_str(), n, found,
            wanted, e.P, e.slots.size(), e.resolution > 0 ? (", resolution " + std::to_string(e.resolution).substr(0, 4) + " A").c_str() : ", no resolution");
     if (found < wanted / 4) { fprintf(stderr, "%s: the truth names %d of the batch's %d atoms - not this input's structure?\n", e.truthPath.c_str(), found, wanted); exit(1); }
   }
-  if (!e.framesPath.empty()) {
-    std::ifstream f(e.framesPath);
-    if (!f) { fprintf(stderr, "cannot read %s\n", e.framesPath.c_str()); exit(1); }
-    std::array<int, 4> q;
-    while (f >> q[0] >> q[1] >> q[2] >> q[3]) {
-      for (int v : q) if (v < 0 || v >= n) { fprintf(stderr, "%s: token %d out of the input's %d\n", e.framesPath.c_str(), v, n); exit(1); }
-      e.ligFrames.push_back(q);
+  e.chiralIn = M.has("chiral.centers");
+  if (e.chiralIn) {
+    const int count = (int)M.meta("chiral.count"); const int* c = M.i("chiral.centers"); const float* ang = M.f("chiral.angles");
+    for (int k = 0; k < count; ++k) {
+      std::array<int, 4> q{c[k * 4], c[k * 4 + 1], c[k * 4 + 2], c[k * 4 + 3]};
+      for (int v : q) if (v < 0 || (size_t)v >= A) { fprintf(stderr, "%s: a chirality centre's atom %d out of %zu\n", e.input.c_str(), v, A); exit(1); }
+      e.chiral.push_back(q); e.chiralAngle.push_back(ang[k]);
     }
   }
   if (!e.bondsPath.empty()) e.atomBonds = px::resolve(e.bondsPath, n, e.dense, e.predMask.data(), e.idNames.data(), e.keyAsym.data(), e.ri.data());
@@ -381,6 +394,46 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
       } else { fprintf(stderr, "%s: unknown line %s\n", e.confsPath.c_str(), tag.c_str()); exit(1); }
     }
   }
+  // chirals=: RF3's chirality centres (atomworks' AddAF3ChiralFeatures), each component's by atom name, onto this input's
+  // residues - a residue's (chain, residue) its atoms however the input tokenises them (atomised or not), a centre where
+  // the residue has its four atoms - in place of the featuriser's (af3-any-model's: an unatomised standard residue's
+  // alone), every one of which must be among them
+  if (!e.chiralsPath.empty()) {
+    if (!e.conformers) { fprintf(stderr, "%s: chirals= names centres by component, and the line has no conformers= to say which\n", e.input.c_str()); exit(1); }
+    std::ifstream f(e.chiralsPath);
+    if (!f) { fprintf(stderr, "cannot read %s\n", e.chiralsPath.c_str()); exit(1); }
+    std::map<std::string, std::vector<std::pair<std::array<std::string, 4>, float>>> table;
+    for (std::string code, a0, a1, a2, a3; f >> code >> a0 >> a1 >> a2 >> a3;) { float ang; f >> ang; table[code].push_back({{a0, a1, a2, a3}, ang}); }
+    std::map<std::pair<int, int>, std::map<std::string, int>> slotOf;
+    for (int t = 0; t < n; ++t)
+      for (int k = 0; k < e.dense; ++k) {
+        const size_t i = (size_t)t * e.dense + k;
+        if (!(e.predMask[i] > 0)) continue;
+        std::string nm; for (int q = 0; q < 4; ++q) { int ch = e.idNames[i * 4 + q]; if (ch > 0) nm += (char)(ch + 32); }
+        slotOf[{e.keyAsym[t], e.ri[t]}][nm] = (int)i;
+      }
+    std::vector<std::array<int, 4>> c; std::vector<float> ang;
+    for (const auto& [res, names] : slotOf) {
+      auto code = e.componentOf.find(res);
+      if (code == e.componentOf.end()) { fprintf(stderr, "%s: chain %d residue %d has no component in %s\n", e.input.c_str(), res.first, res.second, e.confsPath.c_str()); exit(1); }
+      auto rows = table.find(code->second);
+      if (rows == table.end()) continue;
+      for (const auto& [nm, a] : rows->second) {
+        std::array<int, 4> q; bool all = true;
+        for (int k = 0; k < 4 && all; ++k) { auto s = names.find(nm[k]); all = s != names.end(); if (all) q[k] = s->second; }
+        if (all) { c.push_back(q); ang.push_back(a); }
+      }
+    }
+    std::set<std::pair<std::array<int, 4>, float>> mine;
+    for (size_t k = 0; k < c.size(); ++k) mine.insert({c[k], ang[k]});
+    for (size_t k = 0; k < e.chiral.size(); ++k)
+      if (!mine.count({e.chiral[k], e.chiralAngle[k]})) {
+        fprintf(stderr, "%s: the featuriser's chirality centre at atoms %d %d %d %d (%.4f) is not among %s's\n", e.input.c_str(), e.chiral[k][0],
+                e.chiral[k][1], e.chiral[k][2], e.chiral[k][3], e.chiralAngle[k], e.chiralsPath.c_str());
+        exit(1);
+      }
+    e.chiral = std::move(c); e.chiralAngle = std::move(ang); e.chiralIn = true;
+  }
   // its atom windows rebuilt here against the featuriser's own (the function a crop calls)
   {
     lf::Batch w = windows(e, padded, qblock);
@@ -398,6 +451,40 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
   return e;
 }
 
+// an entry featurised afresh with standard residues atomised (`atomize`, the featuriser's --atomize=: position@chain,
+// ...) - its featuriser= arguments run into a scratch directory, the input loaded on a thread of its own (M is thread-
+// local: the port's never sees it) and its mapping released, the directory removed. train-rf3's random atomisation
+// (atomworks' RandomAtomizeResidues, before the crop) - the featuriser's own atomisation, so its tokens, bonds, MSA
+// columns, chirality and conformers are what featurising that entry gives, not a second account of them
+static Example refeaturised(const Example& src, const std::string& atomize, bool padded, bool qblock) {
+  if (src.featArgs.empty()) { fprintf(stderr, "%s: no featuriser= on its line, so it cannot be re-featurised\n", src.input.c_str()); exit(1); }
+  std::ifstream f(src.featArgs);
+  if (!f) { fprintf(stderr, "cannot read %s\n", src.featArgs.c_str()); exit(1); }
+  char tmpl[] = "/tmp/train-featurised-XXXXXX";
+  if (!mkdtemp(tmpl)) { fprintf(stderr, "cannot make a scratch directory: %s\n", strerror(errno)); exit(1); }
+  const std::string dir = tmpl;
+  std::vector<std::string> args;
+  for (std::string a; std::getline(f, a);) { if (a.empty()) continue; if (a == "{out}") a = dir; args.push_back(a); }
+  if (!atomize.empty()) args.push_back("--atomize=" + atomize);
+  std::vector<char*> argv; for (auto& a : args) argv.push_back(a.data()); argv.push_back(nullptr);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const int nul = open("/dev/null", O_WRONLY); if (nul >= 0) dup2(nul, 1);
+    execv(argv[0], argv.data()); _exit(127);
+  }
+  int status = 0; waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status)) { fprintf(stderr, "%s: the featuriser (%s) failed, --atomize=%s\n", src.input.c_str(), args[0].c_str(), atomize.c_str()); exit(1); }
+  std::string line = dir + src.line.substr(src.line.find_first_of(" \t"));
+  Example e = std::async(std::launch::async, [&] {
+    Example x = loadExample(line, padded, qblock, true);
+    for (int k = 0; k < (int)M.segs.size(); ++k) M.unload(k);
+    return x;
+  }).get();
+  std::filesystem::remove_all(dir);
+  e.line = src.line; e.input = src.input; e.mirror = src.mirror;
+  return e;
+}
+
 // the example restricted to tokens `keep` (ascending): every per-token, per-atom and per-pair array and the MSA
 // pool's columns cut to them, the identifiers (residue and token index, asym, entity) kept as they were - OpenFold3
 // crops the structure and featurises the crop, and these are the arrays that featurisation reads
@@ -407,7 +494,8 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   o.input = e.input; o.truthPath = e.truthPath; o.resolution = e.resolution; o.weight = e.weight; o.preferred = e.preferred;
   o.copies = e.copies; o.ion = e.ion; o.method = e.method;
   o.dense = e.dense; o.profW = e.profW; o.P = e.P; o.templates = e.templates; o.permsPath = e.permsPath; o.set = e.set;
-  o.confsPath = e.confsPath; o.componentOf = e.componentOf; o.conformers = e.conformers; o.bondsPath = e.bondsPath; o.framesPath = e.framesPath;
+  o.line = e.line; o.featArgs = e.featArgs; o.mirrorPath = e.mirrorPath; o.mirror = e.mirror; o.chiralsPath = e.chiralsPath;
+  o.confsPath = e.confsPath; o.componentOf = e.componentOf; o.conformers = e.conformers; o.bondsPath = e.bondsPath;
   o.slots.resize(e.slots.size());
   for (size_t k = 0; k < e.slots.size(); ++k) { o.slots[k].repeat = e.slots[k].repeat; o.slots[k].geo = e.slots[k].geo; o.slots[k].K = e.slots[k].K; }
   o.featureWidth = e.featureWidth;
@@ -426,10 +514,14 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   o.predMask = tok(e.predMask, D); o.refElement = tok(e.refElement, D); o.names = tok(e.names, (size_t)D * 4); o.idNames = tok(e.idNames, (size_t)D * 4); o.uid = tok(e.uid, D);
   o.xt = tok(e.xt, (size_t)D * 3); o.gm = tok(e.gm, D); o.bf = tok(e.bf, D);
   o.atomBonds = px::subset(e.atomBonds, e.n, D, keep);
-  {   // (a frame whose four tokens the crop keeps, at their new places)
+  o.chiralIn = e.chiralIn;
+  {   // (a chirality centre whose four atoms the crop keeps, at their new slots - RF3 finds its centres on the crop)
     std::vector<int> at(e.n, -1); for (size_t a = 0; a < keep.size(); ++a) at[keep[a]] = (int)a;
-    for (const auto& q : e.ligFrames)
-      if (at[q[0]] >= 0 && at[q[1]] >= 0 && at[q[2]] >= 0 && at[q[3]] >= 0) o.ligFrames.push_back({at[q[0]], at[q[1]], at[q[2]], at[q[3]]});
+    for (size_t c = 0; c < e.chiral.size(); ++c) {
+      std::array<int, 4> q; bool in = true;
+      for (int k = 0; k < 4; ++k) { const int t = at[e.chiral[c][k] / D]; in = in && t >= 0; q[k] = t * D + e.chiral[c][k] % D; }
+      if (in) { o.chiral.push_back(q); o.chiralAngle.push_back(e.chiralAngle[c]); }
+    }
   }
   if (!whole) return o;     // (per token and per atom alone: what a crop reads to choose)
   if (!e.bonds.empty()) o.bonds = pair(e.bonds, 1);
@@ -588,8 +680,9 @@ static void augmentConformers(Example& e, std::mt19937_64& rng, bool fromPool = 
 // atomised token's atom) the truth resolves
 struct CropWeights { double contiguous = 0.2, spatial = 0.4, interface = 0.4; };
 static std::vector<int> cropTokens(const Example& e, const of3::Layout& L, int budget, const CropWeights& cw, std::mt19937_64& rng,
-                                   std::string& strategy) {
+                                   std::string& strategy, int* centreOut = nullptr) {   // (centreOut: a spatial crop's token, else -1)
   const int n = e.n;
+  if (centreOut) *centreOut = -1;
   std::vector<int> all(n); for (int t = 0; t < n; ++t) all[t] = t;
   if (n <= budget) { strategy = "whole"; return all; }
   std::uniform_real_distribution<double> U(0, 1);
@@ -649,6 +742,7 @@ static std::vector<int> cropTokens(const Example& e, const of3::Layout& L, int b
       if (!face.empty()) pref = face;
     }
     const int ref = pref[std::uniform_int_distribution<size_t>(0, pref.size() - 1)(rng)];
+    if (centreOut) *centreOut = ref;
     std::vector<std::pair<double, int>> by; for (int t : centres) by.push_back({d2(ref, t), t});
     std::stable_sort(by.begin(), by.end());
     for (int k = 0; k < std::min<int>(budget, (int)by.size()); ++k) in[by[k].second] = 1;
@@ -760,6 +854,17 @@ static void upload(Dev& d, const Example& e, bool padded, bool qblock, int S) {
   b.refPos = d.upR(e.refPos); b.refMask = d.upR(e.refMask); b.refCharge = d.upR(e.refCharge); b.atomMask = d.upR(e.predMask);
   b.uid = d.upR(std::vector<double>(e.uid.begin(), e.uid.end()));
   b.refElement = d.up(e.refElement); b.nameChars = d.up(e.names);
+  if (e.chiralIn) {   // (rf3's chirality centres, indexed by atom for chiralGradK)
+    const size_t A = e.atoms();
+    std::vector<int> centres, offsets(A + 1, 0), entries;
+    for (const auto& q : e.chiral) for (int v : q) { centres.push_back(v); offsets[v + 1]++; }
+    for (size_t a = 0; a < A; ++a) offsets[a + 1] += offsets[a];
+    entries.resize(centres.size());
+    std::vector<int> fill(offsets.begin(), offsets.end() - 1);
+    for (size_t i = 0; i < centres.size(); ++i) entries[fill[centres[i]]++] = (int)i;   // ((centre << 2) | corner)
+    b.chCentres = d.up(centres); b.chOffsets = d.up(offsets); b.chEntries = d.up(entries); b.chAngles = d.upR(e.chiralAngle);
+    b.chAtoms = A;
+  }
   d.flags = g::af3::TokenFlags{d.up(e.isDna), d.up(e.isRna), d.up(e.isLigand), d.up(e.isMod)};
   d.ri = d.up(e.ri); d.ti = d.up(e.ti); d.asym = d.up(e.asym); d.ent = d.up(e.ent); d.sym = d.up(e.sym); d.aatype = d.up(e.aatype);
   d.profile = d.upR(e.profile); d.delMean = d.upR(e.delMean); d.seqMask = d.upR(e.seqMask);
@@ -863,8 +968,10 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   // of recomputing them, as many as the step's peak left unused - grown only while the diffusion's chunk plan is its
   // widest (every sample at once, its saves kept), so the trunk takes only memory nothing else would use. perNN: a
   // block's saves' bytes a token pair, measured. (On the B200 at 384 tokens keeping all 48 took a step 1.08 -> 0.95 s
-  // for 95 GB; each block's saves grow as n^2, so a crop keeps what its spare holds)
-  struct { int keep = 0; double perNN = 0; } pfSeen;
+  // for 95 GB; each block's saves grow as n^2, so a crop keeps what its spare holds). nn: the token pairs of the step
+  // that set keep - a larger step starts again from none and learns its own (a count taken at 91 tokens kept at 387,
+  // a recipe's mirror image, filled the A100: every block 18x, and the rest of the step's peak with it)
+  struct { int keep = 0; double perNN = 0; size_t nn = 0; } pfSeen;
   int sampleBatch = 8;   // the diffusion samples a denoiser pass (--sample-batch; 0, --sample-batch=auto: as many as the room holds)
   int maxRecycles = -1;  // a step runs 1 + U{0..max} cycles (--max-recycles; the recipe's: OpenFold3's num_recycles 3)
   int checkBatch = -1;
@@ -1183,6 +1290,40 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     examples.push_back(std::move(e));
   }
   printf("every example's atom windows rebuilt as the featuriser built them\n");
+  // the recipe's truth masks on each (an entry they leave nothing of, left out), and what its draws need: an entry it
+  // mirrors its mirror image (mirror=, loaded here and masked the same), one it atomises the featuriser that made it
+  {
+    std::map<std::string, std::shared_ptr<const Example>> mirrors;
+    std::vector<Example> kept;
+    for (auto& e : examples) {
+      if (!rec.prepare(e)) continue;
+      if (rec.mirrorProb(e) > 0) {
+        if (e.mirrorPath.empty()) {
+          fprintf(stderr, "%s: %s: the recipe mirrors %.0f%% of its draws and the line has no mirror= (make_of3_example.py --mirror)\n",
+                  PROG, e.input.c_str(), 100 * rec.mirrorProb(e));
+          return 1;
+        }
+        auto& m = mirrors[e.mirrorPath];
+        if (!m) {
+          std::ifstream f(e.mirrorPath); std::string ml;
+          while (std::getline(f, ml) && (ml.empty() || ml[0] == '#')) {}
+          if (ml.empty()) { fprintf(stderr, "%s: %s: no line\n", PROG, e.mirrorPath.c_str()); return 1; }
+          Example me = loadExample(ml, padded, qblock);
+          if (!rec.prepare(me)) { fprintf(stderr, "%s: %s: the mirror image's truth masks leave nothing\n", PROG, e.mirrorPath.c_str()); return 1; }
+          m = std::make_shared<const Example>(std::move(me));
+        }
+        e.mirror = m;
+      }
+      if (rec.atomizes(e) && e.featArgs.empty()) {
+        fprintf(stderr, "%s: %s: the recipe atomises residues at random, re-featurising the entry, and the line has no featuriser= "
+                "(make_of3_example.py writes one)\n", PROG, e.input.c_str());
+        return 1;
+      }
+      kept.push_back(std::move(e));
+    }
+    if (kept.empty()) { fprintf(stderr, "%s: no example left\n", PROG); return 1; }
+    examples = std::move(kept);
+  }
   loadExample(lines[0], padded, qblock);                                   // (M is the first example's again: the port reads it)
 
   // ---- the activations, sized per step
@@ -1682,6 +1823,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     // Boltz-2's RandomState(global_step), Protenix's RandomState(current_step))
     std::mt19937_64 synced(seed * 1000003ull + (uint64_t)(rec.cyclesPerStep ? opt.step : stepIndex));
     const int c = forceCycles ? forceCycles : fixed ? 4 : 1 + (int)(synced() % (uint64_t)(maxRecycles + 1));
+    if (nn > pfSeen.nn) pfSeen.keep = 0;
     const int pfKeep = trunkGrad && !fixed && ckpt && !a.off ? std::min({pfSeen.keep, nPf, maxKept}) : 0;
     if (rec.pairedFlags) { d.pairedRow = (unsigned char*)d.zeros(((size_t)S + sizeof(g::real)) / sizeof(g::real)); d.flagPaired = true; }
     cycles(d, a, c, [&] { putMsa(d, e, rec.cycleRows(e, gen, S)); }, pfKeep);
@@ -2101,6 +2243,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         const double spare = (double)freeB - (double)(poolHigh - std::min(poolHigh, poolNow)) - reserve;
         if (spare > block) pfSeen.keep = std::min(nPf, pfSeen.keep + (int)(0.85 * spare / block));
       }
+      pfSeen.nn = nn;
     }
     distogramReady();
     confidenceStep();
@@ -2568,7 +2711,10 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   if (!valPath.empty()) {
     std::ifstream f(valPath); std::string l;
     if (!f) { fprintf(stderr, "cannot read %s\n", valPath.c_str()); return 1; }
-    while (std::getline(f, l)) if (!l.empty() && l[0] != '#') valExamples.push_back(loadExample(l, padded, qblock));
+    while (std::getline(f, l)) if (!l.empty() && l[0] != '#') {
+      Example v = loadExample(l, padded, qblock);
+      if (rec.prepare(v)) valExamples.push_back(std::move(v));   // (the recipe's truth masks, as its training's)
+    }
     loadExample(lines[0], padded, qblock);
   }
   auto validate = [&](long atStep) {
@@ -2698,7 +2844,25 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const size_t pick = rec.inOrder(set) ? bySet[set][(size_t)((drawn[set]++ * world + rank) % (long)bySet[set].size())]
                                          : bySet[set][std::min(cum.size() - 1, (size_t)(std::lower_bound(cum.begin(), cum.end(), u) - cum.begin()))];
     ps.zeroGrad();
-    const auto run = runExample(examples[std::min(pick, examples.size() - 1)], true, false, samples, rng);
+    // (the recipe's draw-time input: the entry's mirror image, then residues atomised - the entry re-featurised)
+    // (each variant the drawn line's datapoint - its preferred chain or interface, weight, copies: lines naming one input
+    // share its load, and a mirror image's line names none)
+    const Example& line = examples[std::min(pick, examples.size() - 1)];
+    const Example* drawnEx = &line;
+    std::optional<Example> variant;
+    auto datapoint = [&](Example& v) { v.preferred = line.preferred; v.weight = line.weight; v.copies = line.copies; v.ion = line.ion; };
+    if (const double pm = rec.mirrorProb(line); pm > 0 && std::uniform_real_distribution<double>(0, 1)(rng) < pm) {
+      variant = *line.mirror; datapoint(*variant); drawnEx = &*variant;
+    }
+    if (rec.atomizes(*drawnEx)) {
+      const std::string spec = rec.atomizeDraw(*drawnEx, rng);
+      if (!spec.empty()) {
+        Example v = refeaturised(*drawnEx, spec, padded, qblock);
+        if (!rec.prepare(v)) { fprintf(stderr, "%s: %s re-featurised, its truth masks leave nothing\n", PROG, drawnEx->input.c_str()); return 1; }
+        datapoint(v); variant = std::move(v); drawnEx = &*variant;
+      }
+    }
+    const auto run = runExample(*drawnEx, true, false, samples, rng);
     const Losses& L = run.first; const bool confOn = run.second;
     if (fromSource) bm.scatter();
     rec.afterScatter();   // (a recipe's own heads' gradients, which no port tensor carries)

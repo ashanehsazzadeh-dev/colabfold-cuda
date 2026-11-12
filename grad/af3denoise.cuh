@@ -12,11 +12,12 @@
 //   out           skip(sigma) x + out(sigma) update, masked; skip = 256 / (sigma^2 + 256), out = 16 sigma / sqrt(...)
 //
 // Not here: chai-1's conditioning and atom-pair forms (its own featurisation of both) - its atom stack and transformer
-// are af3diff.cuh's. rf3's chirality term enters as a constant input feature (its finite-difference gradient of the
-// positions is not differentiated; the term's weight is).
+// are af3diff.cuh's. rf3's chirality term enters as an input computed from each sample's positions (RF3's closed-form
+// gradient of its centres' dihedral error, chiralGradK) and not differentiated; the term's weight is.
 #pragma once
 #include <optional>
 #include "af3diff.cuh"
+#include "rf3chiral.cuh"
 
 namespace grad {
 namespace af3 {
@@ -335,8 +336,22 @@ struct AtomBatch {
   Gather t2q, q2k, q2t, tq, tk;            // tokenAtomsToQueries, queriesToKeys, queriesToTokenAtoms, tokensToQueries, tokensToKeys
   const real *refPos, *refMask, *refCharge, *atomMask, *uid;   // [atoms ...]; uid as real
   const int *refElement, *nameChars;
-  const real* chiral = nullptr;            // [atoms, 3] rf3's chirality term, constant
+  // rf3's chirality term: its centres (four atom slots each) and their ideal angles, indexed by atom - entries
+  // (centre << 2 | corner) offsets[atom] .. offsets[atom + 1] - over one sample's atoms; computed from each sample's
+  // positions (chiralGradK) where the encoder reads them, and not differentiated (RF3 detaches it)
+  const int *chCentres = nullptr, *chOffsets = nullptr, *chEntries = nullptr; const real* chAngles = nullptr;
+  size_t chAtoms = 0;
+  const real* chFrom = nullptr;   // (a test's: the term from these positions, held - RF3's detach, which a central
+                                  // difference over the positions would otherwise see through)
 };
+// the chirality term (rf3chiral.cuh) of positions [atoms of the batch, 3] (the batch's atoms: a sample's, or S stacked) - null without one
+inline real* chiralTerm(const AtomBatch& b, const real* positions) {
+  if (!b.chCentres || !b.chAtoms) return nullptr;
+  const size_t total = (size_t)b.tokens * b.dense;
+  real* g = ARENA.get(total * 3);
+  rf3c::chiralGradK<<<blocks(total), 256, 0, STREAM>>>(b.chFrom ? b.chFrom : positions, b.chCentres, b.chAngles, b.chOffsets, b.chEntries, b.chAtoms, total, g);
+  return g;
+}
 __global__ void perAtomFwdK(const real* pos, const real* mask, const int* element, const real* charge, const int* name,
                             const real* Wpos, const real* Wmask, const real* Welem, const real* Wcharge, const real* Wname,
                             const real* bias, real* act, int rows, int C, bool rawCharge) {
@@ -653,7 +668,10 @@ inline EncSave encSample(DiffEncoder& e, const AtomBatch& b, EncSave s, const re
   if (positions) {
     s.pos = ARENA.get(Rq * 3); gather(b.t2q, positions, s.pos, 3);
     real* pp = ARENA.get(Rq * C); e.posProj.forward(s.pos, pp, Rq);
-    if (e.hasChiral && b.chiral) { real* cg = ARENA.get(Rq * 3); gather(b.t2q, b.chiral, cg, 3); e.chiralProj.forward(cg, pp, Rq, 1); }
+    if (e.hasChiral) {
+      if (!b.chCentres) { fprintf(stderr, "denoiser: rf3's chirality term and no chirality centres in the batch\n"); exit(1); }
+      real* cg = ARENA.get(Rq * 3); gather(b.t2q, chiralTerm(b, positions), cg, 3); e.chiralProj.forward(cg, pp, Rq, 1);
+    }
     rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(pp, s.qMask, Rq, C);
     add(s.act0, pp, Rq * C);
   }
@@ -700,7 +718,7 @@ inline void encSampleBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dpp, s.qMask, Rq, C);
     real* dpos = ARENA.get(Rq * 3);
     e.posProj.backward(s.pos, dpp, dpos, Rq);
-    if (e.hasChiral && b.chiral) { real* cg = ARENA.get(Rq * 3); gather(b.t2q, b.chiral, cg, 3); e.chiralProj.backward(cg, dpp, nullptr, Rq); }
+    if (e.hasChiral) { real* cg = ARENA.get(Rq * 3); gather(b.t2q, chiralTerm(b, positions), cg, 3); e.chiralProj.backward(cg, dpp, nullptr, Rq); }
     if (dpositions) scatter(b.t2q, dpos, dpositions, 3);
   }
   const int S = s.ctx.samples();   // (samples stacked: their gradients into the shared conditioning summed)
@@ -1017,7 +1035,6 @@ inline AtomsStacked stackAtoms(const AtomBatch& b, const EncSave& enc, const Dec
   a.b.q2k = repGather(b.q2k, S, (int)Rq);         // (queries -> keys)
   a.b.q2t = repGather(b.q2t, S, (int)Rq);         // (queries -> token atoms)
   a.b.refMask = tiled(b.refMask, atoms, S); a.b.atomMask = tiled(b.atomMask, atoms, S);
-  if (b.chiral) a.b.chiral = tiled(b.chiral, atoms * 3, S);
   auto ctx = [&](AtomCtx c) {
     c.toKeys = a.b.q2k; c.qMask = a.enc.qMask; c.kMask = a.enc.kMask; c.share = c.subsets; c.subsets *= S; return c;
   };
