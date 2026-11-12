@@ -27,6 +27,8 @@ train-boltz2
 train-protenix
 train-mol1
 train-mol1-f64
+train-rf3
+train-rf3-f64
 train-boltz2-f64
 train-protenix-f64
 test-of3loss

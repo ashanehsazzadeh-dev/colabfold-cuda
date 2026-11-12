@@ -37,6 +37,7 @@ struct Boltz2Recipe {
   bool bf16Trunk = true, bf16Confidence = false;   // (the trunk bf16, as recipe_of3.h says why)
   bool conformerPool = true;   // (featurizerv2_train.py: a random conformer of the molecule's a residue)
   bool trunkEval = false;
+  bool rf3Lddt = false;        // (smooth LDDT's pairs as RF3 takes them: of3dev::lddtPair)
   int noisedUnresolved = 2;   // (centred on the resolved atoms, then on every real one, all noised)
   std::string stage = "structure";
   bool structure = true, confidence = false;

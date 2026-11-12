@@ -147,7 +147,7 @@ inline void weightedAlign(const std::vector<double>& a, const std::vector<double
 }
 
 struct Diffusion { double mse = 0, bond = 0, lddt = 0, total = 0; };
-struct DiffusionWeights { double mse = 4, bond = 0, lddt = 4, dna = 5, rna = 5, ligand = 10, sigmaData = 16; };
+struct DiffusionWeights { double mse = 4, bond = 0, lddt = 4, dna = 5, rna = 5, ligand = 10, sigmaData = 16; bool rf3Lddt = false; };   // (rf3Lddt: smooth LDDT's pairs as RF3 takes them, of3dev::lddtPair)
 
 // one diffusion sample: x the denoised positions, xt/gm the truth and its resolved mask; dx += d total / d x * scale
 // `smoothLddt` (null: the host's below) computes 1 - lddt and adds its scaled gradient - of3dev::SmoothLddt on the device
@@ -214,16 +214,18 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
     struct T { size_t l, m; double g; };
     std::vector<T> terms;
     for (size_t l : live) {
-      const bool nuc = L.nucleotide((int)(l / L.dense));
+      const int tl = (int)(l / L.dense);
+      const bool nuc = L.nucleotide(tl);
       for (size_t mm : live) {
         if (l == mm) continue;
-        const double dg = dist(xt, l, mm);
-        if (!(dg < (nuc ? 30 : 15))) continue;
-        const double dp = dist(x, l, mm), del = std::fabs(dg - dp);
+        const int tm = (int)(mm / L.dense);
+        const double dg = dist(xt, l, mm), sh = W.rf3Lddt ? 1e-6 : 0;
+        if (W.rf3Lddt ? tl == tm || !(dg < (L.nucleotide(std::min(tl, tm)) ? 30 : 15)) : !(dg < (nuc ? 30 : 15))) continue;
+        const double dp = dist(x, l, mm), del = std::fabs(dp - dg + sh);
         double e = 0, de = 0;
         for (double c : {0.5, 1.0, 2.0, 4.0}) { const double s = 1 / (1 + std::exp(-(c - del))); e += s / 4; de -= s * (1 - s) / 4; }
         num += e; den += 1;
-        terms.push_back({l, mm, de * (dp > dg ? 1 : -1) / dp});
+        terms.push_back({l, mm, de * (dp - dg + sh > 0 ? 1 : -1) / dp});
       }
     }
     D.lddt = 1 - num / (den + EPS);
@@ -430,9 +432,18 @@ template <class R> inline double resolvedLoss(const Layout& L, const std::vector
 // ---- smooth LDDT on the device (diffusionLoss's quadratic part: at a 384-token crop ~3,000 atoms, 9 M pairs a
 // sample, 48 samples a step). The same arithmetic in float64; held to the host's by test-of3loss.
 namespace of3dev {
-// pass 1: num = sum c e, den = sum c over pairs l != m, both resolved (`live`), the cutoff by l's type
+// pass 1: num = sum c e, den = sum c over pairs l != m, both resolved (`live`), the cutoff by l's type. With `tok` (each
+// live atom's token: RF3's rule, af3_losses.py smoothed_lddt_loss) a token's own pairs are out, the cutoff is the
+// LOWER token's type - its pairs unordered, the lower index's, which with a token's own pairs out is the lower token -
+// and the difference is |d - d^ + 1e-6|; counted both ways, the ratio is the unordered one
+__device__ __forceinline__ bool lddtPair(const int* tok, const char* nuc, int a, int b, double dg, double& shift) {
+  if (!tok) { shift = 0; return dg < (nuc[a] ? 30.0 : 15.0); }
+  shift = 1e-6;
+  if (tok[a] == tok[b]) return false;
+  return dg < (nuc[tok[a] < tok[b] ? a : b] ? 30.0 : 15.0);
+}
 __global__ void smoothLddtK(const double* __restrict__ x, const double* __restrict__ xt, const int* __restrict__ live,
-                            const char* __restrict__ nuc, int L, double* __restrict__ sums) {
+                            const char* __restrict__ nuc, int L, double* __restrict__ sums, const int* __restrict__ tok = nullptr) {
   double num = 0, den = 0;
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < (size_t)L * L; t += (size_t)gridDim.x * blockDim.x) {
     const int a = (int)(t / L), b = (int)(t % L);
@@ -441,8 +452,9 @@ __global__ void smoothLddtK(const double* __restrict__ x, const double* __restri
     double g2 = of3::EPS, p2 = of3::EPS;
     for (int q = 0; q < 3; ++q) { const double e = xt[l * 3 + q] - xt[m * 3 + q], f = x[l * 3 + q] - x[m * 3 + q]; g2 += e * e; p2 += f * f; }
     const double dg = sqrt(g2);
-    if (!(dg < (nuc[a] ? 30.0 : 15.0))) continue;
-    const double del = fabs(dg - sqrt(p2));
+    double sh;
+    if (!lddtPair(tok, nuc, a, b, dg, sh)) continue;
+    const double del = fabs(sqrt(p2) - dg + sh);
     double e = 0;
     for (double c : {0.5, 1.0, 2.0, 4.0}) e += 0.25 / (1 + exp(-(c - del)));
     num += e; den += 1;
@@ -454,7 +466,7 @@ __global__ void smoothLddtK(const double* __restrict__ x, const double* __restri
 // block (no atomics: l's own sum). A pair beyond both cutoffs is no term and skipped before its exponentials.
 __global__ void smoothLddtGradK(const double* __restrict__ x, const double* __restrict__ xt, const int* __restrict__ live,
                                 const char* __restrict__ nuc, int L, const double* __restrict__ sums, double scale,
-                                double* __restrict__ dx) {
+                                double* __restrict__ dx, const int* __restrict__ tok = nullptr) {
   const int a = blockIdx.x;
   const int l = live[a];
   const double cut = nuc[a] ? 30.0 : 15.0;
@@ -468,14 +480,15 @@ __global__ void smoothLddtGradK(const double* __restrict__ x, const double* __re
     double dvec[3], g2 = of3::EPS;
     for (int q = 0; q < 3; ++q) { const double e = tl[q] - xt[m * 3 + q]; g2 += e * e; }
     const double dg = sqrt(g2);
-    const int terms = (dg < cut) + (dg < (nuc[b] ? 30.0 : 15.0));
+    double sh = 0;
+    const int terms = tok ? 2 * lddtPair(tok, nuc, a, b, dg, sh) : (dg < cut) + (dg < (nuc[b] ? 30.0 : 15.0));
     if (!terms) continue;
     double p2 = of3::EPS;
     for (int q = 0; q < 3; ++q) { dvec[q] = xl[q] - x[m * 3 + q]; p2 += dvec[q] * dvec[q]; }
-    const double dp = sqrt(p2), del = fabs(dg - dp);
+    const double dp = sqrt(p2), del = fabs(dp - dg + sh);
     double de = 0;
     for (double c : {0.5, 1.0, 2.0, 4.0}) { const double s = 1 / (1 + exp(-(c - del))); de -= 0.25 * s * (1 - s); }
-    const double k = de * (dp > dg ? 1 : -1) / dp;
+    const double k = de * (dp - dg + sh > 0 ? 1 : -1) / dp;
     for (int q = 0; q < 3; ++q) g[q] -= terms * k * dvec[q];
   }
   __shared__ double part[3][32];
@@ -496,7 +509,7 @@ __global__ void smoothLddtGradK(const double* __restrict__ x, const double* __re
 // round trips through the host. xs [S] device pointers; sums [S][2]; dx [S][A 3] (unscaled: 1/den folded in)
 template <class T>
 __global__ void smoothLddtBatchK(const T* const* __restrict__ xs, const float* __restrict__ xt, const int* __restrict__ live,
-                                 const char* __restrict__ nuc, int L, double* __restrict__ sums) {
+                                 const char* __restrict__ nuc, int L, double* __restrict__ sums, const int* __restrict__ tok) {
   const int k = blockIdx.y;
   const T* x = xs[k];
   float num = 0, den = 0;
@@ -507,8 +520,9 @@ __global__ void smoothLddtBatchK(const T* const* __restrict__ xs, const float* _
     float g2 = (float)of3::EPS, p2 = (float)of3::EPS;
     for (int q = 0; q < 3; ++q) { const float e = xt[l * 3 + q] - xt[m * 3 + q], f = (float)x[l * 3 + q] - (float)x[m * 3 + q]; g2 += e * e; p2 += f * f; }
     const float dg = sqrtf(g2);
-    if (!(dg < (nuc[a] ? 30.f : 15.f))) continue;
-    const float del = fabsf(dg - sqrtf(p2));
+    double sh;
+    if (!lddtPair(tok, nuc, a, b, dg, sh)) continue;
+    const float del = fabsf(sqrtf(p2) - dg + (float)sh);
     float e = 0;
     for (float c : {0.5f, 1.f, 2.f, 4.f}) e += 0.25f / (1 + __expf(-(c - del)));
     num += e; den += 1;
@@ -520,7 +534,7 @@ __global__ void smoothLddtBatchK(const T* const* __restrict__ xs, const float* _
 template <class T>
 __global__ void smoothLddtGradBatchK(const T* const* __restrict__ xs, const float* __restrict__ xt, const int* __restrict__ live,
                                      const char* __restrict__ nuc, int L, size_t A, const double* __restrict__ sums,
-                                     float* __restrict__ dxs) {
+                                     float* __restrict__ dxs, const int* __restrict__ tok) {
   const int a = blockIdx.x, k = blockIdx.y;
   const T* x = xs[k];
   const int l = live[a];
@@ -534,14 +548,15 @@ __global__ void smoothLddtGradBatchK(const T* const* __restrict__ xs, const floa
     float dvec[3], g2 = (float)of3::EPS;
     for (int q = 0; q < 3; ++q) { const float e = tl[q] - xt[m * 3 + q]; g2 += e * e; }
     const float dg = sqrtf(g2);
-    const int terms = (dg < cut) + (dg < (nuc[b] ? 30.f : 15.f));
+    double sh = 0;
+    const int terms = tok ? 2 * lddtPair(tok, nuc, a, b, dg, sh) : (dg < cut) + (dg < (nuc[b] ? 30.f : 15.f));
     if (!terms) continue;
     float p2 = (float)of3::EPS;
     for (int q = 0; q < 3; ++q) { dvec[q] = xl[q] - (float)x[m * 3 + q]; p2 += dvec[q] * dvec[q]; }
-    const float dp = sqrtf(p2), del = fabsf(dg - dp);
+    const float dp = sqrtf(p2), del = fabsf(dp - dg + (float)sh);
     float de = 0;
     for (float c : {0.5f, 1.f, 2.f, 4.f}) { const float sg = 1 / (1 + __expf(-(c - del))); de -= 0.25f * sg * (1 - sg); }
-    const float kk = de * (dp > dg ? 1 : -1) / dp;
+    const float kk = de * (dp - dg + (float)sh > 0 ? 1 : -1) / dp;
     for (int q = 0; q < 3; ++q) g[q] -= terms * kk * dvec[q];
   }
   __shared__ float part[3][32];
@@ -558,16 +573,18 @@ __global__ void smoothLddtGradBatchK(const T* const* __restrict__ xs, const floa
 }
 struct SmoothLddt {
   int L = 0; int* live = nullptr; char* nuc = nullptr; double *x = nullptr, *xt = nullptr, *dx = nullptr, *sums = nullptr; size_t A = 0;
+  int* tok = nullptr;   // (RF3's pair rule: each live atom's token; null for AF3's)
   // the batched form's: the truth in float, the chunk's pointers, sums and gradients (device), and their host copies
   float* xtf = nullptr; const void** xsD = nullptr; double* sumsB = nullptr; float* dxB = nullptr; int capS = 0;
   std::vector<double> sumsH; std::vector<float> dxH;
   // once an example: its resolved atoms and their types, and the truth
-  void init(const of3::Layout& Lay, const std::vector<double>& xtH, const std::vector<double>& gm) {
+  void init(const of3::Layout& Lay, const std::vector<double>& xtH, const std::vector<double>& gm, bool rf3 = false) {
     release();
     A = Lay.atoms();
-    std::vector<int> lv; std::vector<char> nc;
-    for (size_t i = 0; i < A; ++i) if (Lay.exists[i] && gm[i] > 0) { lv.push_back((int)i); nc.push_back(Lay.nucleotide((int)(i / Lay.dense))); }
+    std::vector<int> lv, tk; std::vector<char> nc;
+    for (size_t i = 0; i < A; ++i) if (Lay.exists[i] && gm[i] > 0) { lv.push_back((int)i); nc.push_back(Lay.nucleotide((int)(i / Lay.dense))); tk.push_back((int)(i / Lay.dense)); }
     L = (int)lv.size();
+    if (rf3) { cudaMalloc(&tok, std::max(1, L) * sizeof(int)); cudaMemcpy(tok, tk.data(), L * sizeof(int), cudaMemcpyHostToDevice); }
     cudaMalloc(&live, std::max(1, L) * sizeof(int)); cudaMalloc(&nuc, std::max(1, L));
     cudaMalloc(&x, A * 3 * 8); cudaMalloc(&xt, A * 3 * 8); cudaMalloc(&dx, A * 3 * 8); cudaMalloc(&sums, 16);
     cudaMemcpy(live, lv.data(), L * sizeof(int), cudaMemcpyHostToDevice); cudaMemcpy(nuc, nc.data(), L, cudaMemcpyHostToDevice);
@@ -590,12 +607,12 @@ struct SmoothLddt {
     cudaMemsetAsync(sumsB, 0, S * 16, s);
     // (blocks a sample fixed, whatever S: a sample's float sums in the same order batched or alone - --check-batch)
     const unsigned bx = (unsigned)std::max<size_t>(1, std::min<size_t>(((size_t)L * L + 255) / 256, 1024));
-    smoothLddtBatchK<T><<<dim3(bx, S), 256, 0, s>>>(xp, xtf, live, nuc, L, sumsB);
+    smoothLddtBatchK<T><<<dim3(bx, S), 256, 0, s>>>(xp, xtf, live, nuc, L, sumsB, tok);
     sumsH.resize(2 * S);
     cudaMemcpyAsync(sumsH.data(), sumsB, S * 16, cudaMemcpyDeviceToHost, s);
     if (grad) {
       cudaMemsetAsync(dxB, 0, (size_t)S * A * 3 * 4, s);
-      if (L) smoothLddtGradBatchK<T><<<dim3(L, S), 256, 0, s>>>(xp, xtf, live, nuc, L, A, sumsB, dxB);
+      if (L) smoothLddtGradBatchK<T><<<dim3(L, S), 256, 0, s>>>(xp, xtf, live, nuc, L, A, sumsB, dxB, tok);
       dxH.resize((size_t)S * A * 3);
       cudaMemcpyAsync(dxH.data(), dxB, (size_t)S * A * 3 * 4, cudaMemcpyDeviceToHost, s);
     }
@@ -609,10 +626,10 @@ struct SmoothLddt {
   double run(const std::vector<double>& xH, double scale, std::vector<double>* dxH, cudaStream_t s) {
     cudaMemcpyAsync(x, xH.data(), A * 3 * 8, cudaMemcpyHostToDevice, s);
     cudaMemsetAsync(sums, 0, 16, s);
-    smoothLddtK<<<std::min<size_t>(((size_t)L * L + 255) / 256, 4096), 256, 0, s>>>(x, xt, live, nuc, L, sums);
+    smoothLddtK<<<std::min<size_t>(((size_t)L * L + 255) / 256, 4096), 256, 0, s>>>(x, xt, live, nuc, L, sums, tok);
     if (dxH) {
       cudaMemsetAsync(dx, 0, A * 3 * 8, s);
-      if (L) smoothLddtGradK<<<L, 256, 0, s>>>(x, xt, live, nuc, L, sums, scale, dx);
+      if (L) smoothLddtGradK<<<L, 256, 0, s>>>(x, xt, live, nuc, L, sums, scale, dx, tok);
       std::vector<double> h(A * 3);
       cudaMemcpyAsync(h.data(), dx, A * 3 * 8, cudaMemcpyDeviceToHost, s);
       double sh[2]; cudaMemcpyAsync(sh, sums, 16, cudaMemcpyDeviceToHost, s); cudaStreamSynchronize(s);
@@ -623,8 +640,8 @@ struct SmoothLddt {
     return 1 - sh[0] / (sh[1] + of3::EPS);
   }
   void release() {
-    for (void* p : {(void*)live, (void*)nuc, (void*)x, (void*)xt, (void*)dx, (void*)sums, (void*)xtf, (void*)xsD, (void*)sumsB, (void*)dxB}) if (p) cudaFree(p);
-    live = nullptr; nuc = nullptr; x = xt = dx = sums = nullptr; xtf = nullptr; xsD = nullptr; sumsB = nullptr; dxB = nullptr; capS = 0;
+    for (void* p : {(void*)live, (void*)nuc, (void*)x, (void*)xt, (void*)dx, (void*)sums, (void*)xtf, (void*)xsD, (void*)sumsB, (void*)dxB, (void*)tok}) if (p) cudaFree(p);
+    tok = nullptr; live = nullptr; nuc = nullptr; x = xt = dx = sums = nullptr; xtf = nullptr; xsD = nullptr; sumsB = nullptr; dxB = nullptr; capS = 0;
   }
 };
 }  // namespace of3dev

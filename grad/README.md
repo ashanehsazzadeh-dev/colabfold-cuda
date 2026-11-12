@@ -123,17 +123,33 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   extrapolation and 1.1% after a second level, which moves it away - so not the difference's truncation, and not
   explained; the blocks' own gradient checks (`test-af3`) and the composition stand, and this check is not in the gate
   until it is. Not here: Mol-1's constraint embedder (its `constraint` branch, deferred).
-- **RoseTTAFold3** - its training code is public (RosettaCommons' Foundry and AtomWorks, BSD 3-Clause) and its recipe
-  is being ported (`train-of3 --family=rosettafold3` runs today, on OpenFold3's recipe: the trunk against cuda/af3's
-  `runTrunk` 3.7e-7, which needed the input's `chiral.` keys cleared between examples as `batch.` is). What its own
-  recipe changes, read from its code: Adam 1.8e-3 after 1000 steps (no decay), 48 samples, crop 384 with a 5000-atom
-  cap, 1-4 cycles each drawing 1024 MSA rows; the diffusion mse over the RESOLVED count rather than the weights, smooth
-  LDDT over unordered pairs, the lower atom's type setting the cutoff, a token's own pairs out; distogram 65 classes;
-  NO bond loss and NO truth permutation in structure training; confidence trained in a stage of its own (every other
-  tensor frozen) on a no-grad 20-step rollout of all 48 samples, its own chain and atom symmetry resolution, pLDDT at
-  15 A for every type, RF2AA-style PAE frames; data pdb 0.5 / AF2 monomer distillation 0.46 (pLDDT < 70 masked) / NA
-  complexes 0.02 / disorder 0.02, mirroring 2%, random atomisation 2%. Its chirality feature does not yet reach the
-  trainer's denoiser (a ligand example trains without it).
+- **`train-rf3` (RoseTTAFold3)** (`recipe_rf3.h`, `rf3loss.h`): RF3's training code is public (RosettaCommons' Foundry
+  and AtomWorks, BSD 3-Clause; installed in `~/venv_rf3` as the oracle). Its recipe is OpenFold3's where RF3's is the
+  same - Adam (0.9, 0.95) at 1.8e-3 after 1000 steps, no weight decay, clip 10, EMA 0.999, 48 samples, crop 384, 1-4
+  cycles, OpenFold's dropout - and its own where not: **its structure stage** (RF3Trainer) has NO truth permutation and
+  no rollout (training_step goes straight from the forward to the loss) and NO bond loss; smooth LDDT's pairs are RF3's
+  (a token's own out, the LOWER token's type for the cutoff - its pairs unordered, the lower index's - and |d - d^ +
+  1e-6|; the device kernels take it as a flag, `of3dev::lddtPair`, both ways round so the ratio is the unordered one);
+  the distogram is 65 classes, the boundaries linspace(2, 22, 64) a distance exceeds; an unresolved atom is noised
+  from its token's representative atom, a token with none resolved from its chain's nearest resolved token's
+  (`rf3::noiseStart`, the core's noise mode 3); every cycle draws its own uniform 1024 MSA rows, the query first; no
+  conditioning dropped, no templates (its template embedder takes a noisy ground-truth distogram that its training
+  configs never enable); the mixture pdb 0.5 / AF2 monomer distillation 0.46 / nucleic-acid complexes 0.02
+  (`set=nacomplex`) / disorder 0.02; a crop centred on a preferred interface wholly spatial, on a preferred chain 1/3
+  contiguous 2/3 spatial, a distillation line's 0.25 / 0.75. `rf3_loss_reference.py` calls RF3's own `DiffusionLoss`
+  and `distogram_loss` and atomworks' own placement functions on the kitchen sink featurised for rosettafold3: smooth
+  LDDT 8.6e-11, the whole diffusion loss 6.2e-8 and its gradient 1.2e-7 (RF3's alignment arithmetic), the distogram
+  1.2e-14, the noise start exact over 134 unresolved atoms (whole tokens, a ligand atom and a chain among them); the
+  device's smooth LDDT under RF3's rule 1e-14 against the host's, the batched float form 5e-9. On 6MRR: the trunk
+  against cuda/af3's `runTrunk` 3.7e-7 (it needed an input's `chiral.` keys cleared between examples as `batch.` is),
+  the whole step against central differences 23 tensors worst 7.4e-4, bf16 2.8x its TF32 control, the smoke 1.246 ->
+  0.880 in 60 steps (20 do not halve it on the int5 bundle). The paired flag is a whole row of the paired block's where
+  RF3's `residue_is_paired` is a chain's own in a paired row (the same on the query and on a fully paired row). **Not
+  yet**: its confidence stage (RF3TrainerWithConfidence: every tensor but the confidence head frozen, a no-grad 20-step
+  rollout of all 48 samples, its own chain and atom symmetry resolution, pLDDT at 15 A for every type, RF2AA-style PAE
+  frames) - `--stage=confidence` refuses; the crop's 5000-atom cap; the monomer distillation's pLDDT < 70 mask (the
+  example builder zeroes a model's B-factors); mirroring and random atomisation (2% each); its chirality feature into
+  the trainer's denoiser (a ligand example trains without it).
 - **the whole step, against central differences** (`--check-step=k`, a float64 build, all three in the gate): example k's
   training step as the trainer composes it - the recipe's draws, conditioning drops, MSA rows, its own heads (Boltz-2's
   B-factor head, its contact conditioning through the source map) - the structure losses against every tensor but the

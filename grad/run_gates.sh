@@ -40,6 +40,8 @@ build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu -lnccl
 build grad/train-mol1 -O2 --default-stream per-thread grad/train_mol1.cu -lnccl
+build grad/train-rf3 -O2 --default-stream per-thread grad/train_rf3.cu -lnccl
+build grad/train-rf3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_rf3.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-protenix-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_protenix.cu -lnccl
@@ -260,6 +262,27 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       # ...and its bf16 trunk (the default) against float32, held to a TF32 control
       run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=0 --check-bf16=0
     fi
+  fi
+  # RoseTTAFold3's recipe (train-rf3, recipe_rf3.h): its losses against RF3's own (foundry's af3_losses.py, imported and
+  # called, in ~/venv_rf3 with foundry and atomworks installed) on the kitchen sink featurised for it - the diffusion
+  # loss with its smooth LDDT pairs, the 65-class distogram, and the noise start against atomworks' placement
+  # functions; then on 6MRR its structure stage: the smoke (60 steps: 20 do not halve it on the int5 bundle), the whole
+  # step against central differences in float64, and the bf16 trunk against a TF32 control
+  if [ $2 = rosettafold3 ]; then
+    ks=grad/data/rf3-kitchen-sink
+    [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
+    mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case
+    if [ -x "$HOME/venv_rf3/bin/python" ]; then run "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_loss_reference.py $ks/case
+    else echo "== rf3_loss_reference.py: no ~/venv_rf3 (foundry and atomworks) here"; fi
+    ex=grad/data/train-6mrr-$2
+    mkdir -p $ex
+    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
+           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
+      fixtures/6mrr-crystal.pdb > $ex/truth.txt
+    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
+    run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-rf3-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
+    run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
   # Mol-1's recipe (train-mol1, recipe_mol1.h: Protenix's, Mol-1 being its fork), its PairMixer trunk composed by the
   # core: the composition check against cuda/af3's runTrunk, the smoke and the bf16 trunk against a TF32 control on 6MRR

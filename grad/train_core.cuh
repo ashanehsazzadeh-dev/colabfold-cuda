@@ -68,6 +68,7 @@
 #include "of3loss.h"
 #include "of3perm.h"
 #include "pxloss.h"
+#include "rf3loss.h"
 #include "of3train.cuh"
 #include "boltz2source.cuh"
 
@@ -200,7 +201,7 @@ static void applyFields(Example& e, const std::string& line) {
     else if (k == "bonds") e.bondsPath = v;
     else if (k == "set") {
       e.set = v;
-      if (v != "pdb" && v != "monomer" && v != "rna" && v != "disordered" && v != "afdb") { fprintf(stderr, "example %s: set=%s is not pdb, monomer, rna, disordered or afdb\n", e.input.c_str(), v.c_str()); exit(1); }
+      if (v != "pdb" && v != "monomer" && v != "rna" && v != "disordered" && v != "afdb" && v != "nacomplex") { fprintf(stderr, "example %s: set=%s is not pdb, monomer, rna, disordered, afdb or nacomplex\n", e.input.c_str(), v.c_str()); exit(1); }
     }
     else if (k == "copies") e.copies = std::max(1, atoi(v.c_str()));
     else if (k == "ion") e.ion = atoi(v.c_str()) != 0;
@@ -1790,7 +1791,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     // (the smooth LDDT's atoms: the recipe's - OpenFold3's disordered set, protein tokens alone)
     const std::vector<double> gmLoss = rec.lddtMask(ex, e);
     int widestBatch = 0; bool diffKept = false;
-    of3dev::SmoothLddt sl; sl.init(Lay, e.xt, gmLoss);   // (smooth LDDT, quadratic in atoms, on the device)
+    of3dev::SmoothLddt sl; sl.init(Lay, e.xt, gmLoss, rec.rf3Lddt);   // (smooth LDDT, quadratic in atoms, on the device)
     memPhase("smooth LDDT set up");
     // the samples in chunks of --sample-batch: one batched denoiser pass a chunk (af3denoise.cuh's denoiseBatchForward:
     // one pair conditioning, the transformer over the chunk's samples at once), each sample's draws as they were
@@ -1847,6 +1848,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       nextS = even(nSamples, keepDiff && nK ? nK : nN);
       planned = true;
     }
+    // (RF3's start for the noise, atomworks' featurize_unresolved_residues.py: an unresolved atom of a polymer token
+    // placed on its token's representative atom - its centre atom (CA, C1') where that is unresolved too; then every
+    // atom of a token with none resolved on the representative of its chain's nearest resolved token in sequence, a tie
+    // to the left; a chain with none resolved at 0, as the NaN it had)
+    const std::vector<double> rf3Start = rec.noisedUnresolved == 3 ? rf3::noiseStart(Lay, e.asym, e.xt, e.gm) : std::vector<double>();
     for (int s0 = 0, S = 0; s0 < nSamples; s0 += S) {
       g::Scratch sc;
       S = std::min(nextS, nSamples - s0); widest = std::max(widest, S);
@@ -1866,11 +1872,13 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         // centre_random_augmentation, then the noise - an unresolved atom as the recipe has it (noisedUnresolved): 0,
         // OpenFold3's (the noisy input times the resolved mask, diffusion_module.py); 1, Protenix's (every atom moved
         // with the resolved ones' centre, its truth the parser's 0, and noised); 2, Boltz-2's (the truth centred on
-        // the resolved atoms in the featuriser, then on every real atom by AtomDiffusion.forward, and noised)
+        // the resolved atoms in the featuriser, then on every real atom by AtomDiffusion.forward, and noised); 3, RF3's
+        // (rf3Start: placed on its token's representative atom, or its chain's nearest resolved token's - then
+        // centred on the resolved atoms and noised, every atom)
         double R[3][3]; std::normal_distribution<double> nd(0, 1); rotation(nd, gen, R);
         double cen[3] = {0, 0, 0}; for (size_t i = 0; i < A; ++i) if (e.gm[i] > 0) for (int q = 0; q < 3; ++q) cen[q] += e.xt[i * 3 + q] / std::max<size_t>(nRes, 1);
         const int mode = rec.noisedUnresolved;
-        auto truth = [&](size_t i, int q) { return e.gm[i] > 0 ? e.xt[i * 3 + q] : 0.0; };
+        auto truth = [&](size_t i, int q) { return mode == 3 ? rf3Start[i * 3 + q] : e.gm[i] > 0 ? e.xt[i * 3 + q] : 0.0; };
         if (mode == 2) {   // (then the mean of every real atom, the unresolved at minus the resolved centre)
           double c2[3] = {0, 0, 0}; size_t real = 0;
           for (size_t i = 0; i < A; ++i) if (e.predMask[i] > 0) { ++real; for (int q = 0; q < 3; ++q) c2[q] += truth(i, q) - cen[q]; }

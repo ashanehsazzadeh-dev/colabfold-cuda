@@ -33,6 +33,7 @@ struct Of3Recipe {
   bool bf16Trunk = true, bf16Confidence = false;
   bool conformerPool = true;   // (a fresh conformer a featurisation: one of the example's pool)
   bool trunkEval = false;      // (the trunk stacks' dropout off in training - Protenix's confidence-only stage)
+  bool rf3Lddt = false;        // (smooth LDDT's pairs as RF3 takes them: of3dev::lddtPair)
   int noisedUnresolved = 0;   // (an unresolved atom's noisy input 0: xl_noisy * atom_mask; see the core's noising)
   static constexpr double distWeight = 3e-2, confWeight = 1e-4;
   of3::DiffusionWeights DW;

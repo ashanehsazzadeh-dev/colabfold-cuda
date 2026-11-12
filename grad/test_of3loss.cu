@@ -6,6 +6,8 @@
 //   nvcc -O2 -std=c++17 -arch=sm_80 -o grad/test-of3loss grad/test_of3loss.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-of3loss --input=<featurised dir> --out=<dir> [--bonds=<bonds.txt>]
 //
+// and RF3's own (rf3loss.h, for rf3_loss_reference.py): the diffusion loss with its smooth LDDT pairs, host and device,
+// and its 65-class distogram;
 // and Protenix's own two (pxloss.h), for protenix_loss_reference.py: its bond loss over --bonds= (make_of3_example.py's
 // format, the case's covalent ligand-polymer bonds), its PAE over its own frames
 //   python grad/of3_loss_oracle.py <dir>
@@ -14,6 +16,7 @@
 #include "../af3/src/common.cuh"
 #include "of3loss.h"
 #include "pxloss.h"
+#include "rf3loss.h"
 
 static void put(const std::string& path, const std::vector<double>& v) {
   std::ofstream f(path, std::ios::binary); f.write((const char*)v.data(), v.size() * 8);
@@ -125,6 +128,53 @@ int main(int argc, char** argv) {
   put(out + "/dx.bin", dx); put(out + "/gDg.bin", gDg); put(out + "/gPl.bin", gPl); put(out + "/gPde.bin", gPde); put(out + "/gPae.bin", gPae); put(out + "/gRs.bin", gRs);
   put(out + "/values.bin", {D.mse, D.bond, D.lddt, D.total, dg, pl, pde, pae, rs, t, (double)n, (double)dense});
   put(out + "/dx0.bin", dx0); put(out + "/values0.bin", {D0.mse, D0.lddt, D0.total});
+  // RF3's own: its smooth LDDT's pairs (host and device), and its 65-class distogram
+  {
+    of3::DiffusionWeights Wr; Wr.rf3Lddt = true;
+    std::vector<double> dxr(A * 3, 0);
+    const auto Dr = of3::diffusionLoss(L, x, xt, gm, t, Wr, &dxr);
+    of3dev::SmoothLddt sr; sr.init(L, xt, gm, true);
+    std::vector<double> dxr2(A * 3, 0);
+    const auto Dr2 = of3::diffusionLoss(L, x, xt, gm, t, Wr, &dxr2, 1, [&](double sc, std::vector<double>* g) { return sr.run(x, sc, g, 0); });
+    double num = 0, den = 0; for (size_t i = 0; i < A * 3; ++i) { num += (dxr2[i] - dxr[i]) * (dxr2[i] - dxr[i]); den += dxr[i] * dxr[i]; }
+    const double ev = fabs(Dr2.lddt - Dr.lddt) / Dr.lddt, eg = sqrt(num / den);
+    printf("RF3's smooth LDDT, device against host: value %.2e, the whole diffusion gradient %.2e  %s\n", ev, eg, ev < 1e-12 && eg < 1e-12 ? "PASS" : "FAIL");
+    {   // (and the batched float form the trainer runs)
+      std::vector<float> xf(x.begin(), x.end());
+      float* xd = nullptr; cudaMalloc(&xd, xf.size() * 4);
+      cudaMemcpy(xd, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice);
+      sr.runBatch(std::vector<const float*>{xd}, true, 0); cudaDeviceSynchronize();
+      std::vector<double> dxr3(A * 3, 0);
+      const auto Dr3 = of3::diffusionLoss(L, x, xt, gm, t, Wr, &dxr3, 1, [&](double sc, std::vector<double>* g) { if (g) sr.addGrad(0, sc, *g); return sr.value(0); });
+      double n3 = 0, d3 = 0; for (size_t i = 0; i < A * 3; ++i) { n3 += (dxr3[i] - dxr[i]) * (dxr3[i] - dxr[i]); d3 += dxr[i] * dxr[i]; }
+      const double ev3 = fabs(Dr3.lddt - Dr.lddt) / Dr.lddt, eg3 = sqrt(n3 / d3);
+      printf("RF3's smooth LDDT, batched (float) against host: value %.2e, gradient %.2e  %s\n", ev3, eg3, ev3 < 1e-5 && eg3 < 1e-4 ? "PASS" : "FAIL");
+      cudaFree(xd);
+      if (!(ev < 1e-12 && eg < 1e-12 && ev3 < 1e-5 && eg3 < 1e-4)) return 1;
+    }
+    sr.release();
+    auto lD65 = gauss((size_t)n * n * 65);
+    std::vector<double> gD65(lD65.size(), 0);
+    const double dg65 = rf3::distogramLoss(L, xt, gm, lD65.data(), 65, 1, gD65.data());
+    printf("RF3's: mse %.6f smooth_lddt %.6f total %.6f | distogram (65) %.6f\n", Dr.mse, Dr.lddt, Dr.total, dg65);
+    put(out + "/dxRf3.bin", dxr); put(out + "/lD65.bin", lD65); put(out + "/gD65.bin", gD65);
+    put(out + "/rf3Values.bin", {Dr.mse, Dr.lddt, Dr.total, dg65});
+    std::vector<double> rep(A, 0), tokOf(A, 0);
+    { std::vector<int> ri; std::vector<char> ok; of3::reps(L, std::vector<double>(A, 1.0), ri, ok); for (int i = 0; i < n; ++i) if (ri[i] >= 0) rep[ri[i]] = 1; }
+    for (size_t i = 0; i < A; ++i) tokOf[i] = (double)(i / dense);
+    put(out + "/rep.bin", rep);
+    // RF3's noise start (rf3::noiseStart) on a resolved mask with whole tokens out - three protein tokens, a ligand
+    // atom, and every token of one chain (asym 5: the RNA) - beside the case's scattered unresolved atoms
+    std::vector<double> gmS(gm);
+    const int* as = M.i("batch.features.asymId");
+    int lig = -1; for (int i = 0; i < n && lig < 0; ++i) if (L.ligand[i]) lig = i;
+    for (int i = 0; i < n; ++i) {
+      const bool out = i == 5 || i == 6 || i == 40 || i == lig || as[i] == 5;
+      if (out) for (int k = 0; k < dense; ++k) gmS[(size_t)i * dense + k] = 0;
+    }
+    const auto start = rf3::noiseStart(L, std::vector<int>(as, as + n), xt, gmS);
+    put(out + "/gmS.bin", gmS); put(out + "/rf3Start.bin", start);
+  }
   // Protenix's own: the bond loss (scale 1: its gradient that of the noise-weighted value) and the PAE
   {
     px::Bonds pb;
