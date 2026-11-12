@@ -304,6 +304,35 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     using B16 = __nv_bfloat16;
     constexpr int WU = 8, R = 16 * WU;
     constexpr size_t smem = transitionUpSmem<256, WU>();
+    // A card whose multiprocessor holds ONE block of the 8-warp form (67.6 KB: a GB10's ~99 KB an SM, where an A100's
+    // 164 KB holds two) takes the mid form - the same 8 warps with 16-column stages and the rows normed in four
+    // rounds, 33 KB held to 128 registers so two blocks an SM run. Every form sums in the same order (byte-identical).
+    // LOCALFOLD_EF2_TRANS_FORM=big|mid forces one.
+    static const bool mid = [] {
+      const char* e = getenv("LOCALFOLD_EF2_TRANS_FORM");
+      if (e) return std::string(e) == "mid";
+      int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
+      CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+      return (size_t)perSm < 2 * (transitionUpSmem<256, 8>() + 1024);
+    }();
+    if (mid) {
+      constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
+      size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
+      B16* gm = scratch<B16>("ftr.gbf", std::min(P, chunkM) * I);
+      static bool attrM = false;
+      if (!attrM) { smemAttr((transitionUpK<256, WU, 16, 4, B16, B16, 2>), (int)smemM); attrM = true; }
+      const float oneM = 1.f;
+      for (size_t r0 = 0; r0 < P; r0 += chunkM) {
+        size_t r = std::min(chunkM, P - r0);
+        B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+        transitionUpK<256, WU, 16, 4, B16, B16, 2><<<(unsigned)((r + R - 1) / R), 32 * WU, smemM, STREAM>>>(
+          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, gm, r, I);
+        const __nv_bfloat16* w2 = Wbf("f/" + Tn + "transition2");
+        CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, C, (int)r, I, &oneM, w2, CUDA_R_16BF, C, gm,
+                        CUDA_R_16BF, I, &oneM, rows, CUDA_R_16BF, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+      }
+      return;
+    }
     B16* g = scratch<B16>("ftr.gbf", std::min(P, chunk) * I);
     static bool attr = false;
     if (!attr) { smemAttr((transitionUpK<256, WU, 32, 1, B16, B16>), (int)smem); attr = true; }
