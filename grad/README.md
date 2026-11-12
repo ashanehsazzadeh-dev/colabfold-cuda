@@ -139,9 +139,32 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   are exactly zero in exact arithmetic and hold rounding alone). OpenFold3's own autocast, on its test batch and the
   of3-p2-155k checkpoint (`of3_bf16_reference.py`): a median 0.19 per tensor at 68 and 384 tokens, and 0.31 over every
   gradient as one vector - 99.8% of it its distogram head, the number the old bar read.
+- **the data pipelines** (`make_of3_example.py`, `test_data_pipeline.py` in the gate) - read from each reference's
+  own code: OpenFold3's three distillation sets, Boltz-2's AFDB set, Protenix's MSA assembly. **Distillation**:
+  `--distillation=monomer|rna|afdb` builds a PREDICTED model of one chain (an mmCIF, or a PDB file - OpenFold3's monomer
+  set is relaxed PDB files - its residues its sequence) as one whole line of that set: no resolution, so the confidence
+  losses are off as all three turn them off; every atom resolved; the truth's B-factors 0, since a model's B-factor
+  column is its pLDDT, which none of the three reads (OpenFold3 and Protenix ignore it; Boltz-2's `filter_by_plddt` is 0);
+  a complex refuses. None of the three filters these sets by pLDDT, length or cluster in its code - whatever made the
+  lists is upstream of the repositories - so neither does this. **Boltz-2's AFDB B-factor**: its featuriser zeroes it
+  (`override_bfactor`), masking the B-factor loss; `train-boltz2` read an AFDB line's B-factor column (its pLDDT) as a
+  target, and zeroes it now - the same 6MRR line 2.51 as `set=pdb`, 0 as `set=afdb`. **OpenFold3's
+  `sample_in_order`** (`ProteinMonomerConfig`): the monomer set still drawn by the mixture, its lines then taken in the
+  file's order, wrapping, rank r the k-th draw's line k x world + r (the recipe's `inOrder`); its position kept beside
+  the checkpoint (`<save>.order.<rank>`) as OpenFold3 checkpoints its offset, and a resume without it refuses. RNA
+  monomers stay random, as there. **Pairing**: `--a3m-dir`'s `<label>.uniprot.a3m` beside a chain's `<label>.a3m` is its
+  UniProt hits, which go into the job's `pairedMsa`, so the featuriser pairs them across chains by the species in their
+  headers (AF3's `create_paired_features`: 600 rows a species, 8192 rows - OpenFold3's 600 and 8191, Protenix's 600 and
+  8192) and strikes paired rows from the unpaired; 1BRS with one species shared by both proteins and one by each
+  protein's copies: 5 paired rows, 1 without the UniProt files. Boltz-2 pairs by a UniRef100 taxonomy database not in
+  its repository, so it is not separately matched. **RNA alignments**: `--a3m-dir`'s `<label>.a3m` for an RNA chain
+  now reaches the job's `unpairedMsa` (it was protein only); OpenFold3's and Protenix's are nhmmer's over Rfam,
+  RNAcentral and nt, unpaired - precomputed, as theirs are; nothing here runs that search. Not built: **OpenFold3's
+  disordered set**, which grafts AF2 predictions onto PDB entries through OpenStructure alignments neither repository
+  makes (`set=disordered` trains what is handed it). AFDB's file server answered 403 here, so no AFDB model was
+  fetched; the AFDB mode was checked on a deposited one-chain mmCIF.
 - **NOT matched, still**: OpenFold3's validation ranking (0.2 pTM + 0.8 ipTM, a disorder term and a clash penalty; here
-  mean pLDDT), its monomer distillation's `sample_in_order`, its MSA pairing by species and RNA alignments in the example
-  builder; Boltz-2's confidence-stage data settings (the checkpoint does not record them: no conditioning, no templates
+  mean pLDDT); Boltz-2's confidence-stage data settings (the checkpoint does not record them: no conditioning, no templates
   there) and its featuriser's quirk of leaving the last reference space un-augmented (`range(max(ref_space_uid))`);
   Protenix's coupled `weight_decay` 1e-8 and its scheduler's first decay a step earlier; Boltz-2's sampler raising on a
   chain with no resolved atom serves another example there and trains this one unconditioned here. Smoke runs after

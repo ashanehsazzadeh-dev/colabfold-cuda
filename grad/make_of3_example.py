@@ -22,8 +22,12 @@ inter-chain ones dropped (AF3 SI 5.1) - those with a ligand side into the job's 
 bonds), and a non-ion ligand's to a polymer into <out dir>/bonds.txt, `chain residue name chain residue name` in the
 truth's keys (Protenix's bond loss, grad/pxloss.h; `bonds=` on the example line).
 
+--distillation=monomer|rna|afdb: the file is a PREDICTED model of one chain (an mmCIF or a PDB file) - one whole line
+of that set, no resolution, the truth's B-factors 0 (a model's B-factor column is its pLDDT).
+
 Without --a3m-dir or --search every chain folds from its own sequence (an empty alignment); --a3m-dir=<dir> reads
-<dir>/<label_asym_id>.a3m for a protein chain where one exists; --search lets the featuriser run its MMseqs2 search (alignments and template hits).
+<dir>/<label_asym_id>.a3m for a protein or RNA chain where one exists, and <label_asym_id>.uniprot.a3m beside a protein
+chain's as its UniProt hits, paired across chains by species; --search lets the featuriser run its MMseqs2 search (alignments and template hits).
 """
 import argparse
 import json
@@ -256,7 +260,12 @@ def main():
                     help="the protein chains' templates from RCSB's sequence search, released at least 60 days before the "
                          "entry and never the entry itself (AF3 SI 2.4), with --search for the alignments")
     ap.add_argument("--ccd", default=os.path.join(REPO, "ccd", "components.cif"))
-    ap.add_argument("--set", default="pdb", choices=["pdb", "monomer", "rna", "disordered"],
+    ap.add_argument("--distillation", choices=["monomer", "rna", "afdb"],
+                    help="the file is a PREDICTED model of one chain (mmCIF or PDB): OpenFold3's protein (monomer) or RNA (rna) "
+                         "monomer distillation, Boltz-2's AFDB distillation (afdb) - set= that, one whole line, no "
+                         "resolution (the confidence losses off), the truth's B-factors 0 (a model's B-factor column is its "
+                         "pLDDT, which none of the three references reads)")
+    ap.add_argument("--set", default="pdb", choices=["pdb", "monomer", "rna", "disordered", "afdb"],
                     help="OpenFold3's dataset the entry belongs to: its loss weights and crops (dataset_configs.py)")
     ap.add_argument("--n-clust", type=float, default=1.0,
                     help="the entry's cluster size, AF3 SI 2.5.1's N_clust (OpenFold3 counts the datapoints in a 40%%-identity cluster)")
@@ -266,6 +275,9 @@ def main():
                          "residues, all-unknown chains and clashing chains removed (as OpenFold3's cleanup does)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    if a.distillation:
+        a.set, a.whole = a.distillation, True
+        if a.af3_filters or a.rcsb_templates: sys.exit("--distillation: a predicted model takes no AF3 filters and no RCSB templates")
 
     st = gemmi.read_structure(a.cif)
     # (--rcsb-templates: the cutoff, the entry's first release less 60 days)
@@ -280,14 +292,29 @@ def main():
     st.remove_hydrogens()
     st.remove_waters()
     model = st[0]
-    doc = gemmi.cif.read(a.cif)
-    block = doc.sole_block()
+    is_cif = not a.cif.lower().endswith((".pdb", ".ent"))
+    block = gemmi.cif.read(a.cif).sole_block() if is_cif else None
     # each polymer entity's full sequence (_entity_poly_seq), the first of any microheterogeneity
     seq_of = {}
-    eps = block.find("_entity_poly_seq.", ["entity_id", "num", "mon_id"])
+    eps = block.find("_entity_poly_seq.", ["entity_id", "num", "mon_id"]) if block else []
     for row in eps:
         ent, num, mon = row[0], int(row[1]), row[2]
         seq_of.setdefault(ent, {}).setdefault(num, mon)
+    # (a model with no _entity_poly_seq - a PDB file, as OpenFold3's monomer distillation is - its residues are its
+    # sequence, numbered from 1)
+    for ent in st.entities:
+        if ent.entity_type == gemmi.EntityType.Polymer and ent.name not in seq_of:
+            if not ent.full_sequence:
+                sub = next(sc for ch in model for sc in ch.subchains() if sc[0].entity_id == ent.name)
+                ent.full_sequence = [res.name for res in sub]
+            seq_of[ent.name] = {i + 1: gemmi.Entity.first_mon(m) for i, m in enumerate(ent.full_sequence)}
+    st.assign_label_seq_id(force=False)
+    if a.distillation:
+        polymers = [e for e in st.entities if e.entity_type == gemmi.EntityType.Polymer]
+        want = gemmi.PolymerType.Rna if a.distillation == "rna" else gemmi.PolymerType.PeptideL
+        chains = [sc for ch in model for sc in ch.subchains()]
+        if len(chains) != 1 or len(polymers) != 1 or polymers[0].polymer_type != want:
+            sys.exit(f"{a.cif}: --distillation={a.distillation} wants one {'RNA' if a.distillation == 'rna' else 'protein'} chain")
     kind_of = {e.name: e.polymer_type for e in st.entities}
 
     sequences, truth = [], []
@@ -328,17 +355,26 @@ def main():
                 entry = {"id": jid, "sequence": "".join(letters)}
                 if mods: entry["modifications"] = mods
                 if kind == "protein":
+                    # (<label>.a3m the chain's alignment; <label>.uniprot.a3m its UniProt hits, which the featuriser
+                    # pairs across chains by the species in their headers - AF3's and OpenFold3's rule, 600 rows a
+                    # species - and strikes from the unpaired rows)
                     a3m = os.path.join(a.a3m_dir, f"{label}.a3m") if a.a3m_dir else ""
+                    uni = os.path.join(a.a3m_dir, f"{label}.uniprot.a3m") if a.a3m_dir else ""
                     if a3m and os.path.exists(a3m):
-                        entry["unpairedMsa"] = open(a3m).read(); entry["pairedMsa"] = ""; entry["templates"] = []
+                        entry["unpairedMsa"] = open(a3m).read(); entry["templates"] = []
+                        entry["pairedMsa"] = open(uni).read() if os.path.exists(uni) else ""
                     elif not a.search:
                         entry["unpairedMsa"] = ""; entry["pairedMsa"] = ""; entry["templates"] = []
                     if tmpl_before:
                         # (twenty hits, AF3 SI 2.4's: the trainer's recipe draws its four from them a step)
                         entry["templates"] = rcsb_templates(entry["sequence"], tmpl_before, entry_id, tmpl_raw, rows=20)
                         print(f"chain {jid}: {len(entry['templates'])} templates released before {tmpl_before}")
-                elif kind == "rna" and not a.search:
-                    entry["unpairedMsa"] = ""
+                elif kind == "rna":
+                    # (an RNA chain's alignment, precomputed - OpenFold3's and Protenix's are nhmmer's over Rfam,
+                    # RNAcentral and nt, unpaired; neither the featuriser's search nor this script makes one)
+                    a3m = os.path.join(a.a3m_dir, f"{label}.a3m") if a.a3m_dir else ""
+                    if a3m and os.path.exists(a3m): entry["unpairedMsa"] = open(a3m).read()
+                    elif not a.search: entry["unpairedMsa"] = ""
                 sequences.append({kind: entry})
                 kinds.append("nuc" if kind in ("dna", "rna") else "prot"); heavy.append([]); ents.append(ent.name); ions.append(False)
                 for pos in sorted(mons): components.append((index, pos, mons[pos]))
@@ -348,7 +384,7 @@ def main():
                     for atom in res:
                         if atom.altloc not in ("\0", "A") or atom.occ <= 0: continue
                         p = atom.pos
-                        truth.append(f"{index} {res.label_seq} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {atom.b_iso:.2f}")
+                        truth.append(f"{index} {res.label_seq} {atom.name} {p.x:.3f} {p.y:.3f} {p.z:.3f} {0 if a.distillation else atom.b_iso:.2f}")
                         heavy[-1].append((p.x, p.y, p.z))
             else:
                 codes = [res.name for res in sub]
@@ -434,10 +470,11 @@ def main():
             p = perm_of.get(code)
             if p: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
     # the experimental method (Boltz-2's method feature, const.method_types_ids: lower case, spaces as underscores)
-    methods = block.find_values("_exptl.method")
-    method = str(methods[0]).strip("'\"").lower().replace(" ", "_") if methods else ""
-    # the resolution, which gates the confidence losses (OpenFold3: 0.1 to 4.0 A, none outside or without one)
-    res = st.resolution if st.resolution and st.resolution > 0 else None
+    methods = block.find_values("_exptl.method") if block else []
+    method = str(methods[0]).strip("'\"").lower().replace(" ", "_") if methods and not a.distillation else ""
+    # the resolution, which gates the confidence losses (OpenFold3: 0.1 to 4.0 A, none outside or without one; none
+    # for a distillation model)
+    res = st.resolution if st.resolution and st.resolution > 0 and not a.distillation else None
     # the datapoints (AF3 SI 2.5.1, OpenFold3's WeightedPDBDataset): every chain, and every pair of chains with heavy
     # atoms within 5 A, each weighted (w_type / N_clust) (3 n_prot + 3 n_nuc + 1 n_ligand) and preferred by the crop
     import numpy as np

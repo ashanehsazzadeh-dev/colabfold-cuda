@@ -308,6 +308,13 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
 done
+# the training data pipeline: make_of3_example.py's distillation lines (a predicted model - a PDB file and an mmCIF -
+# one whole line, no resolution, B-factors 0; a complex refused) and its alignments (1BRS paired by species from each
+# chain's .uniprot.a3m, and not without them), and train-of3's in-order draw of the monomer distillation set with its
+# position kept beside the checkpoint
+if [ -x "$HOME/venv/bin/python" ] && [ -d model-openbind0-f32 ]; then
+  run "$HOME/venv/bin/python" grad/test_data_pipeline.py grad/data/pipeline --bundle=model-openbind0-f32
+else echo "== test_data_pipeline.py: no ~/venv (gemmi, RDKit) or model-openbind0-f32 here"; fi
 run grad/test-atom-f64
 run grad/test-af3 --bundle=model-mol1-f32 --family=mol1 --prefix=trunk.pairMixerBlocks.
 run grad/test-ef2

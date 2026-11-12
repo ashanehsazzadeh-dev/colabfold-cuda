@@ -2540,6 +2540,22 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   }
   if (sets.empty()) { fprintf(stderr, "%s: no example the recipe would draw (its set and line weights all zero)\n", PROG); return 1; }
   if (mixed) { printf("datasets:"); for (size_t k = 0; k < sets.size(); ++k) printf(" %s %.3f (%zu)", sets[k].c_str(), (setCum[k] - (k ? setCum[k - 1] : 0)) / setCum.back(), bySet[sets[k]].size()); printf("\n"); }
+  // a set drawn IN ORDER (the recipe's inOrder - OpenFold3's sample_in_order, its protein monomer distillation: the
+  // dataset still drawn by the mixture, its lines then taken in the file's order, wrapping, rank r the k-th draw's line
+  // k * world + r), each rank's position kept beside the checkpoint (<save>.order.<rank>) - a resume that has a set
+  // drawn in order and no position refuses, rather than starting the order over
+  std::map<std::string, long> drawn;
+  bool anyInOrder = false; for (auto& s : sets) anyInOrder = anyInOrder || rec.inOrder(s);
+  auto orderPath = [&](const std::string& base) { return base + ".order." + std::to_string(rank); };
+  if (anyInOrder && !resumePath.empty()) {
+    std::ifstream f(orderPath(resumePath));
+    if (!f) { fprintf(stderr, "%s: --resume=%s: no %s - the position of the sets drawn in order\n", PROG, resumePath.c_str(), orderPath(resumePath).c_str()); return 1; }
+    std::string s; long k; while (f >> s >> k) drawn[s] = k;
+  }
+  auto saveOrder = [&](const std::string& base) {
+    if (!anyInOrder) return;
+    std::ofstream f(orderPath(base)); for (auto& [s, k] : drawn) f << s << " " << k << "\n";
+  };
   int inBatch = 0;
   if (profileStep) prof::init();
   for (int step = 0; step < steps; ++step) {
@@ -2550,7 +2566,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const std::string& set = sets[std::min(sets.size() - 1, (size_t)(std::lower_bound(setCum.begin(), setCum.end(), us) - setCum.begin()))];
     const auto& cum = cumOf[set];
     const double u = std::uniform_real_distribution<double>(0, cum.back())(rng);
-    const size_t pick = bySet[set][std::min(cum.size() - 1, (size_t)(std::lower_bound(cum.begin(), cum.end(), u) - cum.begin()))];
+    const size_t pick = rec.inOrder(set) ? bySet[set][(size_t)((drawn[set]++ * world + rank) % (long)bySet[set].size())]
+                                         : bySet[set][std::min(cum.size() - 1, (size_t)(std::lower_bound(cum.begin(), cum.end(), u) - cum.begin()))];
     ps.zeroGrad();
     const auto run = runExample(examples[std::min(pick, examples.size() - 1)], true, false, samples, rng);
     const Losses& L = run.first; const bool confOn = run.second;
@@ -2566,10 +2583,14 @@ template <class Recipe> int trainMain(int argc, char** argv) {
            rec.logExtra(L).c_str(), norm,
            stepped ? (std::string("  lr ") + std::to_string(opt.lastLr).substr(0, 8)).c_str() : "", ms);
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::stop(45); }
-    if (rank == 0 && !savePath.empty() && saveEvery > 0 && stepped && opt.step % saveEvery == 0) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
+    if (!savePath.empty() && saveEvery > 0 && stepped && opt.step % saveEvery == 0) {
+      if (rank == 0) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
+      saveOrder(savePath);
+    }
     if (rank == 0 && !valExamples.empty() && valEvery > 0 && stepped && opt.step % valEvery == 0) validate(opt.step);
   }
   if (rank == 0 && !savePath.empty()) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
+  if (!savePath.empty()) saveOrder(savePath);
   if (rank == 0 && !valExamples.empty() && (valEvery == 0 || opt.step % valEvery != 0)) validate(opt.step);
   if (world > 1) {
     // the ranks' weights must be one set: a checksum of every weight, every rank's, compared through the same exchange

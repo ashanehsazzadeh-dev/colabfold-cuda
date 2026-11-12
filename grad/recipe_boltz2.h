@@ -152,6 +152,7 @@ struct Boltz2Recipe {
   // the data mix (structurev2.yaml): RCSB 0.55, AFDB distillation 0.45 (set=afdb); a line by its own (AF3-style)
   // weight, as the ClusterSampler gives one
   double setWeight(const std::string& set) const { return set == "pdb" ? 0.55 : set == "afdb" ? 0.45 : 0; }
+  bool inOrder(const std::string&) const { return false; }
   double lineWeight(const Example& e) const { return e.weight; }
   // the method feature (featurizerv2_train.py, const.method_types_ids): AFDB for the distillation set
   // (override_method), else the entry's method, "other" (4) for one it lacks or the table does not name
@@ -309,7 +310,10 @@ struct Boltz2Recipe {
         for (int q = 0; q < Cs; ++q) v += (double)sH[(size_t)t * Cs + q] * wH[(size_t)k * Cs + q];
         lg[(size_t)t * bfBins + k] = v;
       }
-    L.bfactor = b2::bfactorLoss(x.B, e.bf, lg.data(), bfBins, bfWeight, gl.data());
+    // (the AFDB set's B-factors zeroed - featurizerv2_train.py's override_bfactor, bfactor * 0.0 - so its loss masks
+    // every token: an AFDB model's B-factor column is its pLDDT, not a B-factor)
+    const std::vector<double> none(e.set == "afdb" ? e.bf.size() : 0, 0.0);
+    L.bfactor = b2::bfactorLoss(x.B, e.set == "afdb" ? none : e.bf, lg.data(), bfBins, bfWeight, gl.data());
     if (!train) return nullptr;
     bfGradW.assign(wH.size(), 0); bfGradB.assign(bfBins, 0);
     std::vector<double> ds((size_t)n * Cs, 0);

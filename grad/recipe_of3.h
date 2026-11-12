@@ -66,6 +66,8 @@ struct Of3Recipe {
     return 0;
   }
   double lineWeight(const Example& e) const { return e.weight; }
+  // (ProteinMonomerConfig's sample_in_order: the monomer distillation set's lines in order; the RNA set's at random)
+  bool inOrder(const std::string& set) const { return set == "monomer"; }
   int methodId(const Example&) const { return 1; }
   bool samplers(Sampler&, Sampler&) { return true; }
   bool optimizer(const OptimizerSetup& o) {
