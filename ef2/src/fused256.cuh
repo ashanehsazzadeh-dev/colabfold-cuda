@@ -25,13 +25,13 @@ void transitionUp(const float* x, const float* sc, const float* of, const half* 
   if (!attr) { smemAttr((transitionUpK<C, WARPS>), (int)smem); attr = true; }
   transitionUpK<C, WARPS><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, sc, of, W1, gated, rows, I);
 }
-template <int WARPS, class TP>
-void triangleOut(const TP* prod, const float* sc, const float* of, const half* Wout, const half* t2, float* pair,
+template <int WARPS, class TP, class T2 = half>
+void triangleOut(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
                  int L, int Lp, RectMap rm = {}) {
-  triangleOutRun<256, WARPS, TP>(prod, sc, of, Wout, t2, pair, L, Lp, nullptr, rm);
+  triangleOutRun<256, WARPS, TP, T2>(prod, sc, of, Wout, t2, pair, L, Lp, nullptr, rm);
 }
-template <int WARPS, class TA, int XROUNDS = 1, int MT = 1>
-void triIn256Form(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, half* t2, int n, int np, size_t cs,
+template <int WARPS, class TA, int XROUNDS = 1, int MT = 1, class T2 = half>
+void triIn256Form(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, T2* t2, int n, int np, size_t cs,
                   RectMap rm = {}) {
   constexpr int C = 256, R = 16 * WARPS * MT;
   size_t pp = rm.J ? rm.size : (size_t)np * np, smem = XROUNDS == 1 ? std::max((size_t)R * (C + 8) * 2, triIn256Smem<TA>(C, WARPS * MT)) : triIn256Smem<TA>(C, WARPS, XROUNDS);
@@ -54,8 +54,10 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
   }
   WITH_PAIR_T(                    // (the pair f32, or bf16 under PAIR16: see trunk.cuh's EF2_P16)
     static bool attr = false;
-    if (!attr) { smemAttr((triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT>), (int)smem); attr = true; }
-    triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+    constexpr int MB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
+                     : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1;      // (the kernel's own default)
+    if (!attr) { smemAttr((triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2>), (int)smem); attr = true; }
+    triIn256K<C, WARPS, TA, XROUNDS, false, PT, MT, MB, T2><<<(unsigned)((pp + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr, rm));
 }
 // the 8-warp form where it fits, else the T4's - and where an SM holds two blocks of it, 4 warps of two 16-row tiles
@@ -65,8 +67,9 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
 // byte-identical (each output's k order unchanged). 8 warps of two tiles - one block an SM - lost (786): nothing
 // then overlaps a block's LN prologue. A part holding one block (an L4, an RTX card: ~100 KB an SM) would lose
 // half its warps, unmeasured, so it keeps the one-tile form. LOCALFOLD_TRIIN_FORM=1/2 forces it.
-template <class TA>
-void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, half* t2, int n, int np, size_t cs,
+template <class T> struct NoDeduce { using type = T; };     // (t2 typed by the caller, never deduced: a null t2 is f16)
+template <class TA, class T2 = half>
+void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, typename NoDeduce<T2>::type* t2, int n, int np, size_t cs,
               RectMap rm = {}) {
   static const bool twoTiles = [] {
     if (const char* e = getenv("LOCALFOLD_TRIIN_FORM")) return atoi(e) == 2;
@@ -79,7 +82,7 @@ void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a
   // 3882 at 2,964 tokens (the 8-warp form at one block an SM, Nsight Compute: the tensor pipe at 60%); byte-identical.
   // LOCALFOLD_TRIIN_FORM=1 forces the 8-warp form, 2 the two-tile one
   static const bool form1 = getenv("LOCALFOLD_TRIIN_FORM") && atoi(getenv("LOCALFOLD_TRIIN_FORM")) == 1;
-  if (fused256Big() && twoTiles) triIn256Form<4, TA, 1, 2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
-  else if (fused256Big() && form1) triIn256Form<8, TA>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
-  else triIn256Form<16, TA, 8>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+  if (fused256Big() && twoTiles) triIn256Form<4, TA, 1, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+  else if (fused256Big() && form1) triIn256Form<8, TA, 1, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+  else triIn256Form<16, TA, 8, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
 }

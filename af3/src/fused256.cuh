@@ -203,17 +203,33 @@ __host__ __device__ constexpr size_t triangleOutSmem() {
   constexpr size_t tile = (size_t)C * (R + (VEC ? 8 : 0)) * sizeof(TT), stages = (size_t)2 * C * NC * 2 + (size_t)R * (NC + 4) * 4;
   return (tile > stages ? tile : stages) + (VEC ? 2 * (size_t)R * 4 + 2 * (size_t)C * 4 : 0);
 }
+// The triangle's output gate t2 in memory: f16, or e4m3 (T2 = __nv_fp8_e4m3: ESMFold2's FP8 triangle, half the bytes
+// of the [rows, C] gate written by the input kernel and read by the output one). Four channels load as a G4.
+template <class T2> using G4 = std::conditional_t<sizeof(T2) == 1, uint32_t, uint2>;
+template <class T2> __device__ __forceinline__ void t2St2(T2* p, float x, float y) {
+  if constexpr (sizeof(T2) == 1) *reinterpret_cast<__nv_fp8x2_e4m3*>(p) = __nv_fp8x2_e4m3(make_float2(x, y));
+  else *reinterpret_cast<half2*>(p) = __floats2half2_rn(x, y);
+}
+template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01, float2& g23) {
+  if constexpr (sizeof(T2) == 1) {
+    __nv_fp8x2_e4m3 lo, hi; lo.__x = (__nv_fp8x2_storage_t)(w & 0xffffu); hi.__x = (__nv_fp8x2_storage_t)(w >> 16);
+    g01 = float2(lo); g23 = float2(hi);
+  } else {
+    g01 = __half22float2(*reinterpret_cast<half2*>(&w.x)); g23 = __half22float2(*reinterpret_cast<half2*>(&w.y));
+  }
+}
 // TP: the product's type in memory - f32, or bf16 (ESMFold2's: the contraction writes half the bytes and
 // this reads half; the tile is bf16 either way)
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
-          int MINB = (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1>
+          int MINB = (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
+          class T2 = half>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4) ? 2 : 1)
 #else
 __global__ void __launch_bounds__(WARPS * 32, MINB)
 #endif
 triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
-    const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const half* __restrict__ t2,
+    const float* __restrict__ cnOffset, const half* __restrict__ Woutt, const T2* __restrict__ t2,
     float* __restrict__ pair, int L, int Lp, const float* __restrict__ ob = nullptr, RectMap rm = {}) {   // ob: AF2's output bias
   // Woutt: Wout's NC-column tiles (tileColumns), the stages unpadded and swizzled (stageSw)
   // VEC (a 16-bit product into a 16-bit tile - ESMFold2's and protenix2's bf16): the block's rows are the
@@ -378,12 +394,12 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
 #endif
     // the chunk's residual and gate, loaded before its MMAs so they cover the latency (ncu: long scoreboard
     // 39% of the kernel's stalls, on these loads issued after the GEMM)
-    float4 pv[C < 512 ? PER : 1]; uint2 gv[C < 512 ? PER : 1];
+    float4 pv[C < 512 ? PER : 1]; G4<T2> gv[C < 512 ? PER : 1];
     if constexpr (C < 512) {
 #pragma unroll
       for (int i = 0; i < PER; ++i) {
         if (pr_[i] != SIZE_MAX) {
-          gv[i] = *reinterpret_cast<const uint2*>(t2 + pad_[i] * C + n * NC + q0_);
+          gv[i] = *reinterpret_cast<const G4<T2>*>(t2 + pad_[i] * C + n * NC + q0_);
           pv[i] = pairLd4<PT>(pair, pr_[i] * C + n * NC + q0_);
         }
       }
@@ -443,8 +459,8 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       if (pr == SIZE_MAX) continue;
       int rl = i * LPR + lane / (NC / 4);
       float4 o = *reinterpret_cast<const float4*>(Os + rl * LDO + q0_);
-      uint2 gw = C < 512 ? gv[i] : *reinterpret_cast<const uint2*>(t2 + paddedAt(row) * C + c);
-      float2 g01 = __half22float2(*reinterpret_cast<half2*>(&gw.x)), g23 = __half22float2(*reinterpret_cast<half2*>(&gw.y));
+      G4<T2> gw = C < 512 ? gv[i] : *reinterpret_cast<const G4<T2>*>(t2 + paddedAt(row) * C + c);
+      float2 g01, g23; t2Dec4<T2>(gw, g01, g23);
       float4 v = C < 512 ? pv[i] : pairLd4<PT>(pair, pr * C + c);
       if constexpr (BIAS) {
         float4 b4 = *reinterpret_cast<const float4*>(ob + c);
@@ -496,7 +512,8 @@ template <class TA = half> constexpr size_t triIn256Smem(int C, int warps, int x
 // tokens: the LSU's shared wavefronts 68% of peak, the tensor pipe 57%). Each output's k order is unchanged.
 template <int C, int WARPS, class TA = half, int XROUNDS = 1, bool BIAS = false, class PT = float, int MT = 1,
           int MINB = ((C == 128 && WARPS == 4 && MT == 2) || (C == 256 && WARPS == 4 && XROUNDS == 1 && MT == 1)) ? 4
-                   : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1>
+                   : (C == 256 && WARPS == 8 && XROUNDS == 1 && MT == 1) ? 2 : 1,
+          class T2 = half>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, fitBlocks((C == 128 && WARPS == 4 && MT == 2) ? 2 : 1, triIn256Smem<TA>(C, WARPS, XROUNDS, MT)))
 #else
@@ -504,7 +521,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, triIn256Smem<TA>(C
 #endif
 triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
-    TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs,
+    TA* __restrict__ a, TA* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
     const float* __restrict__ bias = nullptr, RectMap rm = {}) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (sizeof(TA) == 1) return;
@@ -683,7 +700,17 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
           for (int i = 0; i < 2; ++i) {
             int r = i * 8 + g, c = tig * 8, csw = (tig ^ sw0) * 8;
             unsigned qa = row0 + (warp * MT + mt) * 16 + r;
-            if (qa < pp) *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+            if constexpr (sizeof(T2) == 1) {         // (eight staged halves to eight e4m3: one 8-byte store)
+              if (qa < pp) {
+                const half2* y2 = reinterpret_cast<const half2*>(Ys + r * 32 + csw);
+                __nv_fp8x2_e4m3 e[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) e[k] = __nv_fp8x2_e4m3(__half22float2(y2[k]));
+                *reinterpret_cast<uint2*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint2*>(e);
+              }
+            } else {
+              if (qa < pp) *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
+            }
           }
           __syncwarp();
         }
@@ -697,10 +724,10 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
             unsigned qa = row0 + lr0, qb = row0 + lr1;
             if (!t2) continue;
             size_t ra = t2Row(qa), rb = t2Row(qb);
-            if (qa < pp) *reinterpret_cast<half2*>(t2 + ra * C + c) = __floats2half2_rn(p[mt][nt][0], p[mt][nt][1]);
-            if (qb < pp) *reinterpret_cast<half2*>(t2 + rb * C + c) = __floats2half2_rn(p[mt][nt][2], p[mt][nt][3]);
-            if (qa < pp) *reinterpret_cast<half2*>(t2 + ra * C + c + NC) = __floats2half2_rn(q[mt][nt][0], q[mt][nt][1]);
-            if (qb < pp) *reinterpret_cast<half2*>(t2 + rb * C + c + NC) = __floats2half2_rn(q[mt][nt][2], q[mt][nt][3]);
+            if (qa < pp) t2St2<T2>(t2 + ra * C + c, p[mt][nt][0], p[mt][nt][1]);
+            if (qb < pp) t2St2<T2>(t2 + rb * C + c, p[mt][nt][2], p[mt][nt][3]);
+            if (qa < pp) t2St2<T2>(t2 + ra * C + c + NC, q[mt][nt][0], q[mt][nt][1]);
+            if (qb < pp) t2St2<T2>(t2 + rb * C + c + NC, q[mt][nt][2], q[mt][nt][3]);
           }
         }
       }
@@ -761,16 +788,19 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
 }
 
 // the triangle's output side, launched: the bf16 tile at 16-column stages (LOCALFOLD_TRIOUT_F32=1: the float tile)
-template <int C, int WARPS, class TP = float>
-void triangleOutRun(const TP* prod, const float* sc, const float* of, const half* Wout, const half* t2, float* pair,
+template <int C, int WARPS, class TP = float, class T2 = half>
+void triangleOutRun(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
                     int L, int Lp, const float* ob = nullptr, RectMap rm = {}, const half* wtIn = nullptr) {
-  if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16>)     // (a B200: pair_tc5.cuh)
+  if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)     // (a B200: pair_tc5.cuh)
     if (!rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
+  if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's form, below, alone takes one)
+    if (getenv("LOCALFOLD_TRIOUT_F32") || ob || sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); exit(1); }
   static const bool f32 = getenv("LOCALFOLD_TRIOUT_F32") != nullptr;
   if (rm.J && (sizeof(TP) != 2 || f32)) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); exit(1); }
   constexpr int R = 16 * WARPS;
   size_t P = (size_t)L * L;
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, f32 || (ob && sizeof(TP) == 4) ? 32 : 16);
+  if constexpr (std::is_same_v<T2, half>) {
   if constexpr (C <= 256) {
     if (f32 && !ob) {
       constexpr size_t smem = triangleOutSmem<C, WARPS, float, 32>();
@@ -807,14 +837,16 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       return;
     }
   }
+  }
   {
     constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, 16, TP>();
     constexpr bool vec = sizeof(TP) == 2;                       // the padded rows (triangleOutK's VEC)
+    constexpr int MB = (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
     size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
-      if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, false, PT>), (int)smem); attr = true; }
-      triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, false, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wt, t2, pair, L, Lp, nullptr, rm));
+      if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, false, PT, MB, T2>), (int)smem); attr = true; }
+      triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, false, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wt, t2, pair, L, Lp, nullptr, rm));
   }
 }
 

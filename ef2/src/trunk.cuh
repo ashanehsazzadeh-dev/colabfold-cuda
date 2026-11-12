@@ -228,13 +228,19 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       void* a = f8 ? (void*)scratch<__nv_fp8_e4m3>("ftri.a8", plane * C) : (void*)scratch<TA>("ftri.a", plane * C);
       void* b = f8 ? (void*)scratch<__nv_fp8_e4m3>("ftri.b8", plane * C) : (void*)scratch<TA>("ftri.b", plane * C);
       RectMap rm; rm.T = !outgoing;
-      if (f8) triIn256<__nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2, L, Lp, plane, rm);
+      // ...and on the FP8 form the output gate t2 e4m3 as well (an approximation: the sigmoid's argument to 3 mantissa bits;
+      // half the bytes of the [rows, C] gate the input kernel writes and the output kernel reads). LOCALFOLD_EF2_T2_FP8=0: f16
+      static const bool t28 = !getenv("LOCALFOLD_EF2_T2_FP8") || atoi(getenv("LOCALFOLD_EF2_T2_FP8")) != 0;
+      __nv_fp8_e4m3* t2q = f8 && t28 ? scratch<__nv_fp8_e4m3>("ftri.t28", plane * C) : nullptr;
+      if (f8 && t2q) triIn256<__nv_fp8_e4m3, __nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2q, L, Lp, plane, rm);
+      else if (f8) triIn256<__nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2, L, Lp, plane, rm);
       else triIn256<TA>(pair, mask, Tn, (TA*)a, (TA*)b, t2, L, Lp, plane, rm);
       TP* prod = scratch<TP>("ftri.prod", plane * C);
       // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with a', b' the transposed operands, sum_k b'[i][k] a'[j][k])
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, f8);
       else triContractTN(Lp, plane, C, 1.f, b, a, prod, f8);
-      triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
+      if (t2q) triangleOut<4, TP, __nv_fp8_e4m3>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), (const __nv_fp8_e4m3*)t2q, pair, L, Lp);
+      else triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
       return;
     }
   }
