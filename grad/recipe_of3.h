@@ -82,6 +82,7 @@ struct Of3Recipe {
     return true;
   }
   bool rollOut() const { return true; }
+  int rolloutSamples(int) const { return 1; }   // (the rollout samples the confidence head reads: one)
   // (--check-step: the mse out of the step - its alignment is a stop-gradient the differences cannot follow; the mse with
   // it is held to each reference's own autograd by the loss oracles)
   void checkWithoutMse() { DW.mse = 0; }
@@ -184,5 +185,6 @@ struct Of3Recipe {
   // --smoke: the loss above its floor (smooth LDDT's, at its weight) must halve
   double smokeAbove(const Losses& L, double lddtFloor) const { return L.total - DW.lddt * lddtFloor; }
   void smokeStart() {}
+  bool smokeOnTraining() const { return false; }
   int smokeEnd(double, double) { return -1; }   // (-1: the core's verdict)
 };

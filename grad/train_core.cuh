@@ -150,6 +150,12 @@ struct Example {
   std::vector<int> preferred;                  // OpenFold3's preferred chain or interface (asym ids), empty for none
   int n = 0, dense = 0, profW = 0, P = 0;
   std::vector<int> aatype, ri, ti, asym, ent, sym, isDna, isRna, isLigand, isMod, refElement, names, uid, pbSlot;
+  // (idNames: the atoms' own names, what a truth, bonds, perms or conformers file names them by - the input's display
+  // names, where its model names differ: rf3 renames an atomised atom to its element, C25 to C)
+  std::vector<int> idNames;
+  // (keyAsym: the chain a truth, bonds, perms or conformers file names a token by - the job's own; rf3's featuriser
+  // moves an atomised residue bonded to a ligand into the ligand's chain id, its residue still the polymer's)
+  std::vector<int> keyAsym;
   std::vector<float> profile, delMean, seqMask, refPos, refMask, refCharge, predMask, bonds, orders;
   std::vector<int> msaCode; std::vector<float> msaDel, msaMask;      // the MSA pool [P][n]
   std::vector<char> msaPaired;                 // [P]: a row of the featuriser's paired block (the query's among them)
@@ -159,7 +165,8 @@ struct Example {
   std::vector<Slot> slots; int templates = 0, featureWidth = 0;
   std::vector<double> xt, gm;                  // the truth [atoms * 3] and its resolved mask [atoms]
   std::vector<double> bf;                      // the truth's B-factors [atoms] (0 where the truth file has none)
-  std::string permsPath, confsPath, bondsPath, set = "pdb";
+  std::string permsPath, confsPath, bondsPath, framesPath, set = "pdb";
+  std::vector<std::array<int, 4>> ligFrames;   // (frames=: RF3's atomised tokens' frames, token a b c - rf3_frames.py)
   px::Bonds atomBonds;                     // (bonds=: the covalent ligand-polymer bonds, atom slots - pxloss.h)
   int copies = 1; bool ion = false;            // (the datapoint's copies in the entry, and whether an ion is in it)
   std::string method;                          // (the entry's experimental method, make_of3_example.py's)
@@ -199,6 +206,7 @@ static void applyFields(Example& e, const std::string& line) {
     else if (k == "perms") e.permsPath = v;
     else if (k == "conformers") e.confsPath = v;
     else if (k == "bonds") e.bondsPath = v;
+    else if (k == "frames") e.framesPath = v;
     else if (k == "set") {
       e.set = v;
       if (v != "pdb" && v != "monomer" && v != "rna" && v != "disordered" && v != "afdb" && v != "nacomplex") { fprintf(stderr, "example %s: set=%s is not pdb, monomer, rna, disordered, afdb or nacomplex\n", e.input.c_str(), v.c_str()); exit(1); }
@@ -234,6 +242,13 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
   e.refPos = copyOf(M.f("batch.refPos"), A * 3); e.refMask = copyOf(M.f("batch.refMask"), A);
   e.refCharge = copyOf(M.f("batch.refCharge"), A); e.predMask = copyOf(M.f("batch.predDenseAtomMask"), A);
   e.refElement = copyOf(M.i("batch.refElement"), A); e.names = copyOf(M.i("batch.refAtomNameChars"), A * 4);
+  e.idNames = M.has("batch.displayAtomNameChars") ? copyOf(M.i("batch.displayAtomNameChars"), A * 4) : e.names;
+  e.keyAsym = e.asym;
+  if (M.has("batch.residueOfToken") && M.has("batch.chainOfResidue")) {
+    const int* rot = M.i("batch.residueOfToken"); const float* cor = M.f("batch.chainOfResidue");
+    const size_t nr = M.at("batch.chainOfResidue").length;
+    for (int t = 0; t < n; ++t) if (rot[t] >= 0 && (size_t)rot[t] < nr) e.keyAsym[t] = (int)cor[rot[t]] + 1;
+  }
   e.uid = copyOf(M.i("batch.refSpaceUid"), A);
   if (M.has("batch.bondMatrix")) e.bonds = copyOf(M.f("batch.bondMatrix"), nn);
   if (M.has("batch.bondOrderMatrix")) e.orders = copyOf(M.f("batch.bondOrderMatrix"), nn);
@@ -294,8 +309,8 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
         const size_t i = (size_t)t * e.dense + k;
         if (!(e.predMask[i] > 0)) continue;
         ++wanted;
-        std::string name; for (int q = 0; q < 4; ++q) { int ch = e.names[i * 4 + q]; if (ch > 0) name += (char)(ch + 32); }
-        auto it = at.find({e.asym[t], e.ri[t], name});
+        std::string name; for (int q = 0; q < 4; ++q) { int ch = e.idNames[i * 4 + q]; if (ch > 0) name += (char)(ch + 32); }
+        auto it = at.find({e.keyAsym[t], e.ri[t], name});
         if (it == at.end()) continue;
         for (int q = 0; q < 3; ++q) e.xt[i * 3 + q] = it->second[q];
         e.bf[i] = it->second[3];
@@ -305,11 +320,20 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
            wanted, e.P, e.slots.size(), e.resolution > 0 ? (", resolution " + std::to_string(e.resolution).substr(0, 4) + " A").c_str() : ", no resolution");
     if (found < wanted / 4) { fprintf(stderr, "%s: the truth names %d of the batch's %d atoms - not this input's structure?\n", e.truthPath.c_str(), found, wanted); exit(1); }
   }
-  if (!e.bondsPath.empty()) e.atomBonds = px::resolve(e.bondsPath, n, e.dense, e.predMask.data(), e.names.data(), e.asym.data(), e.ri.data());
+  if (!e.framesPath.empty()) {
+    std::ifstream f(e.framesPath);
+    if (!f) { fprintf(stderr, "cannot read %s\n", e.framesPath.c_str()); exit(1); }
+    std::array<int, 4> q;
+    while (f >> q[0] >> q[1] >> q[2] >> q[3]) {
+      for (int v : q) if (v < 0 || v >= n) { fprintf(stderr, "%s: token %d out of the input's %d\n", e.framesPath.c_str(), v, n); exit(1); }
+      e.ligFrames.push_back(q);
+    }
+  }
+  if (!e.bondsPath.empty()) e.atomBonds = px::resolve(e.bondsPath, n, e.dense, e.predMask.data(), e.idNames.data(), e.keyAsym.data(), e.ri.data());
   // what the truth's permutation reads (of3perm.h): the whole entry's molecules, centres, names and symmetric namings
   {
     of3::PermInput& P = e.perm;
-    P.n = n; P.dense = e.dense; P.ent = e.ent; P.sym = e.sym; P.asym = e.asym; P.ri = e.ri; P.xt = e.xt; P.gm = e.gm;
+    P.n = n; P.dense = e.dense; P.ent = e.ent; P.sym = e.sym; P.asym = e.asym; P.ri = e.ri; P.xt = e.xt; P.gm = e.gm; P.keyAsym = e.keyAsym;
     const of3::Layout L = of3::makeLayout(n, e.dense, e.predMask.data(), e.names.data(), e.isDna.data(), e.isRna.data(),
                                           e.isLigand.data(), e.isMod.data(), e.asym.data(), nullptr);
     P.molTok.assign(n, 0); P.centre.assign(n, -1); P.ligand.assign(n, 0);
@@ -322,7 +346,7 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
     P.name.assign(e.atoms(), "");
     for (size_t i = 0; i < e.atoms(); ++i) {
       if (!(e.predMask[i] > 0)) continue;
-      for (int q = 0; q < 4; ++q) { int ch = e.names[i * 4 + q]; if (ch > 0) P.name[i] += (char)(ch + 32); }
+      for (int q = 0; q < 4; ++q) { int ch = e.idNames[i * 4 + q]; if (ch > 0) P.name[i] += (char)(ch + 32); }
     }
     if (!e.permsPath.empty()) {
       std::ifstream f(e.permsPath);
@@ -383,7 +407,7 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   o.input = e.input; o.truthPath = e.truthPath; o.resolution = e.resolution; o.weight = e.weight; o.preferred = e.preferred;
   o.copies = e.copies; o.ion = e.ion; o.method = e.method;
   o.dense = e.dense; o.profW = e.profW; o.P = e.P; o.templates = e.templates; o.permsPath = e.permsPath; o.set = e.set;
-  o.confsPath = e.confsPath; o.componentOf = e.componentOf; o.conformers = e.conformers; o.bondsPath = e.bondsPath;
+  o.confsPath = e.confsPath; o.componentOf = e.componentOf; o.conformers = e.conformers; o.bondsPath = e.bondsPath; o.framesPath = e.framesPath;
   o.slots.resize(e.slots.size());
   for (size_t k = 0; k < e.slots.size(); ++k) { o.slots[k].repeat = e.slots[k].repeat; o.slots[k].geo = e.slots[k].geo; o.slots[k].K = e.slots[k].K; }
   o.featureWidth = e.featureWidth;
@@ -395,13 +419,18 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
     for (int a = 0; a < m; ++a) for (int b = 0; b < m; ++b) for (size_t q = 0; q < w; ++q)
       r[((size_t)a * m + b) * w + q] = v[((size_t)keep[a] * e.n + keep[b]) * w + q]; return r; };
   o.aatype = tok(e.aatype, 1); o.profile = tok(e.profile, e.profW); o.delMean = tok(e.delMean, 1); o.seqMask = tok(e.seqMask, 1);
-  o.ri = tok(e.ri, 1); o.ti = tok(e.ti, 1); o.asym = tok(e.asym, 1); o.ent = tok(e.ent, 1); o.sym = tok(e.sym, 1);
+  o.ri = tok(e.ri, 1); o.ti = tok(e.ti, 1); o.asym = tok(e.asym, 1); o.keyAsym = tok(e.keyAsym, 1); o.ent = tok(e.ent, 1); o.sym = tok(e.sym, 1);
   o.isDna = tok(e.isDna, 1); o.isRna = tok(e.isRna, 1); o.isLigand = tok(e.isLigand, 1); o.isMod = tok(e.isMod, 1);
   o.pbSlot = tok(e.pbSlot, 1);
   o.refPos = tok(e.refPos, (size_t)D * 3); o.refMask = tok(e.refMask, D); o.refCharge = tok(e.refCharge, D);
-  o.predMask = tok(e.predMask, D); o.refElement = tok(e.refElement, D); o.names = tok(e.names, (size_t)D * 4); o.uid = tok(e.uid, D);
+  o.predMask = tok(e.predMask, D); o.refElement = tok(e.refElement, D); o.names = tok(e.names, (size_t)D * 4); o.idNames = tok(e.idNames, (size_t)D * 4); o.uid = tok(e.uid, D);
   o.xt = tok(e.xt, (size_t)D * 3); o.gm = tok(e.gm, D); o.bf = tok(e.bf, D);
   o.atomBonds = px::subset(e.atomBonds, e.n, D, keep);
+  {   // (a frame whose four tokens the crop keeps, at their new places)
+    std::vector<int> at(e.n, -1); for (size_t a = 0; a < keep.size(); ++a) at[keep[a]] = (int)a;
+    for (const auto& q : e.ligFrames)
+      if (at[q[0]] >= 0 && at[q[1]] >= 0 && at[q[2]] >= 0 && at[q[3]] >= 0) o.ligFrames.push_back({at[q[0]], at[q[1]], at[q[2]], at[q[3]]});
+  }
   if (!whole) return o;     // (per token and per atom alone: what a crop reads to choose)
   if (!e.bonds.empty()) o.bonds = pair(e.bonds, 1);
   if (!e.orders.empty()) o.orders = pair(e.orders, 1);
@@ -519,7 +548,7 @@ static void augmentConformers(Example& e, std::mt19937_64& rng, bool fromPool = 
   if (e.conformers && fromPool) {
     std::map<std::pair<int, int>, int> pick;
     for (int t = 0; t < e.n; ++t) {
-      auto c = e.componentOf.find({e.asym[t], e.ri[t]});
+      auto c = e.componentOf.find({e.keyAsym[t], e.ri[t]});
       if (c == e.componentOf.end()) continue;
       auto pool = e.conformers->find(c->second);
       if (pool == e.conformers->end() || pool->second.empty()) continue;
@@ -529,7 +558,7 @@ static void augmentConformers(Example& e, std::mt19937_64& rng, bool fromPool = 
       for (int k = 0; k < e.dense; ++k) {
         const size_t i = (size_t)t * e.dense + k;
         if (!(e.predMask[i] > 0)) continue;
-        std::string nm; for (int q = 0; q < 4; ++q) { int ch = e.names[i * 4 + q]; if (ch > 0) nm += (char)(ch + 32); }
+        std::string nm; for (int q = 0; q < 4; ++q) { int ch = e.idNames[i * 4 + q]; if (ch > 0) nm += (char)(ch + 32); }
         auto at = conf.find(nm);
         if (at != conf.end()) for (int q = 0; q < 3; ++q) e.refPos[i * 3 + q] = at->second[q];
       }
@@ -634,6 +663,7 @@ static of3::PermInput subsetPerm(const of3::PermInput& P, const std::vector<int>
   of3::PermInput o; o.n = (int)keep.size(); o.dense = P.dense; o.perms = P.perms;
   for (int t : keep) {
     o.ent.push_back(P.ent[t]); o.sym.push_back(P.sym[t]); o.asym.push_back(P.asym[t]); o.molTok.push_back(P.molTok[t]);
+    if (!P.keyAsym.empty()) o.keyAsym.push_back(P.keyAsym[t]);
     o.ri.push_back(P.ri[t]); o.ligand.push_back(P.ligand[t]);
     o.centre.push_back(P.centre[t] < 0 ? -1 : P.centre[t] - t * P.dense + (int)(o.ent.size() - 1) * P.dense);
     for (int s = 0; s < P.dense; ++s) {
@@ -1644,6 +1674,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     // structure trains at all - diffusion samples, distogram, the trunk's backward)
     const bool confOn = ex.confOn;
     const bool rollOut = rec.rollOut(), structureLosses = rec.structureLosses(), trunkGrad = train && structureLosses;
+    const int nAsked = nSamples;   // (a recipe's rollout samples - RF3's confidence stage rolls out its D)
     if (!structureLosses) nSamples = 0;
     // the trunk
     // (model.py: the recycle count from a generator every rank shares - the same number on every rank a step)
@@ -1659,7 +1690,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     g::real* bfDs = rec.trunkSingleHead(ex, e, d, a.singles[nPf], Cs, train, L);
     // the mini-rollout (the recipe's sampler and steps), and on it the confidence head's truth (the recipe's)
     std::vector<double> xp;
-    if (rollOut) {
+    const int R = rollOut ? rec.rolloutSamples(nAsked) : 0;
+    if (rollOut && R == 1) {
       g::Scratch sc;
       g::Range r_("rollout");
       Sampler sp = trainS;
@@ -1698,7 +1730,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     // them the head again, with its saves, and its backward (confidenceStep) - its forward is ~50 ms of the device at
     // 512 tokens, the losses ~430 ms of the host the device used to wait out
     std::vector<g::real> betaH(n * 3, 0);
-    if (rollOut) for (int t = 0; t < n; ++t) if (e.pbSlot[t] >= 0) for (int p = 0; p < 3; ++p) betaH[t * 3 + p] = xp[((size_t)t * e.dense + e.pbSlot[t]) * 3 + p];
+    if (rollOut && R == 1) for (int t = 0; t < n; ++t) if (e.pbSlot[t] >= 0) for (int p = 0; p < 3; ++p) betaH[t * 3 + p] = xp[((size_t)t * e.dense + e.pbSlot[t]) * 3 + p];
     g::af3::ConfidenceBatch cb{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders};
     // (a recipe's own term on the head's re-embedded pair: Boltz-2's contact conditioning, confidence_module's)
     cb.pairTerm = [&](g::real* z) { rec.confPairInit(d, z, n); };
@@ -1721,7 +1753,57 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     };
     std::future<void> confFuture;
     if (!rollOut) distogramLaunch();
-    else {
+    else if (R > 1) {
+      // several rollout samples (RF3's confidence stage: the head on each of its D, the losses pooled): one at a time,
+      // each its own rollout and draws, the truth reset and resolved on it, the head's forward, the losses on the host
+      // at 1 / R of the weight, and its backward - no diffusion samples to overlap with (no structure losses)
+      g::Range r_("conf.samples");
+      const std::vector<double> xt0 = e.xt, gm0 = e.gm;
+      const double w = confOn ? rec.confWeight / R : 0;
+      const bool frozen = frozenRollout && frozenRollout->size() == (size_t)R * A * 3;
+      std::vector<double> all;
+      Losses acc;
+      for (int rr = 0; rr < R; ++rr) {
+        g::Scratch sc;
+        e.xt = xt0; e.gm = gm0;
+        Sampler sp = trainS;
+        const int nsteps = rec.rolloutSteps(fixed, gen, sp);
+        xp = rollout(d, a, e, gen, nsteps, sp);
+        if (frozen) xp.assign(frozenRollout->begin() + (size_t)rr * A * 3, frozenRollout->begin() + (size_t)(rr + 1) * A * 3);
+        all.insert(all.end(), xp.begin(), xp.end());
+        for (int t = 0; t < n; ++t) if (e.pbSlot[t] >= 0) for (int p = 0; p < 3; ++p) betaH[t * 3 + p] = xp[((size_t)t * e.dense + e.pbSlot[t]) * 3 + p];
+        g::af3::ConfidenceLogits o{};
+        auto cs = confidenceRun(o);
+        const size_t nPl = A * ch.PB, nPd = nn * ch.NB, nRs = ch.hasResolved ? A * 2 : 0;
+        const auto hPl = g::host(o.plddt, nPl), hPde = g::host(o.pde, nPd), hPae = g::host(o.pae, nPd);
+        const auto hRs = nRs ? g::host(o.resolved, nRs) : std::vector<g::real>();
+        rec.confidenceTruth(ex, gtPerm, keep, xp, e, gen);
+        std::vector<double> gPl(nPl, 0), gPde(nPd, 0), gPae(nPd, 0), gRs(nRs, 0);
+        const g::real* const lg[4] = {hPl.data(), hPde.data(), hPae.data(), nRs ? hRs.data() : nullptr};
+        std::vector<double>* const gr[4] = {&gPl, &gPde, &gPae, &gRs};
+        Losses Lr;
+        rec.confidenceLosses(ex, e, Lay, ch, xp, lg, w, gr, Lr);
+        acc.plddt += Lr.plddt / R; acc.pde += Lr.pde / R; acc.pae += Lr.pae / R; acc.resolved += Lr.resolved / R;
+        if (train && confOn) {
+          auto up = [&](const std::vector<double>& v) -> g::real* {
+            if (v.empty()) return nullptr;
+            std::vector<g::real> h(v.begin(), v.end());
+            g::real* p = g::ARENA.get(h.size());
+            GK(cudaMemcpyAsync(p, h.data(), h.size() * sizeof(g::real), cudaMemcpyHostToDevice, STREAM));
+            GK(cudaStreamSynchronize(STREAM));
+            return p;
+          };
+          const bool prevBf = g::BF16; g::BF16 = bf16Confidence;
+          g::af3::confidenceBackward(ch, cs, confPair, a.singles[nPf], a.tf, d.seqMask, d.pairMask, d.pairMaskT,
+                                     g::af3::ConfidenceLogits{up(gPde), up(gPae), up(gPl), up(gRs)}, nullptr, nullptr, nullptr, cb);
+          g::BF16 = prevBf;
+        }
+      }
+      L.plddt = acc.plddt; L.pde = acc.pde; L.pae = acc.pae; L.resolved = acc.resolved;
+      lastRollout = all;
+      e.xt = xt0; e.gm = gm0;
+      memPhase("confidence");
+    } else {
       // the logits to pinned host memory by the stream (in order before anything after them reuses their arena), the
       // losses' thread waiting on that copy's event, its gradients narrowed into pinned memory beside it - the device
       // waited ~100 ms on the pageable copies and ~70 on the conversions
@@ -2603,6 +2685,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     std::ofstream f(orderPath(base)); for (auto& [s, k] : drawn) f << s << " " << k << "\n";
   };
   int inBatch = 0;
+  std::vector<double> stepTotals;   // (each step's training loss: a recipe's smoke may judge these - smokeOnTraining)
   if (profileStep) prof::init();
   for (int step = 0; step < steps; ++step) {
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::start(); }
@@ -2624,6 +2707,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     if (++inBatch == batch) { opt.apply(optPs, comm.get()); if (fromSource) bm.gather(); inBatch = 0; stepped = true; }
     cudaEventRecord(e1, STREAM); CK(cudaStreamSynchronize(STREAM));
     float ms; cudaEventElapsedTime(&ms, e0, e1);
+    stepTotals.push_back(L.total);
     printf("step %4d  loss %.4f (diffusion %.4f, distogram %.4f, confidence %.3f%s%s)  |grad| %.3e%s  %.0f ms\n", step, L.total, L.diffusion,
            L.distogram, L.plddt + L.pde + L.pae + L.resolved, confOn ? "" : " off",
            rec.logExtra(L).c_str(), norm,
@@ -2658,6 +2742,14 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     fprintf(stderr, "one process: weights checksum %.9e (|w| %.9e)\n", sum, abs);
   }
   if (smoke) {
+    // (a recipe whose fixed measurement is not its training's distribution - RF3's confidence stage, whose targets are
+    // its own rollouts at 1-4 cycles where the measurement runs 4 - is judged on the training losses: the last four
+    // steps' mean against the first four's)
+    if (rec.smokeOnTraining()) {
+      const size_t k = std::min<size_t>(4, stepTotals.size() / 2);
+      double a0 = 0, a1 = 0; for (size_t i = 0; i < k; ++i) { a0 += stepTotals[i] / k; a1 += stepTotals[stepTotals.size() - 1 - i] / k; }
+      if (const int v = rec.smokeEnd(a0, a1); v >= 0) return v;
+    }
     const double after = measure("after  ");
     if (const int v = rec.smokeEnd(before, after); v >= 0) return v;
     printf("above the floor: %.4f -> %.4f\n", before, after);

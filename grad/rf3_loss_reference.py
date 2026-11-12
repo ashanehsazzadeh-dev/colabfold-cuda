@@ -10,6 +10,9 @@ imported and called - not a transcription - with autograd for every gradient, ag
   - distogram_loss: 65 classes, over the case's representative atoms
   - the noise start (rf3::noiseStart): atomworks' place_unresolved_token_atoms_on_token_representative_atom and
     place_unresolved_token_on_closest_resolved_token_in_sequence on the case's atoms, whole tokens and a chain out
+  - ConfidenceLoss (confidence_loss.yaml: pLDDT 50, PAE and PDE 64 to 32, resolved 2), the frames ours put in its form
+  - SubunitSymmetryResolution then ResidueSymmetryResolution on a prediction with the heme's copies and some residues'
+    symmetric atoms swapped, the same automorphism groups to both
 """
 import sys
 
@@ -92,6 +95,101 @@ moved = int((~gmS).sum())
 e = float(np.abs(mine - ref).max())
 worst = max(worst, e / 1e-12)
 print(f"  noise start            {moved} unresolved atoms placed, worst |difference| {e:.1e}")
+
+# ---- the confidence losses: RF3's own ConfidenceLoss (confidence_loss.yaml's settings) on the case's prediction, truth and
+# logits, the frames ours (rf3_frames.py's atomised ones, by name the polymers') put in its own form
+import os
+from types import SimpleNamespace
+if os.path.exists(f"{D}/rf3Conf.bin"):
+    from rf3.loss.af3_confidence_loss import ConfidenceLoss
+    from rf3.chemical import NHEAVY
+    cv = rd("rf3Conf")
+    fr = rd("rf3Frames").reshape(n, 5).astype(int)
+    slot_at = {s_: a_ for a_, s_ in enumerate(slots)}
+    counts = np.bincount(tok_of.numpy(), minlength=n)
+    first = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    is_real = torch.zeros(n, 36, dtype=torch.bool)
+    for t in range(n): is_real[t, :counts[t]] = True
+    atomised = (tok[:, 2] > 0) | (tok[:, 3] > 0)
+    seq = torch.tensor(np.where(atomised, 60, 0))          # (an atom's code - any above 32 - and a polymer's)
+    frame_idx = torch.zeros(n, 3, dtype=torch.long)
+    atom_frames = []
+    for t in range(n):
+        ca = slot_at[fr[t, 4]]
+        if atomised[t]:
+            frame_idx[t, 1] = ca
+            if fr[t, 0]:
+                toks = [int(tok_of[slot_at[fr[t, 1 + k]]]) for k in range(3)]
+                atom_frames.append([[tk - t, 1] for tk in toks])
+            else:
+                atom_frames.append([[0, 1]] * 3)
+        else:
+            frame_idx[t] = torch.tensor([slot_at[fr[t, 1 + k]] for k in range(3)])
+    rep_idx = torch.tensor([slot_at[s_] for s_ in np.array(slots)[rep]])[np.argsort(np.array(slots)[rep])]
+    def dense_to_I(v, K):   # (our dense per-atom logits into its [I, NHEAVY, K], a token's atoms in order)
+        out = torch.zeros(n, NHEAVY, K)
+        vv = flat(v, K)
+        for a_ in range(A): out[tok_of[a_], a_ - first[tok_of[a_]]] = torch.tensor(vv[a_])
+        return out
+    lpl = dense_to_I(rd("lPl50"), 50).requires_grad_(True)
+    lrs = dense_to_I(rd("lRs2"), 2).requires_grad_(True)
+    lpd = torch.tensor(rd("lPde64").reshape(n, n, 64), requires_grad=True)
+    lpa = torch.tensor(rd("lPae64").reshape(n, n, 64), requires_grad=True)
+    cl = ConfidenceLoss(plddt=SimpleNamespace(weight=1.0, n_bins=50, max_value=1.0), pae=SimpleNamespace(weight=1.0, n_bins=64, max_value=32),
+                        pde=SimpleNamespace(weight=1.0, n_bins=64, max_value=32), exp_resolved=SimpleNamespace(weight=1.0, n_bins=2, max_value=1),
+                        rank_loss=SimpleNamespace(use_listnet_loss=False, weight=0.0), log_statistics=False)
+    xg = xt.clone(); xg[~gm] = float("nan")
+    # (its calc_lddt writes into a float32 buffer: the coordinates float32, as its training runs them - float's bar)
+    xg = xg.float()
+    torch.set_default_dtype(torch.float32)
+    tot, parts = cl({}, {"X_pred_rollout_L": x[None].float(), "plddt": lpl[None].reshape(1, -1, 50), "pae": lpa[None], "pde": lpd[None],
+                         "exp_resolved": lrs[None].reshape(1, -1, 2)},
+                    {"X_gt_L": xg[None], "crd_mask_L": gm[None], "seq": seq, "is_real_atom": is_real, "atom_frames": torch.tensor(atom_frames).long(),
+                     "frame_atom_idxs": frame_idx, "rep_atom_idxs": rep_idx})
+    for name, mine, key in (("pLDDT", cv[0], "plddt_loss"), ("PDE", cv[1], "pde_loss"), ("PAE", cv[2], "pae_loss"), ("resolved", cv[3], "exp_resolved_loss")):
+        check(name, mine, float(parts[key]), 1e-6)
+    torch.set_default_dtype(torch.float64)
+    tot.backward()
+    def back(g, K):   # (its [I, NHEAVY, K] gradient onto our dense slots)
+        out = np.zeros((A, K))
+        for a_ in range(A): out[a_] = g[tok_of[a_], a_ - first[tok_of[a_]]].numpy()
+        return out
+    grad_check("d pLDDT / d logits", flat(rd("gPl50"), 50), back(lpl.grad, 50), 1e-6)
+    grad_check("d resolved / d logits", flat(rd("gRs2"), 2), back(lrs.grad, 2), 1e-6)
+    grad_check("d PDE / d logits", rd("gPde64").reshape(n, n, 64), lpd.grad.numpy(), 1e-6)
+    grad_check("d PAE / d logits", rd("gPae64").reshape(n, n, 64), lpa.grad.numpy(), 1e-6)
+
+# ---- the symmetry resolution: RF3's own SubunitSymmetryResolution and ResidueSymmetryResolution on the same
+# prediction (the heme's copies and some residues' symmetric atoms swapped) and the same automorphism groups
+if os.path.exists(f"{D}/symX.bin"):
+    from rf3.loss.af3_losses import ResidueSymmetryResolution, SubunitSymmetryResolution
+    xs = T(flat(rd("symX"), 3))[None]
+    entity = np.fromfile(f"{D}/entity.bin", dtype=np.float64).astype(int) if os.path.exists(f"{D}/entity.bin") else None
+    mol_iid = torch.tensor(tok[:, 4].astype(int))[tok_of]
+    first_ent = {}                                       # (a molecule's entity its first token's and its atom count, rf3sym.h's)
+    for t in range(n): first_ent.setdefault(int(tok[t, 4]), int(entity[t]))
+    size = np.bincount(tok[:, 4].astype(int)[tok_of.numpy()])
+    key = {}
+    for c in sorted(first_ent): key.setdefault((first_ent[c], int(size[c])), len(key))
+    mol_ent = torch.tensor([key[(first_ent[int(tok[t, 4])], int(size[int(tok[t, 4])]))] for t in tok_of.numpy()])
+    xg = xt.clone(); xg[~gm] = float("nan")
+    sub = SubunitSymmetryResolution()
+    x_al, m_al = sub._resolve_subunits(mol_ent, mol_iid, torch.arange(A), xg, gm, xs)
+    mine = flat(rd("symSub"), 3); mine_m = flat(rd("symSubGm"), 1)[:, 0] > 0
+    e1 = float(np.abs(np.nan_to_num(x_al[0].numpy()) - mine).max()); e1m = int((m_al[0].numpy() != mine_m).sum())
+    worst = max(worst, e1 / 1e-12 + e1m)
+    print(f"  subunits               worst |difference| {e1:.1e}, masks differing {e1m}")
+    gflat = rd("symGroups").astype(int); groups = []; at_ = 0
+    while at_ < len(gflat):
+        k_, len_ = gflat[at_], gflat[at_ + 1]; at_ += 2
+        rows = gflat[at_:at_ + k_ * len_].reshape(k_, len_); at_ += k_ * len_
+        groups.append(np.vectorize(slot_at.get)(rows))
+    li = {"X_gt_L": x_al.clone(), "crd_mask_L": m_al.clone()}
+    li = ResidueSymmetryResolution()({"X_L": xs}, li, groups)
+    mine = flat(rd("symRes"), 3); mine_m = flat(rd("symResGm"), 1)[:, 0] > 0
+    e2 = float(np.abs(np.nan_to_num(li["X_gt_L"][0].numpy()) - mine).max()); e2m = int((li["crd_mask_L"][0].numpy() != mine_m).sum())
+    worst = max(worst, e2 / 1e-12 + e2m)
+    print(f"  residues               {len(groups)} groups, worst |difference| {e2:.1e}, masks differing {e2m}")
 
 ok = worst < 1
 print(f"worst {worst:.2e} of each bar  {'PASS' if ok else 'FAIL'}")

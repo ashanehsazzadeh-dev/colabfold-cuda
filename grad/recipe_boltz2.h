@@ -150,6 +150,7 @@ struct Boltz2Recipe {
   // (the structure stage samples no rollout; the confidence stage trains no structure - no diffusion samples, distogram,
   // B-factor or trunk backward)
   bool rollOut() const { return confidence; }
+  int rolloutSamples(int) const { return 1; }
   // the data mix (structurev2.yaml): RCSB 0.55, AFDB distillation 0.45 (set=afdb); a line by its own (AF3-style)
   // weight, as the ClusterSampler gives one
   double setWeight(const std::string& set) const { return set == "pdb" ? 0.55 : set == "afdb" ? 0.45 : 0; }
@@ -421,6 +422,7 @@ struct Boltz2Recipe {
     return h;
   }
   void smokeStart() { if (confidence) heldBefore = heldDigest(); }
+  bool smokeOnTraining() const { return false; }
   int smokeEnd(double before, double after) {
     if (!confidence) return -1;
     const bool held = heldDigest() == heldBefore, fell = after < 0.9 * before;

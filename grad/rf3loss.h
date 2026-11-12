@@ -8,6 +8,7 @@
 //                 with the type weights, over the resolved count), as is w(sigma) and the x4
 // Held to RF3's own functions by rf3_loss_reference.py on test-rf3loss's case.
 #pragma once
+#include <array>
 #include <cmath>
 #include <map>
 #include "of3loss.h"
@@ -77,6 +78,177 @@ inline std::vector<double> noiseStart(const of3::Layout& L, const std::vector<in
   }
   for (double& v : rf3Start) if (std::isnan(v)) v = 0;
   return rf3Start;
+}
+
+// ---- the confidence losses (af3_confidence_loss.py ConfidenceLoss, its config confidence_loss.yaml: each weight 1,
+// pLDDT 50 bins to 1, PAE and PDE 64 bins to 32, resolved 2), on one rollout sample - RF3 pools its D samples' sums
+// over their counts, which is each sample's mean averaged while the counts agree (the truth's masks: the same every
+// sample), and divides the resolved term by D once more, which is each sample's mean averaged too. bin_values:
+// torch.bucketize(v, linspace(w, max - w, n - 1), right=True), w = max / n - the boundaries at or below v
+// (pLDDT's in float32, as RF3 computes it - its lDDT a fraction of quarter-counts that lands on its bins' edges, so the
+// float rounding decides the bin: torch.linspace's float32 edges exactly - the step in float, (end - start) / (n - 1),
+// each edge start + step k (end - step (n - 1 - k) past halfway) in double, then float; all 49 of torch's reproduced)
+inline int binOfF(float v, double maxValue, int n) {
+  const double w = maxValue / n;
+  const float a = (float)w, b = (float)(maxValue - w);
+  const int m = n - 1;
+  const float step = (b - a) / (float)(m - 1);
+  int bin = 0;
+  for (int k = 0; k < m; ++k) {
+    const float e = k < m / 2 ? (float)((double)a + (double)step * k) : (float)((double)b - (double)step * (m - 1 - k));
+    bin += e <= v;
+  }
+  return bin;
+}
+inline int binOf(double v, double maxValue, int n) {
+  const double w = maxValue / n;
+  int b = 0; for (int k = 0; k < n - 1; ++k) b += w + (maxValue - 2 * w) * k / (n - 2) <= v;
+  return b;
+}
+// each token's frame (atom_frames.py AddPolymerFrameIndices / AddAtomFrames, frames.py get_frames): three atom slots
+// - (N, CA, C), (O4', C1', C2'), or an atomised token's chosen bonded triple (has false where it has none) - and the
+// atom every frame expresses (CA, C1', the atomised token's own: the faux atom-36's slot 1)
+struct Frames { std::vector<std::array<int, 3>> f; std::vector<char> has; std::vector<int> ca; };
+
+// a cropped example's frames: a polymer token's by atom name ((N, CA, C), (O4', C1', C2')), an atomised token's from
+// rf3_frames.py's (token a b c, the crop's token indices - each token's one atom), none otherwise
+inline Frames frames(const of3::Layout& L, const int* names, const std::vector<std::array<int, 4>>& lig) {
+  const int n = L.n, D = L.dense;
+  Frames F; F.f.assign(n, {-1, -1, -1}); F.has.assign(n, 0); F.ca.assign(n, -1);
+  for (int t = 0; t < n; ++t) {
+    if (L.atomized[t]) { F.ca[t] = L.start[t]; continue; }
+    auto slot = [&](const char* want) {
+      for (int k = 0; k < D; ++k) {
+        const size_t i = (size_t)t * D + k;
+        if (!L.exists[i]) continue;
+        std::string nm; for (int q = 0; q < 4; ++q) { const int ch = names[i * 4 + q]; if (ch > 0) nm += (char)(ch + 32); }
+        if (nm == want) return (int)i;
+      }
+      return -1;
+    };
+    const bool prot = L.protein[t];
+    F.ca[t] = slot(prot ? "CA" : "C1'");
+    const std::array<int, 3> fr = prot ? std::array<int, 3>{slot("N"), slot("CA"), slot("C")} : std::array<int, 3>{slot("O4'"), slot("C1'"), slot("C2'")};
+    if (fr[0] >= 0 && fr[1] >= 0 && fr[2] >= 0) { F.f[t] = fr; F.has[t] = 1; }
+  }
+  for (const auto& q : lig) { F.f[q[0]] = {L.start[q[1]], L.start[q[2]], L.start[q[3]]}; F.has[q[0]] = 1; }
+  return F;
+}
+
+// pLDDT: logits [atoms * 50] (dense slots); per atom l, its lDDT over the resolved atoms m of other tokens within 15 A
+// in the truth (every type: no 30 A case), thresholds 0.5 / 1 / 2 / 4 as hard steps; over the resolved atoms
+template <class R> inline double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+  const size_t A = L.atoms();
+  std::vector<size_t> live; for (size_t i = 0; i < A; ++i) if (L.exists[i] && gm[i] > 0) live.push_back(i);
+  const double den = (double)live.size() + 1e-6;
+  return of3::rowsInParallel(live.size(), [&](size_t a0, size_t a1) {
+    double part = 0;
+    for (size_t a = a0; a < a1; ++a) {
+      const size_t l = live[a];
+      double num = 0, cnt = 0;
+      // (in float32 throughout, as RF3 runs it - its cdist and its thresholds - since its quarter-count fractions sit on
+      // the bins' edges and a distance's last bit can move an atom a bin: 1 atom of 672 did on the kitchen sink in double)
+      for (size_t m : live) {
+        if (l / L.dense == m / L.dense) continue;
+        float g2 = 0, p2 = 0;
+        for (int q = 0; q < 3; ++q) {
+          const float e = (float)xt[l * 3 + q] - (float)xt[m * 3 + q], f = (float)x[l * 3 + q] - (float)x[m * 3 + q];
+          g2 += e * e; p2 += f * f;
+        }
+        const float dg = std::sqrt(g2);
+        if (!(dg < 15.0f)) continue;
+        const float del = std::fabs(dg - std::sqrt(p2));
+        num += 0.25 * ((del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f)); cnt += 1;
+      }
+      const int bin = binOfF((float)num / ((float)cnt + 1e-6f), 1.0, K);
+      part += of3::crossEntropy(logits + l * K, K, bin, scale / den, g ? g + l * K : nullptr);
+    }
+    return part;
+  }) / den;
+}
+// experimentally resolved: logits [atoms * 2] over every real atom
+template <class R> inline double resolvedLoss(const of3::Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g) {
+  double cnt = 0; for (size_t i = 0; i < L.atoms(); ++i) cnt += L.exists[i];
+  const double den = cnt + 1e-6;
+  double sum = 0;
+  for (size_t i = 0; i < L.atoms(); ++i)
+    if (L.exists[i]) sum += of3::crossEntropy(logits + i * 2, 2, gm[i] > 0, scale / den, g ? g + i * 2 : nullptr);
+  return sum / den;
+}
+// PDE: logits [n * n * K] over the representative atoms both resolved, the diagonal too
+template <class R> inline double pdeLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                                         const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+  std::vector<int> ri; std::vector<char> ok; of3::reps(L, gm, ri, ok);
+  double cnt = 0; for (int i = 0; i < L.n; ++i) for (int j = 0; j < L.n; ++j) cnt += ok[i] && ok[j];
+  const double den = cnt + 1e-6;
+  double sum = 0;
+  for (int i = 0; i < L.n; ++i) for (int j = 0; j < L.n; ++j) {
+    if (!ok[i] || !ok[j]) continue;
+    double g2 = 0, p2 = 0;
+    for (int q = 0; q < 3; ++q) { const double e = xt[ri[i] * 3 + q] - xt[ri[j] * 3 + q], f = x[ri[i] * 3 + q] - x[ri[j] * 3 + q]; g2 += e * e; p2 += f * f; }
+    const size_t ij = (size_t)i * L.n + j;
+    sum += of3::crossEntropy(logits + ij * K, K, binOf(std::fabs(std::sqrt(g2) - std::sqrt(p2)), 32.0, K), scale / den, g ? g + ij * K : nullptr);
+  }
+  return sum / den;
+}
+// frames.py rigid_from_3_points (RF2's: Gram-Schmidt on C - CA and N - CA, then a turn about e3 that puts the N-CA-C
+// angle at its ideal, cos -0.3616 - the protein's, for every frame, as the PAE calls it without is_na), eps 1e-4
+inline void rigidFrom3(const double* N, const double* Ca, const double* C, double Rm[3][3]) {
+  const double eps = 1e-4;
+  double v1[3], v2[3], n1 = 0, n2 = 0;
+  for (int q = 0; q < 3; ++q) { v1[q] = C[q] - Ca[q]; v2[q] = N[q] - Ca[q]; n1 += v1[q] * v1[q]; n2 += v2[q] * v2[q]; }
+  n1 = std::sqrt(n1); n2 = std::sqrt(n2);
+  double e1[3], u2[3], e2[3], e3[3], d = 0, nu = 0;
+  for (int q = 0; q < 3; ++q) e1[q] = v1[q] / (n1 + eps);
+  for (int q = 0; q < 3; ++q) d += e1[q] * v2[q];
+  for (int q = 0; q < 3; ++q) { u2[q] = v2[q] - d * e1[q]; nu += u2[q] * u2[q]; }
+  nu = std::sqrt(nu);
+  for (int q = 0; q < 3; ++q) e2[q] = u2[q] / (nu + eps);
+  e3[0] = e1[1] * e2[2] - e1[2] * e2[1]; e3[1] = e1[2] * e2[0] - e1[0] * e2[2]; e3[2] = e1[0] * e2[1] - e1[1] * e2[0];
+  double cosref = 0; for (int q = 0; q < 3; ++q) cosref += e1[q] * v2[q] / (n2 + eps);
+  const double costgt = -0.3616;
+  const double cos2del = std::min(1.0, std::max(-1.0, cosref * costgt + std::sqrt((1 - cosref * cosref) * (1 - costgt * costgt) + eps)));
+  const double cosdel = std::sqrt(0.5 * (1 + cos2del) + eps);
+  const double sg = costgt - cosref > 0 ? 1.0 : costgt - cosref < 0 ? -1.0 : 0.0;
+  const double sindel = sg * std::sqrt(1 - 0.5 * (1 + cos2del) + eps);
+  const double B[3][3] = {{e1[0], e2[0], e3[0]}, {e1[1], e2[1], e3[1]}, {e1[2], e2[2], e3[2]}};
+  const double P[3][3] = {{cosdel, -sindel, 0}, {sindel, cosdel, 0}, {0, 0, 1}};
+  for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) { Rm[i][k] = 0; for (int j = 0; j < 3; ++j) Rm[i][k] += B[i][j] * P[j][k]; }
+}
+// PAE: logits [n * n * K], i the frame token; token j's frame-slot-1 atom in frame i, R^T (x_j - x_mid), the error
+// sqrt(|e|^2 + 1e-4) between the prediction's and the truth's; a pair counts where i's three frame atoms and j's atom
+// are resolved
+template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
+                                         const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+  std::vector<char> fi(n, 0), tj(n, 0);
+  for (int t = 0; t < n; ++t) {
+    fi[t] = F.has[t] && gm[F.f[t][0]] > 0 && gm[F.f[t][1]] > 0 && gm[F.f[t][2]] > 0;
+    tj[t] = F.ca[t] >= 0 && gm[F.ca[t]] > 0;
+  }
+  double cnt = 0; for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) cnt += fi[i] && tj[j];
+  const double den = cnt + 1e-6;
+  double sum = 0;
+  for (int i = 0; i < n; ++i) {
+    if (!fi[i]) continue;
+    double Rp[3][3], Rt[3][3];
+    rigidFrom3(&x[(size_t)F.f[i][0] * 3], &x[(size_t)F.f[i][1] * 3], &x[(size_t)F.f[i][2] * 3], Rp);
+    rigidFrom3(&xt[(size_t)F.f[i][0] * 3], &xt[(size_t)F.f[i][1] * 3], &xt[(size_t)F.f[i][2] * 3], Rt);
+    const size_t o = (size_t)F.f[i][1] * 3;
+    for (int j = 0; j < n; ++j) {
+      if (!tj[j]) continue;
+      const size_t c = (size_t)F.ca[j] * 3;
+      double e2 = 0;
+      for (int k = 0; k < 3; ++k) {
+        double a = 0, b = 0;
+        for (int q = 0; q < 3; ++q) { a += Rp[q][k] * (x[c + q] - x[o + q]); b += Rt[q][k] * (xt[c + q] - xt[o + q]); }
+        e2 += (a - b) * (a - b);
+      }
+      const size_t ij = (size_t)i * n + j;
+      sum += of3::crossEntropy(logits + ij * K, K, binOf(std::sqrt(e2 + 1e-4), 32.0, K), scale / den, g ? g + ij * K : nullptr);
+    }
+  }
+  return sum / den;
 }
 
 }  // namespace rf3

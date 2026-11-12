@@ -144,12 +144,38 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   against cuda/af3's `runTrunk` 3.7e-7 (it needed an input's `chiral.` keys cleared between examples as `batch.` is),
   the whole step against central differences 23 tensors worst 7.4e-4, bf16 2.8x its TF32 control, the smoke 1.246 ->
   0.880 in 60 steps (20 do not halve it on the int5 bundle). The paired flag is a whole row of the paired block's where
-  RF3's `residue_is_paired` is a chain's own in a paired row (the same on the query and on a fully paired row). **Not
-  yet**: its confidence stage (RF3TrainerWithConfidence: every tensor but the confidence head frozen, a no-grad 20-step
-  rollout of all 48 samples, its own chain and atom symmetry resolution, pLDDT at 15 A for every type, RF2AA-style PAE
-  frames) - `--stage=confidence` refuses; the crop's 5000-atom cap; the monomer distillation's pLDDT < 70 mask (the
-  example builder zeroes a model's B-factors); mirroring and random atomisation (2% each); its chirality feature into
-  the trainer's denoiser (a ligand example trains without it).
+  RF3's `residue_is_paired` is a chain's own in a paired row (the same on the query and on a fully paired row).
+  **Its confidence stage** (`--stage=confidence`, RF3TrainerWithConfidence): every tensor but the confidence head frozen
+  (237 of 4152 train); the trunk and a 20-step rollout of D samples (`--samples`, 48) without gradient, the head on each
+  - the core's multi-sample confidence path (`rolloutSamples`), each sample its own rollout and draws, the truth reset
+  and resolved on it, the head's forward, its losses at 1/D of the weight, its backward - and on each RF3's own truth
+  symmetry resolution (`rf3sym.h`: SubunitSymmetryResolution, then ResidueSymmetryResolution, ported with their quirks)
+  and its own losses (`rf3loss.h`, weight 1 each): pLDDT per atom over other tokens' atoms within 15 A for every type,
+  hard thresholds, in float32 as RF3 runs it (its lDDT is a fraction of quarter-counts that lands on its bins' edges,
+  so the float rounding and torch's float32 `linspace` edges - reproduced exactly - decide the bin); PDE on the
+  representative atoms; PAE over RF2's frames (`rigid_from_3_points`, the ideal-angle turn included; (N, CA, C),
+  (O4', C1', C2'), an atomised token's from RF2AA's rule); experimentally resolved. **An atomised token's frame** is
+  RF2AA's choice among the 3-atom bond paths through it by element priority, whose ties fall to Python's set order - so
+  it is computed by atomworks' own `get_rf2aa_atom_frames` (`rf3_frames.py`, in `~/venv_rf3`) on each chain's atomised
+  tokens and their token bonds, written beside the example (`frames=`) and carried through the crop; RF3 takes its
+  frames after its crop, these the whole molecule's - the same unless a crop cuts a ligand. A molecule is a chain and
+  an entity's instances must have the same atoms (keyed by entity and atom count), as RF3's atom arrays assume. **Two
+  lookups had read the model's view where they wanted the job's**: rf3's featuriser renames an atomised atom to its
+  element (C25 to C, its `atomizedElementNames`) and moves an atomised residue bonded to a ligand into the ligand's
+  chain id (6OIM's Cys12, chain A, into the inhibitor's chain), so a truth, bonds, perms or conformer file - keyed by the
+  job's chain and the atom's own name - missed those atoms: 6OIM trimmed resolved 273 of 279 truth atoms (the atomised
+  cysteine's six silently unresolved) and its covalent bond refused. The trainer matches by `idNames` (the input's
+  display names) and `keyAsym` (`chainOfResidue[residueOfToken]` for a polymer token) now - 279 of 279 - while the model
+  keeps its own names and chains; the same for every other family's inputs, checked. Held
+  to RF3's own code on the kitchen sink: `ConfidenceLoss` pLDDT 1.5e-9, PDE 1.1e-11, PAE 1.2e-11, resolved 1.4e-9 and
+  their gradients; the two symmetry modules EXACT on a prediction with two pairs of ion copies and three residues'
+  symmetric atoms swapped (the same automorphism groups to both). The stage's smoke judges the training losses (its
+  targets are its own rollouts at 1-4 cycles where the fixed measurement runs 4, so the measured loss rises as the head
+  learns the training mix: 6.13 -> 9.91 measured while the training steps fell): 12.32 -> 10.03 over 20 steps on 6MRR,
+  the held tensors byte for byte; the whole step against central differences 26 tensors worst 1.3e-7. **Not yet**:
+  the crop's 5000-atom cap; mirroring and random atomisation (2% each); its chirality feature into the trainer's
+  denoiser (a ligand example trains without it); the monomer distillation's pLDDT < 70 mask (the example builder zeroes
+  a model's B-factors).
 - **the whole step, against central differences** (`--check-step=k`, a float64 build, all three in the gate): example k's
   training step as the trainer composes it - the recipe's draws, conditioning drops, MSA rows, its own heads (Boltz-2's
   B-factor head, its contact conditioning through the source map) - the structure losses against every tensor but the

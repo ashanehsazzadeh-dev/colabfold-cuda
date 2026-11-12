@@ -271,8 +271,12 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   if [ $2 = rosettafold3 ]; then
     ks=grad/data/rf3-kitchen-sink
     [ -d $ks/input ] || cpp/featurise/af3-featurise $ks/input --no-weights --family=$2 --job=fixtures/kitchen-sink-relabelled.json > /dev/null
-    mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case
-    if [ -x "$HOME/venv_rf3/bin/python" ]; then run "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_loss_reference.py $ks/case
+    # (and its confidence stage's: the atomised tokens' frames by atomworks' own get_rf2aa_atom_frames, the confidence
+    # losses against ConfidenceLoss, the symmetry resolution against its two modules on a prediction with copies swapped)
+    if [ -x "$HOME/venv_rf3/bin/python" ]; then
+      "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_frames.py $ks > /dev/null
+      mkdir -p $ks/case && run grad/test-of3loss --input=$ks/input --out=$ks/case --frames=$ks/frames.txt
+      run "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_loss_reference.py $ks/case
     else echo "== rf3_loss_reference.py: no ~/venv_rf3 (foundry and atomworks) here"; fi
     ex=grad/data/train-6mrr-$2
     mkdir -p $ex
@@ -283,6 +287,17 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=60 --samples=4 --lr=1e-4 --warmup=1 --smoke
     run grad/train-rf3-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
     run grad/train-rf3 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
+    # its confidence stage on 6OIM trimmed (a covalent ligand: its frames rf3_frames.py's): the smoke (on the training
+    # losses - its targets are its own 1-4-cycle rollouts, where the fixed measurement runs 4 - and the held tensors byte
+    # for byte) and the whole step against central differences, two rollout samples
+    if [ -x "$HOME/venv_rf3/bin/python" ]; then
+      ko=grad/data/rf3-6oim
+      [ -f $ko/example.txt ] || { mkdir -p $ko && zstd -dqf grad/fixtures/6oim-trim.cif.zst -o $ko/6oim-trim.cif &&
+                                  "$HOME/venv/bin/python" grad/make_of3_example.py $ko/6oim-trim.cif $ko --family=$2 --whole > /dev/null &&
+                                  "$HOME/venv_rf3/bin/python" -W ignore grad/rf3_frames.py $ko > /dev/null; }
+      run grad/train-rf3 --bundle=$1 --examples=$ko/example.txt --stage=confidence --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+      run grad/train-rf3-f64 --bundle=$1 --examples=$ko/example.txt --stage=confidence --samples=2 --steps=0 --check-step=0
+    fi
   fi
   # Mol-1's recipe (train-mol1, recipe_mol1.h: Protenix's, Mol-1 being its fork), its PairMixer trunk composed by the
   # core: the composition check against cuda/af3's runTrunk, the smoke and the bf16 trunk against a TF32 control on 6MRR

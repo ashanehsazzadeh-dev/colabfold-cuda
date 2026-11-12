@@ -34,6 +34,7 @@ struct PermInput {
   // a ligand's, its centre slot (-1 none); per slot its name; the truth and its resolved mask
   int n = 0, dense = 0;
   std::vector<int> ent, sym, asym, molTok, ri, centre;
+  std::vector<int> keyAsym;                // (the files' chain for a token - Example::keyAsym; empty: asym)
   std::vector<char> ligand;
   std::vector<std::string> name;           // [n * dense], "" where no atom
   std::vector<double> xt, gm;

@@ -17,15 +17,17 @@
 #include "of3loss.h"
 #include "pxloss.h"
 #include "rf3loss.h"
+#include "rf3sym.h"
 
 static void put(const std::string& path, const std::vector<double>& v) {
   std::ofstream f(path, std::ios::binary); f.write((const char*)v.data(), v.size() * 8);
 }
 
 int main(int argc, char** argv) {
-  std::string input, out, bondsPath;
+  std::string input, out, bondsPath, framesPath;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bonds=", 8)) bondsPath = argv[i] + 8;
+    else if (!strncmp(argv[i], "--frames=", 9)) framesPath = argv[i] + 9;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
   }
@@ -174,6 +176,76 @@ int main(int argc, char** argv) {
     }
     const auto start = rf3::noiseStart(L, std::vector<int>(as, as + n), xt, gmS);
     put(out + "/gmS.bin", gmS); put(out + "/rf3Start.bin", start);
+    // RF3's confidence losses (rf3loss.h) - its frames the polymers' by name and --frames='s (rf3_frames.py) for the
+    // atomised tokens - on the case's prediction and truth, 50 / 64 / 64 / 2 bins
+    if (!framesPath.empty()) {
+      std::vector<std::array<int, 4>> lf;
+      { std::ifstream f(framesPath); std::array<int, 4> q; while (f >> q[0] >> q[1] >> q[2] >> q[3]) lf.push_back(q); }
+      const auto F = rf3::frames(L, M.i("batch.refAtomNameChars"), lf);
+      auto lPl50 = gauss(A * 50), lRs2 = gauss(A * 2), lPde64 = gauss((size_t)n * n * 64), lPae64 = gauss((size_t)n * n * 64);
+      std::vector<double> g1(lPl50.size(), 0), g2(lPde64.size(), 0), g3(lPae64.size(), 0), g4(lRs2.size(), 0);
+      const double pl = rf3::plddtLoss(L, x, xt, gm, lPl50.data(), 50, 1, g1.data());
+      const double pd = rf3::pdeLoss(L, x, xt, gm, lPde64.data(), 64, 1, g2.data());
+      const double pa = rf3::paeLoss(F, n, x, xt, gm, lPae64.data(), 64, 1, g3.data());
+      const double rs = rf3::resolvedLoss(L, gm, lRs2.data(), 1, g4.data());
+      int framed = 0; for (int t = 0; t < n; ++t) framed += F.has[t];
+      printf("RF3's confidence: pLDDT %.6f PDE %.6f PAE %.6f resolved %.6f (%d of %d tokens framed)\n", pl, pd, pa, rs, framed, n);
+      std::vector<double> fr((size_t)n * 5, -1);
+      for (int t = 0; t < n; ++t) { fr[t * 5] = F.has[t]; for (int k = 0; k < 3; ++k) fr[t * 5 + 1 + k] = F.f[t][k]; fr[t * 5 + 4] = F.ca[t]; }
+      put(out + "/rf3Frames.bin", fr);
+      put(out + "/lPl50.bin", lPl50); put(out + "/lRs2.bin", lRs2); put(out + "/lPde64.bin", lPde64); put(out + "/lPae64.bin", lPae64);
+      put(out + "/gPl50.bin", g1); put(out + "/gPde64.bin", g2); put(out + "/gPae64.bin", g3); put(out + "/gRs2.bin", g4);
+      put(out + "/rf3Conf.bin", {pl, pd, pa, rs});
+      // ...and its symmetry resolution (rf3sym.h): the prediction with the heme's two copies swapped and a symmetric
+      // pair of atoms swapped in some residues, the automorphism groups those residues' (the same groups to both sides)
+      of3::PermInput P;
+      P.n = n; P.dense = dense; P.xt = xt; P.gm = gm;
+      const int* ent = M.i("batch.features.entityId"); const int* ri = M.i("batch.features.residueIndex"); const int* nmc = M.i("batch.refAtomNameChars");
+      P.ent.assign(ent, ent + n); P.asym.assign(as, as + n); P.ri.assign(ri, ri + n); P.sym.assign(n, 0);
+      P.name.assign(A, "");
+      for (size_t i = 0; i < A; ++i) if (L.exists[i]) for (int q = 0; q < 4; ++q) { const int ch = nmc[i * 4 + q]; if (ch > 0) P.name[i] += (char)(ch + 32); }
+      const int* aat = M.i("batch.aatype");
+      const std::map<int, std::vector<std::pair<std::string, std::string>>> swaps = {
+        {3, {{"OD1", "OD2"}}}, {6, {{"OE1", "OE2"}}}, {13, {{"CD1", "CD2"}, {"CE1", "CE2"}}}, {18, {{"CD1", "CD2"}, {"CE1", "CE2"}}}, {1, {{"NH1", "NH2"}}}};
+      std::vector<double> xs = x;
+      int swapped = 0, groupsMade = 0;
+      for (int t = 0; t < n; ++t) {
+        if (L.atomized[t] || !swaps.count(aat[t])) continue;
+        std::vector<std::string> id, alt;
+        for (auto& [a1, a2] : swaps.at(aat[t])) { id.push_back(a1); id.push_back(a2); alt.push_back(a2); alt.push_back(a1); }
+        bool all = true; for (auto& nm : id) { bool f = false; for (int k = 0; k < dense; ++k) f = f || P.name[(size_t)t * dense + k] == nm; all = all && f; }
+        if (!all) continue;
+        P.perms[{as[t], ri[t]}] = {id, alt}; ++groupsMade;
+        if (t % 3 == 0) {   // (a third of them swapped in the prediction)
+          auto at = [&](const std::string& nm) { for (int k = 0; k < dense; ++k) if (P.name[(size_t)t * dense + k] == nm) return (size_t)t * dense + k; return (size_t)0; };
+          for (auto& [a1, a2] : swaps.at(aat[t])) { const size_t i1 = at(a1), i2 = at(a2); for (int q = 0; q < 3; ++q) std::swap(xs[i1 * 3 + q], xs[i2 * 3 + q]); }
+          ++swapped;
+        }
+      }
+      // (two pairs of interchangeable copies swapped in the prediction: the Mg ions, chains 9 and 10, and two of the
+      // Na ions, 12 and 13)
+      std::vector<int> c7, c8;
+      for (auto [ca, cb] : std::vector<std::pair<int, int>>{{9, 10}, {12, 13}}) {
+        std::vector<int> ta, tb; for (int t = 0; t < n; ++t) { if (as[t] == ca) ta.push_back(t); if (as[t] == cb) tb.push_back(t); }
+        if (ta.size() != tb.size()) { fprintf(stderr, "chains %d and %d are not copies\n", ca, cb); return 1; }
+        for (size_t u = 0; u < ta.size(); ++u) for (int k = 0; k < dense; ++k)
+          for (int q = 0; q < 3; ++q) std::swap(xs[((size_t)ta[u] * dense + k) * 3 + q], xs[((size_t)tb[u] * dense + k) * 3 + q]);
+        if (c7.empty()) { c7 = ta; c8 = tb; }
+      }
+      std::vector<int> keepAll(n); for (int t = 0; t < n; ++t) keepAll[t] = t;
+      std::vector<double> xtR(A * 3, 0), gmR(A, 0);
+      rf3sym::subunits(P, keepAll, xs, xtR, gmR);
+      std::vector<double> xtS = xtR, gmS2 = gmR;
+      std::vector<char> exs(A); for (size_t i = 0; i < A; ++i) exs[i] = L.exists[i];
+      const auto G = rf3sym::groups(P, keepAll);
+      rf3sym::residues(G, exs, xs, xtR, gmR);
+      printf("RF3's symmetry: %d residue groups (%d swapped in the prediction), two pairs of ion copies swapped\n", groupsMade, swapped);
+      std::vector<double> gflat;   // (each group: its permutation count, its length, then the rows)
+      for (const auto& g : G) { gflat.push_back((double)g.size()); gflat.push_back((double)g[0].size()); for (const auto& row : g) for (int v : row) gflat.push_back(v); }
+      put(out + "/symX.bin", xs); put(out + "/symSub.bin", xtS); put(out + "/symSubGm.bin", gmS2); put(out + "/symRes.bin", xtR); put(out + "/symResGm.bin", gmR);
+      put(out + "/symGroups.bin", gflat);
+      put(out + "/entity.bin", std::vector<double>(ent, ent + n));
+    }
   }
   // Protenix's own: the bond loss (scale 1: its gradient that of the noise-weighted value) and the PAE
   {
