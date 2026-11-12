@@ -315,6 +315,44 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       return (size_t)perSm < 2 * (transitionUpSmem<256, 8>() + 1024);
     }();
+    // ...and on a card with FP8 tensor instructions (fp8Tensor: a GB10) the gated rows written e4m3 and the second GEMM in
+    // FP8 (fp8GemmTN, accumulating into the bf16 pair): half the bytes of the [rows, I] rows both ways - the GEMM and the
+    // widening are memory-bound there. W2 is held e4m3 transposed (the TN layout an FP8 GEMM takes) at a per-tensor scale
+    // (448 / max|W2|: its ~0.04 weights would otherwise sit in e4m3's subnormals), undone by alpha; the gated rows unscaled,
+    // as the triangle's FP8 operands are. LOCALFOLD_EF2_TRANS_FP8=0 keeps bf16.
+    static const bool f8 = fp8Tensor() && (!getenv("LOCALFOLD_EF2_TRANS_FP8") || atoi(getenv("LOCALFOLD_EF2_TRANS_FP8")) != 0);
+    if (mid && f8) {
+      using F8 = __nv_fp8_e4m3;
+      struct W8 { const F8* w; float alpha; };
+      static std::map<std::string, W8> w8Cache;
+      static const bool w8Hook = (FORGET_HOOKS.push_back([] { w8Cache.clear(); }), true);
+      (void)w8Hook;
+      auto wit = w8Cache.find(Tn);
+      if (wit == w8Cache.end()) {
+        std::vector<float> w2((size_t)I * C);
+        CK(cudaMemcpy(w2.data(), F(Tn + "transition2"), w2.size() * 4, cudaMemcpyDeviceToHost));   // [I][C]
+        float amax = 0.f; for (float v : w2) amax = std::max(amax, std::fabs(v));
+        const float sc = amax > 0.f ? 448.f / amax : 1.f;
+        std::vector<F8> t((size_t)C * I);
+        for (int i = 0; i < I; ++i) for (int c = 0; c < C; ++c) t[(size_t)c * I + i] = F8(w2[(size_t)i * C + c] * sc);
+        F8* d = wpool<F8>(t.size());
+        CK(cudaMemcpy(d, t.data(), t.size(), cudaMemcpyHostToDevice));
+        wit = w8Cache.emplace(Tn, W8{d, 1.f / sc}).first;
+      }
+      constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
+      size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
+      F8* gm = scratch<F8>("ftr.g8", std::min(P, chunkM) * I);
+      static bool attrF = false;
+      if (!attrF) { smemAttr((transitionUpK<256, WU, 16, 4, B16, F8, 2>), (int)smemM); attrF = true; }
+      for (size_t r0 = 0; r0 < P; r0 += chunkM) {
+        size_t r = std::min(chunkM, P - r0);
+        B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+        transitionUpK<256, WU, 16, 4, B16, F8, 2><<<(unsigned)((r + R - 1) / R), 32 * WU, smemM, STREAM>>>(
+          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, gm, r, I);
+        fp8GemmTN(C, (int)r, I, wit->second.alpha, wit->second.w, I, 0, gm, I, 0, rows, C, 0, 1, CUDA_R_16BF, 1.f);
+      }
+      return;
+    }
     if (mid) {
       constexpr size_t smemM = transitionUpSmem<256, WU, 16, 4>();
       size_t chunkM = transitionUpChunkRows<256, WU, 16, 4>(smemM, budget / (2 * (size_t)I));
