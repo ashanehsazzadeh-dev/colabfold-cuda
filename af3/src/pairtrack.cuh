@@ -1365,8 +1365,10 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
         // fit and previously fell back to the unfused 4-pass path (~112 ms/pass = ~450 ms/fold on intellifold2); the 8-warp
         // 16-column 4-round form (96.5 KB) runs on-chip at 72.3 ms/pass and is byte-identical (with FP8 triangle and direct
         // bf16/transposed grid attention, intellifold2 5CAJ trunk on RTX PRO 6000: 1513.6 -> 1292.8 ms cold, 1482.3 -> 1265.7 ms warm).
-        auto runUp = [&](auto wuTag, auto ncTag, auto xrTag) {
+        auto runUp = [&](auto wuTag, auto ncTag, auto xrTag, auto mbTag) {
           constexpr int WU = decltype(wuTag)::value, NC = decltype(ncTag)::value, XR = decltype(xrTag)::value, R = 16 * WU;
+          constexpr int MB = decltype(mbTag)::value > 0 ? decltype(mbTag)::value
+                           : (CC <= 256 && WU == 8 && XR == 1) ? 2 : 1;      // (transitionUpK's own default)
           constexpr size_t smem = transitionUpSmem<CC, WU, NC, XR>();
           const size_t full = std::min<size_t>(rows * I, (size_t)1 << 29);
           const size_t budget = (!shortPair("lean.transition", rows, C) && lever("tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
@@ -1377,10 +1379,10 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
             using B16 = __nv_bfloat16;
             B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
             static LF_TLS bool attr = false;
-            if (!attr) { smemAttr((transitionUpK<CC, WU, NC, XR, B16, B16>), (int)smem); attr = true; }
+            if (!attr) { smemAttr((transitionUpK<CC, WU, NC, XR, B16, B16, MB>), (int)smem); attr = true; }
             for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
               size_t r = std::min(rowsPer, rows - r0);
-              transitionUpK<CC, WU, NC, XR, B16, B16><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
+              transitionUpK<CC, WU, NC, XR, B16, B16, MB><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
                 pairRow(x, r0, C), W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1t, gated, r, I);
               linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
             }
@@ -1388,29 +1390,39 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
           }
           half* gated = scratch<half>("tr.gated", std::min(rowsPer, rows) * I);
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttr((transitionUpK<CC, WU, NC, XR>), (int)smem); attr = true; }
+          if (!attr) { smemAttr((transitionUpK<CC, WU, NC, XR, float, half, MB>), (int)smem); attr = true; }
           for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
             size_t r = std::min(rowsPer, rows - r0);
-            transitionUpK<CC, WU, NC, XR><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
+            transitionUpK<CC, WU, NC, XR, float, half, MB><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
               x + r0 * C, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"), w1t, gated, r, I);
             linear<half, float>(gated, into(x) + r0 * C, r, I, C, pre + ".transition2", false, 1.f);
           }
         };
-        static const int form = getenv("LOCALFOLD_TRANS_UP_FORM") ? atoi(getenv("LOCALFOLD_TRANS_UP_FORM")) : 0;
-        if (form == 4 && fitsSmem(transitionUpSmem<CC, 4, 16, 1>()))
-          runUp(std::integral_constant<int, 4>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
+        using I0 = std::integral_constant<int, 0>;
+        // A ~100 KB-an-SM card (a GB10: 102,400 bytes) holds ONE block of the 8-warp 32-column form at 256 channels
+        // (67.6 KB), which fitsSmem alone still picks: there the 16-column 4-round form held to 128 registers (MINB 2,
+        // 33 KB) runs two. Byte-identical (the same k order). LOCALFOLD_TRANS_UP_FORM=842 forces it, 1 the 8-warp form.
+        static const int form = getenv("LOCALFOLD_TRANS_UP_FORM") ? atoi(getenv("LOCALFOLD_TRANS_UP_FORM")) : [] {
+          int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
+          CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
+          return (size_t)perSm < 2 * (transitionUpSmem<256, 8, 32, 1>() + 1024) ? 842 : 0;
+        }();
+        if (form == 842 && CC == 256 && fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
+          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+        else if (form == 4 && fitsSmem(transitionUpSmem<CC, 4, 16, 1>()))
+          runUp(std::integral_constant<int, 4>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, I0{});
         else if (form == 84 && fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, I0{});
         else if (form == 88 && fitsSmem(transitionUpSmem<CC, 8, 16, 8>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
+          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{}, I0{});
         else if (fitsSmem(transitionUpSmem<CC, 8, 32, 1>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{});
+          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{}, I0{});
         else if (fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});
+          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, I0{});
         else if (fitsSmem(transitionUpSmem<CC, 8, 16, 8>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
+          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{}, I0{});
         else
-          runUp(std::integral_constant<int, 4>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
+          runUp(std::integral_constant<int, 4>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, I0{});
       });
       return;
     }
