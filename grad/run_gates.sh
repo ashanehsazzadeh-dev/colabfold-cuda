@@ -253,6 +253,11 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       # conditioning drawn, its module's gradients through the map)
       run grad/train-boltz2-f64 --bundle=$1 $src --examples=$ex/example.txt --steps=0 --check-step=0 --pocket-prop=0.9 --contact-prop=0.9
       run grad/train-boltz2-f64 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=0 --check-step=0
+      # ...the confidence stage with the conditioning drawn (its proportions 0 by default): into the trunk and the
+      # head's own contact_conditioning, the head's gradients through the map
+      run grad/train-boltz2-f64 --bundle=$1 $src --stage=confidence --examples=$ex/example.txt --steps=0 --check-step=0 --pocket-prop=0.9 --contact-prop=0.9
+      # ...and its bf16 trunk (the default) against float32, held to a TF32 control
+      run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=0 --check-bf16=0
     fi
   fi
   # Protenix's recipe (train-protenix, recipe_protenix.h): OpenFold3's losses against Protenix's own (protenix/model/loss.py,
@@ -282,6 +287,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
     run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
     run grad/train-protenix-f64 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-step=0
+    run grad/train-protenix --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
 done
 run grad/test-atom-f64

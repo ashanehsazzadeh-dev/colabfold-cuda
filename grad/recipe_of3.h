@@ -28,8 +28,9 @@ struct Of3Recipe {
   // (initial_training.yml: use_conditioning_prob 0.8 - the diffusion conditioning on the trunk outputs - and
   // use_confidence_emb_prob 0.8 - the trunk pair into the confidence head; model_config.py's 1.0 is inference's)
   double conditioningProb = 0.8, confidenceEmbProb = 0.8;
-  // (float32 by default: the references train bf16-mixed, but this port's bf16 trunk is not torch's autocast - --check-bf16 reads 0.036 on 6MRR and 0.25 on 1BRS against float32 - so --bf16 is a choice, not the recipe)
-  bool bf16Trunk = false, bf16Confidence = false;
+  // (the trunk bf16, as the references train bf16-mixed: --check-bf16 holds it within 16x of a TF32 control - 9.7x on
+  // 6MRR, 10.5x on 1BRS; the confidence head float32 unless --bf16-confidence; --fp32 for float32 throughout)
+  bool bf16Trunk = true, bf16Confidence = false;
   bool conformerPool = true;   // (a fresh conformer a featurisation: one of the example's pool)
   int noisedUnresolved = 0;   // (an unresolved atom's noisy input 0: xl_noisy * atom_mask; see the core's noising)
   static constexpr double distWeight = 3e-2, confWeight = 1e-4;
@@ -132,6 +133,8 @@ struct Of3Recipe {
   void upload(Ex&, Dev&) const {}
   void pairInit(Dev&, g::real*, int) const {}
   void pairInitBackward(Dev&, const g::real*) const {}
+  void confPairInit(Dev&, g::real*, int) const {}
+  void confPairInitBackward(Dev&, const g::real*) const {}
   Ex begin(const Example& full, const Example& e, const of3::Layout&, std::mt19937_64&, bool) const {
     Ex x;
     x.confOn = full.resolution >= 0.1 && full.resolution <= 4.0 && full.set == "pdb";

@@ -384,7 +384,12 @@ struct DualScope {
   }
 };
 // what the re-embedding and the split heads read (null where a head has neither)
-struct ConfidenceBatch { const int *ri, *ti, *asym, *ent, *sym; const real *bonds, *orders; };
+struct ConfidenceBatch {
+  const int *ri, *ti, *asym, *ent, *sym; const real *bonds, *orders;
+  // (a recipe's own term on the re-embedded pair, and its backward: Boltz-2's contact conditioning)
+  std::function<void(real*)> pairTerm = {};
+  std::function<void(const real*)> pairTermBackward = {};
+};
 struct ConfidenceSave {
   real *l, *r, *sq, *pair0, *single0, *clamped, *sym, *xn, *pn, *sn;
   int* bin;
@@ -425,6 +430,7 @@ inline ConfidenceSave confidenceForward(ConfidenceHead& h, const real* trunkPair
     s.p2 = ARENA.get((size_t)n * h.C); h.prodIn2.forward(s.sIn, s.p2, n);
     confPairInitK<<<blocks(nn * h.C), 256, 0, STREAM>>>(s.pairs[0], s.l, s.r, s.bin, s.sq, pairMask, h.distW.w, nullptr, n, h.C);
     reembedTermsK<<<blocks(nn * h.C), 256, 0, STREAM>>>(s.pairs[0], cb.bonds, cb.orders, h.bondW.w, h.bondType.w, h.unspecified.w, nn, h.C);
+    if (cb.pairTerm) cb.pairTerm(s.pairs[0]);
     Scratch sc;
     real* prod = ARENA.get(nn * h.C);
     outerRowsK<<<blocks(nn * h.C), 256, 0, STREAM>>>(s.p1, s.p2, prod, n, h.C);
@@ -536,6 +542,7 @@ inline void confidenceBackward(ConfidenceHead& h, const ConfidenceSave& s, const
   if (h.reembed) {
     confPairInitBwdW(dz, s.bin, s.sq, pairMask, h.distW.g, nullptr, n, h.C, h.bins);
     reembedTermsBwdK<<<dim3(432, (h.C + 127) / 128), 128, 0, STREAM>>>(dz, cb.bonds, cb.orders, h.bondW.g, h.bondType.g, h.unspecified.g, nn, h.C);
+    if (cb.pairTermBackward) cb.pairTermBackward(dz);
     {
       Scratch sc;
       real* prod = ARENA.get(nn * h.C);

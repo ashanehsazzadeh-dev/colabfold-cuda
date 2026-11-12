@@ -34,7 +34,7 @@ struct Boltz2Recipe {
   // the recycle count from RandomState(global_step))
   bool skipIdle = true, clipAfterMean = true, emaWarm = true, cyclesPerStep = true;
   double conditioningProb = 1, confidenceEmbProb = 1;   // (no conditioning dropped)
-  bool bf16Trunk = false, bf16Confidence = false;   // (float32 by default, as recipe_of3.h says why)
+  bool bf16Trunk = true, bf16Confidence = false;   // (the trunk bf16, as recipe_of3.h says why)
   bool conformerPool = true;   // (featurizerv2_train.py: a random conformer of the molecule's a residue)
   int noisedUnresolved = 2;   // (centred on the resolved atoms, then on every real one, all noised)
   std::string stage = "structure";
@@ -51,14 +51,17 @@ struct Boltz2Recipe {
 
   int cropAtoms = 3456;   // (structurev2.yaml's max_atoms)
   b2contact::Options condOpt;
+  bool pocketSet = false, contactSet = false;
   bool arg(const char* a) {
     if (!strncmp(a, "--stage=", 8)) { stage = a + 8; return true; }
     if (!strncmp(a, "--crop-atoms=", 13)) { cropAtoms = atoi(a + 13); return true; }
     if (!strcmp(a, "--templates")) { useTemplates = true; return true; }
     // (structurev2.yaml's binder_pocket_conditioned_prop and contact_conditioned_prop, 0.15 each)
     // (each a "while random() < prop" loop, Boltz's own: at 1 or more it never ends)
-    if (!strncmp(a, "--pocket-prop=", 14)) { condOpt.pocketProp = prop(a, a + 14); return true; }
-    if (!strncmp(a, "--contact-prop=", 15)) { condOpt.contactProp = prop(a, a + 15); return true; }
+    // (the confidence stage's are 0 - no Boltz-2 confidence config is published, and trainingv2.py's DataConfig
+    // defaults both to 0.0 - unless given)
+    if (!strncmp(a, "--pocket-prop=", 14)) { condOpt.pocketProp = prop(a, a + 14); pocketSet = true; return true; }
+    if (!strncmp(a, "--contact-prop=", 15)) { condOpt.contactProp = prop(a, a + 15); contactSet = true; return true; }
     return false;
   }
   static double prop(const char* a, const char* v) {
@@ -72,7 +75,7 @@ struct Boltz2Recipe {
     }
     if (stage != "structure" && stage != "confidence") { fprintf(stderr, "%s: --stage=%s: structure or confidence\n", prog, stage.c_str()); return false; }
     structure = stage == "structure"; confidence = !structure;
-    if (confidence) { maxLr = 1e-3; confWeight = 0.3; }
+    if (confidence) { maxLr = 1e-3; confWeight = 0.3; if (!pocketSet) condOpt.pocketProp = 0; if (!contactSet) condOpt.contactProp = 0; }
     return true;
   }
   // AtomDiffusion.sample: N levels then a 0 (tail), the noisy copy rigid-aligned onto each answer before the step
@@ -122,6 +125,16 @@ struct Boltz2Recipe {
       });
       cc0 = cc;
       for (g::Param* p : {&cc0.unspecified, &cc0.unselected, &cc0.W, &cc0.b}) p->g = dzeros(p->n);
+      // ...and the confidence head's own (confidencev2.py: z_norm(z) + rel_pos + token_bonds + token_bonds_type +
+      // contact_conditioning(feats), the same features the trunk's reads)
+      k = 0;
+      g::forEachParam(ccC, "confidence_module.contact_conditioning.", [&](const std::string& name, g::Param& p, size_t len, bool) {
+        const int i = o.bm.index(name);
+        if (i < 0 || o.bm.params[i].n != len) { fprintf(stderr, "%s: --source carries no %s [%zu]\n", prog, name.c_str(), len); exit(1); }
+        p.name = name; p.n = len; p.w = o.bm.params[i].w; p.g = dzeros(len); ccCIdx[k++] = i;
+      });
+      ccC0 = ccC;
+      for (g::Param* p : {&ccC0.unspecified, &ccC0.unselected, &ccC0.W, &ccC0.b}) p->g = dzeros(p->n);
     }
     if (!o.hasResolved) { fprintf(stderr, "%s: Boltz-2's confidence loss reads the resolved head, which this bundle lacks\n", prog); return false; }
     printf("Boltz-2's losses (boltz2loss.h): weight decay 0.003 on %d of %zu tensors, the B-factor head %d bins\n", decayed, o.ps.all.size(), bfBins);
@@ -219,8 +232,9 @@ struct Boltz2Recipe {
     // the pocket / contact conditioning (featurizerv2_train.py process_token_features, boltz2contact.h: pocket 0.15,
     // contact 0.15, cutoffs 4-20, geometric p 0.3) - in training, the structure stage's (structurev2.yaml); where
     // Boltz's sampler raises (a chain with no resolved atom) its dataset serves another example, here this one
-    // unconditioned (counted)
-    if (draw && structure) {
+    // unconditioned (counted); the confidence stage draws only when asked (its proportions 0 by default), the drawn
+    // conditioning into the trunk and the head both
+    if (draw && (condOpt.pocketProp > 0 || condOpt.contactProp > 0)) {
       std::vector<int> chain(e.n), mol(e.n); std::map<int, int> at;
       for (int t = 0; t < e.n; ++t) {
         if (!at.count(e.asym[t])) { const int k = (int)at.size(); at[e.asym[t]] = k; }
@@ -239,8 +253,9 @@ struct Boltz2Recipe {
   // is its own pairs' alone; the module's gradients kept apart and added after the scatter)
   mutable long conditioned = 0, raised = 0;
   mutable g::ContactConditioning cc, cc0;      // (cc0: the all-unspecified input's, the port's own add, subtracted)
-  int ccIdx[6] = {-1, -1, -1, -1, -1, -1};
-  mutable bool ccStepped = false;
+  mutable g::ContactConditioning ccC, ccC0;    // (the confidence head's, confidence_module.contact_conditioning)
+  int ccIdx[6] = {-1, -1, -1, -1, -1, -1}, ccCIdx[6] = {-1, -1, -1, -1, -1, -1};
+  mutable bool ccStepped = false, ccCStepped = false;
   // (the two inputs on the device, reused - their buffers grow and are kept - and d.recipeData marking a conditioned example)
   mutable g::ContactInput cin, cin0;
   void upload(Ex& x, Dev& d) const {
@@ -263,6 +278,21 @@ struct Boltz2Recipe {
     if (!d.recipeData) return;
     g::contactBackward(cc, cin, dz); g::contactBackward(cc0, cin0, dz);
     ccStepped = true;
+  }
+  // (the confidence head's: its re-embedding adds encoding_unspecified to every pair, so again the difference)
+  void confPairInit(Dev& d, g::real* z, int n) const {
+    if (!d.recipeData) return;
+    g::Scratch sc;
+    const size_t m = (size_t)n * n * ccC.C;
+    g::real* sub = g::ARENA.zeros(m);
+    g::contactForward(ccC, cin, z);
+    g::contactForward(ccC, cin0, sub);
+    contactSubK<<<g::blocks(m), 256, 0, STREAM>>>(z, sub, m);
+  }
+  void confPairInitBackward(Dev& d, const g::real* dz) const {
+    if (!d.recipeData) return;
+    g::contactBackward(ccC, cin, dz); g::contactBackward(ccC0, cin0, dz);
+    ccCStepped = true;
   }
   // the B-factor head on the trunk's single (bfactor_module, a Linear; its input not detached), on the host in float64 -
   // the trunk's cotangent returned for the backward, the head's own gradients kept for after the scatter
@@ -338,16 +368,21 @@ struct Boltz2Recipe {
   }
   // the B-factor head's own gradients, which no port tensor carries
   void afterScatter() {
-    if (ccStepped) {   // (the conditioning's gradients: cc's less cc0's, into the map's tensors)
-      g::Param* mine[4] = {&cc.unspecified, &cc.unselected, &cc.W, &cc.b};
-      g::Param* port[4] = {&cc0.unspecified, &cc0.unselected, &cc0.W, &cc0.b};
+    // (the conditioning's gradients: the module's less the all-unspecified input's, into the map's tensors - the trunk's
+    // and the confidence head's)
+    const auto drain = [&](g::ContactConditioning& a, g::ContactConditioning& b, const int* idx, bool& stepped) {
+      if (!stepped) return;
+      g::Param* mine[4] = {&a.unspecified, &a.unselected, &a.W, &a.b};
+      g::Param* port[4] = {&b.unspecified, &b.unselected, &b.W, &b.b};
       for (int k = 0; k < 4; ++k) {
-        contactDiffAddK<<<g::blocks(mine[k]->n), 256, 0, STREAM>>>(os->bm.params[ccIdx[k]].g, mine[k]->g, port[k]->g, mine[k]->n);
+        contactDiffAddK<<<g::blocks(mine[k]->n), 256, 0, STREAM>>>(os->bm.params[idx[k]].g, mine[k]->g, port[k]->g, mine[k]->n);
         GK(cudaMemsetAsync(mine[k]->g, 0, mine[k]->n * sizeof(g::real), STREAM));
         GK(cudaMemsetAsync(port[k]->g, 0, port[k]->n * sizeof(g::real), STREAM));
       }
-      ccStepped = false;
-    }
+      stepped = false;
+    };
+    drain(cc, cc0, ccIdx, ccStepped);
+    drain(ccC, ccC0, ccCIdx, ccCStepped);
     if (bfGradW.empty()) return;
     const std::pair<int, std::vector<double>*> heads[2] = {{bfW, &bfGradW}, {bfB, &bfGradB}};
     for (const auto& [i, h] : heads) {

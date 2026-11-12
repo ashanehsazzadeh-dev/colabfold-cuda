@@ -120,7 +120,8 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   between its two runs. And a weight multiplying a large input curves at the step (the B-factor head on Boltz-2's
   unnormalised trunk single read 0.5% off) - so an entry still off is retried with Richardson's extrapolation. Boltz-2's
   `--pocket-prop` / `--contact-prop` refuse 1: its sampler draws another constraint while random() < the proportion.
-- **precision stays float32 by default for all three** - a choice now, not a defect: the bf16 gap was the check.
+- **precision: the trunk in bf16 by default for all three** (the references train bf16-mixed; `--fp32` for float32
+  throughout, the confidence head float32 unless `--bf16-confidence`) - once the bf16 gap turned out to be the check.
   `--check-bf16` read 0.036 on 6MRR and 0.2-0.8 on 1BRS against a 0.05 bar, and none of it was a kernel. 🔴 **Three
   things, each measured.** (1) The truth's permutation against the mini-rollout is a discrete choice (each symmetric
   side chain's labelling) that 8-bit noise tips on a 597-token entry - a different target, not bf16's error - so the
@@ -250,8 +251,8 @@ and final zeros, a gating bias 1 and an adaptive-zero gate's -2, LayerNorms 1 an
 its name is, its fan-in recorded where the module builds the linear). The heads' final projections being zero, every
 cross entropy starts at log(bins) exactly - distogram, PAE and PDE 4.1589, pLDDT 3.912, resolved 0.693, as read - and
 from there 6MRR's mse goes 33.3 -> 12.8 in 40 steps. The Fourier noise embedding is a BUFFER in OpenFold3 (N(0, 1), U(0,
-1), never trained): it is frozen here, under either start. - **precision** - float32 by default; `--tf32` puts the GEMMs on the tensor cores (the losses agree to three digits)
-  and `--bf16` runs the trunk's 4 MSA blocks and 48 pairformer blocks on their bf16 kernels - OpenFold3 trains under
+1), never trained): it is frozen here, under either start. - **precision** - `--tf32` puts the GEMMs on the tensor cores (the losses agree to three digits),
+  and the trunk's 4 MSA blocks and 48 pairformer blocks run on their bf16 kernels by default (`--bf16`; `--fp32` turns it off) - OpenFold3 trains under
   bf16 autocast over both - the pair, MSA and single between blocks staying float32. `--check-bf16` holds every gradient
   so computed to float32's, and to a TF32 control on the same example (above, "precision"); the composition check always runs in float32. `--bf16-confidence` puts the confidence head's four
   blocks on them too, which OpenFold3 does not (it turns autocast off around the head in training): 2.3 GB less at 640
@@ -458,6 +459,12 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   `boltz2_contact_oracle.py`: the sampler 1000 of 1000 the same classes and thresholds as Boltz's under replayed draws
   (and 1000 on 1BRS), the module 1e-7 against Boltz's own on the checkpoint in float32, its float64 gradcheck 1.9e-6;
   each watched failing. The add-and-subtract into z_init is by construction, not checked by a gradient of its own.
+  The confidence head's own `confidence_module.contact_conditioning` (confidencev2.py adds it to the re-embedded pair,
+  from the same features) takes the drawn conditioning too, the same way on the map's tensors. Boltz-2's structure stage
+  never runs the head (`confidence_prediction: false`), and no Boltz-2 confidence config is published, so that stage's
+  proportions are trainingv2.py's DataConfig default, 0 - every pair UNSPECIFIED, which the port's `encoding_unspecified`
+  already was - unless `--pocket-prop` / `--contact-prop` are given. Whole step against central differences in float64,
+  the confidence stage conditioned (0.9 each): 27 tensors, worst 2.0e-7, the head's encoder, bias and unselected among them.
 - **Boltz-2** - composed here too: its target_feat (the encoder's columns plus six token tables, `targetFeatAtomOnly`)
   and its fused template features (each slot's sparse feature rows, cropped with the rest; training's template draw
   keeps k = U{0..l} of the real slots whole, the rest weighing zero - a fused row carries both residues' restypes

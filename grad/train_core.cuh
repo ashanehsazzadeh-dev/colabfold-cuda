@@ -840,7 +840,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   std::string valPath; int valEvery = 0, valSamples = 5, valSteps = 200, valCrop = 1 << 30; unsigned seed = 1; bool smoke = false, ckpt = true;
   int maxKept = 1 << 30;   // --max-kept-saves=N: at most N pairformer blocks' saves kept past the forward (0: every block recomputed - OpenFold3's blocks_per_ckpt 1, the memory-minimal arm)
   double lrMax = 0; long warmup = -1;
-  bool samplesSet = false, lrSet = false, precisionSet = false;
+  bool samplesSet = false, lrSet = false, trunkSet = false, confidenceSet = false;
   for (int i = 1; i < argc; ++i) {
     auto opt = [&](const char* k) { const size_t l = strlen(k); return !strncmp(argv[i], k, l) ? argv[i] + l : nullptr; };
     if (auto v = opt("--bundle=")) bundle = v;
@@ -864,9 +864,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-ckpt")) ckpt = false;
     else if (auto v = opt("--max-kept-saves=")) maxKept = atoi(v);
     else if (!strcmp(argv[i], "--no-dropout")) dropout = false;
-    else if (!strcmp(argv[i], "--bf16")) { bf16Trunk = true; precisionSet = true; }
-    else if (!strcmp(argv[i], "--bf16-confidence")) { bf16Confidence = true; precisionSet = true; }
-    else if (!strcmp(argv[i], "--fp32")) { bf16Trunk = bf16Confidence = false; precisionSet = true; }
+    else if (!strcmp(argv[i], "--bf16")) { bf16Trunk = true; trunkSet = true; }
+    else if (!strcmp(argv[i], "--bf16-confidence")) { bf16Confidence = true; confidenceSet = true; }
+    else if (!strcmp(argv[i], "--fp32")) { bf16Trunk = bf16Confidence = false; trunkSet = confidenceSet = true; }
     else if (!strcmp(argv[i], "--mem")) MEM_REPORT = true;
     else if (!strcmp(argv[i], "--profile")) profileStep = true;   // the last step's kernels by GPU time (CUPTI, af3's profile.cuh)
     else if (!strcmp(argv[i], "--no-tc-bwd")) setTcBwd(false);   // bwdBf where bwdTc (the grid backward on tcgen05) would run
@@ -903,8 +903,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   if (crop < 0) crop = rec.crop;
   // (the recipe's global batch - OpenFold3's 256, 8 devices x 32 nodes - over the ranks)
   if (batch < 0) batch = std::max(1, rec.batch / std::max(1, world));
-  // (the recipe's precision - float32 throughout unless --bf16 / --bf16-confidence; --fp32 says so outright)
-  if (!precisionSet) { bf16Trunk = rec.bf16Trunk; bf16Confidence = rec.bf16Confidence; }
+  // (the recipe's precision - the trunk bf16, the confidence head float32 unless --bf16-confidence; --fp32 for float32 throughout)
+  if (!trunkSet) bf16Trunk = rec.bf16Trunk;
+  if (!confidenceSet) bf16Confidence = rec.bf16Confidence;
 #ifdef GRAD_F64
   bf16Trunk = bf16Confidence = false;   // (a float64 build: the references' arithmetic, no bf16 kernels)
 #endif
@@ -1665,6 +1666,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     std::vector<g::real> betaH(n * 3, 0);
     if (rollOut) for (int t = 0; t < n; ++t) if (e.pbSlot[t] >= 0) for (int p = 0; p < 3; ++p) betaH[t * 3 + p] = xp[((size_t)t * e.dense + e.pbSlot[t]) * 3 + p];
     g::af3::ConfidenceBatch cb{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders};
+    // (a recipe's own term on the head's re-embedded pair: Boltz-2's contact conditioning, confidence_module's)
+    cb.pairTerm = [&](g::real* z) { rec.confPairInit(d, z, n); };
+    cb.pairTermBackward = [&](const g::real* dz) { rec.confPairInitBackward(d, dz); };
     // (the recipe's: in training, the trunk pair into the head kept with probability confidenceEmbProb, else zero -
     // OpenFold3's use_confidence_emb_prob 0.8, model.py / head_modules.py zij * 0; a draw a step)
     std::uniform_real_distribution<double> U01(0, 1);
