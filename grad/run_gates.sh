@@ -39,6 +39,7 @@ build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu -lnccl
+build grad/train-mol1 -O2 --default-stream per-thread grad/train_mol1.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-boltz2-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_boltz2.cu -lnccl
 build grad/train-protenix-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_protenix.cu -lnccl
@@ -259,6 +260,20 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
       # ...and its bf16 trunk (the default) against float32, held to a TF32 control
       run grad/train-boltz2 --bundle=$1 $src --examples=$ex/example.txt --steps=0 --check-bf16=0
     fi
+  fi
+  # Mol-1's recipe (train-mol1, recipe_mol1.h: Protenix's, Mol-1 being its fork), its PairMixer trunk composed by the
+  # core: the composition check against cuda/af3's runTrunk, the smoke and the bf16 trunk against a TF32 control on 6MRR
+  # (its float64 step check is not gated: one entry - a narrow pairformer block's gate, 8.7e-8 - reads 1% off while
+  # every other entry holds to 1e-7 and a second Richardson level moves it further; open, in README.md)
+  if [ $2 = mol1 ]; then
+    ex=grad/data/train-6mrr-$2
+    mkdir -p $ex
+    awk '/^ATOM/ && substr($0,22,1)=="A" && (substr($0,17,1)==" " || substr($0,17,1)=="A") {
+           n=substr($0,13,4); gsub(/ /,"",n); printf "1 %d %s %s %s %s %s\n", substr($0,23,4), n, substr($0,31,8), substr($0,39,8), substr($0,47,8), substr($0,61,6) }' \
+      fixtures/6mrr-crystal.pdb > $ex/truth.txt
+    echo "$in $ex/truth.txt resolution=1.18" > $ex/example.txt
+    run grad/train-mol1 --bundle=$1 --examples=$ex/example.txt --steps=20 --samples=4 --lr=1e-4 --warmup=1 --smoke
+    run grad/train-mol1 --bundle=$1 --examples=$ex/example.txt --steps=0 --check-bf16=0
   fi
   # Protenix's recipe (train-protenix, recipe_protenix.h): OpenFold3's losses against Protenix's own (protenix/model/loss.py,
   # imported and called: a bytedance/Protenix checkout at ~/beta/protenix-src, run in ~/venv_protenix) on the kitchen sink

@@ -214,7 +214,8 @@ static Example loadExample(const std::string& line, bool padded, bool qblock) {
   applyFields(e, line);
   for (auto it = M.index.begin(); it != M.index.end();) {
     const std::string& k = it->first;
-    if (!k.compare(0, 6, "batch.") || !k.compare(0, 9, "template.") || !k.compare(0, 4, "job.") || !k.compare(0, 7, "oracle."))
+    if (!k.compare(0, 6, "batch.") || !k.compare(0, 9, "template.") || !k.compare(0, 4, "job.") || !k.compare(0, 7, "oracle.") ||
+        !k.compare(0, 7, "chiral."))   // (rf3's chirality centres: the input's, as its batch is)
       it = M.index.erase(it);
     else ++it;
   }
@@ -1039,17 +1040,32 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     b.opm.biasAfterNorm = M.flag("trunk.dialect.opmBiasAfterNorm");
     b.att.chaiMask = M.flag("trunk.dialect.chaiMsaFeatures");
   }
+  // the trunk's blocks: the pairformer's - or Mol-1's (trunk.cuh's runTrunk): its PairMixer stack at the pair's width
+  // (pairformer blocks without the triangle attention) first, then the pairformer at its own narrower width between two
+  // bias-free adapters (trunkPairIn into it, trunkPairOut back - each overwriting, not a residual); one list, each block
+  // at its own width
+  int nMix = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(nMix) + ".singleChannels")) ++nMix;
   int nPf = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(nPf) + ".singleChannels")) ++nPf;
-  if (M.has("trunk.pairMixerBlocks.0.singleChannels")) { fprintf(stderr, "%s: Mol-1's PairMixer is not composed here yet\n", PROG); return 1; }
+  nPf += nMix;
   std::vector<g::af3::Pairformer> pf(nPf);
   for (int k = 0; k < nPf; ++k) {
-    const std::string pre = "trunk.pairformerBlocks." + std::to_string(k);
+    const std::string pre = k < nMix ? "trunk.pairMixerBlocks." + std::to_string(k) : "trunk.pairformerBlocks." + std::to_string(k - nMix);
     const int Cz = (int)M.meta(pre + ".pairChannels"), Cs = (int)M.meta(pre + ".singleChannels");
-    g::af3::forEachParam(pf[k], pre, Cz, Cs, (int)M.meta(pre + ".pairAttention1.heads"), (int)M.meta(pre + ".pairAttention1.dimension"),
+    const bool grid = M.has(pre + ".pairAttention1.heads");
+    g::af3::forEachParam(pf[k], pre, Cz, Cs, grid ? (int)M.meta(pre + ".pairAttention1.heads") : 0, grid ? (int)M.meta(pre + ".pairAttention1.dimension") : 0,
                          (int)M.meta(pre + ".singleAttention.heads"), (int)M.meta(pre + ".singleAttention.dimension"),
                          (int)(M.at(pre + ".pairTransition.transition1").length / (2 * (size_t)Cz * Cz)),
                          (int)(M.at(pre + ".singleTransition.transition1").length / (2 * (size_t)Cs * Cs)),
-                         M.has(pre + ".pairAttention1.gatingQueryBias"), true, load, true, M.flag("trunk.dialect.parallelPairformer"));
+                         grid && M.has(pre + ".pairAttention1.gatingQueryBias"), true, load, grid, M.flag("trunk.dialect.parallelPairformer"));
+  }
+  g::Linear mixIn, mixOut;   // (Mol-1's adapters; Cn its pairformer's width)
+  const int Cn = nMix ? (int)M.meta("trunk.trunkPairChannels") : 0;
+  if (nMix) {
+    const int Cw = (int)M.meta("trunk.pairMixerBlocks.0.pairChannels");
+    auto adapter = [&](g::Linear& l, const char* nm, int K, int N) {
+      l.K = K; l.N = N; l.hasBias = false; l.trans = false; l.w.fanIn = K; load(nm, l.w, (size_t)K * N);
+    };
+    adapter(mixIn, "trunk.trunkPairIn", Cw, Cn); adapter(mixOut, "trunk.trunkPairOut", Cn, Cw);
   }
   // ---- the denoiser (test_af3denoise.cu's setup)
   g::af3::Denoiser dn;
@@ -1165,6 +1181,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     int n = 0, S = 0;
     bool off = false;
     g::real *tf, *zEmb, *prevPair, *prevSingle, *logits, *zIn;
+    g::real *mixOut = nullptr, *narrowOut = nullptr;   // (Mol-1: its adapters' inputs)
     std::vector<g::real*> pairs, msas, singles;
     std::vector<void*> owned;
     g::real* z(size_t k) { g::real* p = dzeros(k); owned.push_back(p); return p; }
@@ -1184,6 +1201,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       for (int k = 0; k <= nMsa + nPf; ++k) a.pairs.push_back(a.z(nn * Cz));
     for (int k = 0; k <= nMsa; ++k) a.msas.push_back(a.z((size_t)S * n * Cm));
     for (int k = 0; k <= nPf; ++k) a.singles.push_back(a.z((size_t)n * Cs));
+    if (nMix) { a.mixOut = a.z(nn * Cz); a.narrowOut = a.z(nn * Cn); }   // (Mol-1: its adapters' inputs, for their backward)
     return a;
   };
   // the trunk forward over d's current MSA rows, its saves in the arena
@@ -1250,9 +1268,17 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       pfS[k] = g::af3::pairformerForward(pf[k], dl, a.pairs[nMsa + k], a.singles[k], d.pairMask, d.pairMaskT, d.seqMask, nullptr,
                                          a.pairs[nMsa + k + 1], a.singles[k + 1], n);
       pairOut(a, nMsa + k);
+      if (nMix && k + 1 == nMix) {   // (Mol-1: the PairMixer's output kept, the pairformer's input its narrowing)
+        GK(cudaMemcpyAsync(a.mixOut, a.pairs[nMsa + k + 1], nn * Cz * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
+        mixIn.forward(a.mixOut, a.pairs[nMsa + k + 1], nn);
+      }
       if (k == 0) memPhase("pairformer block, forward");
       if (k == nPf - 1) pfSeen.perNN = (double)(g::ARENA.used - mk.used) / nn;
       if (ckpt && k < nPf - keep) g::ARENA.rewind(mk);
+    }
+    if (nMix) {   // (Mol-1: the narrow pair kept, the trunk's pair its widening)
+      GK(cudaMemcpyAsync(a.narrowOut, a.pairs[nMsa + nPf], nn * Cn * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
+      mixOut.forward(a.narrowOut, a.pairs[nMsa + nPf], nn);
     }
     g::BF16 = prevBf;
     g::af3::distogramForward(dh, a.pairs[nMsa + nPf], n, a.logits);
@@ -1998,8 +2024,20 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       g::af3::distogramBackward(dh, a.pairs[nMsa + nPf], n, dLog, dp);
       g::add(dp, dTp, nn * Cz); g::add(dsg, dTs, (size_t)n * Cs);
       if (bfDs) g::add(dsg, bfDs, (size_t)n * Cs);
+      if (nMix) {   // (Mol-1: through trunkPairOut to the narrow pair)
+        g::real* dn = g::ARENA.zeros(nn * Cn);
+        mixOut.backward(a.narrowOut, dp, dn, nn);
+        GK(cudaMemsetAsync(dp, 0, nn * Cz * sizeof(g::real), STREAM));
+        GK(cudaMemcpyAsync(dp, dn, nn * Cn * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
+      }
       pairIn(a, nMsa + nPf - 1);
       for (int k = nPf; k-- > 0;) {
+        if (nMix && k + 1 == nMix) {   // (Mol-1: through trunkPairIn back to the PairMixer's output)
+          g::Scratch sc;
+          g::real* dw = g::ARENA.zeros(nn * Cz);
+          mixIn.backward(a.mixOut, dp, dw, nn);
+          GK(cudaMemcpyAsync(dp, dw, nn * Cz * sizeof(g::real), cudaMemcpyDeviceToDevice, STREAM));
+        }
         g::Scratch sc;
         pairReady(a, nMsa + k); pairIn(a, nMsa + k - 1);
         g::real *op = g::ARENA.get(nn * Cz), *os = g::ARENA.get((size_t)n * Cs);   // (the recomputed block's outputs)

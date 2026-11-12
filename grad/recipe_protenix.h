@@ -28,6 +28,8 @@
 struct ProtenixRecipe : Of3Recipe {
   static constexpr const char* prog = "train-protenix";
   static constexpr const char* defaultFamily = "protenix2";
+  const char* wants = "protenix2";   // (the family it trains; Mol-1's recipe, a Protenix fork, sets its own)
+  const char* who = prog;
   // (train.py: the loss averaged over the step's examples and ranks, its gradient clipped once - every head in the
   // graph, so a zeroed head still steps; the recycle count from RandomState(current_step))
   ProtenixRecipe() { batch = 1; valCycles = 10; samples = 64; maxRecycles = 9; warmup = 2000; maxLr = 1e-3; confidenceDropout = 0; clipAfterMean = true; cyclesPerStep = true;
@@ -46,7 +48,7 @@ struct ProtenixRecipe : Of3Recipe {
     return false;
   }
   bool configure(const std::string& family, bool) {
-    if (family != "protenix2") { fprintf(stderr, "%s: Protenix's recipe trains protenix2 (Protenix-v2): --family=protenix2\n", prog); return false; }
+    if (family != wants) { fprintf(stderr, "%s: this recipe trains %s: --family=%s\n", who, wants, wants); return false; }
     if (stage == "initial") return true;
     if (stage != "finetune1" && stage != "finetune2" && stage != "finetune3") {
       fprintf(stderr, "%s: --stage=%s: initial, finetune1, finetune2 or finetune3\n", prog, stage.c_str()); return false;

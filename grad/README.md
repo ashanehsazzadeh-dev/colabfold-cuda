@@ -107,6 +107,33 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   and the optimisation from its published training command, `train_demo.sh` (lr 1e-3, 2,000 warmup, EMA 0.999, crop 384) -
   `train.py --model_name protenix-v2` with nothing else gives lr 1.8e-3, warmup 10, no EMA and crop 256, which read as
   unset defaults rather than a recipe.
+- **`train-mol1` (Mol-1)** (`recipe_mol1.h`): Mol-1 is a fork of Protenix - its files say so (revision bd54a05), its
+  `mol/model/loss.py` is Protenix's to the line and its `mol/runner/train.py` Protenix's trainer renamed - so its recipe
+  is `recipe_protenix.h`'s (the losses, crop, truth permutation, MSA draw and `--stage=` too) with what Mol-1 sets:
+  48 diffusion samples, N_cycle 4 (`finetune_demo.sh`; 1 + U{0..3} cycles, 4 in validation - the model's own 20 is
+  inference's), no templates and no RNA alignments (the demo's). **Its trunk is composed by the core now** (it refused
+  before): the eight PairMixer blocks at the pair's 448 channels (pairformer blocks without the triangle attention),
+  then the pairformer at 320 between the two bias-free adapters `trunkPairIn`/`trunkPairOut`, each overwriting rather
+  than adding, their inputs kept for their backward; one block list, each block at its own width. Against cuda/af3's
+  `runTrunk` on 6MRR: pair 1.0e-6, single 2.2e-7, one pass and three. Smoke 1.251 -> 0.882; the bf16 trunk 5.0x its
+  TF32 control (it needed the LayerNorm backward's register kernel at 320 and 448 channels - 10 and 14 x 32 - which
+  no width before had used: bf16 refused it, now 5, 7, 10 and 14 x 32 are instantiated). **Open: the float64 whole
+  step** - 17 of 18 sampled tensors hold to 1e-7 (PairMixer and narrow-pairformer blocks among them), and one entry,
+  a narrow pairformer block's triangle gate at 8.7e-8 (the step's largest ~1e-3), reads 0.43% off after Richardson's
+  extrapolation and 1.1% after a second level, which moves it away - so not the difference's truncation, and not
+  explained; the blocks' own gradient checks (`test-af3`) and the composition stand, and this check is not in the gate
+  until it is. Not here: Mol-1's constraint embedder (its `constraint` branch, deferred).
+- **RoseTTAFold3** - its training code is public (RosettaCommons' Foundry and AtomWorks, BSD 3-Clause) and its recipe
+  is being ported (`train-of3 --family=rosettafold3` runs today, on OpenFold3's recipe: the trunk against cuda/af3's
+  `runTrunk` 3.7e-7, which needed the input's `chiral.` keys cleared between examples as `batch.` is). What its own
+  recipe changes, read from its code: Adam 1.8e-3 after 1000 steps (no decay), 48 samples, crop 384 with a 5000-atom
+  cap, 1-4 cycles each drawing 1024 MSA rows; the diffusion mse over the RESOLVED count rather than the weights, smooth
+  LDDT over unordered pairs, the lower atom's type setting the cutoff, a token's own pairs out; distogram 65 classes;
+  NO bond loss and NO truth permutation in structure training; confidence trained in a stage of its own (every other
+  tensor frozen) on a no-grad 20-step rollout of all 48 samples, its own chain and atom symmetry resolution, pLDDT at
+  15 A for every type, RF2AA-style PAE frames; data pdb 0.5 / AF2 monomer distillation 0.46 (pLDDT < 70 masked) / NA
+  complexes 0.02 / disorder 0.02, mirroring 2%, random atomisation 2%. Its chirality feature does not yet reach the
+  trainer's denoiser (a ligand example trains without it).
 - **the whole step, against central differences** (`--check-step=k`, a float64 build, all three in the gate): example k's
   training step as the trainer composes it - the recipe's draws, conditioning drops, MSA rows, its own heads (Boltz-2's
   B-factor head, its contact conditioning through the source map) - the structure losses against every tensor but the
