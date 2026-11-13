@@ -15,10 +15,24 @@ constexpr int LDO = NC + 16;                        // a warp's output tile [16]
 constexpr size_t smem() { return 2 * STAGE + (size_t)WARPS * 16 * LDO; }      // (the rows reuse stage 1, issued only once they are fragments)
 static_assert(XS <= STAGE, "the normed rows fit in a stage");
 
+// (an sm_89 instruction, and PTX ISA 8.4's - CUDA 12.4 on: a build for an older card, or by an older toolkit, compiles a
+// trap in its place, since ptxas refuses the mma there; trunk.cuh launches this kernel only where the card has FP8
+// tensor instructions, fp8Tensor(), and this toolkit built them, BUILT)
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
+constexpr bool BUILT = true;
+#else
+constexpr bool BUILT = false;
+#endif
 __device__ __forceinline__ void mma8(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  (void)c; (void)a; (void)b0; (void)b1;
+  __trap();
+#endif
 }
 // four consecutive halves -> four e4m3 in one register (element 0 in the low byte)
 __device__ __forceinline__ uint32_t f8x4(const half* p) {

@@ -359,7 +359,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
       (void)w1qHook;
       W1q w1q{nullptr, 1.f};
-      if (up8 && C == tf8::C && I % tf8::NC == 0) {
+      if (up8 && tf8::BUILT && C == tf8::C && I % tf8::NC == 0) {
         auto qit = w1qCache.find(Tn);
         if (qit == w1qCache.end()) {
           std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
