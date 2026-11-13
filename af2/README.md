@@ -500,7 +500,12 @@ weights e4m3 at their power-of-two scales and K-contiguous (W1 [I][C], W2 [C][I]
 layer accumulated in f32 - in f16 it overflowed, the operands carrying scales of up to 448 each over 1,024 terms, and
 every fold was NaN. 48 KB a block against the f16 kernel's 99, half its MMAs: on the RTX PRO 6000 **108 -> 70 ms** of the
 4-pass alignment fold's kernels (653 -> 614 ms in all), the gate's 5CAJ-with-alignment case 682 -> 624 ms, its RMSD 1.830
-as before; the templated cases 0.212 / 0.275, 6MRR 1.912.
+as before; the templated cases 0.212 / 0.275, 6MRR 1.912. Resident server, one session, median of three repeats: the
+alignment fold **671 -> 616 ms**, 68 residues 57 -> 50, 261 level (197).
+
+So on that card, in one session (a card differs from the next by up to a tenth: compare within a session), the commit
+before this pass (d7c589f) against now: 68 residues 62 -> 50 ms, 261 200 -> 197, 522 686 -> 665, 261 with its alignment
+721 -> 616.
 
 **NVFold 1.6.0 on the same card and inputs** (its evaluation package, `predict --repeat 5 --early-stop off
 --recycles 3`, the warm repeats' `call_seconds`; the same FASTA and A3M, its own featurisation): **60 / 254 / 790 /
