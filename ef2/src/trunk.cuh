@@ -268,6 +268,7 @@ inline void triangle256(float* pair, const float* mask, int L, int C, const std:
   if (EF2_TRI_BF16 && bf16Mma()) triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF);
   else triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F);
 }
+#include "transf8.cuh"
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
@@ -350,9 +351,40 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       F8* gm = scratch<F8>("ftr.g8", std::min(P, chunkM) * I);
       static bool attrF = false;
       if (!attrF) { smemAttr((transitionUpK<256, WU, 16, 4, B16, F8, 2>), (int)smemM); attrF = true; }
+      // ...and the widening itself on the FP8 tensor cores (transf8.cuh: e4m3 LN'd rows and W1, m16n8k32), W1 held e4m3 at a
+      // per-tensor scale in the kernel's chunk layout. LOCALFOLD_EF2_TRANSUP_FP8=0 keeps transitionUpK's f16 widening
+      static const bool up8 = !getenv("LOCALFOLD_EF2_TRANSUP_FP8") || atoi(getenv("LOCALFOLD_EF2_TRANSUP_FP8")) != 0;
+      struct W1q { const F8* w; float invS; };
+      static std::map<std::string, W1q> w1qCache;
+      static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
+      (void)w1qHook;
+      W1q w1q{nullptr, 1.f};
+      if (up8 && C == tf8::C && I % tf8::NC == 0) {
+        auto qit = w1qCache.find(Tn);
+        if (qit == w1qCache.end()) {
+          std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
+          CK(cudaMemcpy(w1h.data(), Fh(Tn + "transition1"), w1h.size() * 2, cudaMemcpyDeviceToHost));
+          float amax = 0.f; for (half v : w1h) amax = std::max(amax, std::fabs(__half2float(v)));
+          const float sc = amax > 0.f ? 448.f / amax : 1.f;
+          std::vector<F8> q((size_t)C * 2 * I);
+          for (int j = 0; j < I / tf8::NC; ++j)
+            for (int h = 0; h < 2; ++h)
+              for (int n = 0; n < tf8::NC; ++n)
+                for (int k = 0; k < C; ++k)
+                  q[(((size_t)j * 2 + h) * tf8::NC + n) * C + k] = F8(__half2float(w1h[(size_t)k * 2 * I + h * I + j * tf8::NC + n]) * sc);
+          F8* d = wpool<F8>(q.size());
+          CK(cudaMemcpy(d, q.data(), q.size(), cudaMemcpyHostToDevice));
+          qit = w1qCache.emplace(Tn, W1q{d, 1.f / sc}).first;
+        }
+        w1q = qit->second;
+      }
       for (size_t r0 = 0; r0 < P; r0 += chunkM) {
         size_t r = std::min(chunkM, P - r0);
         B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+        if (w1q.w)
+          tf8::transitionUpF8K<B16><<<(unsigned)((r + tf8::R - 1) / tf8::R), 32 * tf8::WARPS, tf8::smem(), STREAM>>>(
+            reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1q.w, w1q.invS, gm, r, I);
+        else
         transitionUpK<256, WU, 16, 4, B16, F8, 2><<<(unsigned)((r + R - 1) / R), 32 * WU, smemM, STREAM>>>(
           reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, gm, r, I);
         fp8GemmTN(C, (int)r, I, wit->second.alpha, wit->second.w, I, 0, gm, I, 0, rows, C, 0, 1, CUDA_R_16BF, 1.f);
