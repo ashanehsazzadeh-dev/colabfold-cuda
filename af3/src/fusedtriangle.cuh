@@ -1178,7 +1178,7 @@ __global__ void __launch_bounds__(WARPS * 32, fitBlocks(MINB, gridInSmem(WARPS, 
 // the block 26 KB, two an SM where the 52 KB form held one (4 warps); each quarter's copy behind a barrier, the second block
 // hiding it
 template <int C, int WD, int WARPS, class PT = float, int WQ = 1,
-          int MINB = (C == 128 && WD == 128 && WARPS == 4 && WQ == 1) ? 3 : (C <= 128 && WARPS == 4 && WQ == 4) ? 2 : 1>
+          int MINB = (C == 128 && WD == 128 && WARPS == 4 && WQ == 1) ? (LF_ACC16 && !std::is_same_v<PT, float> ? 4 : 3) : (C <= 128 && WARPS == 4 && WQ == 4) ? 2 : 1>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C <= 128 && WARPS == 4 && WQ == 4) ? 2 : 1)
 #else
@@ -1219,7 +1219,10 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
   constexpr int EP = 16 * (C / 2) / 4 / 32, LPR = 32 / (C / 8);
   static_assert((C == 64 || C == 128) && WD == C, "the epilogue is laid out for C 64 or 128");
   const int rl0 = lane / (C / 8), cl0 = (lane % (C / 8)) * 4;
-  unsigned pe[EP]; float4 pv[2][EP];
+  // (a bf16 pair's rows held as their 16-bit words - 32 registers where float4s were 64; a third of the kernel's)
+  constexpr bool PF = std::is_same_v<PT, float>;
+  using PV = std::conditional_t<PF, float4, uint2>;
+  unsigned pe[EP]; PV pv[2][EP];
 #pragma unroll
   for (int i = 0; i < EP; ++i) {
     size_t q = row0 + warp * 16 + i * LPR + rl0;
@@ -1227,12 +1230,18 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
       unsigned Q = (unsigned)(q0 + q), a = Q / (unsigned)n;           // 32-bit: a 64-bit divide is ~70 instructions
       pe[i] = tr ? (Q - a * (unsigned)n) * (unsigned)n + a : Q;
 #pragma unroll
-      for (int hh = 0; hh < 2; ++hh) pv[hh][i] = pairLd4<PT>(pair, (size_t)pe[i] * C + hh * (C / 2) + cl0);
+      for (int hh = 0; hh < 2; ++hh) {
+        if constexpr (PF) pv[hh][i] = pairLd4<PT>(pair, (size_t)pe[i] * C + hh * (C / 2) + cl0);
+        else pv[hh][i] = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + (size_t)pe[i] * C + hh * (C / 2) + cl0);
+      }
     } else pe[i] = ~0u;
   }
   cpWait<0>();
   __syncthreads();
-  float acc[NT][4] = {};
+  // (LF_ACC16: the 16 x C output accumulated in f16 over WD - AF2's 128 - 32 registers where f32 took 64)
+  constexpr bool A16 = LF_ACC16 && !PF;
+  using AT = std::conditional_t<A16, uint32_t, float>;
+  AT acc[NT][A16 ? 2 : 4] = {};
 #if LF_REG_STAGES
   // (sm_75, no cp.async: the next quarter loaded into registers before this quarter's MMAs, stored after them)
   constexpr int QPT = WQ > 1 ? WD / WQ * (C / 8) / NTH : 1;
@@ -1286,7 +1295,8 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
           ldsm4(xa[xcur ^ 1], Xs + (warp * 16 + (lane & 15)) * LDX + (ks + 1) * 16 + (lane >> 4) * 8);
           ldsm4t(f[cur ^ 1], Ws + ((kq + 1) * 16 + kl) * LDW + cl);
         }
-        mma16816(acc[et], xa[xcur], f[cur][0], f[cur][1]); mma16816(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]);
+        if constexpr (A16) { mma16816h(acc[et], xa[xcur], f[cur][0], f[cur][1]); mma16816h(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]); }
+        else { mma16816(acc[et], xa[xcur], f[cur][0], f[cur][1]); mma16816(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]); }
       }
     }
   }
@@ -1300,15 +1310,25 @@ gridOutK(const half* __restrict__ gathered, const half* __restrict__ Wout,
 #pragma unroll
     for (int e8 = 0; e8 < NT / 2; ++e8) {
       int et = hh * (NT / 2) + e8, c = e8 * 8 + tig * 2;
-      *reinterpret_cast<float2*>(Ys + g * LDY + c) = make_float2(acc[et][0], acc[et][1]);
-      *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[et][2], acc[et][3]);
+      if constexpr (A16) {
+        *reinterpret_cast<float2*>(Ys + g * LDY + c) = __half22float2(asH2(acc[et][0]));
+        *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = __half22float2(asH2(acc[et][1]));
+      } else {
+        *reinterpret_cast<float2*>(Ys + g * LDY + c) = make_float2(acc[et][0], acc[et][1]);
+        *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[et][2], acc[et][3]);
+      }
     }
     __syncwarp();
 #pragma unroll
     for (int i = 0; i < EP; ++i) {
       if (pe[i] == ~0u) continue;
       int rl = i * LPR + rl0;
-      float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0), v = pv[hh][i];
+      float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0), v;
+      if constexpr (PF) v = pv[hh][i];
+      else {
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].y));
+        v = make_float4(lo.x, lo.y, hi.x, hi.y);
+      }
       if (ob) {
         float4 b4 = *reinterpret_cast<const float4*>(ob + hh * (C / 2) + cl0);
         a4.x += b4.x; a4.y += b4.y; a4.z += b4.z; a4.w += b4.w;

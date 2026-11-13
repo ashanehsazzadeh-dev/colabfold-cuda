@@ -59,7 +59,7 @@ inline const half* transitionW1Tiles(const half* W1, int C, int I, int NC) {
 // NST 1: ONE weight stage, a barrier before each chunk's store into it - for a T4, whose register-staged prefetch (LF_REG_STAGES)
 // holds the next chunk in registers anyway: the second stage was 12 KB that kept its 64 KB SM to ONE block (4 warps)
 template <int C, int WARPS, bool RELU = false, int MT = 1, int NC = FT_NC, class PT = float, int NST = 2,
-          int MINB = ((C == 128 || C == 64) && WARPS == 4 && MT == 1 && NC == 16 && NST == 2) ? 3 : 1>
+          int MINB = ((C == 128 || C == 64) && WARPS == 4 && MT == 1 && NC == 16 && NST == 2) ? (LF_ACC16 && RELU && C == 128 ? 4 : 3) : 1>
 #if LF_REG_STAGES
 __global__ void __launch_bounds__(WARPS * 32, (C == 64 && WARPS == 4 && MT == 1 && NC == 16) ? 3 : 1)
 #else
@@ -125,7 +125,11 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
     for (int ks = 0; ks < KS; ++ks)
       ldsm4(xa[m][ks], Xs + ((warp * MT + m) * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
   }
-  float acc[MT][NT][4] = {};
+  // (LF_ACC16, AF2's ReLU form at one tile a warp: the 16 x C output accumulated in f16 over the I-wide intermediate -
+  // 32 registers where f32 took 64, four blocks an SM where three fit)
+  constexpr bool A16 = LF_ACC16 && RELU && MT == 1 && C == 128;
+  using AT = std::conditional_t<A16, uint32_t, float>;
+  AT acc[MT][NT][A16 ? 2 : 4] = {};
   for (int j = 0; j < chunks; ++j) {
     int st = NST == 1 ? 0 : j & 1;
     // chunk j has landed; the barrier also says every warp is done with the stage the next issue
@@ -203,7 +207,8 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
         for (int et = 0; et < NT; et += 2) {
           const int cur = (et >> 1) & 1;
           if (et + 2 < NT) ldsm4t(vb[cur ^ 1], w2 + w2Sw<C>(t * 16 + kl, (et + 2) * 8 + cl));
-          mma16816(acc[0][et], pa[0], vb[cur][0], vb[cur][1]); mma16816(acc[0][et + 1], pa[0], vb[cur][2], vb[cur][3]);
+          if constexpr (A16) { mma16816h(acc[0][et], pa[0], vb[cur][0], vb[cur][1]); mma16816h(acc[0][et + 1], pa[0], vb[cur][2], vb[cur][3]); }
+          else { mma16816(acc[0][et], pa[0], vb[cur][0], vb[cur][1]); mma16816(acc[0][et + 1], pa[0], vb[cur][2], vb[cur][3]); }
         }
       } else {
 #pragma unroll
@@ -211,7 +216,10 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
           uint32_t vb[4];
           ldsm4t(vb, w2 + w2Sw<C>(t * 16 + kl, et * 8 + cl));
 #pragma unroll
-          for (int m = 0; m < MT; ++m) { mma16816(acc[m][et], pa[m], vb[0], vb[1]); mma16816(acc[m][et + 1], pa[m], vb[2], vb[3]); }
+          for (int m = 0; m < MT; ++m) {
+            if constexpr (A16) { mma16816h(acc[m][et], pa[m], vb[0], vb[1]); mma16816h(acc[m][et + 1], pa[m], vb[2], vb[3]); }
+            else { mma16816(acc[m][et], pa[m], vb[0], vb[1]); mma16816(acc[m][et + 1], pa[m], vb[2], vb[3]); }
+          }
         }
       }
     }
@@ -246,8 +254,13 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
 #pragma unroll
       for (int e8 = 0; e8 < NT / 2; ++e8) {
         int et = hh * (NT / 2) + e8, c8 = e8 * 8 + tig * 2;
-        *reinterpret_cast<float2*>(Ys + (m * 16 + g) * LDY + c8) = make_float2(acc[m][et][0], acc[m][et][1]);
-        *reinterpret_cast<float2*>(Ys + (m * 16 + g + 8) * LDY + c8) = make_float2(acc[m][et][2], acc[m][et][3]);
+        if constexpr (A16) {
+          *reinterpret_cast<float2*>(Ys + (m * 16 + g) * LDY + c8) = __half22float2(asH2(acc[m][et][0]));
+          *reinterpret_cast<float2*>(Ys + (m * 16 + g + 8) * LDY + c8) = __half22float2(asH2(acc[m][et][1]));
+        } else {
+          *reinterpret_cast<float2*>(Ys + (m * 16 + g) * LDY + c8) = make_float2(acc[m][et][0], acc[m][et][1]);
+          *reinterpret_cast<float2*>(Ys + (m * 16 + g + 8) * LDY + c8) = make_float2(acc[m][et][2], acc[m][et][3]);
+        }
       }
     }
     __syncwarp();

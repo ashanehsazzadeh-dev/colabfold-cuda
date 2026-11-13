@@ -8,6 +8,7 @@
 // With --oracle (af2/oracle.py's dump of the reference on this same input), pass 0 is checked
 // against it stage by stage.
 #define LF_TLS thread_local      // every mutable global a thread's own: --multi (see multiMain)
+#define LF_ACC16 1                // the flash, grid output and transition kernels accumulate in f16 (af3/src/flash.cuh)
 // ...and its output: stdout, stderr and printf through the thread's job log when --multi's serveJobs has set one
 // (lfio::log, af3/src/common.cuh), the process's otherwise - every system header that names them first
 #include <cstdio>

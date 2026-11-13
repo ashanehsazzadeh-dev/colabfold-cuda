@@ -1091,6 +1091,14 @@ __global__ void flashGridF32(const float* __restrict__ qkvg, const float* __rest
 // 1,044 tokens, 0.204 -> 0.191 at 300, bit-identical. Otherwise D + 8 as before. (The same swizzle on the
 // bias tile - 128-byte rows, chunk ^ row & 7 - was measured 3.6% slower: wider rows, more address math.)
 // At D 8 (AF2's extra stack) a row is one 16-byte chunk, unpadded: eight rows are 128 contiguous bytes, conflict-free
+// LF_ACC16 (AF2's binary defines it): flashGrid2R's 32-wide forms accumulate P V in f16 - 16 fewer registers a thread,
+// four blocks an SM where f32 accumulation held three - with P taken against the running maximum plus 8 (so P <= 1
+// under the speculative softmax's stale maximum too, and the f16 sum stays in range); o / l is unchanged by the shift.
+// gridOutK's and fusedTransitionK's output accumulators likewise (fusedtriangle.cuh, fusedtransition.cuh). Not AF3's:
+// its grid attention walks thousands of keys, and an f16 accumulator's rounding grows with them
+#ifndef LF_ACC16
+#define LF_ACC16 0
+#endif
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ constexpr size_t fa2Stage() {
   return (size_t)RR * 2 * BK * fa2Ldk<D>() * 2 + (size_t)(16 * MT * WARPS) * (BK + 8) * 2;
 }
@@ -1106,7 +1114,7 @@ template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ 
 // (an FP8 part runs flash8 below instead, through the pair track: e4m3 MMAs, half of these)
 // OT: the output's type - f16, or bf16 (af2's bf16 MSA, whose output projection then reads bf16)
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false>
-__global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
+__global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D == 8 && BK <= 64) ? 4 : (LF_ACC16 && !ONE && WARPS * RR == 4 && D == 32 && BK == 48 && MT == 2) ? 4 : (!ONE && WARPS * RR == 4 && WARPS * MT <= 4 && (BK <= 48 || (BK == 64 && D <= 32)) && (D <= 32 || (D == 64 && MT == 1))) ? 3 : 1) flashGrid2R(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, OT* __restrict__ out, int n, int heads, float scale, const float* qBias, size_t rowsTotal,
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw) {
   // strides in elements: a grid row's qkvg, a position's within it, and the output's - the dense layout is
@@ -1292,7 +1300,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       }
     }
   }
-  float o[MT][D / 8][4] = {};
+  constexpr bool ACC16 = LF_ACC16 && D == 32 && !ONE;
+  using OA = std::conditional_t<ACC16, uint32_t, float>;
+  OA o[MT][D / 8][ACC16 ? 2 : 4] = {};
   float mx[MT][2], lsum0[MT] = {}, lsum2[MT] = {};
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) mx[mt][0] = mx[mt][1] = -INFINITY;
@@ -1444,7 +1454,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
         full = __any_sync(~0u, over);
         if (!full) {
 #pragma unroll
-          for (int mt = 0; mt < MT; ++mt) { hn[mt][0] = __float2half2_rn(mx[mt][0]); hn[mt][1] = __float2half2_rn(mx[mt][1]); }
+          for (int mt = 0; mt < MT; ++mt) { hn[mt][0] = __float2half2_rn(mx[mt][0] + (ACC16 ? 8.f : 0.f)); hn[mt][1] = __float2half2_rn(mx[mt][1] + (ACC16 ? 8.f : 0.f)); }
         }
       }
     }
@@ -1459,15 +1469,21 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
         if (tile == 0) {
           float n0 = __half2float(__float2half(t0)), n1 = __half2float(__float2half(t1));
           mx[mt][0] = n0; mx[mt][1] = n1;
-          hn[mt][0] = __float2half2_rn(n0); hn[mt][1] = __float2half2_rn(n1);
+          hn[mt][0] = __float2half2_rn(n0 + (ACC16 ? 8.f : 0.f)); hn[mt][1] = __float2half2_rn(n1 + (ACC16 ? 8.f : 0.f));
         } else {
           float n0 = __half2float(__float2half(fmaxf(mx[mt][0], t0))), n1 = __half2float(__float2half(fmaxf(mx[mt][1], t1)));
           float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
           mx[mt][0] = n0; mx[mt][1] = n1;
+          if constexpr (ACC16) {
+            const __half2 h0 = __float2half2_rn(c0), h1 = __float2half2_rn(c1);
   #pragma unroll
-          for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
+            for (int et = 0; et < D / 8; ++et) { o[mt][et][0] = asU32(__hmul2(asH2(o[mt][et][0]), h0)); o[mt][et][1] = asU32(__hmul2(asH2(o[mt][et][1]), h1)); }
+          } else {
+  #pragma unroll
+            for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
+          }
           lsum0[mt] *= c0; lsum2[mt] *= c1;
-          hn[mt][0] = __float2half2_rn(n0); hn[mt][1] = __float2half2_rn(n1);
+          hn[mt][0] = __float2half2_rn(n0 + (ACC16 ? 8.f : 0.f)); hn[mt][1] = __float2half2_rn(n1 + (ACC16 ? 8.f : 0.f));
         }
       }
     }
@@ -1497,7 +1513,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
         if (et + 2 < D / 8) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>(t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (et + 2 + (lane >> 4)) * 8));
         else if (t + 1 < BK / 16) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) { mma16816(o[mt][et], pa[mt], vb[cur][0], vb[cur][1]); mma16816(o[mt][et + 1], pa[mt], vb[cur][2], vb[cur][3]); }
+        for (int mt = 0; mt < MT; ++mt) {
+          if constexpr (ACC16) { mma16816h(o[mt][et], pa[mt], vb[cur][0], vb[cur][1]); mma16816h(o[mt][et + 1], pa[mt], vb[cur][2], vb[cur][3]); }
+          else { mma16816(o[mt][et], pa[mt], vb[cur][0], vb[cur][1]); mma16816(o[mt][et + 1], pa[mt], vb[cur][2], vb[cur][3]); }
+        }
       }
     }
     }
@@ -1537,6 +1556,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
       float2 a = __half22float2(ga[mt][et]), b2 = __half22float2(gb[mt][et]);
+      float o0, o1, o2, o3;
+      if constexpr (ACC16) {
+        const float2 f0 = __half22float2(asH2(o[mt][et][0])), f1 = __half22float2(asH2(o[mt][et][1]));
+        o0 = f0.x; o1 = f0.y; o2 = f1.x; o3 = f1.y;
+      } else { o0 = o[mt][et][0]; o1 = o[mt][et][1]; o2 = o[mt][et][2]; o3 = o[mt][et][3]; }
       // staged in the warp's own slice of the (now idle) stage memory, written below as whole rows
       half* Ys = (half*)smem + (size_t)(threadIdx.x >> 5) * (16 * MT) * (D + 8);
       auto cv = [](float x, float y) {
@@ -1544,9 +1568,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       };
       using OT2 = decltype(cv(0.f, 0.f));
       *reinterpret_cast<OT2*>(Ys + (mt * 16 + g) * (D + 8) + e) =
-          cv(o[mt][et][0] * inv0 * sigm(a.x), o[mt][et][1] * inv0 * sigm(a.y));
+          cv(o0 * inv0 * sigm(a.x), o1 * inv0 * sigm(a.y));
       *reinterpret_cast<OT2*>(Ys + (mt * 16 + g + 8) * (D + 8) + e) =
-          cv(o[mt][et][2] * inv1 * sigm(b2.x), o[mt][et][3] * inv1 * sigm(b2.y));
+          cv(o2 * inv1 * sigm(b2.x), o3 * inv1 * sigm(b2.y));
     }
   }
   // the warp's 16 MT rows of this head, 2 D bytes each, as 16-byte stores (D / 8 lanes a row) rather than
