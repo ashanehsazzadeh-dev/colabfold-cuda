@@ -349,11 +349,14 @@ __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ ou
 
 // TI, TO: the rows' and the output's types (a bf16 MSA in, a bf16 transition input out: af2's MSA16)
 inline unsigned lnVGrid(size_t rows) { return (unsigned)((rows + 7) / 8); }
+// (TO e4m3: the rows written times oscale - af2's FP8 MSA GEMMs, fp8msa.cuh - four to a 32-bit word)
 template <int C, class TI = float, class TO = half, bool RELU = false>
 __global__ void __launch_bounds__(256, 8)
 layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const float* __restrict__ scale,
-            const float* __restrict__ offset) {
+            const float* __restrict__ offset, float oscale = 1.f) {
   constexpr int VEC = C >= 128 ? 4 : C / 32, STEPS = C / (32 * VEC);
+  constexpr bool F8O = std::is_same_v<TO, __nv_fp8_e4m3>;
+  static_assert(!F8O || VEC == 4, "an e4m3 output is written four a word");
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
@@ -400,6 +403,12 @@ layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const flo
       float a0 = (v[k][0] - mean) * inv * sc[k][0] + of[k][0], b0 = (v[k][1] - mean) * inv * sc[k][1] + of[k][1];
       float a1 = (v[k][2] - mean) * inv * sc[k][2] + of[k][2], b1 = (v[k][3] - mean) * inv * sc[k][3] + of[k][3];
       if constexpr (RELU) { a0 = fmaxf(a0, 0.f); b0 = fmaxf(b0, 0.f); a1 = fmaxf(a1, 0.f); b1 = fmaxf(b1, 0.f); }
+      if constexpr (F8O) {
+        const __nv_fp8x2_storage_t p0 = __nv_cvt_float2_to_fp8x2(make_float2(a0 * oscale, b0 * oscale), __NV_SATFINITE, __NV_E4M3);
+        const __nv_fp8x2_storage_t p1 = __nv_cvt_float2_to_fp8x2(make_float2(a1 * oscale, b1 * oscale), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint32_t*>(y + row * C + c) = (uint32_t)p0 | ((uint32_t)p1 << 16);
+        continue;
+      }
       uint2 out2;
       if constexpr (std::is_same_v<TO, half>) {
         half2 h0 = __floats2half2_rn(a0, b0), h1 = __floats2half2_rn(a1, b1);

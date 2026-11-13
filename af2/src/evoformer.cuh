@@ -5,6 +5,7 @@
 #include "flash2.cuh"
 #include "globalattn.cuh"
 #include "outln.cuh"
+#include "fp8msa.cuh"
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -545,12 +546,45 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
       B16* m16 = reinterpret_cast<B16*>(msa);
       AttnW w = attnWeights(R + "/attention", blk, C);
       int Wp = w.H * w.Dp, stride = (L + 7) / 8 * 8;
+      const std::string ln = S + "msa_column_attention/query_norm";
+      // the FP8 tensor cores' form (fp8msa.cuh): the LN'd rows e4m3, the q/k/v/gate GEMM e4m3 x e4m3 -> f16, the next LN emitted e4m3
+      if constexpr (BF) if (f8m::on()) {
+        using f8m::F8;
+        F8* xn8 = scratch<F8>("frow.xn8", rows * C);
+        layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(R + "/query_norm/scale", blk),
+                                                                              P(R + "/query_norm/offset", blk), f8m::XN_SCALE);
+        half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
+        f8m::gemm(xn8, f8m::weight(w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
+        const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM);
+        if (!t.msaOnes) {
+          half* oh = scratch<half>("fatt.o", rows * Wp);
+          flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
+          if (emit) {
+            F8* xn2 = scratch<F8>("fcol.xn8", rows * C);
+            outLn256<B16, F8, half>(oh, w.out, P(R + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
+            EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
+            return;
+          }
+          ltGemm(oh, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+          return;
+        }
+        B16* o = scratch<B16>("fatt.o16", rows * Wp);
+        msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D));
+        if (emit) {
+          F8* xn2 = scratch<F8>("fcol.xn8", rows * C);
+          outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
+                            P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
+          return;
+        }
+        ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+        return;
+      }
       half* xn = scratch<half>("frow.xn", rows * C);
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
                                                                                 P(R + "/query_norm/offset", blk));
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
       ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
-      const std::string ln = S + "msa_column_attention/query_norm";
       if (!t.msaOnes) {
         half* oh = scratch<half>("fatt.o", rows * Wp);
         flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
@@ -624,6 +658,54 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     B16* m16 = reinterpret_cast<B16*>(msa);
     AttnW w = attnWeights(A + "/attention", blk, C);
     int Wp = w.H * w.Dp, stride = (rowsN + 7) / 8 * 8;
+    if constexpr (BF) if (f8m::on()) {         // (fp8msa.cuh, as the row attention's)
+      using f8m::F8;
+      F8* xn8 = scratch<F8>("fcol.xn8", rows * C);
+      if (takeEmittedLn(A + "/query_norm", blk, msa, rows) != xn8)
+        layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
+                                                                              P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
+      const std::string ln = S + "msa_transition/input_layer_norm";
+      const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { "ftr.xnfull" }));
+      if (L > 262 && rowsN == 1 && t.msaOnes && emit) {
+        half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
+        f8m::gemm(xn8, f8m::weight(attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
+        F8* xt = scratch<F8>("ftr.xn8full", rows * C);
+        outLn256<B16, F8, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                                     P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+        return;
+      }
+      half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
+      f8m::gemm(xn8, f8m::weight(w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
+      if (!t.msaOnes) {
+        float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
+        if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
+        const half* zbias = zeroBias(w.H, rowsN, stride);
+        half* oh = scratch<half>("fatt.o", rows * Wp);
+        flashGridStrided(qkvg, zbias, stride, m, oh, rowsN, w.H, w.Dp, L, 1.f / sqrtf((float)w.D),
+                         (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
+        if (emit) {
+          F8* xt = scratch<F8>("ftr.xn8full", rows * C);
+          outLn256<B16, F8, half>(oh, w.out, P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+          return;
+        }
+        ltGemm(oh, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+        return;
+      }
+      B16* o = scratch<B16>("fatt.o16", rows * Wp);
+      msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
+                                                       (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
+      if (emit) {
+        F8* xt = scratch<F8>("ftr.xn8full", rows * C);
+        outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
+                          P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+        return;
+      }
+      ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(A + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
+      return;
+    }
     half* xn = scratch<half>("fcol.xn", rows * C);
     if (takeEmittedLn(A + "/query_norm", blk, msa, rows) != xn)
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(A + "/query_norm/scale", blk),
@@ -754,6 +836,27 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
       using B16 = decltype(tag);
       constexpr bool BF = std::is_same_v<B16, __nv_bfloat16>;
       B16* x16 = reinterpret_cast<B16*>(x);
+      // the FP8 tensor cores' form (fp8msa.cuh): both layers e4m3 x e4m3, the intermediate e4m3 at MID_SCALE, the residual bf16
+      if constexpr (BF) if (f8m::on()) {
+        using f8m::F8;
+        const F8* emitted = (const F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
+        F8* xh8 = scratch<F8>("ftr.xn8", chunk * C);
+        F8* mid8 = scratch<F8>("ftr.mid8", chunk * (size_t)I * 2);     // (twice its size: an e4m3 output's unread 16-bit C layout)
+        const f8m::W& w1 = f8m::weight(PH(T + "/transition1/weights", blk), C, I);
+        const f8m::W& w2 = f8m::weight(PH(T + "/transition2/weights", blk), I, C);
+        const float* b1 = f8m::scaledBias(P(T + "/transition1/bias", blk), I, f8m::MID_SCALE);
+        for (size_t r0 = 0; r0 < rows; r0 += chunk) {
+          size_t r = std::min(chunk, rows - r0);
+          const F8* xin = emitted ? emitted + r0 * C : xh8;
+          if (!emitted)
+            layerNormVK<256, B16, F8><<<lnVGrid(r), 256, 0, STREAM>>>(x16 + r0 * C, xh8, r, P(T + "/input_layer_norm/scale", blk),
+                                                                             P(T + "/input_layer_norm/offset", blk), f8m::XN_SCALE);
+          // mid8 = MID_SCALE ReLU(LN(x) W1 + b1): alpha carries MID_SCALE / XN_SCALE and the bias MID_SCALE
+          f8m::gemm(xin, w1, mid8, CUDA_R_8F_E4M3, r, C, I, b1, true, 0.f, f8m::MID_SCALE / f8m::XN_SCALE);
+          f8m::gemm(mid8, w2, x16 + r0 * C, CUDA_R_16BF, r, I, C, P(T + "/transition2/bias", blk), false, 1.f, 1.f / f8m::MID_SCALE);
+        }
+        return;
+      }
       B16* xh = scratch<B16>("ftr.xn16", chunk * C);
       B16* mh;
       if constexpr (BF) mh = augmentedInputBf16("ftr.mid16" + std::to_string(I), chunk, I);

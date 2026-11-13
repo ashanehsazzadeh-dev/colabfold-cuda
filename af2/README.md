@@ -457,6 +457,24 @@ pTM lower on 10 of 12 seeds (mean -0.017) - unexplained, so not worth 1%. Nor th
 lane (1%, within the drift), nor 48-key tiles for the MSA row attention where 64 pad more (261 residues: no change -
 its rate there is not the padding).
 
+### The MSA stack's four GEMMs on the FP8 tensor cores (2026-11-13)
+
+On a card with FP8 tensor instructions (`fp8Tensor`: compute capability 8.9 on; `LOCALFOLD_FP8=0` keeps f16) the MSA16
+stack's row and column attention q/k/v/gate projections and the MSA transition's two layers run as e4m3 x e4m3 GEMMs
+(src/fp8msa.cuh): the LayerNorm'd rows written e4m3 at x16 (on 5CAJ's alignment an LN'd row is 0.04-0.2 typical, 6.7 at
+most, with 1% of it under 0.003 - e4m3 is normal from 2^-6), the weights once at a power-of-two scale that fills the
+range, the transition's ReLU'd intermediate e4m3 at x8 (it reaches 22), each scale undone by the next GEMM's alpha or
+carried by the bias, and each output what the next kernel reads: f16 q/k/v/gate for the flash kernel, bf16 into the MSA
+for the second layer (beta 1, its bias in cuBLASLt's epilogue). The emitted LayerNorms (outln.cuh) write e4m3 too. On a
+cuBLASLt without an epilogue on an e4m3 output, the first layer writes bf16 and a pass converts it.
+
+Emulated on the A100 first (`LF_FP8_EMULATE`, a build switch: the e4m3 operands widened for the f16 GEMMs, an e4m3
+output rounded from f16 - the roundings without the speed): the gate's determined cases within 0.01 A (5CAJ with its
+alignment 1.826 against 1.830, templated 0.211 against 0.218, 1BRS templated 0.276 against 0.277, 6MRR x12 0.922
+against 0.943), the unfolded ones (pLDDT 31-39) 0.1-0.8 A on 16-20. The earlier emulation (above, "Emulated and not
+taken") was declined for moving single-sequence folds past TF32's drift; approximations of this size are taken now.
+Measured on a Colab RTX PRO 6000 below.
+
 ### CUDA graphs from two passes, captured behind the pass before (2026-10-26)
 
 Every pass after the first replays one graph of its ~1,500-1,700 kernels, which closes the gaps between launches - ~2 ms

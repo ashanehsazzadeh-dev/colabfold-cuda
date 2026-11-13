@@ -14,6 +14,7 @@
 // there) the kernel was 0.9% behind cuBLAS's GEMM plus the LN pass over 5CAJ's fold, and at 32 rows 3% behind. Ampere:
 // 101.8 -> 93.4 ms over the fold's 384 calls against the f32-staged form (three blocks an SM), byte-identical.
 #pragma once
+constexpr float OLN_F8_SCALE = 16.f;      // (= f8m::XN_SCALE, fp8msa.cuh, which includes nothing of this file)
 namespace oln {
 constexpr int C = 256, R = 64, KC = 32, LDA = KC, LDW = C, LDV = C + 8, NTH = 256;
 constexpr size_t STG = (size_t)R * LDA * 2 + (size_t)KC * LDW * 2;
@@ -169,10 +170,13 @@ __global__ void __launch_bounds__(oln::NTH, 2) outLnK(const TI* __restrict__ O, 
     for (int e = 0; e < 4; ++e) {
       const float a = (v[2 * e] - mean) * inv * sc[2 * e] + of[2 * e];
       const float b = (v[2 * e + 1] - mean) * inv * sc[2 * e + 1] + of[2 * e + 1];
-      if constexpr (std::is_same_v<TO, half>) reinterpret_cast<half2*>(&xo)[e] = __floats2half2_rn(a, b);
+      if constexpr (std::is_same_v<TO, __nv_fp8_e4m3>)    // (af2's FP8 MSA GEMMs read the LN'd rows e4m3 at XN_SCALE: fp8msa.cuh)
+        reinterpret_cast<uint16_t*>(&xo)[e] = __nv_cvt_float2_to_fp8x2(make_float2(a * OLN_F8_SCALE, b * OLN_F8_SCALE), __NV_SATFINITE, __NV_E4M3);
+      else if constexpr (std::is_same_v<TO, half>) reinterpret_cast<half2*>(&xo)[e] = __floats2half2_rn(a, b);
       else reinterpret_cast<__nv_bfloat162*>(&xo)[e] = __floats2bfloat162_rn(a, b);
     }
-    *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
+    if constexpr (std::is_same_v<TO, __nv_fp8_e4m3>) *reinterpret_cast<uint2*>(xn + row * C + c0) = make_uint2(xo.x, xo.y);
+    else *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
   }
 }
 template <class M, class TO, class TI = M, bool VG = false>
@@ -304,10 +308,13 @@ __global__ void __launch_bounds__(128, 3) outLn16K(const TI* __restrict__ O, con
     for (int e = 0; e < 4; ++e) {
       const float a = (v[2 * e] - mean) * inv * sc[2 * e] + of[2 * e];
       const float b = (v[2 * e + 1] - mean) * inv * sc[2 * e + 1] + of[2 * e + 1];
-      if constexpr (std::is_same_v<TO, half>) reinterpret_cast<half2*>(&xo)[e] = __floats2half2_rn(a, b);
+      if constexpr (std::is_same_v<TO, __nv_fp8_e4m3>)    // (af2's FP8 MSA GEMMs read the LN'd rows e4m3 at XN_SCALE: fp8msa.cuh)
+        reinterpret_cast<uint16_t*>(&xo)[e] = __nv_cvt_float2_to_fp8x2(make_float2(a * OLN_F8_SCALE, b * OLN_F8_SCALE), __NV_SATFINITE, __NV_E4M3);
+      else if constexpr (std::is_same_v<TO, half>) reinterpret_cast<half2*>(&xo)[e] = __floats2half2_rn(a, b);
       else reinterpret_cast<__nv_bfloat162*>(&xo)[e] = __floats2bfloat162_rn(a, b);
     }
-    *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
+    if constexpr (std::is_same_v<TO, __nv_fp8_e4m3>) *reinterpret_cast<uint2*>(xn + row * C + c0) = make_uint2(xo.x, xo.y);
+    else *reinterpret_cast<uint4*>(xn + row * C + c0) = xo;
   }
 }
 template <class M, class TO, class TI = M, bool VG = false>
