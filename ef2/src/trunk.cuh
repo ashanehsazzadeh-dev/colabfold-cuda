@@ -602,9 +602,10 @@ __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y,
   if (z16Out) z16Out[t] = __float2bfloat16(v);
 }
 // Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row
+template <class TO = float>
 __global__ void __launch_bounds__(256, 4)
 recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const float* __restrict__ zInit,
-                 float* __restrict__ out, size_t rows,
+                 TO* __restrict__ out, size_t rows,
                  const float* __restrict__ scale, const float* __restrict__ offset) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= rows) return;
@@ -631,11 +632,11 @@ recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const float* __restrict_
   #pragma unroll
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   float inv = rsqrtf(v / 256.f + 1e-5f);
-  float* yr = out + row * 256;
+  TO* yr = out + row * 256;
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     int c = k * 32 + lane;
-    yr[c] = (xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c);
+    yr[c] = (TO)((xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
   }
 }
 inline bool parcaeRecycle() { return M.has("f/recycle/decay"); }
@@ -693,7 +694,7 @@ inline bool ef2Pair16(int L, int C) {
          !shortPair((size_t)L * L, C);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
-                        bool p16In = false, bool p16Out = true) {
+                        bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {
   if (from >= to) return;
   if (EF2_Z16) {                 // (the pair already bf16: the blocks in place)
     PAIR16 = true;
@@ -703,7 +704,7 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   }
   if (!ef2Pair16(L, C)) { for (int b = from; b < to; ++b) trunkBlock(pair, mask, L, C, prefix, b); return; }
   size_t n = (size_t)L * L * C;
-  __nv_bfloat16* p16 = scratch<__nv_bfloat16>("ef2.p16", n);
+  __nv_bfloat16* p16 = scratch<__nv_bfloat16>(buf, n);
   if (!p16In) ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(pair, p16, n);
   PAIR16 = true;
   for (int b = from; b < to; ++b) trunkBlock(reinterpret_cast<float*>(p16), mask, L, C, prefix, b);
@@ -732,16 +733,25 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     else truncNormalK<<<blocks(P * C), 256, 0, STREAM>>>(z, P * C, sqrtf(2.f / (5.f * C)), seed ^ 0x5eedull);
     const bool p16 = ef2Pair16(T, C);
     const bool p16Lm = p16 && lmBlocks > 0 && !lmHost && C == 256;
+    // z between passes as the bf16 pair alone: from the second pass on, z (f32) was always just widened from the blocks'
+    // bf16 pair, so the decay reading that pair (decayUpdate16K) computes the same bits - and the widening after each
+    // pass's blocks and the decay's f32 traffic go. The language-model encoder then takes a bf16 buffer of its own
+    // ("ef2.p16lm"), since z now lives in "ef2.p16" across its pass. The first pass's decay reads the f32 noise as before;
+    // the last pass widens for the readout. Byte-identical; LOCALFOLD_EF2_Z16LOOP=0 keeps the widen-each-pass form.
+    static const bool zLoopOn = !getenv("LOCALFOLD_EF2_Z16LOOP") || atoi(getenv("LOCALFOLD_EF2_Z16LOOP")) != 0;
+    const bool zLoop = zLoopOn && p16Lm && blocksN > 0 && roomFor(P * C * 2, {"ef2.p16lm"});
+    const char* lmBuf = zLoop ? "ef2.p16lm" : "ef2.p16";
     __nv_bfloat16* p16Buf = p16 ? scratch<__nv_bfloat16>("ef2.p16", P * C) : nullptr;
+    __nv_bfloat16* lmBuf16 = zLoop ? scratch<__nv_bfloat16>(lmBuf, P * C) : p16Buf;
     float* inject = p16Lm ? nullptr : scratch<float>("trunk.inject", P * C);
     size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
     float* xn = scratch<float>("trunk.xn", chunk * C); float* y = scratch<float>("trunk.y", chunk * C);
     for (int loop = 0; loop < loops; ++loop) {
       if (p16Lm) {
         size_t n = P * C;
-        if (p > 0.f) dropoutK<__nv_bfloat16><<<blocks(n), 256, 0, STREAM>>>(lmZ, p16Buf, n, p, seed, 1000 + loop);
-        else ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(lmZ, p16Buf, n);
-        trunkBlocks(nullptr, mask, T, C, "lmEncoder/blocks", 0, lmBlocks, true, false);
+        if (p > 0.f) dropoutK<__nv_bfloat16><<<blocks(n), 256, 0, STREAM>>>(lmZ, lmBuf16, n, p, seed, 1000 + loop);
+        else ef2ToBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(lmZ, lmBuf16, n);
+        trunkBlocks(nullptr, mask, T, C, "lmEncoder/blocks", 0, lmBlocks, true, false, lmBuf);
       } else {
         if (lmHost) {                                 // (parked in host memory: copied in, then dropped out in place)
           CK(cudaMemcpyAsync(inject, lmHost, P * C * 4, cudaMemcpyHostToDevice, STREAM));
@@ -753,18 +763,31 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
       }
       for (size_t r0 = 0; r0 < P; r0 += chunk) {
         size_t r = std::min(chunk, P - r0);
-        if (p16Lm) {
-          recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
-              p16Buf + r0 * C, zInitP + r0 * C, xn, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
+        // (--fast, the language model's pair bf16: the normed rows f16 into the projection on the f16 tensor cores, where
+        // they were f32 rows on TF32 - an approximation at the trunk's own activation precision; LOCALFOLD_EF2_RECYCLE16=0)
+        static const bool rec16 = !getenv("LOCALFOLD_EF2_RECYCLE16") || atoi(getenv("LOCALFOLD_EF2_RECYCLE16")) != 0;
+        if (p16Lm && rec16) {
+          half* xnh = reinterpret_cast<half*>(xn);
+          recycleNormBf16K<half><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+              lmBuf16 + r0 * C, zInitP + r0 * C, xnh, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
+          gemmHPre(xnh, Fh("recycle/projection"), y, r, C, C);
         } else {
-          layerNorm(inject + r0 * C, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
+          if (p16Lm) {
+            recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+                lmBuf16 + r0 * C, zInitP + r0 * C, xn, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
+          } else {
+            layerNorm(inject + r0 * C, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
+          }
+          gemm(xn, F("recycle/projection"), y, r, C, C);
         }
-        gemm(xn, F("recycle/projection"), y, r, C, C);
         size_t rc = r * C;
-        decayUpdateK<<<blocks((C & 3) == 0 ? (rc >> 2) : rc), 256, 0, STREAM>>>(
-            z + r0 * C, y, F("recycle/decay"), r, C, (p16 && blocksN > 0) ? p16Buf + r0 * C : nullptr);
+        if (zLoop && loop > 0)
+          decayUpdate16K<<<blocks(rc), 256, 0, STREAM>>>(p16Buf + r0 * C, y, F("recycle/decay"), r, C);
+        else
+          decayUpdateK<<<blocks((C & 3) == 0 ? (rc >> 2) : rc), 256, 0, STREAM>>>(
+              z + r0 * C, y, F("recycle/decay"), r, C, (p16 && blocksN > 0) ? p16Buf + r0 * C : nullptr);
       }
-      trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, p16 && blocksN > 0, true);
+      trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, p16 && blocksN > 0, !zLoop || loop == loops - 1);
     }
     auto dumpPair = [&](const char* env) {             // (comparison aids: the pair at a seam, raw float32)
       if (!getenv(env)) return;
