@@ -106,6 +106,10 @@ int run(const Opts& o) {
   float* pairMask = scratch<float>("rfd4p.pairMask", pairs);
   rfd4p::pairMaskK<<<blocks(pairs), 256, 0, STREAM>>>(t.mask, pairMask, d.n);
   t.pairMask = pairMask;
+  {  // (every pair live: the FP8 pair transition may accumulate its residual in place - fp8.cuh)
+    const std::vector<float> m = download(t.mask, n);
+    rfd4p::PAIRS_ALL_LIVE = std::all_of(m.begin(), m.end(), [](float v) { return v != 0.f; });
+  }
   t.s = scratch<float>("rfd4p.s", n * d.D);
   // The pair tensor is half under --fast; `forward` picks and casts.
   t.z = o.fast ? (void*)scratch<half>("rfd4p.z16", pairs * d.P)

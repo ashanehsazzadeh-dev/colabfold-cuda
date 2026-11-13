@@ -5,6 +5,7 @@
 // `layerNorm` for the pair track's LayerNorms, `flashGrid` for the attention.
 #pragma once
 #include <set>
+#include <cuda_fp8.h>
 #include "../../ef2/src/ops.cuh"
 
 namespace rfd4p {
@@ -27,6 +28,11 @@ __device__ __forceinline__ void store4(__half* p, float4 v) {
   __half2* h = (__half2*)p;
   h[0] = __floats2half2_rn(v.x, v.y);
   h[1] = __floats2half2_rn(v.z, v.w);
+}
+// (four e4m3 in one 32-bit store: the FP8 pair transition's LayerNorm - fp8.cuh)
+__device__ __forceinline__ void store4(__nv_fp8_e4m3* p, float4 v) {
+  const __nv_fp8x2_e4m3 lo(make_float2(v.x, v.y)), hi(make_float2(v.z, v.w));
+  *(uint32_t*)p = (uint32_t)lo.__x | ((uint32_t)hi.__x << 16);
 }
 
 // Four values a thread from either an f32 or a half source.
