@@ -1,0 +1,143 @@
+# rfd4p on FP8: what to test (handoff, 2026-11-13)
+
+Written on the Mac after the DGX Spark work ended. The Spark was a shared box (another person's jobs ran on its GPU),
+so we stopped using it. Every number below comes from that box, and the second half was never validated. **Run these
+tests on Colab.**
+
+## What there is
+
+| | where | state |
+|---|---|---|
+| FP8 pair transition | `main`, `53e1958` | validated on GB10: gate, timing, designability |
+| FP8 triangle projections | branch `rfd4p-fp8-tri-wip`, `df06747` (on top of `53e1958`) | **builds; not validated at all** |
+| `bench/designability.py` | `rfd4p/bench/` | design → refold with cf-ef2 → scRMSD, switch on against off |
+| `bench/ab.sh` | `rfd4p/bench/` | sampling time, switch on against off, interleaved |
+| `bench/fp8check.cu` | `rfd4p/bench/` | standalone check of the cuBLASLt FP8 epilogue semantics the code relies on |
+
+The code is in `rfd4p/src/fp8.cuh`, with call sites in `trunk.cuh` (`pairReprUpdate`, `triangleT`) and `rfd4p.cu`
+(`PAIRS_ALL_LIVE`, which is set from the token mask once per design).
+
+**When the FP8 paths run:**
+- the card has FP8 tensor instructions: `fp8Tensor()` in `af3/src/common.cuh`, i.e. compute capability ≥ 8.9 and
+  `LOCALFOLD_FP8` not set to 0;
+- the run uses **`--fast`**, which gives f16 pair storage;
+- P and hidden are multiples of 16.
+
+The switches, all on by default where the card qualifies:
+- `LOCALFOLD_RFD4_FP8=0` turns off the transition;
+- `LOCALFOLD_RFD4_TRI_FP8=0` turns off the triangle (WIP branch only);
+- `LOCALFOLD_RFD4_FP8_AMAX=1` prints each transition call's max|h|.
+
+**Colab cards:**
+- With FP8: **L4 (sm_89)**, H100 (sm_90), RTX PRO 6000 (sm_120).
+- Without FP8: A100 (sm_80) and T4 (sm_75). There the FP8 code must be completely inert.
+
+Use the L4 first, since it is the most common card. Repeat on H100 or RTX PRO 6000 if one is available: the
+cuBLASLt heuristics pick different kernels per architecture.
+
+### The Spark's numbers (GB10, for comparison, not as bars)
+
+An unconditioned monomer, 60 steps, `--fast`; time for the warm design.
+
+| tokens | transition off | transition on | NVIDIA rfd4proteinacpp (bf16) |
+|---:|---:|---:|---:|
+| 128 | 5.39 s | 4.65 | 4.40 |
+| 256 | 19.90 | 16.91 | 18.0 |
+| 512 | 79.2 | 67.1 | 72.9 |
+
+- **Transition designability at 256 tokens** (ESMFold2-Fast on ESM-C 6B refolds, scRMSD < 2 Å): 21/24 off and 22/24 on,
+  then 14/16 off and 13/16 on in a second run. Overall 35/40 both ways, with medians 0.60/0.57 and 0.73/0.58 Å.
+- **max|h|** stayed ≤ 5.6 over a whole 256-token generation. The scale is 16, and e4m3's maximum is 448.
+- **Triangle on top of the transition:** about 9-20% faster at 128 and 256 tokens. That was measured while another
+  job shared the GPU, so it is untrustworthy. Its accuracy run was cut short.
+
+## Tests
+
+Build with `bash build.sh rfd4p` (and `ef2` for the refolds). The rfd4p bundle is fetched to
+`~/.cache/localfold/model-rfd4p-int8` on the first run, or explicitly with `cpp/featurise/fetch-weights rfd4p`.
+Write each result into the report section at the bottom.
+
+### A. On a card WITHOUT FP8 (A100 or T4): the change must be invisible
+
+1. **Builds everywhere.** Build both `main` and `rfd4p-fp8-tri-wip` for the card, and also with
+   `LOCALFOLD_CUDA_ARCHS="75 80 89 90 120" bash build.sh rfd4p`. This compiles the FP8 code for targets the card cannot
+   run. Colab's nvcc is CUDA 13, and `fp8.cuh` uses `cuda_fp8.h` and the `__nv_fp8x2_e4m3` packing in `ops.cuh`'s
+   `store4`. A build failure on any architecture blocks the change.
+2. **Bit-identical to before.**
+   - Build `a89cf65` (`main` before the change), `53e1958` and `df06747`.
+   - Run the same two jobs with `--seed=0`, once with `--fast` and once without:
+     - `{"contig":"a1:150-150P","nsteps":20}`;
+     - one gate design with a motif.
+   - `cmp` the PDBs. All three commits must agree byte for byte, because nothing new runs below sm_89.
+   - If they differ, the most likely cause is the `layerNormIn`/`triangle` template plumbing (`TN`/`TI`) or the
+     `norm8` buffer.
+3. **`python3 rfd4p/gate.py`** on `main` passes against this machine's baseline, served arm included. Do not use
+   `--write`.
+
+### B. On an FP8 card (L4 first)
+
+1. **The library does what the code assumes.**
+   ```
+   nvcc -arch=sm_89 -o /tmp/fp8check rfd4p/bench/fp8check.cu -lcublasLt && /tmp/fp8check
+   ```
+   (Use `-arch=sm_90` or `sm_120` on the other cards.)
+   - `store4 bytes decode` must print `1 2 3 4`.
+   - At both scales, the relRMS **against `scale*relu(aAB+b)`** must be small (e4m3 rounding, a few percent at
+     most) and much smaller than against the other form.
+   - If it is the other way round on this architecture, the transition's bias would be scaled wrongly. Stop and report.
+2. **The gate, with FP8 on.**
+   - Run `python3 rfd4p/gate.py` on `main`, and again with `LOCALFOLD_RFD4_FP8=0`.
+   - FP8 is an approximation and the sampler is chaotic, so signatures (CA-CA mean, motif RMSD) will move.
+     Signature moves are expected and are not failures.
+   - **What must hold in both arms:** every design is a chain, every motif is kept under 1 Å, the coverage jobs fold,
+     the checks pass and the refusals refuse.
+   - Treat a structural failure (not a chain, motif lost, crash, NaN) as a bug. Record which case failed.
+3. **Activation range.** Run a 512-token design with `LOCALFOLD_RFD4_FP8_AMAX=1` and record the largest max|h| in the
+   output. It must stay far below 28, which is 448 / 16. If it gets anywhere near, `H_SCALE` in `fp8.cuh` is wrong for
+   this card's numerics.
+4. **Speed.** Run `bash rfd4p/bench/ab.sh` with the default switch and lengths 128, 256 and 512. Report the on and
+   off times per length.
+   - If the card is busy, `nvidia-smi` first: no other processes.
+   - FP8 was a win at every length on the GB10. Report a loss on this card even if it is small, because the
+     transition might then need a per-card gate.
+5. **Designability of the transition.**
+   ```
+   cpp/featurise/fetch-weights ef2-fast-600m     # prints the two bundle directories
+   EF2_TRUNK=<fold dir> EF2_TOWER=<esmc dir> python3 rfd4p/bench/designability.py /tmp/dsg 256:24,128:16
+   ```
+   - The Spark used ESMFold2-Fast on ESM-C 6B, which must be exported locally (ef2/README.md, "The released models").
+   - The 600M refolder is fine here. The comparison is on against off **with the same refolder**, not against the
+     Spark's absolute numbers.
+   - **Pass:** the designable count and median scRMSD of "on" are within noise of "off". At n=24, a gap of 2-3 designs
+     is noise; a gap of 6 or more is not.
+   - If it is borderline, run a second seed (third positional argument) and pool the two runs.
+6. **The WIP triangle, the main open item.** Run `git checkout rfd4p-fp8-tri-wip && bash build.sh rfd4p`, then:
+   - **(a)** Run B2's gate with the triangle on (the default) and with `LOCALFOLD_RFD4_TRI_FP8=0`. Same pass rule:
+     structural checks only.
+     - The triangle has two forms: the long form at 200 tokens and up (rows ≥ 40000), the short form below. Make
+       sure at least one gate case of each size passes.
+     - The masked-pair path (`PAIRS_ALL_LIVE` false: binders, motifs, multi-chain) is the riskiest. Note which gate
+       cases take it.
+   - **(b)** Run `bash rfd4p/bench/ab.sh LOCALFOLD_RFD4_TRI_FP8`. This times the triangle with the transition on in
+       both arms.
+   - **(c)** Run `ARMVAR=LOCALFOLD_RFD4_TRI_FP8 python3 rfd4p/bench/designability.py /tmp/dsgt 256:24,128:16`, with
+       the same pass rule as B5. Run two seeds if the first is not clear-cut.
+   - **(d)** Report one of two outcomes:
+     - **Merge candidate:** structural checks pass, designability is within noise, and the time gained is clear.
+     - **Not merged:** say which of the three failed. If the triangle loses accuracy, the most likely suspects are
+       the e4m3 `xNorm8` into the fused a/b/gate projection, and linear_z's input scale. Both are in
+       `linearPlanes8` / `linear8`.
+7. **Optional, the same card:** `main` also carries FP8 in cf-ef2 (`transitionUpF8K`) and in the ESM-C tower GEMMs
+   (`plm`), also measured only on the GB10. `python3 ef2/gate.py` on an FP8 card, with and without `LOCALFOLD_FP8=0`,
+   would give them a second card.
+
+### Rules
+
+- **Do not merge `rfd4p-fp8-tri-wip` into `main`.** Report, and the user decides.
+- Do not `--write` any gate baseline from an FP8 arm.
+- Commit fixes and results to the WIP branch, or to a new branch off `main` for a fix to the shipped transition.
+- Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+
+## Report
+
+(fill in: card, driver/CUDA, commit, each test's result and the numbers)
