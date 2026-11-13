@@ -1050,7 +1050,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const float inv = ones ? 1.f / (1e-3f + (float)rowsN) : 1.f;
       int K = O * rowsN;
-      if (ones && PAIR16 && rowsN <= 4 && (size_t)L * L * 512 > ((size_t)36 << 20)) {
+      if (ones && PAIR16 && rowsN <= 4) {
         int Ka = 4 * K + 8;
         size_t M = (size_t)L * 128;
         if (!AF2_TIGHT || roomFor(((size_t)L * Ka + (size_t)Ka * M) * 2, { "fopm.La", "fopm.Y" })) {
@@ -1871,10 +1871,8 @@ inline void evoformerBlock(Trunk& t, bool extraStack, int blk) {
   }
   PAIR16 = AF2_P16;
   if (!t.opmFirst) outerProductMean(t, S, blk, msa, rowsN, C, mask);
-  TRI_LT_TILE = (t.N + t.T > 1 || M.meta("meta/templates", 0) > 0);
   triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
   triangleMultiplication(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
-  TRI_LT_TILE = true;
   triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, true, t.pairOnes);
   triangleAttention(t.pair, t.pairMask, t.L, 128, S, blk, false, t.pairOnes);
   transition(t.pair, (size_t)t.L * t.L, 128, S + "pair_transition", blk);
