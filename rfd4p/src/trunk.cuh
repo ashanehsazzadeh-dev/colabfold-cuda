@@ -281,10 +281,12 @@ inline void pairBiasAttention(const float* nodes, const TZ* pair, const float* p
 // triangle. The GEMMs around them are at 144 TFLOP/s against this card's 156 TF32 ceiling, so what is
 // left to win is bytes, not arithmetic. The contraction still accumulates in f32 - a sum over n of
 // products is where half overflows, which is the one place AF3's pair track keeps f32 too.
-// (TN: the type of the norm left behind for the next stage - e4m3 where the FP8 pair transition reads it)
-template <class TZ, class TP, bool LONG, class TN = TP>
-inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dims& d, bool outgoing,
+// (TN: the type of the norm left behind for the next stage - e4m3 where the FP8 pair transition reads it; TI: the type
+// of the norm handed in, e4m3 for the FP8 projections - fp8.cuh's triangleFp8 - which then norm x e4m3 too)
+template <class TZ, class TP, bool LONG, class TN = TP, class TI = TP>
+inline void triangleT(TZ* z, const TI* zNormIn, const float* pairMask, const Dims& d, bool outgoing,
                       const std::string& pre, TN* nextNorm, const float* nextW, const float* nextB) {
+  constexpr bool Q = std::is_same_v<TI, F8>;
   // On a long chain the contraction's output is narrowed too, and the gate is transposed before it
   // is read. Both invert with length - see the table below - so they are one decision.
   using TX = std::conditional_t<LONG, TP, float>;
@@ -292,10 +294,10 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   const int cZ = d.P, cH = d.TRI, n = d.n;
   // A null `zNorm` means "norm z yourself"; a null `nextNorm` means "do not leave one behind".
   // The fused form pays on a long chain and costs on a short one - see `longForm`.
-  const TP* zNorm = zNormIn;
+  const TI* zNorm = zNormIn;
   if (zNorm == nullptr) {
-    TP* own = scratch<TP>("rfd4p.tri.zn", rows * cZ);
-    layerNormIn<TZ, TP>(z, own, rows, cZ, W(wn(pre + ".layer_norm_in.weight")),
+    TI* own = scratch<TI>(Q ? "rfd4p.tri.zn8" : "rfd4p.tri.zn", rows * cZ);
+    layerNormIn<TZ, TI>(z, own, rows, cZ, W(wn(pre + ".layer_norm_in.weight")),
                         optW(wn(pre + ".layer_norm_in.bias")));
     zNorm = own;
   }
@@ -321,7 +323,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
                       wn(pre + ".linear_b_p.weight"), wn(pre + ".linear_b_g.weight"),
                       wn(pre + ".linear_g.weight")});
   TP* planes = scratch<TP>("rfd4p.tri.planes", (size_t)fusedOut * rows);
-  linearPlanes<TP>(zNorm, planes, rows, cZ, fusedOut, fused);
+  if constexpr (Q) linearPlanes8(zNorm, planes, rows, cZ, fusedOut, fused);
+  else linearPlanes<TP>(zNorm, planes, rows, cZ, fusedOut, fused);
   gatePlanes<TP>(planes, pairMask, rows, cH);
   const TP* aT = planes;
   const TP* bT = planes + 2 * rows * (size_t)cH;
@@ -342,19 +345,29 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // where ef2's `layerNorm` cannot, which is what forced a widening transpose here before.
   TX* x = scratch<TX>("rfd4p.tri.x", rows * cH);
   fromPlanes<TX, TX>(xT, x, rows, cH);
-  TP* xNorm = scratch<TP>("rfd4p.tri.xn", rows * cH);
-  layerNormIn<TX, TP>(x, xNorm, rows, cH, W(wn(pre + ".layer_norm_out.weight")),
-                      optW(wn(pre + ".layer_norm_out.bias")));
+  // (under the FP8 projections x is normed e4m3 for linear_z - unless it has a bias, which keeps the f32 path)
+  const bool zBias = hasW(wn(pre + ".linear_z.bias"));
+  const bool xq = Q && !zBias;
+  TP* xNorm = xq ? nullptr : scratch<TP>("rfd4p.tri.xn", rows * cH);
+  F8* xNorm8 = xq ? scratch<F8>("rfd4p.tri.xn8", rows * cH) : nullptr;
+  if (xq) layerNormIn<TX, F8>(x, xNorm8, rows, cH, W(wn(pre + ".layer_norm_out.weight")),
+                               optW(wn(pre + ".layer_norm_out.bias")));
+  else layerNormIn<TX, TP>(x, xNorm, rows, cH, W(wn(pre + ".layer_norm_out.weight")),
+                           optW(wn(pre + ".layer_norm_out.bias")));
   // 🔴 `xProj` IS THE BIGGEST THING THE GATED ADD READS - f32 it is 245 MB at n=400 against the
   // gate's 123 and z's 123 - so it is narrowed too where the projection has no bias to add. This
   // checkpoint's `linear_z` has none; one that does keeps the f32 path rather than growing a
   // half-precision bias add nothing has measured.
-  const bool zBias = hasW(wn(pre + ".linear_z.bias"));
   float* xProj32 = zBias ? scratch<float>("rfd4p.tri.xp", rows * cZ) : nullptr;
   TP* xProj16 = zBias ? nullptr : scratch<TP>("rfd4p.tri.xp16", rows * cZ);
-  if (zBias) {
+  if (xq) {
+    if constexpr (Q) linear8(xNorm8, xProj16, rows, cH, cZ, wn(pre + ".linear_z.weight"));
+  } else if (zBias) {
+    if constexpr (Q) { fprintf(stderr, "rfd4p: the FP8 triangle has no biased linear_z path\n"); exit(1); }
+    else {
     linear<TP, float>(xNorm, xProj32, rows, cH, cZ, wn(pre + ".linear_z.weight"), true);
     addBias(xProj32, W(wn(pre + ".linear_z.bias")), rows, cZ);
+    }
   } else {
     linear<TP, TP>(xNorm, xProj16, rows, cH, cZ, wn(pre + ".linear_z.weight"), true);
   }
@@ -374,7 +387,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // The gate, the residual it feeds, and the LayerNorm the NEXT stage wants - one pass over z.
   if constexpr (LONG) {
     TP* gate = scratch<TP>("rfd4p.tri.gate", rows * cZ);
-    linear<TP, TP>(zNorm, gate, rows, cZ, cZ, wn(pre + ".linear_g.weight"), true);
+    if constexpr (Q) linear8(zNorm, gate, rows, cZ, cZ, wn(pre + ".linear_g.weight"));
+    else linear<TP, TP>(zNorm, gate, rows, cZ, cZ, wn(pre + ".linear_g.weight"), true);
     if (zBias) gateAddThenLn<float, TP, TZ, TN, false>(xProj32, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
     else gateAddThenLn<TP, TP, TZ, TN, false>(xProj16, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
   } else if (zBias) {
@@ -401,12 +415,12 @@ inline bool longForm(size_t rows) {
   return forced || rows >= 40000;
 }
 
-template <class TZ, class TP, class TN = TP>
-inline void triangle(TZ* z, const TP* zNormIn, const float* pairMask, const Dims& d, bool outgoing,
+template <class TZ, class TP, class TN = TP, class TI = TP>
+inline void triangle(TZ* z, const TI* zNormIn, const float* pairMask, const Dims& d, bool outgoing,
                      const std::string& pre, TN* nextNorm, const float* nextW, const float* nextB) {
   if (longForm(d.pairs()))
-    triangleT<TZ, TP, true, TN>(z, zNormIn, pairMask, d, outgoing, pre, nextNorm, nextW, nextB);
-  else triangleT<TZ, TP, false, TN>(z, zNormIn, pairMask, d, outgoing, pre, nextNorm, nextW, nextB);
+    triangleT<TZ, TP, true, TN, TI>(z, zNormIn, pairMask, d, outgoing, pre, nextNorm, nextW, nextB);
+  else triangleT<TZ, TP, false, TN, TI>(z, zNormIn, pairMask, d, outgoing, pre, nextNorm, nextW, nextB);
 }
 
 // ---------------------------------------------------------------- the pair update
@@ -475,6 +489,36 @@ inline void hadamardWrite(const float* pij, const float* pairMask, TZ* z, int n,
   hadamardWriteK<TZ><<<blocks((size_t)n * n * P), 256, 0, STREAM>>>(pij, pairMask, z, n, P);
 }
 
+// The middle of a pair update under the FP8 triangles: the hadamard write, both triangles on e4m3 norms, and the norm the
+// transition reads (e4m3 under tr8, else `norm`). Long form: each stage leaves the next one's norm behind, e4m3; short:
+// each triangle norms z itself, e4m3.
+template <class TZ>
+inline void pairUpdateTri8(TZ* z, const float* pij, const float* pairMask, const Dims& d, const std::string& pre,
+                           const std::string& firstNorm, const std::string& tr, bool fuse, half* norm, F8* norm8, bool tr8) {
+  const size_t rows = d.pairs();
+  const int n = d.n, P = d.P;
+  const std::string second = pre + ".tri_mult_in.layer_norm_in";
+  if (fuse) {
+    F8* a8 = scratch<F8>("rfd4p.pu.tn8a", rows * P);
+    F8* b8 = scratch<F8>("rfd4p.pu.tn8b", rows * P);
+    hadamardThenLn<TZ, F8>(pij, pairMask, z, a8, W(wn(firstNorm + ".weight")), optW(wn(firstNorm + ".bias")), n, P);
+    triangle<TZ, half, F8, F8>(z, a8, pairMask, d, true, pre + ".tri_mult_out", b8, W(wn(second + ".weight")),
+                               optW(wn(second + ".bias")));
+    if (tr8)
+      triangle<TZ, half, F8, F8>(z, b8, pairMask, d, false, pre + ".tri_mult_in", norm8,
+                                 W(wn(tr + ".layer_norm.weight")), W(wn(tr + ".layer_norm.bias")));
+    else
+      triangle<TZ, half, half, F8>(z, b8, pairMask, d, false, pre + ".tri_mult_in", norm,
+                                   W(wn(tr + ".layer_norm.weight")), W(wn(tr + ".layer_norm.bias")));
+  } else {
+    hadamardWrite<TZ>(pij, pairMask, z, n, P);
+    triangle<TZ, half, half, F8>(z, (const F8*)nullptr, pairMask, d, true, pre + ".tri_mult_out", (half*)nullptr, nullptr, nullptr);
+    triangle<TZ, half, half, F8>(z, (const F8*)nullptr, pairMask, d, false, pre + ".tri_mult_in", (half*)nullptr, nullptr, nullptr);
+    if (tr8) layerNormIn<TZ, F8>(z, norm8, rows, P, W(wn(tr + ".layer_norm.weight")), W(wn(tr + ".layer_norm.bias")));
+    else layerNormIn<TZ, half>(z, norm, rows, P, W(wn(tr + ".layer_norm.weight")), W(wn(tr + ".layer_norm.bias")));
+  }
+}
+
 template <class TZ>
 inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float* pairMask,
                            const Dims& d, const std::string& pre) {
@@ -499,14 +543,19 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   if constexpr (std::is_same_v<TP, half>)
     tr8 = transitionFp8() && P % 16 == 0 && hidden % 16 == 0 && (d.useTriMult || !fuse);
   F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
-  if (fuse) {
+  bool tq = false;
+  if constexpr (std::is_same_v<TP, half>) tq = triangleFp8() && d.useTriMult && P % 16 == 0 && d.TRI % 16 == 0;
+  if (tq) {
+    // 🔴 THE TRIANGLES' PROJECTIONS ON FP8: the norms that feed them are written e4m3 by whatever writes them
+    if constexpr (std::is_same_v<TP, half>) { pairUpdateTri8<TZ>(z, pij, pairMask, d, pre, firstNorm, tr, fuse, norm, norm8, tr8); }
+  } else if (fuse) {
     hadamardThenLn<TZ, TP>(pij, pairMask, z, norm, W(wn(firstNorm + ".weight")),
                            optW(wn(firstNorm + ".bias")), n, P);
   } else {
     hadamardWrite<TZ>(pij, pairMask, z, n, P);
   }
 
-  if (d.useTriMult) {
+  if (d.useTriMult && !tq) {
     const std::string second = pre + ".tri_mult_in.layer_norm_in";
     TP* norm2 = fuse ? scratch<TP>("rfd4p.pu.norm2", rows * P) : nullptr;
     triangle<TZ, TP>(z, fuse ? norm : nullptr, pairMask, d, true, pre + ".tri_mult_out", norm2,
@@ -520,7 +569,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
                      fuse ? W(wn(tr + ".layer_norm.weight")) : nullptr,
                      fuse ? W(wn(tr + ".layer_norm.bias")) : nullptr);
   }
-  if (!fuse) {
+  if (!fuse && !tq) {
     if (tr8)
       layerNormIn<TZ, F8>(z, norm8, rows, P, W(wn(tr + ".layer_norm.weight")), W(wn(tr + ".layer_norm.bias")));
     else

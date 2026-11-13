@@ -22,6 +22,12 @@ using F8 = __nv_fp8_e4m3;
 // Every pair live (the token mask all ones) - set once a design, read by the transition's in-place residual.
 inline bool PAIRS_ALL_LIVE = false;
 
+// The triangle's three projections (the fused a/b/gate one, the long form's separate gate, linear_z) on FP8, reading
+// the LayerNorms in front of them written e4m3. LOCALFOLD_RFD4_TRI_FP8=0 keeps them f16.
+inline bool triangleFp8() {
+  static const bool on = fp8Tensor() && (!getenv("LOCALFOLD_RFD4_TRI_FP8") || atoi(getenv("LOCALFOLD_RFD4_TRI_FP8")) != 0);
+  return on;
+}
 inline bool transitionFp8() {
   static const bool on = fp8Tensor() && (!getenv("LOCALFOLD_RFD4_FP8") || atoi(getenv("LOCALFOLD_RFD4_FP8")) != 0);
   return on;
@@ -116,6 +122,17 @@ inline const T* biasAs(const std::string& name) {
   CK(cudaMalloc(&d, n * sizeof(T)));
   CK(cudaMemcpy(d, q.data(), n * sizeof(T), cudaMemcpyHostToDevice));
   return cache.emplace(name, d).first->second;
+}
+
+// Y[rows][out] (f16) = X8[rows][in] W[out][in]^T, X8 e4m3 - `linear` on FP8 (W held e4m3 a name: weight8)
+inline void linear8(const F8* X8, half* Y, size_t rows, int in, int out, const std::string& w) {
+  const W8 q = weight8(w);
+  lt8(out, (int)rows, in, q.invS, q.w, X8, 0.f, Y, CUDA_R_16F, Y, CUDA_R_16F, CUBLASLT_EPILOGUE_DEFAULT, nullptr, CUDA_R_16F);
+}
+// Y[out][rows] (f16, channel-major) = the same product written as planes - `linearPlanes` on FP8
+inline void linearPlanes8(const F8* X8, half* Y, size_t rows, int in, int out, const std::string& w) {
+  const W8 q = weight8(w);
+  lt8((int)rows, out, in, q.invS, X8, q.w, 0.f, Y, CUDA_R_16F, Y, CUDA_R_16F, CUBLASLT_EPILOGUE_DEFAULT, nullptr, CUDA_R_16F);
 }
 
 // `z += o` on the live pairs, o f16 with its bias already added - the masked residual.
