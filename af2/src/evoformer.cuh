@@ -826,6 +826,13 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
     size_t chunk = std::min(rows, std::max<size_t>(32768, ((size_t)128 << 20) / (2 * (size_t)(I + 8))));
     // (on sm_12x the MSA16 stack's MSA transition in one kernel, af3's fusedTransitionSplit256: 2.41 -> 2.00 ms a
     // call at 1,000 residues x 508 rows on an RTX PRO 6000; slower on an A100, which keeps the two GEMMs below)
+    // (the FP8 tensor cores' one-kernel form first, fp8msa.cuh: the LN'd rows as the column attention emitted them)
+    if (MSA16 && !MSA16_HALF && C == 256 && I == 4 * C && f8m::on() &&
+        f8m::transition256(x, (const f8m::F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows), rows, I,
+                           P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                           PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                           P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+      return;
     if (MSA16 && !MSA16_HALF && C == 256 && I == 4 * C && ccMajor() == 12 &&
         fusedTransitionSplit256(x, rows, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                 PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),

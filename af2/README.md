@@ -492,6 +492,16 @@ The e4m3 triangle attention (flash8, with `gridInK` writing k8/v8) took the 68-r
 residues. The gate's determined cases under FP8 within 0.01 A of the A100's f16 baseline (5CAJ with its alignment
 1.834 / 1.818, templated 0.212, 1BRS templated 0.276); the twelve-copy 6MRR read pLDDT 78.4-79.0 against 79.4.
 
+**And the MSA transition in one kernel on e4m3 MMAs** (`f8m::transition8K`, fp8msa.cuh; the FP8 cards' form, ahead of
+`fusedTransitionSplit256` there): fusedTransitionSplitK's shape - a pair of warps shares 16 rows and splits each 32-column
+chunk of the intermediate - with the LayerNorm'd rows e4m3 at x16 (taken as the column attention emitted them), both
+weights e4m3 at their power-of-two scales and K-contiguous (W1 [I][C], W2 [C][I]: every fragment a plain ldmatrix over
+16-byte pieces, there being no 8-bit ldmatrix.trans), the ReLU'd intermediate e4m3 at x8 in shared memory, the second
+layer accumulated in f32 - in f16 it overflowed, the operands carrying scales of up to 448 each over 1,024 terms, and
+every fold was NaN. 48 KB a block against the f16 kernel's 99, half its MMAs: on the RTX PRO 6000 **108 -> 70 ms** of the
+4-pass alignment fold's kernels (653 -> 614 ms in all), the gate's 5CAJ-with-alignment case 682 -> 624 ms, its RMSD 1.830
+as before; the templated cases 0.212 / 0.275, 6MRR 1.912.
+
 **NVFold 1.6.0 on the same card and inputs** (its evaluation package, `predict --repeat 5 --early-stop off
 --recycles 3`, the warm repeats' `call_seconds`; the same FASTA and A3M, its own featurisation): **60 / 254 / 790 /
 915 ms** at 68 / 261 / 522 / 261 with the alignment, against this port's 47 / 188 / 662 / 646 - 1.2-1.4x. (Its

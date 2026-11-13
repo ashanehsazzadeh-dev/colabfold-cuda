@@ -210,4 +210,185 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
     exit(1);
   }
 }
+
+// ---- the MSA transition in one kernel on e4m3 MMAs (sm_89 on; measured on a Colab RTX PRO 6000): fusedTransitionSplitK's
+// form - a pair of warps shares 16 rows and splits a 32-column chunk of the intermediate, then takes the whole chunk
+// against its half of W2 - with the LayerNorm'd rows e4m3 at XN_SCALE (taken as emitted, or normalised here), the
+// weights e4m3 at their power-of-two scales (W1 [I][C] n-major, W2 [C][I]: both k-contiguous, so every fragment is a
+// plain ldmatrix over 16-byte pieces - there is no 8-bit ldmatrix.trans), the ReLU'd intermediate e4m3 at MID_SCALE, the
+// second layer accumulated in f32 (in f16 it overflowed: the operands carry their scales, up to 448 each, over 1,024 terms).
+// Half the f16 kernel's shared memory (48 KB a block against 99) and half its MMAs.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && LF_FP8_ATTN
+#define LF_T8_DEVICE 1
+#else
+#define LF_T8_DEVICE 0
+#endif
+constexpr int T8_NC = 32;
+template <int C, int WM> __host__ __device__ constexpr size_t t8Smem() {
+  constexpr size_t xs = (size_t)16 * WM * C, hs = (size_t)2 * 16 * WM * T8_NC;
+  return (xs > hs ? xs : hs) + 2 * ((size_t)T8_NC * C + (size_t)C * T8_NC);
+}
+template <int C, int WM>
+__global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ xf, const F8* __restrict__ xn8,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ W1t, const F8* __restrict__ W2t,
+    size_t rows, int I, const float* __restrict__ b1, const float* __restrict__ b2, float s1, float s2) {
+#if LF_T8_DEVICE
+  constexpr int NC = T8_NC, WARPS = 2 * WM, NTH = 32 * WARPS, R = 16 * WM, KS = C / 32, NTO = C / 16;
+  static_assert(C == 256, "the MSA's width: a warp's row is 8 channels a lane");
+  constexpr size_t XS = (size_t)R * C > (size_t)2 * R * NC ? (size_t)R * C : (size_t)2 * R * NC;
+  constexpr size_t STAGE = (size_t)NC * C + (size_t)C * NC;
+  extern __shared__ __align__(16) unsigned char smem[];
+  __nv_bfloat16* x = reinterpret_cast<__nv_bfloat16*>(xf);
+  unsigned char* Xs = smem;                    // [R][C] bytes (16-byte chunks ^ row & 7), then the intermediate [2][R][NC]
+  unsigned char* stages = smem + XS;
+  auto W1s = [&](int s) { return stages + s * STAGE; };              // [NC n][C k], chunk ^ (n & 7)
+  auto W2s = [&](int s) { return stages + s * STAGE + NC * C; };     // [C n][NC k], chunk ^ ((n >> 2) & 1)
+  auto swX = [](int r, int c) { return r * C + ((((c >> 4) ^ r) & 15) << 4) + (c & 15); };
+  auto swH = [](int r, int c) { return r * NC + ((((c >> 4) ^ (r >> 2)) & 1) << 4) + (c & 15); };
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3, wm = warp >> 1, wn = warp & 1;
+  const size_t row0 = (size_t)blockIdx.x * R;
+  const int chunks = I / NC;
+  constexpr int IT1 = NC * (C / 16) / NTH, IT2 = C * (NC / 16) / NTH;
+  static_assert(NC * (C / 16) % NTH == 0 && C * (NC / 16) % NTH == 0, "whole stage loads");
+  auto issue = [&](int j, int st) {
+    unsigned char *a = W1s(st), *w2 = W2s(st);
+#pragma unroll
+    for (int it = 0; it < IT1; ++it) {
+      const int t = it * NTH + (int)threadIdx.x, n = t / (C / 16), c = (t % (C / 16)) * 16;
+      cpAsync16(a + swX(n, c), W1t + ((size_t)j * NC + n) * C + c, true);
+    }
+#pragma unroll
+    for (int it = 0; it < IT2; ++it) {
+      const int t = it * NTH + (int)threadIdx.x, n = t / (NC / 16), c = (t % (NC / 16)) * 16;
+      cpAsync16(w2 + swH(n, c), W2t + (size_t)n * I + (size_t)j * NC + c, true);
+    }
+    cpCommit();
+  };
+  issue(0, 0);
+  // the LN'd rows, e4m3 at XN_SCALE: a warp a row, 8 channels a lane
+  for (int r = warp; r < R; r += WARPS) {
+    const size_t row = row0 + r;
+    const int c = lane * 8;
+    if (xn8) {
+      const uint2 v = row < rows ? *reinterpret_cast<const uint2*>(xn8 + row * C + c) : make_uint2(0u, 0u);
+      *reinterpret_cast<uint2*>(Xs + swX(r, c)) = v;
+      continue;
+    }
+    float v[8];
+    if (row < rows) {
+      const uint4 u = *reinterpret_cast<const uint4*>(x + row * C + c);
+      const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&u);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) { const float2 f = __bfloat1622float2(p[e]); v[2 * e] = f.x; v[2 * e + 1] = f.y; }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) v[e] = 0.f;
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) s += v[e];
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    const float mean = s / C;
+    float q = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q += d * d; }
+    for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(~0u, q, o);
+    const float inv = rsqrtf(q / C + 1e-5f);
+    float sc[8], of[8];
+    *reinterpret_cast<float4*>(sc) = __ldg(reinterpret_cast<const float4*>(lnScale + c));
+    *reinterpret_cast<float4*>(sc + 4) = __ldg(reinterpret_cast<const float4*>(lnScale + c + 4));
+    *reinterpret_cast<float4*>(of) = __ldg(reinterpret_cast<const float4*>(lnOffset + c));
+    *reinterpret_cast<float4*>(of + 4) = __ldg(reinterpret_cast<const float4*>(lnOffset + c + 4));
+    uint2 o2;
+    unsigned short* op = reinterpret_cast<unsigned short*>(&o2);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const float a = ((v[2 * e] - mean) * inv * sc[2 * e] + of[2 * e]) * XN_SCALE;
+      const float b = ((v[2 * e + 1] - mean) * inv * sc[2 * e + 1] + of[2 * e + 1]) * XN_SCALE;
+      op[e] = __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
+    }
+    *reinterpret_cast<uint2*>(Xs + swX(r, c)) = o2;
+  }
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + swX(wm * 16 + (lane & 15), ks * 32 + (lane >> 4) * 16));
+  float acc[NTO][4] = {};
+  for (int j = 0; j < chunks; ++j) {
+    const int st = j & 1;
+    cpWait<0>();
+    __syncthreads();                 // chunk j's weights landed; every warp done with chunk j - 1's stage and j - 2's intermediate
+    if (j + 1 < chunks) issue(j + 1, st ^ 1);
+    const unsigned char *a = W1s(st), *w2 = W2s(st);
+    unsigned char* Hs = Xs + st * R * NC;
+    float ha[2][4] = {};
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {            // this warp's 16 of the chunk's 32 columns
+      uint32_t fb[4];
+      ldsm4(fb, a + swX(wn * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 32 + ((lane >> 3) & 1) * 16));
+      mma8f(ha[0], xa[ks], fb[0], fb[1]); mma8f(ha[1], xa[ks], fb[2], fb[3]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int c = wn * 16 + nt * 8 + tig * 2;
+      const float bb0 = b1[j * NC + c], bb1 = b1[j * NC + c + 1];
+      const float2 lo = make_float2(fmaxf(ha[nt][0] * s1 + bb0, 0.f) * MID_SCALE, fmaxf(ha[nt][1] * s1 + bb1, 0.f) * MID_SCALE);
+      const float2 hi = make_float2(fmaxf(ha[nt][2] * s1 + bb0, 0.f) * MID_SCALE, fmaxf(ha[nt][3] * s1 + bb1, 0.f) * MID_SCALE);
+      *reinterpret_cast<unsigned short*>(Hs + swH(wm * 16 + g, c)) = __nv_cvt_float2_to_fp8x2(lo, __NV_SATFINITE, __NV_E4M3);
+      *reinterpret_cast<unsigned short*>(Hs + swH(wm * 16 + g + 8, c)) = __nv_cvt_float2_to_fp8x2(hi, __NV_SATFINITE, __NV_E4M3);
+    }
+    asm volatile("bar.sync %0, 64;" ::"r"(1 + wm) : "memory");     // the pair's two halves
+    uint32_t pa[4];
+    ldsm4(pa, Hs + swH(wm * 16 + (lane & 15), (lane >> 4) * 16));
+#pragma unroll
+    for (int et = 0; et < NTO; et += 2) {
+      uint32_t vb[4];
+      ldsm4(vb, w2 + swH(wn * (C / 2) + et * 8 + (lane & 7) + ((lane >> 4) << 3), ((lane >> 3) & 1) * 16));
+      mma8f(acc[et], pa, vb[0], vb[1]); mma8f(acc[et + 1], pa, vb[2], vb[3]);
+    }
+  }
+  // the residual, 64 columns a pass through the shared memory (free once every warp is past its last chunk)
+  __syncthreads();
+  constexpr int LDY = 64 + 4;
+  float* Ys = reinterpret_cast<float*>(smem) + warp * 16 * LDY;
+  static_assert((size_t)WARPS * 16 * LDY * 4 <= XS + 2 * STAGE, "the staging fits");
+#pragma unroll
+  for (int q = 0; q < C / 128; ++q) {
+#pragma unroll
+    for (int e8 = 0; e8 < 8; ++e8) {
+      const int c = e8 * 8 + tig * 2;
+      *reinterpret_cast<float2*>(Ys + g * LDY + c) = make_float2(acc[q * 8 + e8][0], acc[q * 8 + e8][1]);
+      *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[q * 8 + e8][2], acc[q * 8 + e8][3]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int rl = i * 2 + (lane >> 4), cl = (lane & 15) * 4, c = wn * (C / 2) + q * 64 + cl;
+      const size_t row = row0 + wm * 16 + rl;
+      if (row >= rows) continue;
+      const float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl);
+      float4 v = pairLd4<__nv_bfloat16>(xf, row * C + c);
+      v.x += a4.x * s2 + b2[c]; v.y += a4.y * s2 + b2[c + 1]; v.z += a4.z * s2 + b2[c + 2]; v.w += a4.w * s2 + b2[c + 3];
+      pairSt4<__nv_bfloat16>(xf, row * C + c, v);
+    }
+    __syncwarp();
+  }
+#endif
+}
+// x (bf16 rows) += ReLU(LN(x) W1 + b1) W2 + b2 at C 256 through transition8K, where the card has the FP8 tensor cores
+// (fp8Tensor; this kernel is not emulated); xn8 the LN'd rows as the column attention emitted them, or null
+inline bool transition256(float* x, const F8* xn8, size_t rows, int I, const float* lnS, const float* lnO, const half* W1,
+                          const half* W2, const float* b1, const float* b2) {
+  constexpr int C = 256, WM = 4, R = 16 * WM;
+  if (!on() || LF_FP8_EMULATE || !fp8Tensor() || I % T8_NC) return false;
+  constexpr size_t smem = t8Smem<C, WM>();
+  if (!fitsSmem(smem)) return false;
+  const W& w1 = weight(W1, C, I);      // [I][C] e4m3: a chunk's 32 rows contiguous
+  const W& w2 = weight(W2, I, C);      // [C][I] e4m3: a chunk 32 bytes of each row
+  static LF_TLS bool attr = false;
+  if (!attr) { smemAttr((transition8K<C, WM>), (int)smem); attr = true; }
+  transition8K<C, WM><<<(unsigned)((rows + R - 1) / R), 64 * WM, smem, STREAM>>>(x, xn8, lnS, lnO, w1.wt, w2.wt, rows, I, b1, b2,
+                                                                               w1.inv / XN_SCALE, w2.inv / MID_SCALE);
+  return true;
+}
 }  // namespace f8m
