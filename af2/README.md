@@ -473,7 +473,29 @@ output rounded from f16 - the roundings without the speed): the gate's determine
 alignment 1.826 against 1.830, templated 0.211 against 0.218, 1BRS templated 0.276 against 0.277, 6MRR x12 0.922
 against 0.943), the unfolded ones (pLDDT 31-39) 0.1-0.8 A on 16-20. The earlier emulation (above, "Emulated and not
 taken") was declined for moving single-sequence folds past TF32's drift; approximations of this size are taken now.
-Measured on a Colab RTX PRO 6000 below.
+
+**Measured on a Colab RTX PRO 6000 (sm_120, CUDA 13).** `LOCALFOLD_FP8=0` turns off every FP8 form - the pair track's
+e4m3 triangle attention and contraction too - so the arms below are "all FP8" against "none"; by the kernel tables the
+MSA projections' share is ~6% of the alignment fold (the f16 q/k/v/gate GEMMs 121 -> 85 ms of a 4-pass fold, the LN
+passes writing e4m3 a little cheaper). On this card the MSA transition keeps `fusedTransitionSplit256`: its cuBLASLt
+refuses an FP8 GEMM with an e4m3 output (status 7, so the first layer would write bf16 and a pass convert it), and
+that route measured 691 ms against the fused kernel's 646. Resident server, 4 passes, median of three repeats:
+
+| | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
+|---|---:|---:|---:|---:|
+| FP8 off (`LOCALFOLD_FP8=0`) | 53.3 ms | 194.7 | 729 | 717 |
+| FP8 on, as first built | 59.8 | 194.3 | 661 | 646 |
+| FP8 on, the triangle attention's e4m3 form from 256 residues | **46.6** | **188.1** | 661 | 646 |
+
+The e4m3 triangle attention (flash8, with `gridInK` writing k8/v8) took the 68-residue fold 53 -> 60 ms - `gridInK` at
+2.5x its time, `flash8` no faster than the f16 kernel over five key tiles - and was level at 261, so it runs from 256
+residues. The gate's determined cases under FP8 within 0.01 A of the A100's f16 baseline (5CAJ with its alignment
+1.834 / 1.818, templated 0.212, 1BRS templated 0.276); the twelve-copy 6MRR read pLDDT 78.4-79.0 against 79.4.
+
+**NVFold 1.6.0 on the same card and inputs** (its evaluation package, `predict --repeat 5 --early-stop off
+--recycles 3`, the warm repeats' `call_seconds`; the same FASTA and A3M, its own featurisation): **60 / 254 / 790 /
+915 ms** at 68 / 261 / 522 / 261 with the alignment, against this port's 47 / 188 / 662 / 646 - 1.2-1.4x. (Its
+glibc 2.38 binary does not run on this box's 22.04; the recipe is in the scratchpad's af2bench/run_nv.sh.)
 
 ### CUDA graphs from two passes, captured behind the pass before (2026-10-26)
 

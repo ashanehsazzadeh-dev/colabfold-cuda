@@ -1796,7 +1796,9 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   const float* mask = pairOnes ? nullptr : pairMask;
   float scale = 1.f / sqrtf((float)w.D);
   // FP8 attention where the card has it (af3's flash8Run): k and v written e4m3 by the projection
-  const bool f8 = w.Dp == 32 && !mask && fp8Attn();
+  // (from 256 residues: on a Colab RTX PRO 6000 the e4m3 form took a 68-residue fold 53 -> 60 ms - gridInK writing k8/v8 at
+  // 2.5x its time, flash8 no faster than the f16 kernel's five key tiles - and is level at 261, 729 -> 662 at 522)
+  const bool f8 = w.Dp == 32 && !mask && fp8Attn() && L >= 256;
   const size_t f8Row = f8 ? (size_t)3 * Wp : 0;            // (k8, v8 and the transposed v: bytes an element)
   // every row in one pass whenever the card has the room for its q/k/v/gate and output (what they already
   // hold counted, so each pass decides alike) - not below a fixed 32nd of the card: at 1,566 residues

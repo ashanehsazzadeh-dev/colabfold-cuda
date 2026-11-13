@@ -128,6 +128,13 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
     halfToF8K<<<blocks(rows * out), 256, 0, STREAM>>>(yh, (F8*)Y, rows * out);
     return;
   }
+  static LF_TLS bool noF8Out = false;
+  if (yt == CUDA_R_8F_E4M3 && noF8Out) {
+    __nv_bfloat16* y16 = scratch<__nv_bfloat16>("f8.y16", rows * out);
+    gemm(X, w, y16, CUDA_R_16BF, rows, in, out, biasF, relu, 0.f, alpha);
+    bf16ToF8K<<<blocks(rows * out), 256, 0, STREAM>>>(y16, (F8*)Y, rows * out);
+    return;
+  }
   alpha *= w.inv;
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
@@ -190,6 +197,15 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
   void* ws = pl.ws ? scratch<unsigned char>("f8.ws", pl.ws) : nullptr;
   if (cublasStatus_t st = cublasLtMatmul(lt, pl.op, &alpha, w.wt, pl.la, X, pl.lb, &beta, Y, pl.lc, Y, pl.ld, &pl.algo, ws, pl.ws, STREAM);
       st != CUBLAS_STATUS_SUCCESS) {
+    if (yt == CUDA_R_8F_E4M3) {      // (offered by the heuristic and refused by the matmul - an RTX PRO 6000, status 7: the bf16 route)
+      static LF_TLS bool said = false;
+      if (!said) { fprintf(stderr, "af2: cuBLASLt refused the FP8 GEMM with an e4m3 output (%d); its bf16 output converted\n", (int)st); said = true; }
+      noF8Out = true;
+      __nv_bfloat16* y16 = scratch<__nv_bfloat16>("f8.y16", rows * out);
+      gemm(X, w, y16, CUDA_R_16BF, rows, in, out, biasF, relu, 0.f, alpha / w.inv);
+      bf16ToF8K<<<blocks(rows * out), 256, 0, STREAM>>>(y16, (F8*)Y, rows * out);
+      return;
+    }
     fprintf(stderr, "cuBLASLt FP8 %d: the MSA GEMM %zu x %d x %d (output type %d, epilogue %d, beta %g)\n", (int)st, rows, in, out, (int)yt, epi, beta);
     exit(1);
   }
