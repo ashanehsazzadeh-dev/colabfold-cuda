@@ -211,6 +211,107 @@ __global__ void expandRowsInt8K(const signed char* __restrict__ q, const __half*
     w[idx] = __float2half(__half2float(__ldg(scale + row)) * (float)__ldg(q + idx));
   }
 }
+// --fast on a card with FP8 tensor instructions (fp8Tensor: a GB10): the tower's four GEMMs a block in e4m3 through
+// cuBLASLt, f32 accumulation and out. Each matrix held e4m3 [out][in] (the TN layout an FP8 GEMM takes) at a per-tensor
+// scale (448 / max|W|), made once from its f16 mirror on the device; each GEMM's f16 input scaled per tensor the same way
+// (its max found on the device - ESM-C 6B's states are large, so no fixed range), both scales handed to cuBLASLt as device
+// pointers. 1.7x on the tower's GEMMs at 514 and at 1,026 rows on a GB10 (60 against 102 ms of 80 layers at 514). An
+// approximation; LOCALFOLD_ESMC_FP8=0 keeps f16.
+inline bool towerFp8() {
+  static const bool on = fp8Tensor() && (!getenv("LOCALFOLD_ESMC_FP8") || atoi(getenv("LOCALFOLD_ESMC_FP8")) != 0);
+  return on;
+}
+__global__ void absMaxHK(const half* __restrict__ x, size_t n, unsigned* __restrict__ amax) {
+  float m = 0.f;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+    m = fmaxf(m, fabsf(__half2float(x[i])));
+  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, o));
+  if ((threadIdx.x & 31) == 0) atomicMax(amax, __float_as_uint(m));      // (non-negative floats order as their bits)
+}
+// x8 = x * 448 / amax (saturating); deq = amax / 448, the scale cuBLASLt multiplies back
+__global__ void quantHK(const half* __restrict__ x, __nv_fp8_e4m3* __restrict__ x8, size_t n, const unsigned* __restrict__ amax,
+                        float* __restrict__ deq) {
+  const float a = __uint_as_float(*amax), s = a > 0.f ? 448.f / a : 1.f;
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i == 0) *deq = 1.f / s;
+  if (i < n) x8[i] = __nv_fp8_e4m3(__half2float(x[i]) * s);
+}
+// a weight [in][out] (f16) -> e4m3 [out][in], scaled the same way
+__global__ void quantTHK(const half* __restrict__ w, __nv_fp8_e4m3* __restrict__ w8, int in, int out, const unsigned* __restrict__ amax,
+                         float* __restrict__ deq) {
+  __shared__ float tile[32][33];
+  const float a = __uint_as_float(*amax), s = a > 0.f ? 448.f / a : 1.f;
+  int o0 = blockIdx.x * 32, i0 = blockIdx.y * 32;
+  for (int y = threadIdx.y; y < 32; y += 8) {
+    int i = i0 + y, o = o0 + threadIdx.x;
+    tile[y][threadIdx.x] = i < in && o < out ? __half2float(w[(size_t)i * out + o]) : 0.f;
+  }
+  __syncthreads();
+  for (int y = threadIdx.y; y < 32; y += 8) {
+    int o = o0 + y, i = i0 + threadIdx.x;
+    if (o < out && i < in) w8[(size_t)o * in + i] = __nv_fp8_e4m3(tile[threadIdx.x][y] * s);
+  }
+  if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && threadIdx.y == 0) *deq = 1.f / s;
+}
+struct TowerW8 { const __nv_fp8_e4m3* w; const float* deq; };
+inline TowerW8 towerW8(const std::string& w, int in, int out) {
+  static std::map<std::string, TowerW8> cache;
+  static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hook;
+  auto it = cache.find(w);
+  if (it != cache.end()) return it->second;
+  const half* wh = Wh("c/" + w);
+  __nv_fp8_e4m3* w8 = wpool<__nv_fp8_e4m3>((size_t)in * out);
+  float* deq = wpool<float>(1);
+  unsigned* am = scratch<unsigned>("esmc.w8amax", 1);
+  CK(cudaMemsetAsync(am, 0, 4, STREAM));
+  absMaxHK<<<1024, 256, 0, STREAM>>>(wh, (size_t)in * out, am);
+  quantTHK<<<dim3((out + 31) / 32, (in + 31) / 32), dim3(32, 8), 0, STREAM>>>(wh, w8, in, out, am, deq);
+  return cache[w] = TowerW8{w8, deq};
+}
+// Y [rows][out] (f32) = alpha * X [rows][in] W [in][out] + beta * Y, through e4m3
+inline void towerGemmFp8(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta, float alpha) {
+  TowerW8 W8 = towerW8(w, in, out);
+  __nv_fp8_e4m3* x8 = scratch<__nv_fp8_e4m3>("esmc.x8", rows * in);
+  unsigned* am = scratch<unsigned>("esmc.x8amax", 1);
+  float* deqX = scratch<float>("esmc.x8deq", 1);
+  CK(cudaMemsetAsync(am, 0, 4, STREAM));
+  size_t n = rows * in;
+  absMaxHK<<<(unsigned)std::min<size_t>(1024, (n + 255) / 256), 256, 0, STREAM>>>(xh, n, am);
+  quantHK<<<blocks(n), 256, 0, STREAM>>>(xh, x8, n, am, deqX);
+  struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b, c; cublasLtMatmulAlgo_t algo; size_t ws; };
+  static cublasLtHandle_t lt = nullptr;
+  if (!lt) CB(cublasLtCreate(&lt));
+  static std::map<std::tuple<size_t, int, int>, Plan> plans;
+  auto key = std::make_tuple(rows, in, out);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan pl{};
+    CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
+    CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb));
+    CB(cublasLtMatrixLayoutCreate(&pl.a, CUDA_R_8F_E4M3, in, out, in));
+    CB(cublasLtMatrixLayoutCreate(&pl.b, CUDA_R_8F_E4M3, in, (uint64_t)rows, in));
+    CB(cublasLtMatrixLayoutCreate(&pl.c, CUDA_R_32F, out, (uint64_t)rows, out));
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    cublasLtMatmulHeuristicResult_t res; int got = 0;
+    for (size_t wsb : {(size_t)0, (size_t)32 << 20}) {
+      CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof wsb));
+      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.a, pl.b, pl.c, pl.c, pref, 1, &res, &got) == CUBLAS_STATUS_SUCCESS && got) {
+        pl.algo = res.algo; pl.ws = res.workspaceSize; break;
+      }
+    }
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for the tower's %zu x %d x %d\n", rows, in, out); exit(1); }
+    it = plans.emplace(key, pl).first;
+  }
+  Plan& pl = it->second;
+  CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &W8.deq, sizeof W8.deq));
+  CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &deqX, sizeof deqX));
+  void* ws = pl.ws ? scratch<unsigned char>("esmc.fp8ws", pl.ws) : nullptr;
+  CB(cublasLtMatmul(lt, pl.op, &alpha, W8.w, pl.a, x8, pl.b, &beta, Y, pl.c, Y, pl.c, &pl.algo, ws, pl.ws, STREAM));
+}
 inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
                          float alpha = 1.f) {
   if (M.isResident("c/" + w + "T")) {
@@ -223,6 +324,7 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;
   }
+  if (FAST && towerFp8() && (in & 15) == 0 && (out & 15) == 0) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
   gemmHPre(xh, Wh("c/" + w), Y, rows, in, out, beta, alpha);
 }
 inline void towerGemm(const float* X, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
