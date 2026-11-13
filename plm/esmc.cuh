@@ -9,7 +9,8 @@
 //
 // esmcTower hands every hidden state to its caller - the embedding, each block's, and the last one after the final
 // LayerNorm - which is what ESMFold2's shim mixes (ef2/src/shim.cuh). Weights under "c/" (the ESM-C
-// bundle, or ESM-C 6B's resident int8 codes); its float32 building blocks are ef2's ops.cuh.
+// bundle, or ESM-C 6B's resident int8 codes: an export's, or af3-any-model's lm/esmc.bin.zst under its own names,
+// towerKey); its float32 building blocks are ef2's ops.cuh.
 #pragma once
 #include "../ef2/src/ops.cuh"
 #include "../af3/src/flash.cuh"   // (the attention on --fast, one chain)
@@ -211,6 +212,18 @@ __global__ void expandRowsInt8K(const signed char* __restrict__ q, const __half*
     w[idx] = __float2half(__half2float(__ldg(scale + row)) * (float)__ldg(q + idx));
   }
 }
+// ...and af3-any-model's (its lm/esmc.bin.zst as published): [in, out] codes with a float32 scale a column of `out`
+// (and a block of rows), expanded the same way into [in, out]
+__global__ void expandColumnsInt8K(const signed char* __restrict__ q, const float* __restrict__ scale, __half* __restrict__ w,
+                                   int out, int g) {
+  int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+  if (col < out) {
+    size_t idx = (size_t)row * out + col;
+    w[idx] = __float2half(__ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx));
+  }
+}
+// a block matrix the device holds as int8 codes, an export's ([out, in], "<name>T") or the blob's ([in, out])
+inline bool towerResident(const std::string& w) { return M.isResident("c/" + w + "T") || M.isResident(towerKey(w)); }
 // --fast on a card with FP8 tensor instructions (fp8Tensor: a GB10): the tower's four GEMMs a block in e4m3 through
 // cuBLASLt, f32 accumulation and out. Each matrix held e4m3 [out][in] (the TN layout an FP8 GEMM takes) at a per-tensor
 // scale (448 / max|W|), made once from its f16 mirror on the device; each GEMM's f16 input scaled per tensor the same way
@@ -260,7 +273,7 @@ inline TowerW8 towerW8(const std::string& w, int in, int out) {
   (void)hook;
   auto it = cache.find(w);
   if (it != cache.end()) return it->second;
-  const half* wh = Wh("c/" + w);
+  const half* wh = Wh(towerKey(w));
   __nv_fp8_e4m3* w8 = wpool<__nv_fp8_e4m3>((size_t)in * out);
   float* deq = wpool<float>(1);
   unsigned* am = scratch<unsigned>("esmc.w8amax", 1);
@@ -324,19 +337,31 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;
   }
+  if (const std::string k = towerKey(w); M.isResident(k)) {
+    ResidentInt8 r = M.residentInt8(k);
+    if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
+      fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); exit(1);
+    }
+    __half* w16 = scratch<__half>("tower.w16", r.elements);
+    const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);
+    expandColumnsInt8K<<<dim3((unsigned)((out + 255) / 256), (unsigned)in), 256, 0, STREAM>>>(r.codes, r.scales32, w16, out, g);
+    CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &alpha, w16, CUDA_R_16F, out, xh, CUDA_R_16F, in, &beta,
+                    Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    return;
+  }
   if (FAST && towerFp8() && (in & 15) == 0 && (out & 15) == 0) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
-  gemmHPre(xh, Wh("c/" + w), Y, rows, in, out, beta, alpha);
+  gemmHPre(xh, Wh(towerKey(w)), Y, rows, in, out, beta, alpha);
 }
 inline void towerGemm(const float* X, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
                       float alpha = 1.f) {
-  if (M.isResident("c/" + w + "T")) {
+  if (towerResident(w)) {
     __half* xh = scratch<__half>("gemmh.x", rows * in);
     toHalfK<<<blocks(rows * in), 256, 0, STREAM>>>(X, xh, rows * in);
     towerGemmPre(xh, w, Y, rows, in, out, beta, alpha);
     return;
   }
   // (alpha: the residual scale, on every path - it was the resident one's alone, and 300M's 0.9129 then exited here)
-  if (FAST && TOWER16) gemmH(X, Wh("c/" + w), Y, rows, in, out, beta, alpha);
+  if (FAST && TOWER16) gemmH(X, Wh(towerKey(w)), Y, rows, in, out, beta, alpha);
   else gemm(X, Cw(w), Y, rows, in, out, beta, 0, 0, alpha);
 }
 
@@ -367,7 +392,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
                       bool preAttnNorm = false) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
-  bool useHalf = (FAST && TOWER16) || M.isResident("c/" + B + "qkv/weightsT");
+  bool useHalf = (FAST && TOWER16) || towerResident(B + "qkv/weights");
   float* qkv = scratch<float>("esmc.qkv", R * 3 * C);
   if (useHalf) {
     half* xnh = scratch<half>("esmc.xnh", R * C);
@@ -463,8 +488,8 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     }
   }
   float* x = scratch<float>("esmc.x", R * C);
-  embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W("c/embed/weights"), x, (int)R, C);
-  bool useHalf = (FAST && TOWER16) || M.isResident("c/blocks/0/qkv/weightsT");
+  embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
+  bool useHalf = (FAST && TOWER16) || towerResident("blocks/0/qkv/weights");
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
   esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
   float* last = scratch<float>("esmc.last", R * C);
@@ -484,6 +509,6 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
     onState(l, x);
     esmcBlock(e, x, seq, l, cosSin, shimXn != nullptr);
   }
-  layerNorm(x, last, R, C, W("c/final_norm/scale"), nullptr);
+  layerNorm(x, last, R, C, W(towerKey("final_norm/scale")), nullptr);
   onState(e.layers, last);
 }

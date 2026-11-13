@@ -7,6 +7,8 @@
 //                      [--a3m=<one a protein chain>] [--fold-bundle=<dir>] [--max-msa=16384]
 #pragma once
 #include <cmath>
+#include <dirent.h>
+#include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,19 @@
 namespace lf {
 
 struct Esmfold2Export { Entries entries; std::string pdb; std::vector<std::string> said; };
+
+// a directory holding af3-any-model's esmfold2/<name>.bin.zst
+inline bool esmfold2BlobDir(const std::string& dir) {
+  bool found = false;
+  if (DIR* d = opendir(dir.c_str())) {
+    while (dirent* e = readdir(d)) {
+      std::string n = e->d_name;
+      found = found || (!n.rfind("esmfold2", 0) && n.size() > 8 && !n.compare(n.size() - 8, 8, ".bin.zst"));
+    }
+    closedir(d);
+  }
+  return found;
+}
 
 inline Esmfold2Export exportEsmfold2(const Args& args) {
   Esmfold2Export out;
@@ -144,7 +159,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   {
     int bins = 128;
     std::string bundle = args.option("fold-bundle");
-    if (!bundle.empty()) {
+    // (af3-any-model's ESMFold2 blobs, a directory with no manifest, are biohub's released checkpoints: AF3's 64 bins -
+    // and the port refuses a fold whose weights say otherwise, meta/contactBinsFor against its distogram's width)
+    if (!bundle.empty() && !std::ifstream(bundle + "/manifest.json") && esmfold2BlobDir(bundle)) bins = 64;
+    else if (!bundle.empty()) {
       Json m = parseJson(readFile(bundle + "/manifest.json"));
       const Json* trunk = m.get("trunk");
       const Json* d = trunk ? trunk->get("distogramBins") : nullptr;

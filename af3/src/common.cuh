@@ -513,6 +513,94 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); exit(1); }
   return listed();
 }
+// A blob's companion `<model>.lm.npz` (af3-any-model's ESMFold2: its language-model shim, published beside the blob):
+// numpy's zip of .npy arrays, stored uncompressed. Written ONCE as blob records - scope `lm`, the array's name - into
+// `<npz>.raw/000`, so the blob's own reader takes them as one more shard. Only what numpy writes for these: stored
+// members (method 0), little-endian float32, C order; anything else is refused by name.
+inline std::vector<std::string> npzShards(const std::string& npz) {
+  std::string dir = npz + ".raw", shard = dir + "/000";
+  { std::ifstream done(dir + "/done"); if (done) return {shard}; }
+  std::ifstream in(npz, std::ios::binary);
+  std::string z((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  auto u16 = [&](size_t at) { return (uint32_t)(uint8_t)z[at] | (uint32_t)(uint8_t)z[at + 1] << 8; };
+  auto u32 = [&](size_t at) { return u16(at) | u16(at + 2) << 16; };
+  auto u64 = [&](size_t at) { return (uint64_t)u32(at) | (uint64_t)u32(at + 4) << 32; };
+  auto fail = [&](const std::string& why) { fprintf(stderr, "%s: %s\n", npz.c_str(), why.c_str()); exit(1); };
+  size_t eocd = z.rfind(std::string("PK\x05\x06", 4));
+  if (z.size() < 22 || eocd == std::string::npos) fail("not a zip");
+  uint64_t entries = u16(eocd + 10), cd = u32(eocd + 16);
+  if (cd == 0xffffffffu || entries == 0xffff) {      // (zip64: the record the locator names)
+    size_t loc = z.rfind(std::string("PK\x06\x07", 4));
+    if (loc == std::string::npos) fail("a zip64 archive with no locator");
+    size_t e64 = (size_t)u64(loc + 8);
+    entries = u64(e64 + 32); cd = u64(e64 + 48);
+  }
+  std::string tmp = dir + ".part." + std::to_string(getpid());
+  mkdir(tmp.c_str(), 0755);
+  FILE* out = fopen((tmp + "/000").c_str(), "wb");
+  if (!out) fail("cannot write " + tmp);
+  size_t at = (size_t)cd;
+  for (uint64_t k = 0; k < entries; ++k) {
+    if (u32(at) != 0x02014b50u) fail("a malformed central directory");
+    uint32_t method = u16(at + 10), nameLen = u16(at + 28), extraLen = u16(at + 30), commentLen = u16(at + 32);
+    uint64_t csize = u32(at + 20), local = u32(at + 42);
+    std::string name = z.substr(at + 46, nameLen);
+    for (size_t e = at + 46 + nameLen; e + 4 <= at + 46 + nameLen + extraLen;) {     // (zip64 sizes and offset)
+      uint32_t id = u16(e), len = u16(e + 2); size_t f = e + 4;
+      if (id == 1) {
+        if (u32(at + 24) == 0xffffffffu) f += 8;
+        if (csize == 0xffffffffu) { csize = u64(f); f += 8; }
+        if (local == 0xffffffffu) local = u64(f);
+      }
+      e += 4 + len;
+    }
+    at += 46 + nameLen + extraLen + commentLen;
+    if (method != 0) fail(name + " is compressed");
+    size_t data = (size_t)local + 30 + u16((size_t)local + 26) + u16((size_t)local + 28);
+    if (z.compare(data, 6, "\x93NUMPY") != 0) fail(name + " is not a .npy");
+    size_t hlen = z[data + 6] == 1 ? u16(data + 8) : u32(data + 8), hstart = data + (z[data + 6] == 1 ? 10 : 12);
+    std::string h = z.substr(hstart, hlen);
+    const bool fortran = h.find("'fortran_order': True") != std::string::npos;
+    if (h.find("'descr': '<f4'") == std::string::npos || (!fortran && h.find("'fortran_order': False") == std::string::npos))
+      fail(name + " is not little-endian float32: " + h);
+    std::vector<int32_t> shape;
+    { size_t a0 = h.find("'shape': ("), a1 = h.find(')', a0);
+      std::stringstream ss(h.substr(a0 + 10, a1 - a0 - 10)); std::string d;
+      while (std::getline(ss, d, ',')) { d.erase(0, d.find_first_not_of(' ')); if (!d.empty()) shape.push_back(std::stoi(d)); } }
+    size_t n = 1; for (int32_t d : shape) n *= (size_t)d;
+    if (hstart + hlen + 4 * n > z.size() || 4 * n + (hstart + hlen - data) != csize) fail(name + ": its size disagrees with its header");
+    std::string key = name.size() > 4 && !name.compare(name.size() - 4, 4, ".npy") ? name.substr(0, name.size() - 4) : name;
+    const std::string scope = "lm", dtype = "float32";
+    int32_t rh[5] = {(int32_t)scope.size(), (int32_t)key.size(), (int32_t)dtype.size(), (int32_t)shape.size(), (int32_t)(4 * n)};
+    fwrite(rh, 4, 5, out); fwrite(scope.data(), 1, scope.size(), out); fwrite(key.data(), 1, key.size(), out);
+    fwrite(dtype.data(), 1, dtype.size(), out); fwrite(shape.data(), 4, shape.size(), out);
+    if (!fortran) { fwrite(z.data() + hstart + hlen, 1, 4 * n, out); continue; }
+    // (a Fortran-order array - numpy writes a transposed view so - written in C order, as a blob's record is)
+    std::vector<float> f(n), c(n);
+    memcpy(f.data(), z.data() + hstart + hlen, 4 * n);
+    std::vector<size_t> idx(shape.size(), 0);
+    for (size_t e = 0; e < n; ++e) {
+      size_t src = 0, stride = 1;
+      for (size_t d = 0; d < shape.size(); ++d) { src += idx[d] * stride; stride *= (size_t)shape[d]; }
+      c[e] = f[src];
+      for (size_t d = shape.size(); d-- > 0;) { if (++idx[d] < (size_t)shape[d]) break; idx[d] = 0; }
+    }
+    fwrite(c.data(), 4, n, out);
+  }
+  if (fclose(out)) fail("cannot write " + tmp);
+  { std::ofstream done(tmp + "/done"); done << "000\n"; }
+  if (rename(tmp.c_str(), dir.c_str())) fail("cannot write " + dir);
+  return {shard};
+}
+// a blob directory's companion *.lm.npz ("" for none)
+inline std::string findNpz(const std::string& dir) {
+  std::string found;
+  if (DIR* d = opendir(dir.c_str())) {
+    while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n.size() > 7 && !n.compare(n.size() - 7, 7, ".lm.npz")) found = dir + "/" + n; }
+    closedir(d);
+  }
+  return found;
+}
 // the one *.bin.zst a directory holds ("" when it is a bundle: a manifest.json)
 inline std::string findBlob(const std::string& dir) {
   struct stat st;
@@ -706,6 +794,7 @@ struct Model {
     std::vector<std::tuple<std::string, BRec, std::vector<double>>> entries;
     if (!blob.empty()) {
       std::vector<std::string> shards = blobShards(blob);
+      if (std::string npz = findNpz(dir); !npz.empty()) for (auto& f : npzShards(npz)) shards.push_back(f);
       for (auto& f : shards) { fileIndex[f] = (int)sg.files.size(); sg.files.push_back(f); }
       entries = blobRecords(shards);
     } else {

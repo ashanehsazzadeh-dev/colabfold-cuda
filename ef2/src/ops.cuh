@@ -14,10 +14,20 @@ inline bool GEMM16 = false;
 inline size_t dimOf(const std::string& key, int k) { return (size_t)M.meta(key + "#" + std::to_string(k)); }
 inline const float* F(const std::string& name) { return W("f/" + name); }
 inline const half* Fh(const std::string& name) { return Wh("f/" + name); }
+// the tower asks for a tensor by an exported bundle's name, blocks/<layer>/<module>/<leaf>; af3-any-model's ESM-C blob
+// (lm/esmc.bin.zst, read as published) names it esmc/blocks/<module>/<layer>/<leaf>, and esmc/<name> outside the blocks
+inline std::string towerKey(const std::string& name) {
+  if (M.has("c/" + name) || !M.has("c/esmc/embed/weights")) return "c/" + name;
+  if (!name.rfind("blocks/", 0)) {
+    size_t a = name.find('/', 7), b = name.find('/', a + 1);
+    return "c/esmc/blocks/" + name.substr(a + 1, b - a - 1) + "/" + name.substr(7, a - 7) + name.substr(b);
+  }
+  return "c/esmc/" + name;
+}
 // the shim ("lm/...") is per folding model and the tower is shared: a folding bundle that carries its own
 // shim is read first (the full ESMFold2's differs from ESMFold2-Fast's in all twelve tensors)
 inline std::string shimKey(const std::string& name) {
-  return !name.rfind("lm/", 0) && M.has("f/" + name) ? "f/" + name : "c/" + name;
+  return !name.rfind("lm/", 0) && M.has("f/" + name) ? "f/" + name : towerKey(name);
 }
 inline const float* Cw(const std::string& name) { return W(shimKey(name)); }
 

@@ -49,7 +49,7 @@ first download.
 |---|---|---:|
 | `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head - the website's ESMFold2 | 129 MB + 224 MB (ESM-C) |
 | `ef2-fast-300m` | its 300M sibling, the website's other ESMFold2 row | 129 MB + 130 MB |
-| `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B - local exports only, not downloaded (see "The released models" below) | |
+| `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B, af3-any-model's blobs as published (see "The released models" below) | 698 MB / 868 MB + 5.5 GB (ESM-C 6B) |
 
 The weights carry their authors' licences; check them before use beyond research.
 
@@ -204,22 +204,35 @@ The alignment follows biohub's `esm` builder (prepare_input.py, paired_msa.py):
 Rows of different chains are stacked unpaired: the vendor's taxonomy pairing is not done here.
 `EF2_DETERMINISTIC=1` turns off every random draw (z noise, LM dropout, column mask, subsample).
 
-The bundles come from the old-format checkpoints (biohub/ESMFold2-Fast at c6c7958d63, biohub/ESMFold2 at
-8fc3ff4710: the ones carrying `parcae_*` names). Each folding bundle carries its own language-model shim, because
-the two checkpoints' shims differ in all twelve tensors. The tower is shared.
+The weights are sokrypton/af3-any-model's, read as published - nothing converted, nothing stored twice: the folding
+network is `esmfold2/esmfold2.bin.zst` or `esmfold2_fast.bin.zst` (float32, blob convention 4) with its
+language-model shim beside it in `<name>.lm.npz` (the two checkpoints' shims differ in all twelve tensors), and the
+tower is `lm/esmc.bin.zst`, shared. `cpp/featurise/fetch.h` pins all three to one commit.
 
-```
-python3 tools/export_esmfold2_trunk.py --esmfold2 <ESMFold2 dir> --confidence <ESMFold2 dir>/model.safetensors \
-    --out model-esmfold2-f32                                     # 894 MiB; model-esmfold2-fast-f32 is 719
-python3 tools/export_esmc6b.py --tower <af3-any-model's esmc.unpacked> --esmfold2 <either dir> --out model-esmc-6b-int8
-```
+The port reads a blob through a **weight walk** (`src/walks.inc`): one line per tensor saying where it lies in the
+blob - a run of a record, or a strided window of one (a layer of a stack, a transpose, a block of a fused
+projection). `make_walk.py` generates it by matching each tensor element for element against LocalFold's float32
+export of the same checkpoint (`tools/export_esmfold2_trunk.py`, from biohub/ESMFold2-Fast at c6c7958d63 and
+biohub/ESMFold2 at 8fc3ff4710), so a line exists only where the values are identical. Four tensors differ in form,
+each exactly:
+- the diffusion transformer's pair bias: af3-any-model folds each block's pair-norm scale into its projection and
+  drops the offset (a per-head constant on every logit of a row, which the softmax removes) - read as scale 1 and
+  offset 0;
+- the distogram's bias, held halved (AF3 adds it to both halves of `half + half^T`) - doubled once by the port;
+- `lm/combine`, held already softmaxed - not softmaxed again;
+- `msaEncoder/embed`'s row 0, ESM's unused MSA class 0, not held - left zero.
+
+The tower's blocks stay resident as the blob's int8 codes ([in, out], a float32 scale a column) and are expanded a
+GEMM at a time. Against the float32 exports (and the old int8 tower export, which kept a float16 scale a row), 5CAJ
+from its sequence at one seed moves 0.015 A on average (ESMFold2-Fast) and 0.004 A (ESMFold2), max 0.17 A.
 
 Measured against references:
 - ESMFold2, two passes against af3-any-model's `esmfold2` (float32, dropout off, `EF2_DETERMINISTIC=1`): the
   trunk's pair agrees to relRMS **1.89e-3**, the same as ESMFold2-Fast's 1.7e-3.
 - The MSA encoder at 256 rows of a real alignment, against biohub's own `MSAEncoder` fed native's z_init and
   s_inputs: **3.5e-7**. The rows and deletions are identical to the vendor's `construct_paired_msa`.
-- 5CAJ from its sequence: **1.97 Å**, pLDDT 97.4 (ESMFold2-Fast 1.69-1.91, 92.3).
+- 5CAJ from its sequence: **1.97 Å**, pLDDT 97.4 (ESMFold2-Fast 1.69-1.91, 92.3) - the same from the blobs
+  (1.975 / 97.38, ESMFold2-Fast 1.687 / 92.26).
 - Warm on the A100, the encoder costs 19 ms at 261 tokens with one row and 44 ms with 1,024 rows, against a
   470 ms trunk.
 

@@ -7,8 +7,8 @@ designable at < 2 A - with the refold's pLDDT.
 
 The arms: ARMVAR names the switch the "off" arm sets to 0 (default LOCALFOLD_RFD4_FP8, the pair transition;
 LOCALFOLD_RFD4_TRI_FP8 for the triangle projections). Bundles, each overridable by environment variable:
-RFD4P_INT8 (~/.cache/localfold/model-rfd4p-int8), EF2_TRUNK (~/.cache/localfold/model-esmfold2-fast-f32),
-EF2_TOWER (~/.cache/localfold/model-esmc-6b-int8). Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
+RFD4P_INT8 (~/.cache/localfold/model-rfd4p-int8), EF2_TRUNK (~/.cache/localfold/af3am-esmfold2_fast), EF2_TOWER
+(~/.cache/localfold/af3am-esmc) - af3-any-model's blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
 Written on the DGX Spark (2026-11-13); see rfd4p/FP8-HANDOFF.md.
 """
 import glob, os, re, subprocess, sys, time
@@ -21,8 +21,8 @@ SEED = [f"--seed={sys.argv[3]}"] if len(sys.argv) > 3 else []
 THREE = dict(ALA="A", ARG="R", ASN="N", ASP="D", CYS="C", GLN="Q", GLU="E", GLY="G", HIS="H", ILE="I", LEU="L", LYS="K",
              MET="M", PHE="F", PRO="P", SER="S", THR="T", TRP="W", TYR="Y", VAL="V")
 CACHE = os.path.expanduser("~/.cache/localfold")
-TRUNK = os.environ.get("EF2_TRUNK", os.path.join(CACHE, "model-esmfold2-fast-f32"))
-TOWER = os.environ.get("EF2_TOWER", os.path.join(CACHE, "model-esmc-6b-int8"))
+TRUNK = os.environ.get("EF2_TRUNK", os.path.join(CACHE, "af3am-esmfold2_fast"))
+TOWER = os.environ.get("EF2_TOWER", os.path.join(CACHE, "af3am-esmc"))
 INT8 = os.environ.get("RFD4P_INT8", os.path.join(CACHE, "model-rfd4p-int8"))
 
 

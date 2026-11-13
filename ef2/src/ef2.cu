@@ -6,6 +6,7 @@
 //   ef2 <input dir> --fold-bundle=<dir> --esmc-bundle=<dir> ...   (the page's bundles, read as they are)
 #include "../../cpp/featurise/standalone_api.h"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
+#include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
 #include "atoms.cuh"
 #include "trunk.cuh"
 #include "msa.cuh"
@@ -114,13 +115,18 @@ static int foldInput(const Opts& o, bool warm) {
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   int T = (int)M.meta("meta/tokens");
   buildBonds(T);
-  const bool residentTower = M.has("c/blocks/0/fc2/weightsT");      // (ESM-C 6B: [out, in], resident int8)
+  const bool residentTower = M.has("c/blocks/0/fc2/weightsT");      // (ESM-C 6B exported: [out, in], resident int8)
+  // (af3-any-model's ESM-C blob carries no header: its shapes say the tower - 80 blocks of 2560, heads of 64)
+  const bool blobTower = M.has("c/esmc/embed/weights");
+  int blobLayers = 0;
+  while (blobTower && M.has("c/esmc/blocks/qkv/" + std::to_string(blobLayers) + "/weights")) ++blobLayers;
   // the residual scale is the architecture's, sqrt(layers / 36) (esm's EsmcTransformerStack; biohub's 300M runs
   // 0.912871): derived, not read - tools/export_esmc_model.py wrote 1.0 for every tower and the published 300M bundle
   // carries it (its language-model pair 8.1e-3 from biohub's with 1.0, 2.2e-3 derived, on Metal: metal/README.md)
-  const int layers = (int)M.meta("meta/layers");
-  Esmc e{(int)M.meta("meta/lm_rows"), (int)M.meta("meta/width"), (int)M.meta("meta/heads"),
-         residentTower ? (int)dimOf("c/blocks/0/fc2/weightsT", 1) : (int)dimOf("c/blocks/0/fc2/weights", 0),
+  const int layers = blobTower ? blobLayers : (int)M.meta("meta/layers");
+  const int width = blobTower ? (int)dimOf("c/esmc/embed/weights", 1) : (int)M.meta("meta/width");
+  Esmc e{(int)M.meta("meta/lm_rows"), width, blobTower ? width / 64 : (int)M.meta("meta/heads"),
+         residentTower ? (int)dimOf("c/blocks/0/fc2/weightsT", 1) : (int)dimOf(towerKey("blocks/0/fc2/weights"), 0),
          layers, (int)M.meta("meta/pairChannels"), (float)sqrt(layers / 36.0)};
   say("ESMFold2: %d tokens, %d atoms, %d tower rows\n", T, (int)M.meta("meta/atoms"), e.rows);
   bool check = !oracle.empty() && !warm;
@@ -321,7 +327,7 @@ static int foldInput(const Opts& o, bool warm) {
         size_t n = std::min(per, P - p0);
         symmetriseRowsK<<<blocks(n * C), 256, 0, STREAM>>>(z, zs, p0, n, T, C, EF2_Z16);
         gemm(zs, F("distogram/weights"), dg, n, C, Bn);
-        addBias(dg, F("distogram/bias"), n, Bn);
+        addBias(dg, distogramBias(), n, Bn);
         contactsK<<<blocks(n), 256, 0, STREAM>>>(dg, Idev("contact_bins") + p0, probs + p0, n, bins);
       }
     } else {
@@ -504,7 +510,20 @@ static int foldMain(int argc, char** argv) {
   // the weights: one exported file, or the two bundles read as they are (decoded on the device)
   M.hostOnly.insert("token_bonds");                   // (BONDS: its rows' bonded columns, built per fold)
   if (!weights.empty()) M.load(weights);
-  else { M.loadBundle(foldBundle, "f"); M.loadBundle(esmcBundle, "c", nullptr, "", "blocks/"); }   // (int8 tower blocks stay resident)
+  else {
+    // a folding model: an exported bundle, or af3-any-model's esmfold2/<name>.bin.zst (its shim beside it, <name>.lm.npz)
+    // read as published through its generated walk (walks.inc, ef2/make_walk.py); the tower an exported bundle or the
+    // blob lm/esmc.bin.zst, its int8 blocks resident either way
+    if (std::string blob = findBlob(foldBundle); blob.empty()) M.loadBundle(foldBundle, "f");
+    else {
+      std::string base = blob.substr(blob.rfind('/') + 1);
+      base.resize(base.size() - 8);
+      const std::vector<std::string>* walk = base == "esmfold2" ? &walk_esmfold2() : base == "esmfold2_fast" ? &walk_esmfold2_fast() : nullptr;
+      if (!walk) { fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast)\n", foldBundle.c_str(), base.c_str()); return 1; }
+      M.loadBundle(foldBundle, "", [walk](const std::map<std::string, std::vector<long long>>&) { return *walk; });
+    }
+    M.loadBundle(esmcBundle, "c", nullptr, "", findBlob(esmcBundle).empty() ? "blocks/" : "esmc/blocks/");
+  }
   const int weightSegs = (int)M.segs.size();
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it

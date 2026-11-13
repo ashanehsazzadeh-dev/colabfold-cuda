@@ -143,10 +143,16 @@ inline void languageModel(const Esmc& e, const int* ids, const int* seq, const i
   if (R > 0) {
   // the mix weights, a constant
   std::vector<float> mix(M.len(shimKey("lm/combine")));
+  // (af3-any-model's blob holds the mix already softmaxed - ef2/make_walk.py's f/lm/combineSoftmaxed - where an
+  // export holds the checkpoint's logits)
   { const float* cmb = M.f(shimKey("lm/combine")); float mx = -INFINITY, s = 0;
-    for (size_t i = 0; i < mix.size(); ++i) mx = std::max(mx, cmb[i]);
-    for (size_t i = 0; i < mix.size(); ++i) { mix[i] = expf(cmb[i] - mx); s += mix[i]; }
-    for (auto& m : mix) m /= s; }
+    if (M.has("f/lm/combineSoftmaxed") && M.meta("f/lm/combineSoftmaxed") != 0) {
+      for (size_t i = 0; i < mix.size(); ++i) mix[i] = cmb[i];
+    } else {
+      for (size_t i = 0; i < mix.size(); ++i) mx = std::max(mx, cmb[i]);
+      for (size_t i = 0; i < mix.size(); ++i) { mix[i] = expf(cmb[i] - mx); s += mix[i]; }
+      for (auto& m : mix) m /= s;
+    } }
   float* acc = scratch<float>("shim.acc", R * P);
   if (!FAST) CK(cudaMemsetAsync(acc, 0, R * P * 4, STREAM));
   float* xn = scratch<float>("shim.xn", R * C);

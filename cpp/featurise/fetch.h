@@ -52,14 +52,17 @@ struct BundleEntry { std::string key, directory, remote; };
 // rest at the commit that added AlphaFold 3's
 inline const std::string AF3_ANY_MODEL = "https://huggingface.co/sokrypton/af3-any-model/resolve/";
 inline const std::string AF3_ANY_MODEL_R2 = "98f787eacd6e49cdba88e044622773a8702f03fe";   // (a blob with no .source)
-struct BlobEntry { std::string name, file, commit; };
+struct BlobEntry { std::string name, file, commit, companion = ""; };   // (companion: a file beside it, the same commit)
 inline const std::vector<BlobEntry>& blobTable() {
   static const std::string r2 = AF3_ANY_MODEL_R2, r3 = "e9da26e648c80d7127d4fe31cd41deb288eb2c3a",
                            boltzDn = "ba282d31e471ec044458e8653dcbbe22150ff346",
                            // chai1 with the trunk half of its restraint columns, for a job's pocket and contact
                            // constraints (af3-any-model PR #11; every r3 tensor unchanged, af3/src/constraints.cuh)
                            chaiRestraints = "409646dfb573f2b008a2c96537cf2d5aca82908a",
-                           rf3Absent = "535beb5f1c0f3849d23dcdc9c28a3d2338173266";
+                           rf3Absent = "535beb5f1c0f3849d23dcdc9c28a3d2338173266",
+                           // biohub's ESMFold2 and ESMFold2-Fast at blob convention 4 (451 s_inputs rows, DN kept),
+                           // float32 - the walk's (ef2/make_walk.py) - with each one's language-model shim beside it
+                           ef2c4 = "6527d516857d9006063536809505951e2c30df9f";
   static const std::vector<BlobEntry> t = {
     {"af3", "alphafold3/af3.int8.bin.zst", r2},     // (Google DeepMind's: academic, non-commercial use, terms first)
     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
@@ -72,6 +75,9 @@ inline const std::vector<BlobEntry>& blobTable() {
     // Mol-1 (Molence Bio, Apache-2.0): int8 at the commit that published it
     {"mol1", "mol1/mol1.int8.bin.zst", "1b41e3337b861081c321420c3f4a40ff9e2a6044"},
     {"esm2", "lm/esm2.bin.zst", r2},                // (chai-1's ESM2 3B: int8 as published, its only form)
+    {"esmc", "lm/esmc.bin.zst", ef2c4},             // (ESMFold2's ESM-C 6B: int8 as published, its only form)
+    {"esmfold2", "esmfold2/esmfold2.bin.zst", ef2c4, "esmfold2/esmfold2.lm.npz"},
+    {"esmfold2_fast", "esmfold2/esmfold2_fast.bin.zst", ef2c4, "esmfold2/esmfold2_fast.lm.npz"},
     // BioEmu2 (microsoft/bioemu2-preview, MIT; bioemu2): int8 at the commit that published it
     {"bioemu2", "bioemu2/bioemu2.int8.bin.zst", "cd1c01aa9a963a5e4e45782f456680b299c63fcb"},
   };
@@ -173,23 +179,28 @@ inline std::string blob(const std::string& root, const std::string& name) {
   std::string url = AF3_ANY_MODEL + entry->commit + "/" + file;
   // 🔴 A BLOB REMEMBERS WHICH COMMIT IT CAME FROM (<dir>/.source), as a bundle does: a new revision keeps the file name,
   // so without it a re-pin would fold with the old bytes for ever. A blob with no .source predates it and is r2's.
-  auto current = [&] { return exists(path) && (exists(source) ? readFile(source) == url : AF3_ANY_MODEL + AF3_ANY_MODEL_R2 + "/" + file == url); };
+  const std::string companion = entry->companion.empty() ? "" : dest + "/" + entry->companion.substr(entry->companion.rfind('/') + 1);
+  auto current = [&] {
+    return exists(path) && (companion.empty() || exists(companion)) &&
+           (exists(source) ? readFile(source) == url : AF3_ANY_MODEL + AF3_ANY_MODEL_R2 + "/" + file == url);
+  };
   if (current()) return dest;
   if (name == "af3" && !acceptedAf3Terms())
     throw std::runtime_error("AlphaFold 3's parameters need its terms accepted first: set LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3");
   makeDirs(dest);
   Lock lock(dest);
   if (current()) return dest;
-  if (exists(path)) {
-    printf("  %s: af3-any-model's blob has a newer revision; fetching it afresh\n", name.c_str()); fflush(stdout);
-    // (and the old one's decompressed shards go with it: af3 reads <blob>.raw/ once it has a `done`)
-    std::string raw = path + ".raw";
+  for (const std::string& old : {path, companion}) {
+    if (old.empty() || !exists(old)) continue;
+    if (old == path) { printf("  %s: af3-any-model's blob has a newer revision; fetching it afresh\n", name.c_str()); fflush(stdout); }
+    // (and the old one's decompressed shards go with it: the loader reads <file>.raw/ once it has a `done`)
+    std::string raw = old + ".raw";
     if (DIR* d = opendir(raw.c_str())) {
       while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n != "." && n != "..") std::remove((raw + "/" + n).c_str()); }
       closedir(d);
       rmdir(raw.c_str());
     }
-    std::remove(path.c_str());
+    std::remove(old.c_str());
   }
   long long size = remoteSize(url);
   const int parts = 8;
@@ -222,6 +233,10 @@ inline std::string blob(const std::string& root, const std::string& name) {
     fclose(out);
     if (fileSize(joined) != size) throw std::runtime_error(url + ": " + std::to_string(fileSize(joined)) + " bytes, not " + std::to_string(size));
     if (rename(joined.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot rename " + joined);
+    if (!companion.empty()) {
+      download(AF3_ANY_MODEL + entry->commit + "/" + entry->companion, companion + ".part");
+      if (rename((companion + ".part").c_str(), companion.c_str()) != 0) throw std::runtime_error("cannot rename " + companion + ".part");
+    }
     FILE* f = fopen(source.c_str(), "wb");
     if (!f) throw std::runtime_error("cannot write " + source);
     fwrite(url.data(), 1, url.size(), f); fclose(f);
@@ -353,7 +368,8 @@ inline std::string ccd(const std::string& root) {
 // ---------------------------------------------------------------- by model: what each binary reads
 // The AF3 lineage folds from af3-any-model's int8 blobs - not the registry's int5 bundles of the same names, which
 // are the website's - chai-1 with ESM2 3B beside its own; AlphaFold 2's model 1 of each whole and models 2-5 as
-// their deltas on it; ESMFold2 a trunk and its ESM-C tower; the released ESMFold2 checkpoints only as local exports.
+// their deltas on it; ESMFold2 a trunk and its ESM-C tower - the released ESMFold2 and ESMFold2-Fast af3-any-model's
+// float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
   static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "intellifold2", "rosettafold3", "opendde", "openbind0", "mol1"};
@@ -394,13 +410,8 @@ inline ModelWeights model(const std::string& root, const std::string& name) {
   if (name == "rfd4p") return {"rfd4p", {rfd4p(root)}};
   if (name == "ef2-fast-600m") return {"ef2", {bundle(root, "ef2-fast-600m"), bundle(root, "esmc")}};
   if (name == "ef2-fast-300m") return {"ef2", {bundle(root, "ef2-fast-300m"), bundle(root, "esmc-300m")}};
-  if (name == "ef2" || name == "ef2-fast") {       // biohub's released ESMFold2 and ESMFold2-Fast: exported locally
-    ModelWeights w{"ef2", {root + "/model-" + std::string(name == "ef2" ? "esmfold2" : "esmfold2-fast") + "-f32",
-                           root + "/model-esmc-6b-int8"}};
-    for (auto& d : w.dirs)
-      if (!exists(d + "/manifest.json")) throw std::runtime_error("no " + d + ": export it first (ef2/README.md, \"The released models\")");
-    return w;
-  }
+  if (name == "ef2" || name == "ef2-fast")          // biohub's released ESMFold2 and ESMFold2-Fast, on ESM-C 6B
+    return {"ef2", {blob(root, name == "ef2" ? "esmfold2" : "esmfold2_fast"), blob(root, "esmc")}};
   throw std::runtime_error("no model " + name + ": " + modelNames());
 }
 

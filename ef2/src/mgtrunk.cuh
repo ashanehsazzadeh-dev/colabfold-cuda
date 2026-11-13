@@ -255,7 +255,7 @@ inline std::vector<float> shardedContactsEf2(int T, int C, int bins, ContactsK c
     const int b = std::min(rb, lo + rowsHere - i0); const size_t n = (size_t)b * T, q0 = (size_t)i0 * T;
     symmetriseShareK<<<blocks(n * C), 256, 0, STREAM>>>(zb, zTb, zs, q0, n, C);
     gemm(zs, F("distogram/weights"), dg, n, C, Bn);
-    addBias(dg, F("distogram/bias"), n, Bn);
+    addBias(dg, distogramBias(), n, Bn);
     contacts(dg, q0, n, pr);
     CK(cudaMemcpy2DAsync(probs + (size_t)i0 * Tp, (size_t)Tp * 4, pr, (size_t)T * 4, (size_t)T * 4, b, cudaMemcpyDeviceToDevice, STREAM));
   }

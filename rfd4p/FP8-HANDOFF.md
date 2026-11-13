@@ -102,11 +102,11 @@ Write each result into the report section at the bottom.
      transition might then need a per-card gate.
 5. **Designability of the transition.**
    ```
-   cpp/featurise/fetch-weights ef2-fast-600m     # prints the two bundle directories
-   EF2_TRUNK=<fold dir> EF2_TOWER=<esmc dir> python3 rfd4p/bench/designability.py /tmp/dsg 256:24,128:16
+   cpp/featurise/fetch-weights ef2-fast          # ESMFold2-Fast and ESM-C 6B, af3-any-model's blobs (~6.2 GB)
+   python3 rfd4p/bench/designability.py /tmp/dsg 256:24,128:16
    ```
-   - The Spark used ESMFold2-Fast on ESM-C 6B, which must be exported locally (ef2/README.md, "The released models").
-   - The 600M refolder is fine here. The comparison is on against off **with the same refolder**, not against the
+   - The Spark used ESMFold2-Fast on ESM-C 6B, which `fetch-weights ef2-fast` now downloads as published.
+   - The 600M refolder is fine here (`EF2_TRUNK=<fold dir> EF2_TOWER=<esmc dir>` from `fetch-weights ef2-fast-600m`). The comparison is on against off **with the same refolder**, not against the
      Spark's absolute numbers.
    - **Pass:** the designable count and median scRMSD of "on" are within noise of "off". At n=24, a gap of 2-3 designs
      is noise; a gap of 6 or more is not.

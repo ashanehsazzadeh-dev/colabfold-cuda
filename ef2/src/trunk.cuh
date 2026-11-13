@@ -884,10 +884,26 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
   }
 }
 
+// the distogram's bias on (z + z^T) W: the export's, or af3-any-model's half_logits bias (f/distogram/halfBias), which
+// AF3 adds to each side of half + half^T - so twice - doubled once here (a derived weight, forgotten with the others)
+inline const float* distogramBias() {
+  if (!M.has("f/distogram/halfBias") || M.meta("f/distogram/halfBias") == 0) return F("distogram/bias");
+  static float* doubled = nullptr;
+  static const bool hook = (FORGET_HOOKS.push_back([] { if (doubled) CK(cudaFree(doubled)); doubled = nullptr; }), true);
+  (void)hook;
+  if (!doubled) {
+    const int n = (int)dimOf("f/distogram/bias", 0);
+    CK(cudaMalloc(&doubled, n * sizeof(float)));
+    CK(cudaMemcpyAsync(doubled, F("distogram/bias"), n * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+    const float two = 2.f;
+    CB(cublasSscal(H, n, &two, doubled, 1));
+  }
+  return doubled;
+}
 inline void distogram(const float* z, int T, int C, float* logits) {
   size_t P = (size_t)T * T; int Bn = (int)dimOf("f/distogram/weights", 1);
   float* zs = scratch<float>("dg.sym", P * C);
   symmetriseK<<<blocks(P * C), 256, 0, STREAM>>>(z, zs, T, C);
   gemm(zs, F("distogram/weights"), logits, P, C, Bn);
-  addBias(logits, F("distogram/bias"), P, Bn);
+  addBias(logits, distogramBias(), P, Bn);
 }
