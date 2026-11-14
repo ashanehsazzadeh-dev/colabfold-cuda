@@ -267,7 +267,14 @@ static int foldInput(const Opts& o, bool warm) {
   // (the trunk's pair bf16 where z_init streams and every block takes the fused bf16 forms: trunk.cuh's EF2_Z16;
   // LOCALFOLD_PAIR_F32=1 keeps it f32)
   EF2_Z16 = streamZ && !getenv("LOCALFOLD_PAIR_F32") && !getenv("EF2_SAVE_PAIR") && FAST && FUSED256 && C == 256 &&
-            T >= FUSED256_MIN_TOKENS && fused256Fits() && EF2_TRI_BF16 && bf16Mma();
+            T >= FUSED256_MIN_TOKENS && fused256Fits() && (EF2_TRI_BF16 || !bf16Mma());
+  // 🔴 AND ON A CARD WITH NO bf16 TENSOR INSTRUCTIONS TOO (a T4, sm_75; 2026-11-14). The pair's STORAGE type and the
+  // triangle's OPERAND type are two things: the fused kernels read and write a bf16 pair whatever they multiply, so a
+  // T4 holds z in 16 bits with f16 operands into an f32 product a block at a time (trunk.cuh, triangleBlockedFusedAs;
+  // its transition's down projection through an f32 chunk of rows). It was f32 there because this line asked for the
+  // instruction, and the f32 pair was the largest thing a T4 held: 2,400 residues folded and 2,800 ran out, where
+  // 3,000 fold now (Colab T4, measured) - and the big-input trunk is 1.5x faster for taking the fused blocks
+  // (1,000 residues 51.4 -> 33.0 s). 5CAJ 0.015 A from the f32 pair's fold, 2.055 against 2.053 A from its crystal.
   if (mg::WORLD > 1) EF2_Z16 = true;            // (the sharded trunk's pair is bf16, and rank 0's whole one after it)
   z = mg::WORLD > 1 ? nullptr : EF2_Z16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)T * T * C)) : dalloc((size_t)T * T * C);
   bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);

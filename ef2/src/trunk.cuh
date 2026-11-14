@@ -278,6 +278,18 @@ inline void triangle256(float* pair, const float* mask, int L, int C, const std:
   else triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F);
 }
 #include "transf8.cuh"
+// pair (bf16) += x (f32), four elements a thread: a T4's down projection, f32 a chunk of rows, into its 16-bit pair
+__global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ pair, size_t n4) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n4) return;
+  const float4 v = x[i];
+  uint2 u = pair[i];
+  __nv_bfloat162* h0 = reinterpret_cast<__nv_bfloat162*>(&u.x); __nv_bfloat162* h1 = reinterpret_cast<__nv_bfloat162*>(&u.y);
+  const float2 a = __bfloat1622float2(*h0), b = __bfloat1622float2(*h1);
+  *h0 = __floats2bfloat162_rn(a.x + v.x, a.y + v.y);
+  *h1 = __floats2bfloat162_rn(b.x + v.z, b.y + v.w);
+  pair[i] = u;
+}
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
@@ -304,6 +316,23 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     constexpr size_t smem = transitionUpSmem<256, WU, 16, 8>();
     size_t chunk = transitionUpChunkRows<256, WU, 16, 8>(smem, budget / (2 * (size_t)I));
     half* g = scratch<half>("ftr.g", std::min(P, chunk) * I);
+    if (PAIR16) {
+      // (the pair bf16 on a card with no bf16 tensor instructions: the up kernel reads it as such, the down
+      //  projection is f16 into an f32 chunk of rows, added into the pair - one rounding to bf16, as the bf16 GEMM's)
+      using B16 = __nv_bfloat16;
+      float* o = scratch<float>("ftr.o32", std::min(P, chunk) * C);
+      static bool attr16 = false;
+      if (!attr16) { smemAttr((transitionUpK<256, WU, 16, 8, B16>), (int)smem); attr16 = true; }
+      for (size_t r0 = 0; r0 < P; r0 += chunk) {
+        size_t r = std::min(chunk, P - r0);
+        B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+        transitionUpK<256, WU, 16, 8, B16><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
+          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
+        ltGemm(g, Fh(Tn + "transition2"), o, false, r, I, C, nullptr, false, 0.f);
+        addIntoBf16K<<<blocks(r * C / 4), 256, 0, STREAM>>>(reinterpret_cast<const float4*>(o), reinterpret_cast<uint2*>(rows), r * C / 4);
+      }
+      return;
+    }
     static bool attr = false;
     if (!attr) { smemAttr((transitionUpK<256, WU, 16, 8>), (int)smem); attr = true; }
     for (size_t r0 = 0; r0 < P; r0 += chunk) {
@@ -508,32 +537,61 @@ inline void triangleBlockedTNEf2(float* pair, const float* mask, int L, int C, c
   }
   releaseScratch({ "trib." });
 }
+__global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n);     // (below)
+// TA, TP: the operands' and the product's types - bf16 into bf16 where the card has bf16 tensor instructions, and on
+// one that has not (a T4, sm_75) f16 operands into an f32 product a block at a time. The PAIR's type is neither: the
+// input and output kernels read and write it bf16 under PAIR16 whatever they are handed as operands, which is what
+// lets a T4 hold its pair in 16 bits (ef2.cu's EF2_Z16).
+template <class TA, class TP>
+inline void triangleBlockedFusedAs(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
+  constexpr bool BF = std::is_same_v<TA, __nv_bfloat16>;
+  const int Lp = (L + 7) / 8 * 8; const size_t plane = (size_t)Lp * Lp;
+  TA* b = scratch<TA>("trib.bbf", plane * C);
+  int width = (int)std::max<size_t>(8, std::min<size_t>(Lp, ((size_t)64 << 20) / C / Lp / 8 * 8));
+  {
+    size_t f, t; deviceMemInfo(&f, &t);
+    // a, its gating rows, the product (bf16: 6 bytes a channel; an f32 product and its bf16 copy: 10)
+    size_t perRow = (size_t)Lp * C * (BF ? 6 : 10), spare = f > t / 16 ? f - t / 16 : 0;
+    width = (int)std::max<size_t>(width, std::min<size_t>(Lp, std::min<size_t>(spare / perRow, 1024) / 8 * 8));
+  }
+  TA* a = scratch<TA>("trib.abf", (size_t)width * Lp * C);
+  TP* prod = scratch<TP>(BF ? "trib.pbf" : "trib.p32", (size_t)width * Lp * C);
+  half* t2 = scratch<half>("trib.t2", (size_t)width * Lp * C);
+  auto gemms = [&](cublasOperation_t oa, cublasOperation_t ob, int m, int nn, const TA* A, int lda, long long sA, const TA* B,
+                   int ldb, long long sB, int ldc, long long sC) {
+    if constexpr (BF) bf16Gemms(oa, ob, m, nn, Lp, 1.f, A, lda, sA, B, ldb, sB, prod, ldc, sC, C);
+    else {
+      const float one = 1.f, zero = 0.f;
+      CB(cublasGemmStridedBatchedEx(H, oa, ob, m, nn, Lp, &one, A, CUDA_R_16F, lda, sA, B, CUDA_R_16F, ldb, sB, &zero, prod,
+                                    CUDA_R_32F, ldc, sC, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+  };
+  triIn256<TA>(pair, mask, Tn, nullptr, b, nullptr, L, Lp, plane);
+  for (int k0 = 0; k0 < L; k0 += width) {
+    int w = std::min(width, Lp - k0);
+    RectMap rm = outgoing ? RectMap{k0, Lp, 0, (size_t)w * Lp} : RectMap{0, w, k0, (size_t)Lp * w};
+    triIn256<TA>(pair, mask, Tn, a, nullptr, t2, L, Lp, plane, rm);
+    if (outgoing) gemms(CUBLAS_OP_T, CUBLAS_OP_N, Lp, w, b, Lp, (long long)plane, a, Lp, (long long)rm.size, Lp, (long long)rm.size);
+    else gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, Lp, a, w, (long long)rm.size, b, Lp, (long long)plane, w, (long long)rm.size);
+    if constexpr (BF) {
+      triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp, rm);
+    } else {
+      // (the output kernel's rectangle form reads a 16-bit product: the block's f32 one narrowed to bf16 first - the
+      //  same rounding the bf16 contraction makes where the card has one)
+      const size_t ne = rm.size * (size_t)C;
+      __nv_bfloat16* p16 = scratch<__nv_bfloat16>("trib.pbf", (size_t)width * Lp * C);
+      ef2ToBf16K<<<blocks((ne & 3) == 0 ? (ne >> 2) : ne), 256, 0, STREAM>>>(reinterpret_cast<const float*>(prod), p16, ne);
+      triangleOut<4>(p16, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp, rm);
+    }
+  }
+  releaseScratch({ "trib." });
+}
 inline void triangleBlockedFusedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   static const bool tnBf16 = getenv("LOCALFOLD_TRI_TN") && atoi(getenv("LOCALFOLD_TRI_TN"));
   if (fp8Tensor()) { triangleBlockedTNEf2<__nv_fp8_e4m3>(pair, mask, L, C, Tn, outgoing); return; }
   if (tnBf16) { triangleBlockedTNEf2<__nv_bfloat16>(pair, mask, L, C, Tn, outgoing); return; }
-  using B16 = __nv_bfloat16;
-  const int Lp = (L + 7) / 8 * 8; const size_t plane = (size_t)Lp * Lp;
-  B16* b = scratch<B16>("trib.bbf", plane * C);
-  int width = (int)std::max<size_t>(8, std::min<size_t>(Lp, ((size_t)64 << 20) / C / Lp / 8 * 8));
-  {
-    size_t f, t; deviceMemInfo(&f, &t);
-    size_t perRow = (size_t)Lp * C * 6, spare = f > t / 16 ? f - t / 16 : 0;       // a, its gating rows, the product
-    width = (int)std::max<size_t>(width, std::min<size_t>(Lp, std::min<size_t>(spare / perRow, 1024) / 8 * 8));
-  }
-  B16* a = scratch<B16>("trib.abf", (size_t)width * Lp * C);
-  B16* prod = scratch<B16>("trib.pbf", (size_t)width * Lp * C);
-  half* t2 = scratch<half>("trib.t2", (size_t)width * Lp * C);
-  triIn256<B16>(pair, mask, Tn, nullptr, b, nullptr, L, Lp, plane);
-  for (int k0 = 0; k0 < L; k0 += width) {
-    int w = std::min(width, Lp - k0);
-    RectMap rm = outgoing ? RectMap{k0, Lp, 0, (size_t)w * Lp} : RectMap{0, w, k0, (size_t)Lp * w};
-    triIn256<B16>(pair, mask, Tn, a, nullptr, t2, L, Lp, plane, rm);
-    if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Lp, w, Lp, 1.f, b, Lp, plane, a, Lp, rm.size, prod, Lp, rm.size, C);
-    else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, w, Lp, Lp, 1.f, a, w, rm.size, b, Lp, plane, prod, w, rm.size, C);
-    triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp, rm);
-  }
-  releaseScratch({ "trib." });
+  if (bf16Mma()) triangleBlockedFusedAs<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing);
+  else triangleBlockedFusedAs<half, float>(pair, mask, L, C, Tn, outgoing);
 }
 inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::string& prefix, int b) {
   std::string B = prefix + "/" + std::to_string(b) + "/";
@@ -544,7 +602,8 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
       static const bool fusedBlocks = !getenv("LOCALFOLD_TRIB_FUSED") || atoi(getenv("LOCALFOLD_TRIB_FUSED"));
-      if (fusedBlocks && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() && EF2_TRI_BF16 && bf16Mma()) {
+      if (fusedBlocks && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() && (EF2_TRI_BF16 || !bf16Mma()) &&
+          (bf16Mma() || PAIR16)) {      // (a T4: the fused blocks where its pair is 16-bit - ef2.cu, EF2_Z16)
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
       } else {

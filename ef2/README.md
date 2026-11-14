@@ -593,6 +593,42 @@ I tightened its bounds once to confirm it fails.
 
 ## How large a fold fits (in progress)
 
+### Where each port stops, measured (2026-11-14)
+
+Single sequences (a 161-residue protein repeated), the default passes and steps, folded until one ran out. "T4" is
+a real Colab T4 for ESMFold2 and otherwise this A100 held to a T4's memory, shared-memory limit and kernel family
+(`LOCALFOLD_SMEM_LIMIT=65536 LOCALFOLD_FLASH_REG=1 LOCALFOLD_EMULATE_CC=75`, a second process holding all but
+14.6 GiB - and for ESMFold2's own change the binary BUILT for sm_75, which is the only way the T4's device code runs).
+
+| | T4 (15 GB) | A100 (40 GB) | what holds the limit |
+|---|---:|---:|---|
+| AlphaFold 3 | 4,400 folds (452 s here); not pushed further | 8,300 (its fit check) | the bf16 pair beside the triangle's whole `b` |
+| AlphaFold 2 | 4,000 folds, 4,500 does not | 7,000 folds (39.7 GB, 1,182 s) | its pair is f32 on a card short of room - its blocked and in-place forms have no bf16 form |
+| **ESMFold2** | **3,000 folds** (672 s on the T4; 3,100 simulated, 3,200 does not) - **it was 2,400** | 6,000 folds (39.2 GB, 575 s), 7,000 does not | the bf16 pair beside the triangle's whole `b`, 25 GB each at 7,000 |
+
+🔴 **ESMFold2 HELD AN f32 PAIR ON A T4, AND NOTHING NEEDED IT TO.** Its 16-bit pair was switched on by a test for bf16
+tensor instructions (Ampere on), because the fused triangle that reads such a pair multiplies bf16 operands into a
+bf16 product. But the pair's storage type and the operands' type are separate template parameters in every one of
+those kernels: a T4 now holds z in bf16 with f16 operands into an f32 product a block at a time
+(`triangleBlockedFusedAs<half, float>`, the block's product narrowed to bf16 for the output kernel's rectangle form),
+and its transition's down projection goes through an f32 chunk of rows into the pair. On a Colab T4: 2,400 residues
+folded and 2,800 ran out; **2,800 and 3,000 fold now**, 5CAJ lands 0.015 A from the f32 pair's fold (2.055 against
+2.053 A from its crystal, pLDDT 90.90 / 90.85), and the big-input trunk is **1.5x faster** - 1,000 residues
+51.4 -> 33.0 s - because the fused blocks it was excluded from are faster than the cuBLAS ones. An Ampere-or-newer
+card runs exactly what it ran: its folds are byte-identical, ordinary and `LOCALFOLD_BIG=1` alike.
+
+🔴 **AND `LOCALFOLD_EMULATE_CC=75` ALONE DOES NOT REHEARSE THIS**: it changes the host's choices, and the device code
+is still the card's own build. The first two attempts died there in ways an sm_80 binary would have hidden - the
+output kernel's rectangle form refusing an f32 product, and the T4's transition writing f32 into a bf16 pair.
+`LOCALFOLD_CUDA_ARCHS=75 bash build.sh ef2` and the same environment runs the T4's device code on this card.
+
+Still open, by size: AlphaFold 2's short-of-room forms in bf16 (about a fifth more length on every card: ~8,500 on
+40 GB, ~4,900 on a T4); a refusal up front for ESMFold2 and AlphaFold 2, which past their limits end in "out of
+device memory" where AlphaFold 3 names the longest fold the card takes; and the 600M tower's 1.15 GB, which stays
+on the device through the trunk on one GPU (several GPUs drop it).
+
+The notes below are older than this table where they disagree with it.
+
 "Short of room" is af3's free-memory line now (2026-10-07; `shortPair`, common.cuh): 18x the f32 pair
 against the room this process had at its first ask, where it was a 64th of the card - 790 residues on 40 GB, ~480 on
 a T4. At 1044 residues on the A100 the ordinary paths take the trunk 3424 -> 3197 ms (a cold fold) for a peak of 9.0
