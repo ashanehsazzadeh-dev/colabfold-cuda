@@ -173,3 +173,15 @@ both arms. The L4 session was reclaimed after its timing rounds, so the L4 has t
     off 15/24 (1.33) at 256; 12/16 (0.52) against 13/16 (0.39) at 128. All FP8 on against all off: 14/24 against
     16/24, 12/16 against 12/16. Within noise, never ahead - a second seed is owed before it is called either way.
 
+### 2026-11-14, later the same day: the triangle is superseded
+
+- **The "no algorithm" refusal is about divisibility by 16** of the row count AND the leading dimension. Padding the
+  planes to a multiple of 16 pairs (stride and row count, the norm buffers 16 rows long) fixes it: with that, the
+  gate passes structurally with the triangle on, on the RTX PRO 6000 and at 127 / 255 / 301 tokens on an L4.
+- **The same padding was owed to the f16 path** (cuBLAS's `align1` kernels: 127 tokens 34% dearer than 128 on an
+  A100), and is on `main` for it.
+- **A fused f16 input kernel (`triin.cuh`, af3's tiled GEMM at these widths) beats the FP8 projections** on the
+  RTX PRO 6000, transition on in both: 0.74 against 0.75 s at 128 tokens, 1.97 against 2.00 at 256, 3.04 against
+  3.33 at 301, 8.34 against 9.49 at 512. So the branch is not merged and need not be: nothing is left for it to
+  win there. Not measured: the same comparison on an L4, where the FP8 triangle was worth 13% over the cuBLAS f16
+  path and the fused kernel has not been timed.

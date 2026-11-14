@@ -100,13 +100,13 @@ inline FoldedZ foldedZ(const std::string& wz, const float* lnW, const float* lnB
 // (mean, 1 / sqrt(var + eps)) of each pair's cH channels, read channel-major: one thread a pair, so every load is
 // coalesced across the block.
 template <class T>
-__global__ void planeStatsK(const T* __restrict__ x, float2* __restrict__ stats, size_t pairs, int C) {
+__global__ void planeStatsK(const T* __restrict__ x, float2* __restrict__ stats, size_t pairs, int C, size_t stride) {
   const size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= pairs) return;
   float s = 0.f, ss = 0.f;
   #pragma unroll 8
   for (int c = 0; c < C; ++c) {
-    const float v = (float)x[(size_t)c * pairs + p];
+    const float v = (float)x[(size_t)c * stride + p];
     s += v;
     ss += v * v;
   }

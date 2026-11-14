@@ -224,15 +224,46 @@ Against the CPU reference's stages the `--fast` arm is 1.07e-03 at its worst (it
 costs accuracy; the gate's signatures moved by a few atoms a design, as any reordered sum moves a chaotic sampler,
 and the baseline was re-recorded on this A100.
 
-🔴 **NOT TAKEN: THE FP8 TRIANGLE (branch `rfd4p-fp8-tri-wip`), FOR TWO REASONS.** It is fast - 256 tokens
-2.28 -> 2.00 s on the RTX PRO 6000 and 16.69 -> 14.47 on an L4 - but (1) cuBLASLt answers "no algorithm" for its
-planes projection whenever the pair count is not a multiple of 16, which is every token count that is not a
-multiple of four: 27 of the gate's 40 jobs died, where the timing lengths (128, 256, 512) all ran. Splitting the
-rows into a multiple of 16 and a tail did not help - the leading dimension has to divide too, so the planes need a
-padded stride that the gating and the contraction then have to follow. And (2) its designability on that card is at
-or below the f16 arm's in every pairing (ESMFold2-Fast refolds, scRMSD < 2 A: 14/24 on against 15/24 off at 256
-tokens, 12/16 against 13/16 at 128; all FP8 on against all off 14/24 against 16/24 and 12/16 against 12/16) -
-inside the noise at this sample size, and never the right side of it. `rfd4p/FP8-HANDOFF.md` has the report.
+🔴 **NOT TAKEN: THE FP8 TRIANGLE (branch `rfd4p-fp8-tri-wip`).** Fast on its own (256 tokens 2.28 -> 2.00 s on the
+RTX PRO 6000), but it refused every token count that is not a multiple of four, its designability was never ahead
+of f16's (one seed: 14/24 against 15/24 at 256 tokens, 12/16 against 13/16 at 128), and the third round below beats
+it in f16. `rfd4p/FP8-HANDOFF.md` has the report.
+
+### The third round (2026-11-14): the triangle's input in one kernel, and a pair count that is not a round number
+
+| a 60-step generation, `--fast`, the warm design | 127 tokens | 128 | 256 | 512 |
+|---|---:|---:|---:|---:|
+| A100, after the second round | 1.85 s | 1.37 | 3.84 | 13.50 |
+| the pair-row GEMMs over a padded row count | 1.45 | 1.38 | 3.83 | 13.55 |
+| **the triangle's input side in one kernel (`triin.cuh`)** | **1.35** | **1.27** | **3.46** | **12.16** |
+| RTX PRO 6000, after the second round | 0.84 | 0.82 | 2.27 | 10.29 |
+| **RTX PRO 6000, now** | **0.76** | **0.74** | **1.97** | **8.34** |
+
+Since the morning of the same day that is 4.54 -> 3.46 s at 256 tokens on the A100 and 2.44 -> 1.97 on the
+RTX PRO 6000 (16.35 -> 12.16 and 10.80 -> 8.34 at 512).
+
+- 🔴 **A PAIR COUNT IS n^2, AND cuBLAS HAS A SLOW KERNEL FOR ONE THAT DOES NOT DIVIDE BY 8.** Every length timed
+  before today was 54, 100, 128, 256 or 512; at 127 tokens the fused projection ran on
+  `cutlass_75_..._align1` at 213 us where 128 tokens' takes ~55, and the whole generation was 34% dearer than its
+  neighbour. A half plane is padded to a multiple of 16 pairs now - the norms that feed the pair-row GEMMs are
+  allocated 16 rows long, the GEMMs run over the padded count, the gating and the contraction follow the stride -
+  and 121 tokens go 1.80 -> 1.39 s. 🔴 It was found because cuBLASLt's FP8 GEMMs refuse such a count outright
+  ("no algorithm"), which looked like the FP8 branch's bug and was the f16 path's tax all along. AF3, AF2 and
+  ESMFold2 were checked and do not have it (255 tokens costs what 256 does in each). An odd token count still pays
+  ~4% in the contraction, whose n x n planes have an odd leading dimension; curing that wants the planes on a
+  padded GRID, which every kernel that writes a norm would have to follow.
+- **The triangle's input side is af3's tiled GEMM at this model's widths.** The fused a/b projection, its gates,
+  the mask and `linear_g` were two cuBLAS GEMMs and `gatePlanes`, a pass that read four plane sets to write two.
+  `af3/src/triingemm.cuh` already does all of it in one kernel for the 384-channel AF3-lineage models - a 128 x 128
+  tile a block, the gating in registers - with one assumption this model breaks: that the triangle's hidden width
+  is the pair width. Here it is 256 against 384, which changes only how many of its column tiles are a/b tiles, so
+  `triin.cuh` is that kernel's epilogue around its own main loop. The profile said to look: at 256 tokens the
+  shared family's fused input ran at ~171 TFLOP/s all-in (ESMFold2) where this port's three passes made ~142.
+
+🔴 **AND IT RETIRES THE FP8 TRIANGLE BEFORE IT LANDED.** On the RTX PRO 6000 the f16 fused input beats the e4m3
+projections (branch `rfd4p-fp8-tri-wip`, repaired onto padded planes for the comparison) at every length - 0.74
+against 0.75 s at 128 tokens, 1.97 against 2.00 at 256, 3.04 against 3.33 at 301, **8.34 against 9.49 at 512** -
+with no approximation to answer for. The FP8 pair transition stays (2.19 -> 1.97 at 256 on that card).
 
 ### Measured and NOT taken
 

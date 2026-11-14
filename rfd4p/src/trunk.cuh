@@ -21,6 +21,7 @@
 #include "lt16.cuh"
 #include "../../af3/src/flash.cuh"
 #include "pairbias.cuh"
+#include "triin.cuh"
 
 namespace rfd4p {
 
@@ -303,7 +304,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // The fused form pays on a long chain and costs on a short one - see `longForm`.
   const TP* zNorm = zNormIn;
   if (zNorm == nullptr) {
-    TP* own = scratch<TP>("rfd4p.tri.zn", rows * cZ);
+    TP* own = scratch<TP>("rfd4p.tri.zn", (rows + 16) * cZ);     // (+16 rows: the GEMMs read a padded count)
     layerNormIn<TZ, TP>(z, own, rows, cZ, W(wn(pre + ".layer_norm_in.weight")),
                         optW(wn(pre + ".layer_norm_in.bias")));
     zNorm = own;
@@ -329,36 +330,56 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
                      {wn(pre + ".linear_a_p.weight"), wn(pre + ".linear_a_g.weight"),
                       wn(pre + ".linear_b_p.weight"), wn(pre + ".linear_b_g.weight"),
                       wn(pre + ".linear_g.weight")});
-  TP* planes = scratch<TP>("rfd4p.tri.planes", (size_t)fusedOut * rows);
-  linearPlanes<TP>(zNorm, planes, rows, cZ, fusedOut, fused);
-  gatePlanes<TP>(planes, pairMask, rows, cH);
+  // 🔴 A HALF PLANE IS PADDED TO A MULTIPLE OF 16 PAIRS, and `ps` is its stride and the row count the pair-row GEMMs
+  // run over. The pair count is n^2, and for one that does not divide by 8 cuBLAS falls to its `align1` kernels -
+  // the fused projection 213 us where it is ~55 - so a 127-token generation was 1.85 s on an A100 beside 128
+  // tokens' 1.38 (now 1.34 and 1.27). The norms that feed those GEMMs are allocated 16 rows long, the gating and
+  // the contraction follow the stride, and what lands in the pad rows is never read. (cuBLASLt's FP8 GEMMs refuse
+  // such a row count outright - "no algorithm" - which is how this was found: FP8-HANDOFF.md.) An odd token count
+  // still pays ~4% in the contraction, whose n x n planes have an odd leading dimension.
+  size_t ps = rows;
+  if constexpr (FOLD) { if (cZ == 384 || cZ == 256) ps = (rows + 15) / 16 * 16; }
+  TP* planes = scratch<TP>("rfd4p.tri.planes", (size_t)fusedOut * ps);
+  // (triin.cuh: the projection, its gating and linear_g in one kernel - `gate` then arrives with a and b)
+  bool fusedIn = false;
+  half* gateIn = nullptr;
+  if constexpr (FOLD) {
+    if (ps != rows || rows % 16 == 0) {
+      gateIn = scratch<half>("rfd4p.tri.gate", ps * cZ);
+      fusedIn = triIn(zNorm, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, rows, ps, cZ, cH);
+    }
+  }
+  if (!fusedIn) {
+    linearPlanes<TP>(zNorm, planes, ps, cZ, fusedOut, fused);
+    gatePlanes<TP>(planes, pairMask, rows, cH, ps);
+  }
   const TP* aT = planes;
-  const TP* bT = planes + 2 * rows * (size_t)cH;
-  const TP* gPlanes = LONG ? nullptr : planes + 4 * rows * (size_t)cH;
+  const TP* bT = planes + 2 * ps * (size_t)cH;
+  const TP* gPlanes = LONG ? nullptr : planes + 4 * ps * (size_t)cH;
 
   // One n x n plane a channel, contracted as a batch of GEMMs, then back. Outgoing and incoming
   // differ only in which operand is transposed.
-  TX* xT = scratch<TX>("rfd4p.tri.xt", rows * cH);
+  TX* xT = scratch<TX>("rfd4p.tri.xt", ps * cH);
   const float one = 1.f, zero = 0.f;
   constexpr cudaDataType_t TPT = std::is_same_v<TP, half> ? CUDA_R_16F : CUDA_R_32F;
   constexpr cudaDataType_t TXT = std::is_same_v<TX, half> ? CUDA_R_16F : CUDA_R_32F;
   CB(cublasGemmStridedBatchedEx(
       H, outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, outgoing ? CUBLAS_OP_N : CUBLAS_OP_T, n, n, n, &one,
-      bT, TPT, n, (long long)n * n, aT, TPT, n, (long long)n * n, &zero,
-      xT, TXT, n, (long long)n * n, cH,
+      bT, TPT, n, (long long)ps, aT, TPT, n, (long long)ps, &zero,
+      xT, TXT, n, (long long)ps, cH,
       std::is_same_v<TP, half> ? CUBLAS_COMPUTE_32F : computeType(), CUBLAS_GEMM_DEFAULT));
   if constexpr (FOLD) {
     if ((cZ == 384 || cZ == 256)) {      // (lt16.cuh: the output norm folded into linear_z and the gated add)
       const FoldedZ f = foldedZ(wn(pre + ".linear_z.weight"), W(wn(pre + ".layer_norm_out.weight")),
                                 optW(wn(pre + ".layer_norm_out.bias")), optW(wn(pre + ".linear_z.bias")), cZ, cH);
       float2* stats = scratch<float2>("rfd4p.tri.stats", rows);
-      planeStatsK<TX><<<blocks(rows), 256, 0, STREAM>>>(xT, stats, rows, cH);
-      half* y0 = scratch<half>("rfd4p.tri.xp16", rows * cZ);
-      CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, cZ, (int)rows, cH, &one, f.w, CUDA_R_16F, cH, xT, CUDA_R_16F,
-                      (int)rows, &zero, y0, CUDA_R_16F, cZ, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+      planeStatsK<TX><<<blocks(rows), 256, 0, STREAM>>>(xT, stats, rows, cH, ps);
+      half* y0 = scratch<half>("rfd4p.tri.xp16", ps * cZ);
+      CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, cZ, (int)ps, cH, &one, f.w, CUDA_R_16F, cH, xT, CUDA_R_16F,
+                      (int)ps, &zero, y0, CUDA_R_16F, cZ, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
       const unsigned g = blocks(rows * 32, 256);
-      half* gate = scratch<half>("rfd4p.tri.gate", rows * cZ);
-      linear<TP, TP>(zNorm, gate, rows, cZ, cZ, wn(pre + ".linear_g.weight"), true);
+      half* gate = scratch<half>("rfd4p.tri.gate", ps * cZ);
+      if (!fusedIn) linear<TP, TP>(zNorm, gate, ps, cZ, cZ, wn(pre + ".linear_g.weight"), true);
       if (cZ == 384) foldGateAddThenLnK<TZ, TN, 12><<<g, 256, 0, STREAM>>>(y0, stats, f.u, f.v, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
       else foldGateAddThenLnK<TZ, TN, 8><<<g, 256, 0, STREAM>>>(y0, stats, f.u, f.v, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
       return;
@@ -521,7 +542,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   using TP = std::conditional_t<std::is_same_v<TZ, half>, half, float>;
   const std::string tr = pre + ".transition_out";
   const std::string firstNorm = d.useTriMult ? pre + ".tri_mult_out.layer_norm_in" : tr + ".layer_norm";
-  TP* norm = scratch<TP>("rfd4p.pu.norm", rows * P);
+  TP* norm = scratch<TP>("rfd4p.pu.norm", (rows + 16) * P);      // (+16 rows: the triangle's GEMMs read a padded count)
 
   const bool fuse = longForm(rows, std::is_same_v<TZ, half>);
   // 🔴 THE PAIR TRANSITION ON THE FP8 TENSOR CORES (fp8.cuh), reading its LayerNorm as e4m3 from whatever writes it.
@@ -539,7 +560,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
 
   if (d.useTriMult) {
     const std::string second = pre + ".tri_mult_in.layer_norm_in";
-    TP* norm2 = fuse ? scratch<TP>("rfd4p.pu.norm2", rows * P) : nullptr;
+    TP* norm2 = fuse ? scratch<TP>("rfd4p.pu.norm2", (rows + 16) * P) : nullptr;
     triangle<TZ, TP>(z, fuse ? norm : nullptr, pairMask, d, true, pre + ".tri_mult_out", norm2,
                      fuse ? W(wn(second + ".weight")) : nullptr,
                      fuse ? optW(wn(second + ".bias")) : nullptr);

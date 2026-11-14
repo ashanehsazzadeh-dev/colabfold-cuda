@@ -772,7 +772,7 @@ __global__ void pairMaskK(const float* __restrict__ mask, float* __restrict__ ou
 // layout the triangle's contraction wants. Same arithmetic as `linear`, transposed on the way out, so
 // the transpose costs nothing instead of a kernel over the whole pair tensor.
 template <class T>
-inline void linearPlanes(const T* X, T* Y, size_t rows, int in, int out, const std::string& w) {
+inline void linearPlanes(const T* X, T* Y, size_t rows, int in, int out, const std::string& w, size_t ld = 0) {
   if (lenW(w) != (size_t)in * out) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out);
     exit(1);
@@ -781,7 +781,7 @@ inline void linearPlanes(const T* X, T* Y, size_t rows, int in, int out, const s
   constexpr cudaDataType_t TY = std::is_same_v<T, half> ? CUDA_R_16F : CUDA_R_32F;
   const void* Wp = std::is_same_v<T, half> ? (const void*)Wh(w) : (const void*)W(w);
   CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)rows, out, in, &one, X, TY, in, Wp, TY, in,
-                  &zero, Y, TY, (int)rows,
+                  &zero, Y, TY, (int)(ld ? ld : rows),
                   std::is_same_v<T, half> ? CUBLAS_COMPUTE_32F : computeType(),
                   CUBLAS_GEMM_DEFAULT));
 }
@@ -806,20 +806,23 @@ __global__ void toPlanesK(const float* __restrict__ in, float* __restrict__ out,
 // `b = bP * sigmoid(bG) * mask`, reading the four quarters of one fused projection and writing over
 // the first and third. Replaces two sigmoid-multiplies, two mask passes and two transposes.
 // The same, for the triangle's gating: two adjacent PAIRS of one channel a thread.
+// (`stride2`: half the plane stride, which is past the pair count where the planes are padded - trunk.cuh)
 __global__ void gatePlanes2K(__half2* __restrict__ p, const float* __restrict__ pairMask,
-                             size_t pairs2, int cH) {
+                             size_t pairs, int cH, size_t stride2) {
+  const size_t pairs2 = (pairs + 1) >> 1;      // (an odd pair count's last thread also gates one pad element)
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= pairs2 * (size_t)cH) return;
   const size_t within = i % pairs2;
+  i = (i / pairs2) * stride2 + within;
   float2 m = {1.f, 1.f};
   if (pairMask) {
     m.x = pairMask[2 * within];
-    m.y = pairMask[2 * within + 1];
+    m.y = 2 * within + 1 < pairs ? pairMask[2 * within + 1] : 0.f;
   }
   __half2* aP = p;
-  const __half2* aG = p + pairs2 * (size_t)cH;
-  __half2* bP = p + 2 * pairs2 * (size_t)cH;
-  const __half2* bG = p + 3 * pairs2 * (size_t)cH;
+  const __half2* aG = p + stride2 * (size_t)cH;
+  __half2* bP = p + 2 * stride2 * (size_t)cH;
+  const __half2* bG = p + 3 * stride2 * (size_t)cH;
   const float2 ap = __half22float2(aP[i]), ag = __half22float2(aG[i]);
   const float2 bp = __half22float2(bP[i]), bg = __half22float2(bG[i]);
   aP[i] = __floats2half2_rn(m.x * ap.x / (1.f + __expf(-ag.x)), m.y * ap.y / (1.f + __expf(-ag.y)));
@@ -828,14 +831,15 @@ __global__ void gatePlanes2K(__half2* __restrict__ p, const float* __restrict__ 
 
 template <class T>
 __global__ void gatePlanesK(T* __restrict__ p, const float* __restrict__ pairMask, size_t pairs,
-                            int cH) {
+                            int cH, size_t stride) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= pairs * (size_t)cH) return;
   const float m = pairMask ? pairMask[i % pairs] : 1.f;
+  i = (i / pairs) * stride + i % pairs;
   T* aP = p;
-  const T* aG = p + pairs * (size_t)cH;
-  T* bP = p + 2 * pairs * (size_t)cH;
-  const T* bG = p + 3 * pairs * (size_t)cH;
+  const T* aG = p + stride * (size_t)cH;
+  T* bP = p + 2 * stride * (size_t)cH;
+  const T* bG = p + 3 * stride * (size_t)cH;
   const float a = m * (float)aP[i] / (1.f + __expf(-(float)aG[i]));
   const float b = m * (float)bP[i] / (1.f + __expf(-(float)bG[i]));
   aP[i] = (T)a;
@@ -843,16 +847,18 @@ __global__ void gatePlanesK(T* __restrict__ p, const float* __restrict__ pairMas
 }
 
 template <class T>
-inline void gatePlanes(T* p, const float* pairMask, size_t pairs, int cH) {
+inline void gatePlanes(T* p, const float* pairMask, size_t pairs, int cH, size_t stride = 0) {
+  if (stride == 0) stride = pairs;
   if constexpr (std::is_same_v<T, half>) {
-    // Two adjacent pairs share a thread, so the plane length must be even and the planes aligned.
-    if ((pairs & 1) == 0 && ((uintptr_t)p & 3) == 0) {
-      const size_t pairs2 = pairs >> 1;
-      gatePlanes2K<<<blocks(pairs2 * (size_t)cH), 256, 0, STREAM>>>((__half2*)p, pairMask, pairs2, cH);
+    // Two adjacent pairs share a thread, so the plane STRIDE must be even (and reach past an odd pair count) and
+    // the planes aligned.
+    if ((stride & 1) == 0 && stride >= ((pairs + 1) & ~(size_t)1) && ((uintptr_t)p & 3) == 0) {
+      const size_t pairs2 = (pairs + 1) >> 1;
+      gatePlanes2K<<<blocks(pairs2 * (size_t)cH), 256, 0, STREAM>>>((__half2*)p, pairMask, pairs, cH, stride >> 1);
       return;
     }
   }
-  gatePlanesK<T><<<blocks(pairs * (size_t)cH), 256, 0, STREAM>>>(p, pairMask, pairs, cH);
+  gatePlanesK<T><<<blocks(pairs * (size_t)cH), 256, 0, STREAM>>>(p, pairMask, pairs, cH, stride);
 }
 
 __global__ void fromPlanesK(const float* __restrict__ in, float* __restrict__ out, size_t pairs, int C) {
