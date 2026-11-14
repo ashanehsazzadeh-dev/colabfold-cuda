@@ -519,6 +519,18 @@ on the shared header: its gate to the digit (6MRR 1.901, 5CAJ with its alignment
 2-4% faster on the same session (261 res 175 -> 170 ms, 522 604 -> 600, the alignment fold 620 -> 592) - the unit's
 codegen moving the other way this time, which is the trap af2/README.md records, with the better sign.
 
+### ...and the triangle's output gate e4m3 (2026-11-15)
+
+On an FP8 card the e4m3 input kernel writes the output gate t2 e4m3 as well - an approximation (the sigmoid's argument
+to three mantissa bits) that AlphaFold 2 and ESMFold2 already take - **in t2's own buffer**, which is twice the bytes an
+e4m3 gate wants, so nothing is allocated beside it. The output kernel is at the memory and the gate is a third of what
+it reads: on a Colab RTX PRO 6000 it goes **77 -> 65 ms** of a 522-token fold's kernels and the input kernel's write
+half, the fold **706 -> 684 ms**; at 261 tokens, with or without an alignment, the pair is small enough that the kernel
+is not at the wall and both read the same (187 / 216 ms). 🔴 A SECOND BUFFER COST WHAT THE GATE SAVED: allocated beside
+t2 rather than inside it, the same change read 224.6 ms at 261 with an alignment against 216.0 - the extra scratch, and
+a `MEM_GEN` bump with it, on every call. The gate's cases are its own f16 build's to the digit (6MRR 0.613 A / 87.59,
+5CAJ with its alignment 2.034, templated 0.484 / 0.533).
+
 ## A small fold's time, and where the host is in it (2026-11-15)
 
 At the page's settings a small fold is not the trunk's kernels: on the A100, 68 tokens in a cold process is 129 ms with

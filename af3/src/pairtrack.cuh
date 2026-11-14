@@ -1212,9 +1212,15 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
           // (an FP8 card: the input kernel itself on e4m3 MMAs, fp8host.cuh - triIn256K's form at 128 channels, half its
           // fragments and stage bytes; the f16-MMA kernels where that form does not apply)
-          const bool in8 = !tcIn && std::is_same_v<F8, __nv_fp8_e4m3> && CC == 128 &&
+          // ...writing the output gate t2 e4m3 as well (half the bytes the output kernel, at the memory, reads back: AF2's
+          // triangleOutK 81 -> 66 ms at 522 residues on the same card)
+          // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
+          // f16 path finds it at its own size)
+          const bool t28 = !tcIn && std::is_same_v<F8, __nv_fp8_e4m3> && CC == 128 && f8a::triIn8Applies(C);
+          __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
+          const bool in8 = t28 &&
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
-                        (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2, false, n, np8, cs8, rm, C);
+                        (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2q, true, n, np8, cs8, rm, C);
           if (!tcIn && !in8 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -1231,8 +1237,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with the transposed operands, sum_k b'[i][k] a'[j][k])
           if (outgoing) triContractTN(np8, cs8, C, alpha, a8, b8, pb, f8);
           else triContractTN(np8, cs8, C, alpha, b8, a8, pb, f8);
-          triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
-                                                Wh(pre + ".outputProjection"), t2, into(pair), n, np8);
+          if (in8) triangleOutRun<CC, WO, __nv_bfloat16, __nv_fp8_e4m3>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                                        Wh(pre + ".outputProjection"), t2q, into(pair), n, np8);
+          else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                     Wh(pre + ".outputProjection"), t2, into(pair), n, np8);
         });
         };
         if (f8) run(__nv_fp8_e4m3{}); else run(__nv_bfloat16{});
