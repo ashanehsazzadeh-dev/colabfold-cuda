@@ -546,6 +546,32 @@ a tenth, over 261-key rows that fill five key tiles - and the two passes **31 ms
 folds unchanged). The conversion is three and a half times the saving, and an e4m3 k/v written by the projection itself
 needs a GEMM cuBLASLt will not run. Reverted; the f16 flash kernels stay for the MSA stack.
 
+**And the pair transition on e4m3 MMAs, and the triangle's gate e4m3 (2026-11-14).** `f8p::pairTransition8K` (fp8pair.cu, the
+pair's own unit) is transition8K's form re-laid for 128 channels - the LayerNorm'd pair rows e4m3 at x16 (ln8Rows), W1 [I][C]
+and W2 [C][I] e4m3 and K-contiguous, the ReLU'd intermediate e4m3 at x8 in shared memory, a pair of warps sharing 16 rows and
+splitting the chunk, f32 accumulators (32 a lane, 105 registers) - at EIGHT row tiles a block (16 warps, 128 rows: the f16
+kernel's sm_12x geometry). On the RTX PRO 6000 at 522 residues it is **37 ms of the 4-pass fold's kernels against the f16
+kernel's 51**; at four tiles it was 48 and the fold did not move at all (610 ms with it, 610 with the e4m3 gate alone), so
+the tile is the whole of it. And `triangleOutK` takes its gate t2 as e4m3 (fused256.cuh's T2, which ESMFold2's FP8 triangle
+already used; `triIn8K` writes it so): that kernel reads and writes 1 KB a pair row - the bf16 product, the gate, the pair
+in and out - at **1.5 TB/s of this card's 1.8**, so it is at the memory and an e4m3 MMA could not move it; halving the
+gate's bytes took it **81 -> 66 ms** at 522 (the input kernel writing half the gate bytes, level). Resident server, one
+session, two interleaved rounds:
+
+| | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
+|---|---:|---:|---:|---:|
+| before (87d4f9a) | 52.0 ms | 179.3 | 631 | 619 |
+| with both | **47.9** | **168.3** | **597** | **586** |
+
+The gate's determined cases as under the other FP8 forms (5CAJ with its alignment 1.814 A, templated 0.212 / 0.272, 6MRR
+1.901); the undetermined ones move (5CAJ from its sequence 19.5 -> 23.5 A at pLDDT 31, 1BRS 16.2 -> 16.8), and the
+twelve-copy 6MRR reads 0.894 A at pLDDT 78.2 against 79.4 - the same folds at four tiles and at eight, to the digit. (In
+af2.cu's unit, where only the gate's instantiation changed, the MSA flash kernels read 12 and 6 ms faster and transition8K
+8 - the unit's codegen moving the other way this time; the kernel tables above are the per-kernel truth, the fold the sum.)
+
+So on that card, the commit before this pass (d7c589f) against now, in one session each (a session differs from the next by
+up to a tenth): 68 residues 62 -> 48 ms, 261 200 -> 168, 522 686 -> 597, 261 with its alignment 721 -> 586.
+
 **NVFold 1.6.0 on the same card and inputs** (its evaluation package, `predict --repeat 5 --early-stop off
 --recycles 3`, the warm repeats' `call_seconds`; the same FASTA and A3M, its own featurisation): **60 / 254 / 790 /
 915 ms** at 68 / 261 / 522 / 261 with the alignment, against this port's 47 / 188 / 662 / 646 - 1.2-1.4x. (Its

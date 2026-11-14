@@ -793,8 +793,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                     int L, int Lp, const float* ob = nullptr, RectMap rm = {}, const half* wtIn = nullptr) {
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)     // (a B200: pair_tc5.cuh)
     if (!rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
-  if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's form, below, alone takes one)
-    if (getenv("LOCALFOLD_TRIOUT_F32") || ob || sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); exit(1); }
+  if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
+    if (getenv("LOCALFOLD_TRIOUT_F32") || sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); exit(1); }
   static const bool f32 = getenv("LOCALFOLD_TRIOUT_F32") != nullptr;
   if (rm.J && (sizeof(TP) != 2 || f32)) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); exit(1); }
   constexpr int R = 16 * WARPS;
@@ -811,11 +811,13 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       return;
     }
   }
+  }
   if constexpr (C <= 128) {
     if (ob) {
       // AF2's output bias - and its f32 product kept f32 in the tile, as AF2's own kernels keep it (the bf16 tile
       // read the triangle's update 2e-3 off theirs; a float tile at 128 channels is ~34 KB, inside a T4)
-      if constexpr (sizeof(TP) == 4) {
+      if constexpr (sizeof(TP) == 4 && !std::is_same_v<T2, half>) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 product\n"); exit(1); }
+      else if constexpr (sizeof(TP) == 4) {
         constexpr size_t smem = triangleOutSmem<C, WARPS, float, 32, TP>();
         WITH_PAIR_T(
           static LF_TLS bool attr = false;
@@ -825,18 +827,19 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
       } else {
         // ...or a bf16 product (AF2's streaming triangle on an A100, as AF3's: its narrow path's product is bf16 too) - the
         // bf16 tile at 16-column stages, the bias in the same epilogue
+        // (T2: AF2's e4m3 gate on an FP8 card - fp8pair.cu's triIn8K writes it - decoded as the half one is)
         constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, 16, TP>();
         constexpr bool vec = sizeof(TP) == 2;
+        constexpr int MB = WARPS == 4 ? 4 : 1;                       // (the kernel's own default at NC 16, C <= 128)
         size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
         WITH_PAIR_T(
           static LF_TLS bool attr = false;
-          if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, true, PT>), (int)smem); attr = true; }
-          triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, true, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
+          if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, true, PT, MB, T2>), (int)smem); attr = true; }
+          triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, true, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
             prod, sc, of, wt, t2, pair, L, Lp, ob, rm));
       }
       return;
     }
-  }
   }
   {
     constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, 16, TP>();

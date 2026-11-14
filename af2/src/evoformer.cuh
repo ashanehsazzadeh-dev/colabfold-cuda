@@ -812,6 +812,11 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
   // rows and the widened ones never written
+  // ...and on an FP8 card its e4m3 form (fp8pair.cuh), the f16 one where that does not apply
+  if (FAST && C == 128 && f8p::transition8(T + "#" + std::to_string(blk), x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                                           PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                                           P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+    return;
   if (FAST && fusedTransitionRaw<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                        P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
@@ -1522,7 +1527,10 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
       RectMap rm; rm.T = !outgoing;
       const size_t smem = triIn256Smem<F8>(128, 8);
-      if (!f8p::triIn8(T + "#" + std::to_string(blk), pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a8, b8, t2, L, np8, cs8, w.bias, rm, 128)) {
+      // the e4m3 input kernel writes the gate e4m3 (half the bytes the output kernel - at this card's memory bandwidth
+      // on its 1 KB a row - reads back); the f16 kernel's gate stays half
+      const bool t28 = f8p::triIn8Applies(C);
+      if (!f8p::triIn8(T + "#" + std::to_string(blk), pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a8, b8, t2, t28, L, np8, cs8, w.bias, rm, 128)) {
         WITH_PAIR_T(
           static LF_TLS bool attr = false;
           if (!attr) { smemAttr((triIn256K<128, 4, F8, 1, true, PT, 2>), (int)smem); attr = true; }
@@ -1531,8 +1539,10 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       }
       if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
       else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
-      triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                            PH(T + "/output_projection/weights", blk), t2, pair, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      if (t28) triangleOutRun<128, 4, __nv_bfloat16, F8>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                                         PH(T + "/output_projection/weights", blk), (const F8*)t2, pair, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
+      else triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                                 PH(T + "/output_projection/weights", blk), t2, pair, L, np8, P(T + "/output_projection/bias", blk), {}, w.wout);
       return;
     }
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);

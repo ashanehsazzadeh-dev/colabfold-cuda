@@ -23,7 +23,13 @@ constexpr size_t triIn8Smem() {
 void launchGridIn8(bool pairBf16, int warps, const float* pair, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W8,
                    float alpha, half* out, int n, size_t q0, size_t rows, bool tr, const __nv_fp8_e4m3* Wb8, float alphaB, half* bias,
                    int heads, int stride, bool swap, const float* qb, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi, cudaStream_t stream);
+// t2: the gate, f16 or (t2e4m3) e4m3 - fused256.cuh's T2, which the output kernel decodes either way
 void launchTriIn8(bool pairBf16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* Wt8,
-                  float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, half* t2, int n, int np, size_t cs, const float* bias, Rect rm,
+                  float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2, bool t2e4m3, int n, int np, size_t cs, const float* bias, Rect rm,
                   cudaStream_t stream);
+// the pair transition at C 128 on e4m3 MMAs (pairTransition8K: transition8K's form re-laid for 128 channels), wm row tiles
+// of 16 a block (4 or 8); W1t [I][C] and W2t [C][I] e4m3, s1 and s2 their scales (and the rows' and intermediate's) undone
+size_t pairTransition8Smem(int wm);
+void launchPairTransition8(bool pairBf16, int wm, float* x, const float* lnScale, const float* lnOffset, const __nv_fp8_e4m3* W1t,
+                           const __nv_fp8_e4m3* W2t, size_t rows, int I, const float* b1, const float* b2, float s1, float s2, cudaStream_t stream);
 }
