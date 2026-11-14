@@ -507,6 +507,34 @@ So on that card, in one session (a card differs from the next by up to a tenth: 
 before this pass (d7c589f) against now: 68 residues 62 -> 50 ms, 261 200 -> 197, 522 686 -> 665, 261 with its alignment
 721 -> 616.
 
+**And the pair track's two input kernels on e4m3 MMAs** (`f8p::gridIn8K`, `f8p::triIn8K` - fp8pair.cu, their host half
+fp8pair.cuh): gridInK's and triIn256K's forms with the LayerNorm'd pair rows e4m3 at x16 (they peak at 4.7 on 5CAJ, measured),
+the weights e4m3 at power-of-two scales and K-contiguous, m16n8k32 e4m3 MMAs, f32 accumulators scaled back before the biases,
+and the f16 kernels' own epilogues (the flash layout with k and v e4m3 for flash8, the pair bias; the gated a/b planes and
+t2). On the RTX PRO 6000, per 4-pass fold: the triangle input 27 -> 16 ms at 261 residues and 85 -> 53 at 522, the
+attention input 50 -> 45 at 261 and level at 522 (its epilogue, writing v into flash8's transposed form byte by byte, is
+what it spends there). Resident server, one session, two interleaved rounds against the build before them:
+
+| | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
+|---|---:|---:|---:|---:|
+| before | 49.0 ms | 189.9 | 657.5 | 606.7 |
+| with both | 48.1-49.4 | 174.6-180.4 | 629.1-629.9 | 591.8-592.8 |
+
+The gate under them as under the other FP8 forms (5CAJ with its alignment 1.825 A, templated 0.216 / 0.274, 6MRR 1.909;
+the twelve-copy 6MRR at pLDDT 78.7 against 79.4).
+
+🔴 **THE TWO KERNELS LIVE IN THEIR OWN TRANSLATION UNIT, AND THAT WAS THE WHOLE DIFFICULTY.** With them in af2.cu, nvcc
+compiled their NEIGHBOURS differently: `transition8K` at 146 registers and 10% more instructions where it had 184 and
+fewer (its PTX 2,159 lines against 1,645 - the front end's choice, not ptxas's), the MSA attention kernels 8-16% slower
+in the kernel tables - and the alignment fold went 607 -> 620 ms with both kernels in, 601 with gridIn8K alone, 634 with
+triIn8K alone, while each kernel on its own was faster. It was not the clocks (2.3-2.4 GHz and 420 W of 600 through
+both arms, no throttle reason), not the shared-memory carveout (pinning the e4m3 kernels to the largest changed nothing),
+not the FP8 weight preparation (traced: once a weight a process) and not e4m3 saturation (the rows peak at 4.7, 28 is the
+limit at x16). Stubbing the two kernels' bodies out of af2.cu restored every neighbour's code, so they are compiled apart
+(fp8pair.cu, with the few device helpers they use copied in; `build.sh` compiles and links a port's other `src/*.cu`),
+and the fold gains what the kernels gain. A device kernel's code depends on the size of the unit it is compiled in; a
+kernel added to a unit is measured against the whole fold, never its own line of the table alone.
+
 **NVFold 1.6.0 on the same card and inputs** (its evaluation package, `predict --repeat 5 --early-stop off
 --recycles 3`, the warm repeats' `call_seconds`; the same FASTA and A3M, its own featurisation): **60 / 254 / 790 /
 915 ms** at 68 / 261 / 522 / 261 with the alignment, against this port's 47 / 188 / 662 / 646 - 1.2-1.4x. (Its

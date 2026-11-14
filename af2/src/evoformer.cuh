@@ -6,6 +6,7 @@
 #include "globalattn.cuh"
 #include "outln.cuh"
 #include "fp8msa.cuh"
+#include "fp8pair.cuh"
 
 struct Trunk {
   int L, N, E;                  // residues, MSA rows, extra MSA rows
@@ -554,7 +555,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(R + "/query_norm/scale", blk),
                                                                               P(R + "/query_norm/offset", blk), f8m::XN_SCALE);
         half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-        f8m::gemm(xn8, f8m::weight(w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
+        f8m::gemm(xn8, f8m::weight(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
         const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM);
         if (!t.msaOnes) {
           half* oh = scratch<half>("fatt.o", rows * Wp);
@@ -668,7 +669,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { "ftr.xnfull" }));
       if (L > 262 && rowsN == 1 && t.msaOnes && emit) {
         half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
-        f8m::gemm(xn8, f8m::weight(attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
+        f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
         F8* xt = scratch<F8>("ftr.xn8full", rows * C);
         outLn256<B16, F8, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                      P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
@@ -676,7 +677,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         return;
       }
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-      f8m::gemm(xn8, f8m::weight(w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
+      f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
       if (!t.msaOnes) {
         float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
         if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
@@ -828,7 +829,7 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
     // call at 1,000 residues x 508 rows on an RTX PRO 6000; slower on an A100, which keeps the two GEMMs below)
     // (the FP8 tensor cores' one-kernel form first, fp8msa.cuh: the LN'd rows as the column attention emitted them)
     if (MSA16 && !MSA16_HALF && C == 256 && I == 4 * C && f8m::on() &&
-        f8m::transition256(x, (const f8m::F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows), rows, I,
+        f8m::transition256(T + "#" + std::to_string(blk), x, (const f8m::F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows), rows, I,
                            P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                            PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                            P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
@@ -849,8 +850,8 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
         const F8* emitted = (const F8*)takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
         F8* xh8 = scratch<F8>("ftr.xn8", chunk * C);
         F8* mid8 = scratch<F8>("ftr.mid8", chunk * (size_t)I * 2);     // (twice its size: an e4m3 output's unread 16-bit C layout)
-        const f8m::W& w1 = f8m::weight(PH(T + "/transition1/weights", blk), C, I);
-        const f8m::W& w2 = f8m::weight(PH(T + "/transition2/weights", blk), I, C);
+        const f8m::W& w1 = f8m::weight(T + "#" + std::to_string(blk) + "/w1", PH(T + "/transition1/weights", blk), C, I);
+        const f8m::W& w2 = f8m::weight(T + "#" + std::to_string(blk) + "/w2", PH(T + "/transition2/weights", blk), I, C);
         const float* b1 = f8m::scaledBias(P(T + "/transition1/bias", blk), I, f8m::MID_SCALE);
         for (size_t r0 = 0; r0 < rows; r0 += chunk) {
           size_t r = std::min(chunk, rows - r0);
@@ -1521,11 +1522,13 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
       __nv_bfloat16* pb = scratch<__nv_bfloat16>("ftri.pbf", cs8 * C);
       RectMap rm; rm.T = !outgoing;
       const size_t smem = triIn256Smem<F8>(128, 8);
-      WITH_PAIR_T(
-        static LF_TLS bool attr = false;
-        if (!attr) { smemAttr((triIn256K<128, 4, F8, 1, true, PT, 2>), (int)smem); attr = true; }
-        triIn256K<128, 4, F8, 1, true, PT, 2><<<(unsigned)((cs8 + 127) / 128), 128, smem, STREAM>>>(
-          pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a8, b8, t2, L, np8, cs8, w.bias, rm));
+      if (!f8p::triIn8(T + "#" + std::to_string(blk), pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a8, b8, t2, L, np8, cs8, w.bias, rm, 128)) {
+        WITH_PAIR_T(
+          static LF_TLS bool attr = false;
+          if (!attr) { smemAttr((triIn256K<128, 4, F8, 1, true, PT, 2>), (int)smem); attr = true; }
+          triIn256K<128, 4, F8, 1, true, PT, 2><<<(unsigned)((cs8 + 127) / 128), 128, smem, STREAM>>>(
+            pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a8, b8, t2, L, np8, cs8, w.bias, rm));
+      }
       if (outgoing) triContractTN(np8, cs8, C, 1.f, a8, b8, pb, true);
       else triContractTN(np8, cs8, C, 1.f, b8, a8, pb, true);
       triangleOutRun<128, 4, __nv_bfloat16>(pb, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
@@ -1821,7 +1824,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", pairs * 2 * Wp) : nullptr;
     // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
-    gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
+    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
+      gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
     if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, 0, L, tr, scale);
@@ -1848,7 +1852,8 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   uint8_t* kv8 = f8 ? scratch<uint8_t>("fatt.kv8", R * L * 2 * Wp) : nullptr;
   for (size_t b0 = 0; b0 < (size_t)L; b0 += R) {
     size_t bc = std::min(R, (size_t)L - b0), rows = bc * L;
-    gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
+    if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, nullptr, C, 4 * Wp))
+      gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, b0 * L, rows, tr, nullptr, nullptr, 0, 0, false, kv8, ccMajor() == 12);
     if (f8) flash8Run(qkvg, kv8, kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);

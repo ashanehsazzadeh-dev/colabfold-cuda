@@ -72,10 +72,11 @@ __global__ void scaleBiasK(const float* __restrict__ b, float* __restrict__ out,
   if (t < n) out[t] = b[t] * s;
 }
 struct W { const F8* wt = nullptr; float inv = 1.f; const half* w16h = nullptr; const __nv_bfloat16* w16b = nullptr; };
-// a weight [in][out] (f16, the --fast re-laid one) as e4m3 [out][in] at a power-of-two scale, once a weight
-inline const W& weight(const half* w, int in, int out) {
-  static LF_TLS std::map<const half*, W> cache;
-  auto it = cache.find(w);
+// a weight [in][out] (f16, the --fast re-laid one) as e4m3 [out][in] at a power-of-two scale, once a weight for the
+// process - keyed by NAME: a served process rebuilds its derived f16 weights (PH) each job, so their pointers change
+inline const W& weight(const std::string& key, const half* w, int in, int out) {
+  static LF_TLS std::map<std::string, W> cache;
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   unsigned* dm = scratch<unsigned>("f8.absmax", 1);
   CK(cudaMemsetAsync(dm, 0, 4, STREAM));
@@ -97,7 +98,7 @@ inline const W& weight(const half* w, int in, int out) {
     f8TBackK<__nv_bfloat16><<<blocks((size_t)in * out), 256, 0, STREAM>>>(wt, wb, in, out, r.inv);
     r.w16h = wh; r.w16b = wb;
   }
-  return cache[w] = r;
+  return cache[key] = r;
 }
 inline const float* scaledBias(const float* b, int n, float s) {
   if (s == 1.f) return b;
@@ -377,14 +378,14 @@ __global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ x
 }
 // x (bf16 rows) += ReLU(LN(x) W1 + b1) W2 + b2 at C 256 through transition8K, where the card has the FP8 tensor cores
 // (fp8Tensor; this kernel is not emulated); xn8 the LN'd rows as the column attention emitted them, or null
-inline bool transition256(float* x, const F8* xn8, size_t rows, int I, const float* lnS, const float* lnO, const half* W1,
-                          const half* W2, const float* b1, const float* b2) {
+inline bool transition256(const std::string& key, float* x, const F8* xn8, size_t rows, int I, const float* lnS, const float* lnO,
+                          const half* W1, const half* W2, const float* b1, const float* b2) {
   constexpr int C = 256, WM = 4, R = 16 * WM;
   if (!on() || LF_FP8_EMULATE || !fp8Tensor() || I % T8_NC) return false;
   constexpr size_t smem = t8Smem<C, WM>();
   if (!fitsSmem(smem)) return false;
-  const W& w1 = weight(W1, C, I);      // [I][C] e4m3: a chunk's 32 rows contiguous
-  const W& w2 = weight(W2, I, C);      // [C][I] e4m3: a chunk 32 bytes of each row
+  const W& w1 = weight(key + "/w1", W1, C, I);      // [I][C] e4m3: a chunk's 32 rows contiguous
+  const W& w2 = weight(key + "/w2", W2, I, C);      // [C][I] e4m3: a chunk 32 bytes of each row
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((transition8K<C, WM>), (int)smem); attr = true; }
   transition8K<C, WM><<<(unsigned)((rows + R - 1) / R), 64 * WM, smem, STREAM>>>(x, xn8, lnS, lnO, w1.wt, w2.wt, rows, I, b1, b2,
