@@ -405,6 +405,32 @@ Elsewhere:
 | confidence | 4 ms | 18 ms |
 | sequence to PDB (`fold`, cold process) | 0.64 s | 0.99 s |
 
+### The triangle input kernel on e4m3 MMAs (2026-11-15)
+
+On a card with FP8 tensor instructions the 256-channel input kernel - the largest kernel of the trunk there, 35% of its
+GPU time at 783 tokens with the f16 MMAs - runs as `f8t::triIn8K256` (src/fp8tri.cu, in a translation unit of its own:
+af2/README.md's trap, a kernel added to a unit changing its neighbours' code): triIn256K's form with the LayerNorm'd
+rows e4m3 at x16 as A fragments of m16n8k32 e4m3 MMAs (4 registers a 32-wide k step where f16's took 4 a 16-wide one:
+half the fragments), the weights e4m3 at a power-of-two scale and K-contiguous ([tile][16 n][C k], every fragment a plain
+ldmatrix), f32 accumulators scaled back; the epilogues the f16 kernel's own (the gated a/b planes e4m3, the gate e4m3, a
+rectangle read transposed for the incoming direction). The rows e4m3 take 32 KB where the f16 rows took 68, so the
+geometry the f16 kernel could not afford fits three blocks an SM: **4 warps of two row tiles** (128 rows a block, 107-125
+registers), where the f16 kernel ran the 16-warp rounds form on this card, one block an SM. Measured on a Colab RTX PRO
+6000 (sm_120), resident server, two interleaved rounds against the tree before it:
+
+| | 68 tokens | 261 | 522 | 783 |
+|---|---:|---:|---:|---:|
+| f16 MMAs (16-warp rounds) | 31.0-32.0 ms | 116.4 | 403 | 873 |
+| e4m3, the same rounds form | 31.0-31.9 | 98.8-100.9 | 358.5-359.9 | 778 |
+| e4m3, 8 warps whole | | 97.2 | | 743 |
+| **e4m3, 4 warps of two tiles** (the default) | | **96.9** | | **729** |
+
+The trunk at 783 tokens 788 -> 697 / 663 / 649 ms by form; the kernel itself **272 -> 136 ms** of the 4-pass fold at
+the two-tile form (181 at the rounds form), 41 -> 23 at 261 tokens. The three forms fold to the digit alike (each sum's k
+order is the same). The gate's cases on this card, against the f16-MMA build beside them: 6MRR 1.418 A both, 1QYS 0.861 both, 5CAJ 2.073 against
+2.050 (the A100's f16 baseline 2.077), 1BRS 0.897 against 0.916, the DNA and RNA bonds 0.063 both, KRAS covalent SG-C25
+1.69 against 1.70 A at pLDDT 83.1 against 83.2, the glycerol + phosphoserine case's ligand bonds 0.060 against 0.068.
+
 ## Start-up
 
 `fold`, sequence to PDB in a cold process: 6MRR **1.15 → 0.64 s**, 5CAJ **1.97 → 0.99 s**.

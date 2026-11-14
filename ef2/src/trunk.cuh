@@ -207,6 +207,7 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 // the 256-channel block on the fused kernels (fused256.cuh): triInK -> the f16 contraction -> triangleOutK,
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
+#include "fp8tri.cuh"
 // a and b in bf16 and the product written bf16 (AF3's triangle: TRI_BF16), half the bytes of the f32 product
 // both ways; LOCALFOLD_EF2_TRI_F16=1 keeps f16 operands and the f32 product
 inline bool EF2_TRI_BF16 = !getenv("LOCALFOLD_EF2_TRI_F16");
@@ -232,7 +233,11 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       // half the bytes of the [rows, C] gate the input kernel writes and the output kernel reads). LOCALFOLD_EF2_T2_FP8=0: f16
       static const bool t28 = !getenv("LOCALFOLD_EF2_T2_FP8") || atoi(getenv("LOCALFOLD_EF2_T2_FP8")) != 0;
       __nv_fp8_e4m3* t2q = f8 && t28 ? scratch<__nv_fp8_e4m3>("ftri.t28", plane * C) : nullptr;
-      if (f8 && t2q) triIn256<__nv_fp8_e4m3, __nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2q, L, Lp, plane, rm);
+      // ...and the input kernel itself on e4m3 MMAs where the card has them (fp8tri.cuh: triIn256K's form, half its
+      // fragments and stage bytes), the f16-MMA kernel where that form does not apply
+      if (f8 && f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b,
+                           t2q ? (void*)t2q : (void*)t2, t2q != nullptr, L, Lp, plane, rm, C)) {}
+      else if (f8 && t2q) triIn256<__nv_fp8_e4m3, __nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2q, L, Lp, plane, rm);
       else if (f8) triIn256<__nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2, L, Lp, plane, rm);
       else triIn256<TA>(pair, mask, Tn, (TA*)a, (TA*)b, t2, L, Lp, plane, rm);
       TP* prod = scratch<TP>("ftri.prod", plane * C);
