@@ -577,6 +577,16 @@ up to a tenth): 68 residues 62 -> 48 ms, 261 200 -> 168, 522 686 -> 597, 261 wit
 915 ms** at 68 / 261 / 522 / 261 with the alignment, against this port's 47 / 188 / 662 / 646 - 1.2-1.4x. (Its
 glibc 2.38 binary does not run on this box's 22.04; the recipe is in the scratchpad's af2bench/run_nv.sh.)
 
+
+**And the same comparison on a T4 (Turing, sm_75), which runs none of it.** Every FP8 form here is gated on
+`fp8Tensor()` (compute capability 8.9 and up), so a Turing card takes only what is NOT gated: `deviceMemInfo`'s
+cached answer, and whatever nvcc's codegen of the neighbouring kernels moved when the e4m3 kernels went into
+translation units of their own. d7c589f against HEAD, both trees built and benched in ONE Colab T4 session with the
+arms interleaved, three folds an arm, median of the repeats: **68 residues 225.4 -> 221.1 ms, 261 residues 2079.1 ->
+2014.4 (-3.1%)**. At 261 the two arms do not overlap at all (2062 / 2073 / 2085 against 1995 / 2012 / 2017); at 68 the
+margin is inside the first fold's own spread. More than the 0-2% a card running none of the new kernels was expected
+to move, which is the translation-unit trap paying rather than costing for once.
+
 ### CUDA graphs from two passes, captured behind the pass before (2026-10-26)
 
 Every pass after the first replays one graph of its ~1,500-1,700 kernels, which closes the gaps between launches - ~2 ms

@@ -727,6 +727,25 @@ place with volatile asm (no change), and the grid attention unfused (`LOCALFOLD_
 `triangle`, `transition`): level at 262 tokens, 4% slower at 524. The T4 drifts up to 7% between repeats
 of one arm (it throttles to ~1 GHz under load), so interleave arms there.
 
+
+### The FP8 campaign's gain on a T4, which runs none of it (2026-11-14)
+
+The pair track's e4m3 kernels are gated on `fp8Tensor()` (cc >= 8.9), so Turing takes only the ungated remainder: the
+`deviceMemInfo` cache (above), and nvcc's codegen of the neighbouring kernels shifted by compiling `fp8kern.cuh` in
+`src/fp8pair.cu`, a translation unit of its own. d7c589f against HEAD, both trees built and benched in ONE Colab T4
+session with the arms interleaved, three folds an arm, median of the repeats: **68 tokens 342.1 -> 336.1 ms (the trunk
+207.7 -> 203.7), 261 tokens 2462.4 -> 2353.2 (-4.4%, the trunk 2113.8 -> 2017.2)**. At 261 the arms do not overlap
+(2467 / 2457 / 2467 against 2354 / 2347 / 2359); at 68 the margin is inside this card's drift, which the section above
+measures at up to 7% between repeats of one arm.
+
+🔴 **AND THE FIRST ATTEMPT RETURNED NOTHING FOR HOURS BECAUSE A LOST SESSION IS NOT A FAILED ONE.** The free-tier T4
+was reclaimed mid-build; `colab exec` then answered 404, the watcher sent that to `/dev/null`, and it matched neither
+the done pattern nor the failure pattern - so it polled in silence until it was stopped by hand. A poller must treat
+"the session is gone" as its own outcome, and print a line every tick so a death has a time on it. Six builds of three
+ports take about 31 minutes on that VM's two vCPUs, which is most of such a run; building the binaries on a faster box
+and shipping them in does NOT substitute, because this box's CUDA 12.2 and Colab's 13 compile these kernels
+differently and the codegen is the thing being measured.
+
 ## On an L4 (Ada, sm_89, 99 KB of shared memory a block)
 
 Profiled on a Colab L4 (2026-10-03): a 262-token AF3 fold was 2.03 s, and the triangle multiplications

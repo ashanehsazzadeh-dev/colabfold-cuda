@@ -479,6 +479,17 @@ it read 690 ms against the 8-warp tree's 715 in that session: the slowest form h
 applied by a pattern is checked by printing the patched line, and an arm is compared only against another arm of the
 same run.
 
+
+### The FP8 campaign on a T4, which runs none of it (2026-11-14)
+
+Every e4m3 form is gated on `fp8Tensor()` (cc >= 8.9), so a Turing card takes only the ungated remainder - the
+`deviceMemInfo` cache, and nvcc's codegen of the neighbouring kernels shifted by compiling `f8t::triIn8K256` in a
+translation unit of its own. The campaign's first commit (d7c589f) against HEAD, both trees built and benched in ONE
+Colab T4 session with the arms interleaved, three folds an arm, median of the repeats: **68 tokens 199.3 -> 193.9 ms
+(-2.7%), 261 tokens 1766.2 -> 1673.6 (-5.2%)**, the trunk alone 1572.8 -> 1486.2 - so it is the pair track and not the
+sampler. At 261 the arms do not overlap (1749 / 1763 / 1769 against 1672 / 1679 / 1668). The largest T4 gain of the
+three ports, and none of it is an FP8 kernel.
+
 ## Start-up
 
 `fold`, sequence to PDB in a cold process: 6MRR **1.15 → 0.64 s**, 5CAJ **1.97 → 0.99 s**.
