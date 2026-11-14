@@ -431,6 +431,33 @@ order is the same). The gate's cases on this card, against the f16-MMA build bes
 2.050 (the A100's f16 baseline 2.077), 1BRS 0.897 against 0.916, the DNA and RNA bonds 0.063 both, KRAS covalent SG-C25
 1.69 against 1.70 A at pLDDT 83.1 against 83.2, the glycerol + phosphoserine case's ligand bonds 0.060 against 0.068.
 
+### The output kernel's stages on sm_12x, and the contraction's tile - measured, and one not taken (2026-11-15)
+
+**The output kernel's weight stages 32 columns wide** (`triangleOutRun`'s NCO; ESMFold2's FP8 path on sm_12x): the
+kernel is at the memory - 1.75 KB a pair row at ~1.0 TB/s of the card's 1.8 - with eight warps an SM, its product tile
+being 512 bytes a row, so what is left is the barrier a stage: half of them for twice the stage bytes, two 44 KB blocks
+an SM where the 16-column form's 37 KB fit two as well. 8-warp blocks (128 rows, half the weight restreaming, one 72 KB
+block an SM) lost. Resident server, one session, two interleaved rounds against the tree with the e4m3 input kernel:
+
+| | 261 tokens | 522 | 783 |
+|---|---:|---:|---:|
+| e4m3 input kernel (2cd86c0) | 90.8-91.4 ms | 317.3-318.0 | 686-690 |
+| + 32-column stages | 89.8-91.8 | 315.4-315.9 | 680-683 |
+| + 8-warp blocks instead | 93.3 | 322 | 687-692 |
+
+The kernel 159 -> 152 ms of the 783-token fold's kernels: a hair, and the same hair in both rounds and in the arm run an
+hour before.
+
+🔴 **AND THE CONTRACTION'S 128x128 TILE, WHICH WINS ITS OWN RACE AND LOSES THE FOLD.** Every cuBLASLt candidate for the
+FP8 contraction timed on its own at the padded sizes 272, 528, 784, 1040, 1296, 1552 and 2064 (scratchpad
+ef2bench/lt8sweep.cu, C 256): the heuristic's first pick IS the 128x128 tile at 272 and 528, is a 256x128 tile that
+loses 1.11x to it at 784, and is the best or within 3% at 1040 and past. Preferring the 128x128 tile from 512 to 1024
+tokens took the GEMM **118 -> 107 ms** of the 783-token fold's kernels - and the output kernel that reads its product
+**152 -> 188**, the fold 681 -> 709 ms, in two arms built to separate it from the stages (the stages alone 680-683, the
+tile alone 708-711, both 709-714). The same product, the same values (the gate to the digit), written in another order:
+what the next kernel finds in the cache is part of a GEMM's cost, and a GEMM timed alone cannot see it. Not taken; the
+sweep is kept here so it is not re-run.
+
 ## Start-up
 
 `fold`, sequence to PDB in a cold process: 6MRR **1.15 → 0.64 s**, 5CAJ **1.97 → 0.99 s**.

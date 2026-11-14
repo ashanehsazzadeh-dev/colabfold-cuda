@@ -788,7 +788,9 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
 }
 
 // the triangle's output side, launched: the bf16 tile at 16-column stages (LOCALFOLD_TRIOUT_F32=1: the float tile)
-template <int C, int WARPS, class TP = float, class T2 = half>
+// NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
+// stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
+template <int C, int WARPS, class TP = float, class T2 = half, int NCO = 16>
 void triangleOutRun(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
                     int L, int Lp, const float* ob = nullptr, RectMap rm = {}, const half* wtIn = nullptr) {
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)     // (a B200: pair_tc5.cuh)
@@ -842,14 +844,15 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
     }
   }
   {
-    constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, 16, TP>();
+    constexpr size_t smem = triangleOutSmem<C, WARPS, __nv_bfloat16, NCO, TP>();
     constexpr bool vec = sizeof(TP) == 2;                       // the padded rows (triangleOutK's VEC)
-    constexpr int MB = (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
+    constexpr int MB = NCO != 16 ? (C == 256 && WARPS == 4 ? 2 : 1) : (C <= 128 && WARPS == 4) ? 4 : (C == 256 && WARPS == 4) ? 3 : 1;   // (the kernel's own default at NC 16)
+    const half* wtG = NCO == 16 ? wt : triangleOutTiles(Wout, C, NCO);
     size_t rows = rm.J ? rm.size : vec ? (size_t)Lp * Lp : P;
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
-      if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, false, PT, MB, T2>), (int)smem); attr = true; }
-      triangleOutK<C, WARPS, __nv_bfloat16, 16, TP, false, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wt, t2, pair, L, Lp, nullptr, rm));
+      if (!attr) { smemAttr((triangleOutK<C, WARPS, __nv_bfloat16, NCO, TP, false, PT, MB, T2>), (int)smem); attr = true; }
+      triangleOutK<C, WARPS, __nv_bfloat16, NCO, TP, false, PT, MB, T2><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wtG, t2, pair, L, Lp, nullptr, rm));
   }
 }
 

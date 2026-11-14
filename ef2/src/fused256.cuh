@@ -25,10 +25,10 @@ void transitionUp(const float* x, const float* sc, const float* of, const half* 
   if (!attr) { smemAttr((transitionUpK<C, WARPS>), (int)smem); attr = true; }
   transitionUpK<C, WARPS><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(x, sc, of, W1, gated, rows, I);
 }
-template <int WARPS, class TP, class T2 = half>
+template <int WARPS, class TP, class T2 = half, int NC = 16>
 void triangleOut(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
                  int L, int Lp, RectMap rm = {}) {
-  triangleOutRun<256, WARPS, TP, T2>(prod, sc, of, Wout, t2, pair, L, Lp, nullptr, rm);
+  triangleOutRun<256, WARPS, TP, T2, NC>(prod, sc, of, Wout, t2, pair, L, Lp, nullptr, rm);
 }
 template <int WARPS, class TA, int XROUNDS = 1, int MT = 1, class T2 = half>
 void triIn256Form(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, T2* t2, int n, int np, size_t cs,

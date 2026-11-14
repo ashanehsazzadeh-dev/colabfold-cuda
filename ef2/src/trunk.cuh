@@ -244,7 +244,11 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
       // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with a', b' the transposed operands, sum_k b'[i][k] a'[j][k])
       if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, f8);
       else triContractTN(Lp, plane, C, 1.f, b, a, prod, f8);
-      if (t2q) triangleOut<4, TP, __nv_fp8_e4m3>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), (const __nv_fp8_e4m3*)t2q, pair, L, Lp);
+      // (the output kernel's weight stages 32 columns wide on sm_12x - half the stage barriers for twice the stage bytes,
+      // two 44 KB blocks an SM where the 16-column form's 37 KB fit two as well: on a Colab RTX PRO 6000 the kernel 159 ->
+      // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. ef2/README.md)
+      if (t2q && ccMajor() == 12) triangleOut<4, TP, __nv_fp8_e4m3, 32>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), (const __nv_fp8_e4m3*)t2q, pair, L, Lp);
+      else if (t2q) triangleOut<4, TP, __nv_fp8_e4m3>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), (const __nv_fp8_e4m3*)t2q, pair, L, Lp);
       else triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
       return;
     }
