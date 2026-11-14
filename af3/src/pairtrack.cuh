@@ -811,6 +811,7 @@ inline bool bf16Tensor() {         // bf16 MMA: Ampere on (a T4's contraction st
 
 #include "tricontract.cuh"
 #include "triingemm.cuh"
+#include "fp8host.cuh"
 
 // ---------------------------------------------------------------- the triangle multiplication in blocks
 // A RECTANGLE of the padded pair space - rows [i0, i0 + I), columns [j0, j0 + J) - with q = (i - i0) J
@@ -1209,7 +1210,12 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           const bool tcIn = std::is_same_v<F8, __nv_fp8_e4m3> && CC == 128 &&
             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
-          if (!tcIn && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+          // (an FP8 card: the input kernel itself on e4m3 MMAs, fp8host.cuh - triIn256K's form at 128 channels, half its
+          // fragments and stage bytes; the f16-MMA kernels where that form does not apply)
+          const bool in8 = !tcIn && std::is_same_v<F8, __nv_fp8_e4m3> && CC == 128 &&
+            f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
+                        (__nv_fp8_e4m3*)a8, (__nv_fp8_e4m3*)b8, t2, false, n, np8, cs8, rm, C);
+          if (!tcIn && !in8 && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
             wideWarps<CC>(C, [&](auto warps) {
@@ -1347,6 +1353,8 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if (w1 % (2 * (size_t)C)) { fprintf(stderr, "%s.transition1 has %zu elements, not C %d x 2I\n", pre.c_str(), w1, C); exit(1); }
   int I = (int)(w1 / (2 * (size_t)C));
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
+  // (an FP8 card at 128 channels: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form, else the f16 fused kernel)
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && !skipFused("transition") && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && !skipFused("transition") && fusedTransition(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
@@ -1862,6 +1870,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
         half* qkvgOut = scratch<half>("grid.qkvg", (std::min(R, (size_t)n) * n + 128) * 4 * Wd);   // padding: the last query block
         uint8_t* kv8 = f8 ? scratch<uint8_t>("grid.kv8", std::min(R, (size_t)n) * n * 2 * Wd) : nullptr;
+        // (the projection on e4m3 MMAs - fp8host.cuh's gridIn8, gridInK's form - is built and NOT called: measured on a Colab
+        // RTX PRO 6000 it is the largest of the three e4m3 forms' deviations from the f16 trunk for the smallest gain,
+        // af3/README.md; `f8a::gridIn8(pre, qkvg, pair, qkvgOut, n, 0, pairs, tr, wb, bias, heads, stride, tr && swapBias, kv8,
+        // gateBias ? gateBias - 3 * C : nullptr, r0 * n, r0 * n + prs, C, 4 * Wd)` before each gridIn128 is the arm)
         if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     false, nullptr, r0 * n, r0 * n + prs);

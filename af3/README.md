@@ -465,6 +465,60 @@ tokens x 5 samples' diffusion 1202 -> 1154 ms); `--samples` batched through the 
 Start-up: model.bin mapped and copied to the device in one transfer; every fused weight
 concatenated on the device. A first fold is within 5-15% of a warm one.
 
+## The pair track on e4m3 MMAs, on an FP8 card (2026-11-15)
+
+On a card with FP8 tensor instructions (`fp8Tensor`: compute capability 8.9 on) three of the pair track's kernels run on
+e4m3 MMAs - the forms AlphaFold 2's pass built (af2/README.md), now one source for both ports (`src/fp8kern.cuh`, each
+port compiling it in a unit of its own: `af3/src/fp8pair.cu`, `af2/src/fp8pair.cu`; the host half `src/fp8host.cuh`):
+the grid attention's LN + q/k/v/gate and pair-bias projection (`gridIn8K`, gridInK's form), the triangle multiplication's
+LN + a/b projection + gate + gating linear (`triIn8K` without AlphaFold 2's biases), and the pair transition. The
+LayerNorm'd pair rows e4m3 at x16 as A fragments of m16n8k32 MMAs, the weights e4m3 at a power-of-two scale and
+K-contiguous, f32 accumulators scaled back, the f16 kernels' own epilogues. Measured on a Colab RTX PRO 6000 (sm_120) at
+the page's settings (25 steps, 3 recycles), on af3-any-model's blob as the Colab worker fetches it, resident server, two
+interleaved rounds against the tree before:
+
+| | 68 tokens | 261 | 522 | 261 + 512-row MSA |
+|---|---:|---:|---:|---:|
+| before | 77-79 ms | 202-205 | 747-749 | 231-233 |
+| the three forms, the transition all-e4m3 | 77-79 | 178-183 | 683-685 | 207-210 |
+| the three forms, the transition hybrid | 77-79 | 180-182 | 696 | 209-211 |
+| **the triangle input and the hybrid transition, the grid form off (shipped)** | 77-80 | **187-188** | **705** | **215-218** |
+
+Per kernel at 522 tokens, of the 4-pass fold: the triangle input 88 -> 55 ms, the transition 72 -> 46 (all-e4m3), the
+grid input 87 -> 74 (its epilogue - the flash layout, k and v e4m3 - is most of what is left, as AlphaFold 2 found).
+
+🔴 **AND THE TRANSITION ALL IN e4m3 WAS 3x FURTHER FROM THE f16 TRUNK THAN EVERY OTHER FP8 FORM, AT ANY SCALE - WHICH
+THE FOLD GATE COULD NOT SAY.** The gate's determined cases held under all three forms (5CAJ with its alignment 2.016 A
+against 2.033 beside it, templated 0.482 / 0.486, 1BRS 0.533 / 0.548, the nucleic bonds identical) and the kitchen-sink
+job moved 82.7 -> 75.0 pLDDT - but that case is CHAOTIC under these forms: switched on and off in every combination it
+read 64 to 83, best with every form on at one scale and worst with one form alone at the same scale. What ranks the
+forms is the trunk's own output: `--save-embeddings` under each arm against the all-f16 trunk (`LOCALFOLD_FP8=0`), the
+final pair's relRMS (scratchpad af3bench/run_a6..a10):
+
+| pair relRMS against f16 | 261 + MSA | kitchen sink | 522 |
+|---|---:|---:|---:|
+| the FP8 forms shipped before (flash8, the e4m3 contraction) | 2.0e-2 | 2.7e-2 | 4.4e-2 |
+| + the triangle input e4m3 alone | 2.4e-2 | 3.3-4.5e-2 | 7-8e-2 |
+| + the grid input e4m3 alone | 2.4e-2 | 1.0e-1 | 1.1e-1 |
+| + the transition e4m3 alone, intermediate at x8 | 2.4e-1 | 1.8e-1 | 2.7e-1 |
+| ... at x1/4, x1/16, x1/32 | 4.7e-2 | 0.8-1.0e-1 | 1.3-1.4e-1 |
+| all three, the transition HYBRID (e4m3 first GEMM, f16 intermediate and second GEMM) | 4.6e-2 | 1.2e-1 | 1.3e-1 |
+| **the triangle input and the hybrid transition (shipped)** | 4.5e-2 | 7.9e-2 | 1.4e-1 |
+
+The x8 was saturation (a SwiGLU product ranges wider than a ReLU; 448 / 8 = 56); below it the floor is the
+intermediate's three-bit mantissa feeding a second e4m3 GEMM, the same at every scale. So the transition ships as a
+HYBRID: the wide first GEMM (two thirds of the work) on e4m3, the SwiGLU'd intermediate written f16 and the second GEMM
+on f16 MMAs over W2 as stored (56 ms of the 522-token fold's kernels against the all-e4m3 kernel's 46 and the f16
+kernel's 71) - AlphaFold 2's ReLU form keeps the all-e4m3 kernel it measured. The rows' scale moved nothing at 16, 4 or
+1 (every form). Each form then costs about what the forms before it cost together, and they add: three forms are
+2.3-3x the previous deviation. **The grid input form is built and not called**: of the three it is the largest
+deviation at 522 tokens (1.1e-1 alone) for the smallest gain (87 -> 74 ms of a 750 ms fold, its flash-layout epilogue
+being most of what is left, as AlphaFold 2 found) - `f8a::gridIn8` in fp8host.cuh, its call noted beside gridIn128 in
+pairtrack.cuh. The gate under the shipped pair, on this card against the f16-MMA build beside it: 6MRR 0.613 A at pLDDT 87.6 against the A100 f16 build's 0.612 / 87.7, 5CAJ with its alignment 2.034 against 2.029, templated 0.484 / 0.487, 1BRS 0.532 / 0.552, the DNA and RNA bond figures identical, the glycan's ligand bonds 0.021 against 0.015 and the kitchen sink 81.3 against 79.8 - the two cases this card's FP8 forms move, and the kitchen sink is the chaotic one above. AlphaFold 2
+on the shared header: its gate to the digit (6MRR 1.901, 5CAJ with its alignment 1.814, templated 0.212 / 0.272), and
+2-4% faster on the same session (261 res 175 -> 170 ms, 522 604 -> 600, the alignment fold 620 -> 592) - the unit's
+codegen moving the other way this time, which is the trap af2/README.md records, with the better sign.
+
 ## The input, natively (cpp/featurise)
 
 `af3-featurise` is `export-model.mjs --no-weights` in C++ - the page's own featuriser, every convention of every
