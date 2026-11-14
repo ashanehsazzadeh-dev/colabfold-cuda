@@ -18,7 +18,9 @@
 #pragma once
 #include "ops.cuh"
 #include "fp8.cuh"
+#include "lt16.cuh"
 #include "../../af3/src/flash.cuh"
+#include "pairbias.cuh"
 
 namespace rfd4p {
 
@@ -244,6 +246,11 @@ inline void pairBiasAttention(const float* nodes, const TZ* pair, const float* p
     rmsNorm<half>(qkv, qkvg, n, W_, W(wn(pre + ".q_layer_norm.weight")), 1e-5f, W_ * 4, W_ * 4);
     rmsNorm<half>(qkv + W_, qkvg + W_, n, W_, W(wn(pre + ".k_layer_norm.weight")), 1e-5f, W_ * 4, W_ * 4);
     packVGK<half><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
+    bool onCores = false;      // (pairbias.cuh: the norm folded into the projection, on the tensor cores)
+    if constexpr (std::is_same_v<TZ, half>)
+      onCores = pairBiasMma(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask, bias, d.n,
+                            stride, d.H, d.P, LOG2E);
+    if (!onCores)
     pairBias<TZ, half>(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask,
                        bias, d.n, stride, d.H, d.P, LOG2E);
     flashGrid<half>(qkvg, bias, stride, tokenMask, attn, d.n, d.H, d.dimHead(), 0, 1, false,
@@ -287,6 +294,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
                       const std::string& pre, TN* nextNorm, const float* nextW, const float* nextB) {
   // On a long chain the contraction's output is narrowed too, and the gate is transposed before it
   // is read. Both invert with length - see the table below - so they are one decision.
+  // (the long form under --fast folds its output norm into linear_z and the gated add - lt16.cuh)
+  constexpr bool FOLD = LONG && std::is_same_v<TP, half> && std::is_same_v<TZ, half>;
   using TX = std::conditional_t<LONG, TP, float>;
   const size_t rows = d.pairs();
   const int cZ = d.P, cH = d.TRI, n = d.n;
@@ -338,6 +347,23 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
       bT, TPT, n, (long long)n * n, aT, TPT, n, (long long)n * n, &zero,
       xT, TXT, n, (long long)n * n, cH,
       std::is_same_v<TP, half> ? CUBLAS_COMPUTE_32F : computeType(), CUBLAS_GEMM_DEFAULT));
+  if constexpr (FOLD) {
+    if ((cZ == 384 || cZ == 256)) {      // (lt16.cuh: the output norm folded into linear_z and the gated add)
+      const FoldedZ f = foldedZ(wn(pre + ".linear_z.weight"), W(wn(pre + ".layer_norm_out.weight")),
+                                optW(wn(pre + ".layer_norm_out.bias")), optW(wn(pre + ".linear_z.bias")), cZ, cH);
+      float2* stats = scratch<float2>("rfd4p.tri.stats", rows);
+      planeStatsK<TX><<<blocks(rows), 256, 0, STREAM>>>(xT, stats, rows, cH);
+      half* y0 = scratch<half>("rfd4p.tri.xp16", rows * cZ);
+      CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, cZ, (int)rows, cH, &one, f.w, CUDA_R_16F, cH, xT, CUDA_R_16F,
+                      (int)rows, &zero, y0, CUDA_R_16F, cZ, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+      const unsigned g = blocks(rows * 32, 256);
+      half* gate = scratch<half>("rfd4p.tri.gate", rows * cZ);
+      linear<TP, TP>(zNorm, gate, rows, cZ, cZ, wn(pre + ".linear_g.weight"), true);
+      if (cZ == 384) foldGateAddThenLnK<TZ, TN, 12><<<g, 256, 0, STREAM>>>(y0, stats, f.u, f.v, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
+      else foldGateAddThenLnK<TZ, TN, 8><<<g, 256, 0, STREAM>>>(y0, stats, f.u, f.v, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
+      return;
+    }
+  }
   // The contraction's output stays in TX all the way to its norm: `layerNormIn` takes a half input
   // where ef2's `layerNorm` cannot, which is what forced a widening transpose here before.
   TX* x = scratch<TX>("rfd4p.tri.x", rows * cH);
@@ -396,15 +422,20 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
 // case is 54 tokens - so `LOCALFOLD_BIG` forces it at any size, exactly as af3's big-input
 // paths are checked. An untested branch that only runs on inputs nobody gates is how a port grows a
 // second, wrong implementation.
-inline bool longForm(size_t rows) {
+// 🔴 AND UNDER --fast THE LONG FORM IS NOW THE ONLY FORM (2026-11-14). The table above was measured before the pair
+// transition's passes went into its GEMMs and the output norm was folded (lt16.cuh); after them the long form wins at
+// every length on an A100 - a 60-step generation 0.79 -> 0.76 s at 54 tokens, 1.16 -> 1.10 at 100, 1.44 -> 1.37 at
+// 128, 2.59 -> 2.44 at 192 - so `halfPair` (the f16 pair tensor, which is --fast) takes it always. The exact f32 arm
+// keeps the 40,000-pair rule it was measured with.
+inline bool longForm(size_t rows, bool halfPair) {
   static const bool forced = getenv("LOCALFOLD_BIG") != nullptr;
-  return forced || rows >= 40000;
+  return forced || halfPair || rows >= 40000;
 }
 
 template <class TZ, class TP, class TN = TP>
 inline void triangle(TZ* z, const TP* zNormIn, const float* pairMask, const Dims& d, bool outgoing,
                      const std::string& pre, TN* nextNorm, const float* nextW, const float* nextB) {
-  if (longForm(d.pairs()))
+  if (longForm(d.pairs(), std::is_same_v<TZ, half>))
     triangleT<TZ, TP, true, TN>(z, zNormIn, pairMask, d, outgoing, pre, nextNorm, nextW, nextB);
   else triangleT<TZ, TP, false, TN>(z, zNormIn, pairMask, d, outgoing, pre, nextNorm, nextW, nextB);
 }
@@ -492,7 +523,7 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   const std::string firstNorm = d.useTriMult ? pre + ".tri_mult_out.layer_norm_in" : tr + ".layer_norm";
   TP* norm = scratch<TP>("rfd4p.pu.norm", rows * P);
 
-  const bool fuse = longForm(rows);
+  const bool fuse = longForm(rows, std::is_same_v<TZ, half>);
   // 🔴 THE PAIR TRANSITION ON THE FP8 TENSOR CORES (fp8.cuh), reading its LayerNorm as e4m3 from whatever writes it.
   const int hidden = (int)lenW(wn(tr + ".linear_1.bias"));
   bool tr8 = false;
@@ -535,6 +566,22 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   }
 
   // PairTransition: up, ReLU, down, residual - its LayerNorm was done by whatever wrote z last.
+  if constexpr (std::is_same_v<TZ, half>) {
+    if (P % 8 == 0 && hidden % 8 == 0) {      // (lt16.cuh: the bias, the ReLU and the residual in the GEMMs)
+      half* h = scratch<half>("rfd4p.pu.h", rows * (size_t)hidden);
+      ltH(hidden, (int)rows, P, Wh(wn(tr + ".linear_1.weight")), norm, 0.f, h, CUBLASLT_EPILOGUE_RELU_BIAS,
+          biasAs<half>(wn(tr + ".linear_1.bias")));
+      const half* b2 = biasAs<half>(wn(tr + ".linear_2.bias"));
+      if (PAIRS_ALL_LIVE) {
+        ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 1.f, z, CUBLASLT_EPILOGUE_BIAS, b2);
+      } else {
+        half* o = scratch<half>("rfd4p.pu.o16", rows * (size_t)P);
+        ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 0.f, o, CUBLASLT_EPILOGUE_BIAS, b2);
+        maskedAddHK<<<blocks(rows * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask, (__half2*)z, rows, P >> 1);
+      }
+      return;
+    }
+  }
   float* o = scratch<float>("rfd4p.pu.o", rows * P);
   TP* h = scratch<TP>("rfd4p.pu.h", rows * (size_t)hidden);
   linear<TP, TP>(norm, h, rows, P, hidden, wn(tr + ".linear_1.weight"), true);

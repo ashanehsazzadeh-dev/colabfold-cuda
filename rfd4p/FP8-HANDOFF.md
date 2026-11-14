@@ -140,4 +140,36 @@ Write each result into the report section at the bottom.
 
 ## Report
 
-(fill in: card, driver/CUDA, commit, each test's result and the numbers)
+### 2026-11-14, Colab: RTX PRO 6000 Blackwell (sm_120) and L4 (sm_89), driver 580.82.07, CUDA 13.0
+
+Run from the A100 box through the Colab CLI, with the speed pass of the same day (README, "The second round") under
+both arms. The L4 session was reclaimed after its timing rounds, so the L4 has timings only.
+
+- **B1 (library semantics), L4:** `store4 bytes decode: 1 2 3 4`; relRMS against `scale*relu(aAB+b)` 0.0263 at both
+  scales, against the other form 0.7176 at scale 16. As assumed.
+- **B2 (gate, transition on), RTX PRO 6000:** every structural bar holds; signatures move against the A100's baseline,
+  as expected on another card.
+- **B3 (activation range), RTX PRO 6000, 512 tokens:** largest max|h| **6.83** (limit 28).
+- **B4 (transition speed), 60 steps, warm design:**
+
+  | | 128 | 256 | 512 |
+  |---|---:|---:|---:|
+  | RTX PRO 6000, FP8 off | 0.86 s | 2.51 | 11.16 |
+  | RTX PRO 6000, transition on | 0.81 | 2.28 | 10.53 |
+  | L4, FP8 off | 4.11 | 18.01 | 73.99 |
+  | L4, transition on | 4.08 | 17.95 | 73.95 |
+
+  (After the f16 transition took cuBLASLt epilogues too: before that the L4's f16 arm was 4.66 / 20.24 / 83.89.) A win
+  on the RTX PRO 6000, nothing on the L4 - not a loss, so no per-card gate.
+- **B6 (the WIP triangle): NOT MERGED.**
+  - (a) **The gate fails: 27 of 40 jobs die** with `no cuBLASLt FP8 algorithm for 4489 x 1024 x 384` - the planes
+    projection (`linearPlanes8`, m = pairs) wants the pair count, and its leading dimension, to divide by 16, so any
+    token count that is not a multiple of four is refused. Two calls (a multiple of 16, then the last 16 rows) into
+    the same buffer still fail, because the leading dimension is still the pair count. It needs planes at a padded
+    stride, followed through `gatePlanes` and the contraction's batch stride.
+  - (b) Speed, transition on in both arms: RTX PRO 6000 0.81 -> 0.73 s at 128, 2.28 -> 2.00 at 256, 10.53 -> 9.74
+    at 512; L4 3.93 -> 3.35, 16.69 -> 14.47, 68.36 -> 59.81.
+  - (c) Designability, RTX PRO 6000, ESMFold2-Fast on ESM-C 6B, one seed: triangle on 14/24 (median 0.85 A) against
+    off 15/24 (1.33) at 256; 12/16 (0.52) against 13/16 (0.39) at 128. All FP8 on against all off: 14/24 against
+    16/24, 12/16 against 12/16. Within noise, never ahead - a second seed is owed before it is called either way.
+

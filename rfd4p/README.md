@@ -184,6 +184,56 @@ four oracle arms.
 The GEMMs now run at ~144 TFLOP/s against this card's 156 TF32 ceiling, and the kernel total is
 within a few percent of the wall clock, so there is no idle to recover: what is left is bytes.
 
+### The second round (2026-11-14): passes folded into GEMMs, and the long form at every length
+
+After the round above the A100's profile at 256 tokens was half GEMM and half elementwise passes over the pair
+tensor, each of those at the card's bandwidth - so the only way left to make one cheaper was to not run it. Four
+changes, all under `--fast` only (the exact f32 arm is untouched: worst stage still 9.46e-06 against the CPU
+reference). A 60-step generation, the `medium` recycle schedule, the warm design of `--designs=3`:
+
+| | 128 tokens | 256 | 512 |
+|---|---:|---:|---:|
+| A100, before | 1.61 s | 4.54 | 16.35 |
+| the pair transition's bias, ReLU and residual in the GEMMs' epilogues (`lt16.cuh`) | 1.52 | 4.17 | 14.88 |
+| the triangle's output norm folded into `linear_z` and the gated add | 1.45 | 3.92 | 13.86 |
+| the attention's pair bias on the tensor cores (`pairbias.cuh`) | 1.43 | 3.83 | 13.50 |
+| **the long form at every length** | **1.37** | **3.84** | **13.50** |
+| RTX PRO 6000, before (its FP8 transition on) | 0.89 | 2.44 | 10.80 |
+| **RTX PRO 6000, after** | **0.81** | **2.28** | **10.53** |
+| L4, before (its FP8 transition on) | 4.08 | 17.95 | 73.95 |
+| L4, after (the first two rows only - the session was reclaimed before the rest) | 3.93 | 16.70 | 68.36 |
+
+- **The transition's two passes are epilogues now.** `biasRelu` over [pairs, 768] and `biasAdd` over [pairs, 384] f32
+  were 11% of a pair update. cuBLASLt's `RELU_BIAS` epilogue does the first inside the up projection, and where every
+  pair is live the down projection accumulates straight into z with its bias (beta 1, C = D = z). 🔴 On an L4 this
+  alone equals the FP8 transition (18.01 s against 17.95 at 256 tokens with `LOCALFOLD_FP8=0`): most of what FP8
+  bought there was these two passes, which it also folds. On the RTX PRO 6000 the FP8 transition is still 9% ahead.
+- **A LayerNorm is affine a row, so `linear_z(LN(x))` is a GEMM of the RAW x and a fixup.** The contraction leaves x
+  channel-major; the norm and the projection wanted it row-major, which cost a transpose and a norm, both writing
+  [pairs, 256]. Now the GEMM reads the planes as they are (a transposed operand) against `Wz diag(g)`, one pass reads
+  the planes for (mean, 1/std) a pair, and the gated add - which reads the projection anyway - applies them.
+- **The pair bias is a [pairs, 384] x [384, 12] product of the raw z**, the RMSNorm being one scalar a pair. The
+  scalar kernel was 4x off its bandwidth on arithmetic; a warp now takes 16 pairs through `m16n8k16`.
+  🔴 Its win is one card's: on the RTX PRO 6000 it is 2.08 -> 2.00 s at 256 tokens and then a LOSS from 384
+  (9.50 -> 9.78 at 512), so a card of that generation takes it below 90,000 pairs only.
+- **The long form's crossover moved to zero.** It was 40,000 pairs, measured before the three above; after them it
+  wins at 54 tokens (0.79 -> 0.76), 100 (1.16 -> 1.10), 128 (1.44 -> 1.37) and 192 (2.59 -> 2.44). A threshold is a
+  property of the code around it: re-measure it after changing that code.
+
+Against the CPU reference's stages the `--fast` arm is 1.07e-03 at its worst (it was 1.13e-03), so none of this
+costs accuracy; the gate's signatures moved by a few atoms a design, as any reordered sum moves a chaotic sampler,
+and the baseline was re-recorded on this A100.
+
+🔴 **NOT TAKEN: THE FP8 TRIANGLE (branch `rfd4p-fp8-tri-wip`), FOR TWO REASONS.** It is fast - 256 tokens
+2.28 -> 2.00 s on the RTX PRO 6000 and 16.69 -> 14.47 on an L4 - but (1) cuBLASLt answers "no algorithm" for its
+planes projection whenever the pair count is not a multiple of 16, which is every token count that is not a
+multiple of four: 27 of the gate's 40 jobs died, where the timing lengths (128, 256, 512) all ran. Splitting the
+rows into a multiple of 16 and a tail did not help - the leading dimension has to divide too, so the planes need a
+padded stride that the gating and the contraction then have to follow. And (2) its designability on that card is at
+or below the f16 arm's in every pairing (ESMFold2-Fast refolds, scRMSD < 2 A: 14/24 on against 15/24 off at 256
+tokens, 12/16 against 13/16 at 128; all FP8 on against all off 14/24 against 16/24 and 12/16 against 12/16) -
+inside the noise at this sample size, and never the right side of it. `rfd4p/FP8-HANDOFF.md` has the report.
+
 ### Measured and NOT taken
 
 🔴 Each of these looked obviously right and is slower. They are here so nobody spends the afternoon
