@@ -535,6 +535,17 @@ limit at x16). Stubbing the two kernels' bodies out of af2.cu restored every nei
 and the fold gains what the kernels gain. A device kernel's code depends on the size of the unit it is compiled in; a
 kernel added to a unit is measured against the whole fold, never its own line of the table alone.
 
+**The MSA row attention on flash8, measured and not taken (2026-11-14).** The alignment fold's largest remaining
+kernels are the MSA attentions (the row and column flash kernels ~170 ms of the 4-pass fold's 620 on the RTX PRO 6000).
+af3's e4m3 flash kernel wants k and v e4m3 in its own layout, and on this card no cuBLASLt FP8 GEMM may write e4m3, so
+the only route short of a hand projection GEMM (which lost to cuBLASLt at these shapes, above) is a pass converting the
+f16 q/k/v/gate's k and v columns (kvToF8K) plus flash8's own v transpose (fp8VtK). Built and run on the row attention
+(dense rows; the column attention is strided, which flash8 does not take): flash8 **79 ms against the f16 kernel's 87** -
+a tenth, over 261-key rows that fill five key tiles - and the two passes **31 ms** (27.5 + 3.4), so the fold went **620 ->
+646 ms** (two interleaved rounds: 620.4 / 619.6 against 655.1 / 645.8; 68 / 261 / 522 unmoved within the drift; the gate's
+folds unchanged). The conversion is three and a half times the saving, and an e4m3 k/v written by the projection itself
+needs a GEMM cuBLASLt will not run. Reverted; the f16 flash kernels stay for the MSA stack.
+
 **NVFold 1.6.0 on the same card and inputs** (its evaluation package, `predict --repeat 5 --early-stop off
 --recycles 3`, the warm repeats' `call_seconds`; the same FASTA and A3M, its own featurisation): **60 / 254 / 790 /
 915 ms** at 68 / 261 / 522 / 261 with the alignment, against this port's 47 / 188 / 662 / 646 - 1.2-1.4x. (Its
