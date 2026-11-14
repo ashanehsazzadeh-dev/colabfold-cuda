@@ -193,7 +193,7 @@ inline cudaError_t take(void** p, size_t bytes) {
 }  // namespace pages
 // a scratch buffer given back, whichever way it was made
 inline void scratchFree(void* p) {
-  if (pages::BUFS.count(p)) pages::giveBack(p); else CK(cudaFreeAsync(p, STREAM));
+  if (pages::BUFS.count(p)) pages::giveBack(p); else { CK(cudaFreeAsync(p, STREAM)); ++MEM_GEN; }
 }
 // 🔴 inside a capture, the answer the eager pass last got: a captured pass must choose what its eager pass chose, and
 // cudaMemGetInfo is the CARD's free memory, which another process moves between the two - a chunk sized larger in
@@ -212,6 +212,12 @@ inline void deviceMemInfo(size_t* f, size_t* t) {
   static LF_TLS size_t lastF = 0, lastT = 0;
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
   if (capturing != cudaStreamCaptureStatusNone && lastT != 0) { *f = lastF; *t = lastT; return; }
+  // ...and outside one the answer stands until this process allocates or frees (MEM_GEN, which every allocation path
+  // bumps - roomFor already asked this way): the driver was asked 867 times in a 68-token fold's trunk, 15 ms of its
+  // 119 ms, for an answer that had not changed. Another process's allocation is missed until our own next one, which
+  // is the window a caller had anyway between asking and allocating
+  static LF_TLS uint64_t lastGen = 0;
+  if (lastT != 0 && lastGen == MEM_GEN) { *f = lastF; *t = lastT; return; }
   CK(cudaMemGetInfo(f, t));
   const size_t idle = poolIdle() + pages::idle();
   if (MEM_BUDGET) {     // (what this process holds, its pool's idle pages among it)
@@ -219,7 +225,7 @@ inline void deviceMemInfo(size_t* f, size_t* t) {
     *f = std::min(*f, MEM_BUDGET > held ? MEM_BUDGET - held : 0);
   }
   *f += idle;
-  lastF = *f; lastT = *t;
+  lastF = *f; lastT = *t; lastGen = MEM_GEN;
 }
 inline void memBudget(size_t bytes) { size_t f, t; CK(cudaMemGetInfo(&f, &t)); MEM_FREE0 = f; MEM_BUDGET = bytes; }
 inline void trimPool() { ++MEM_GEN; CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); }

@@ -519,6 +519,22 @@ on the shared header: its gate to the digit (6MRR 1.901, 5CAJ with its alignment
 2-4% faster on the same session (261 res 175 -> 170 ms, 522 604 -> 600, the alignment fold 620 -> 592) - the unit's
 codegen moving the other way this time, which is the trap af2/README.md records, with the better sign.
 
+## A small fold's time, and where the host is in it (2026-11-15)
+
+At the page's settings a small fold is not the trunk's kernels: on the A100, 68 tokens in a cold process is 129 ms with
+the trunk 74, the diffusion 39 (25 steps) and the confidence head 4, and `--profile` reads the GPU **63% busy** (90 ms
+of kernels in 143); 261 tokens 83%. Host timers around each pair update (a scratch build) put the host INSIDE those calls
+for 58 ms of the 74 ms trunk at 68 tokens, 210 us a block against 286 of GPU work, and named the costs: the first two
+passes carry the one-time preparation (f16 mirrors, concatenated weights, cuBLASLt plans - 58 and 56 ms of host time a
+pass at 261 tokens, 9 by the third), which a resident server pays once a process; and in every pass `cudaMemGetInfo`,
+asked **867 times in a 68-token trunk** (15 ms of the 119 ms window under nsys) through `deviceMemInfo` for an answer
+that had not changed. It is cached now, keyed on `MEM_GEN` as `roomFor` already was - every allocation path bumps it,
+and `scratchFree`'s direct free now does too - so no decision changes. Measured on the resident server (bench, median of
+three warm folds): 68 tokens 101.2 -> 100.4 ms, 261 360.5 -> 357.4, 522 1243 -> 1239, 261 with its alignment 404 -> 399:
+a percent, which is what a warm server had left of it. What a warm small fold is bound by is the DIFFUSION: 25 steps of
+~250 kernels each (the transformer's 24 blocks' GEMMs at M = 68, 5-9 us apiece) replayed as a graph at 96% busy - a
+kernel-count floor, which only fusing the token transformer's blocks would move.
+
 ## The input, natively (cpp/featurise)
 
 `af3-featurise` is `export-model.mjs --no-weights` in C++ - the page's own featuriser, every convention of every
