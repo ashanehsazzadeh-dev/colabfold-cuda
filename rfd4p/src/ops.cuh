@@ -294,7 +294,7 @@ template <class TZ, class TO, int K, class FUpdate>
 __device__ __forceinline__ void updateThenLn(TZ* __restrict__ z, TO* __restrict__ out,
                                              const float* __restrict__ lnW,
                                              const float* __restrict__ lnB, size_t row, int C,
-                                             bool live, FUpdate update) {
+                                             bool live, FUpdate update, float2* __restrict__ statsOut = nullptr) {
   const int lane = threadIdx.x & 31;
   float v[K];
   float sum = 0.f;
@@ -321,6 +321,9 @@ __device__ __forceinline__ void updateThenLn(TZ* __restrict__ z, TO* __restrict_
   #pragma unroll
   for (int o = 16; o; o >>= 1) var += __shfl_xor_sync(~0u, var, o);
   const float inv = rsqrtf(var / (float)C + 1e-5f);
+  // (`statsOut`: the next stage folds this norm into its own GEMM - triin.cuh - and wants the two scalars, not the row)
+  if (statsOut && lane == 0) statsOut[row] = make_float2(mean, inv);
+  if (out == nullptr) return;
   #pragma unroll
   for (int q = 0; q < K / 4; ++q) {
     const int c0 = q * 128 + lane * 4;
@@ -341,14 +344,14 @@ template <class TZ, class TO, int K>
 __global__ void __launch_bounds__(256)
 hadamardThenLnK(const float* __restrict__ pij, const float* __restrict__ pairMask,
                 TZ* __restrict__ z, TO* __restrict__ out, const float* __restrict__ lnW,
-                const float* __restrict__ lnB, int n, int C) {
+                const float* __restrict__ lnB, int n, int C, float2* __restrict__ statsOut) {
   const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= (size_t)n * n) return;
   const int i = (int)(row / n), j = (int)(row % n);
   const bool live = !pairMask || pairMask[row] != 0.f;
   updateThenLn<TZ, TO, K>(z, out, lnW, lnB, row, C, live, [&](int c) {
     return pij[(size_t)j * 2 * C + c] * pij[(size_t)i * 2 * C + C + c];
-  });
+  }, statsOut);
 }
 
 // `z += a * sigmoid(gate)`, then the norm the next stage wants. `PLANE` reads the gate
@@ -369,10 +372,10 @@ gateAddThenLnK(const TA* __restrict__ a, const TG* __restrict__ gate,
 
 template <class TZ, class TO>
 inline void hadamardThenLn(const float* pij, const float* pairMask, TZ* z, TO* out,
-                           const float* lnW, const float* lnB, int n, int C) {
+                           const float* lnW, const float* lnB, int n, int C, float2* statsOut = nullptr) {
   const unsigned g = blocks((size_t)n * n * 32, 256);
-  if (C == 384) hadamardThenLnK<TZ, TO, 12><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C);
-  else if (C == 256) hadamardThenLnK<TZ, TO, 8><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C);
+  if (C == 384) hadamardThenLnK<TZ, TO, 12><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
+  else if (C == 256) hadamardThenLnK<TZ, TO, 8><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
   else { fprintf(stderr, "hadamardThenLn: no kernel for %d channels\n", C); exit(1); }
 }
 

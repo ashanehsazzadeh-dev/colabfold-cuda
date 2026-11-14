@@ -121,7 +121,7 @@ __global__ void __launch_bounds__(256)
 foldGateAddThenLnK(const half* __restrict__ a, const float2* __restrict__ stats, const float* __restrict__ u,
                    const float* __restrict__ v, const half* __restrict__ gate, const float* __restrict__ pairMask,
                    TZ* __restrict__ z, TO* __restrict__ out, const float* __restrict__ lnW,
-                   const float* __restrict__ lnB, size_t rows, int C) {
+                   const float* __restrict__ lnB, size_t rows, int C, float2* __restrict__ statsOut) {
   const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   if (row >= rows) return;
   const bool live = !pairMask || pairMask[row] != 0.f;
@@ -130,6 +130,6 @@ foldGateAddThenLnK(const half* __restrict__ a, const float2* __restrict__ stats,
     const float g = (float)gate[row * C + c];
     const float xp = (FOLD_SCALE * (float)a[row * C + c] - st.x * u[c]) * st.y + v[c];
     return xp * (1.f / (1.f + __expf(-g)));
-  });
+  }, statsOut);
 }
 }  // namespace rfd4p

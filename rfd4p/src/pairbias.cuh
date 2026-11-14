@@ -33,10 +33,12 @@ inline const half* pairBiasFolded(const std::string& normW, const std::string& b
   return cache.emplace(biasW, d).first->second;
 }
 
-template <int C, int HEADS>
+// SPLIT < HEADS: two layers' biases off one read of z - heads [0, SPLIT) into `bias`, the rest into `bias2`. The pair
+// tensor changes every other layer only, so the layer after a pair update and the one after it read the same z.
+template <int C, int HEADS, int SPLIT = HEADS>
 __global__ void __launch_bounds__(256)
 pairBiasMmaK(const __half* __restrict__ z, const __half* __restrict__ wb, const float* __restrict__ pairMask,
-             __half* __restrict__ bias, int n, int stride, float scale) {
+             __half* __restrict__ bias, int n, int stride, float scale, __half* __restrict__ bias2 = nullptr) {
   constexpr int NT = (HEADS + 7) / 8;
   __shared__ __half w[NT * 8][C];
   for (int i = threadIdx.x; i < NT * 8 * C / 2; i += blockDim.x)
@@ -86,12 +88,51 @@ pairBiasMmaK(const __half* __restrict__ z, const __half* __restrict__ wb, const 
         const int h = t * 8 + kq + e;
         if (h >= HEADS) continue;
         const float out = dead ? -1e4f : acc[t][half_ * 2 + e] * inv;
-        bias[(size_t)h * n * stride + (size_t)i * stride + j] = __float2half(fmaxf(out, -6e4f));
+        __half* dst = h < SPLIT ? bias : bias2;
+        dst[(size_t)(h < SPLIT ? h : h - SPLIT) * n * stride + (size_t)i * stride + j] = __float2half(fmaxf(out, -6e4f));
       }
     }
   }
 }
 
+// Two layers' folded weights, one after the other: [2 * heads padded to 8][C].
+inline const half* pairBiasFolded2(const std::string& normW, const std::string& biasW, const std::string& normW2,
+                                   const std::string& biasW2, int heads, int C) {
+  static std::map<std::string, const half*> cache;
+  auto it = cache.find(biasW + "|" + biasW2);
+  if (it != cache.end()) return it->second;
+  const int rows = (2 * heads + 7) / 8 * 8;
+  std::vector<half> q((size_t)rows * C, __float2half(0.f));
+  for (int l = 0; l < 2; ++l) {
+    std::vector<float> g(C), b((size_t)heads * C);
+    CK(cudaMemcpy(g.data(), W(l ? normW2 : normW), C * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(b.data(), W(l ? biasW2 : biasW), b.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int h = 0; h < heads; ++h)
+      for (int c = 0; c < C; ++c) q[(size_t)(l * heads + h) * C + c] = __float2half(g[c] * b[(size_t)h * C + c]);
+  }
+  half* d;
+  CK(cudaMalloc(&d, q.size() * sizeof(half)));
+  CK(cudaMemcpy(d, q.data(), q.size() * sizeof(half), cudaMemcpyHostToDevice));
+  return cache.emplace(biasW + "|" + biasW2, d).first->second;
+}
+inline bool pairBiasMmaOk(int n, int heads, int C) {
+  if (ccOf() < 80 || heads != 12 || (C != 384 && C != 256)) return false;
+  return !(ccOf() >= 89 && (size_t)n * n >= 90000);      // (see pairBiasMma)
+}
+// This layer's bias and the next one's, off one read of z. True if it ran.
+inline bool pairBiasMma2(const half* z, const std::string& normW, const std::string& biasW, const std::string& normW2,
+                         const std::string& biasW2, const float* pairMask, half* bias, half* bias2, int n, int stride,
+                         int heads, int C, float scale) {
+  if (!pairBiasMmaOk(n, heads, C) || C != 384) return false;
+  const half* wb = pairBiasFolded2(normW, biasW, normW2, biasW2, heads, C);
+  const unsigned grid = (unsigned)(((size_t)n * n + 127) / 128);
+  pairBiasMmaK<384, 24, 12><<<grid, 256, 0, STREAM>>>(z, wb, pairMask, bias, n, stride, scale, bias2);
+  if (stride > n) {
+    biasPadK<half><<<blocks((size_t)heads * n * (stride - n)), 256, 0, STREAM>>>(bias, n, stride, heads);
+    biasPadK<half><<<blocks((size_t)heads * n * (stride - n)), 256, 0, STREAM>>>(bias2, n, stride, heads);
+  }
+  return true;
+}
 // True if it ran (f16 tensor cores, a shape it is instantiated for); else the caller keeps `pairBias`.
 inline bool pairBiasMma(const half* z, const std::string& normW, const std::string& biasW, const float* pairMask,
                         half* bias, int n, int stride, int heads, int C, float scale) {

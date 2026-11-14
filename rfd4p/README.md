@@ -265,6 +265,35 @@ projections (branch `rfd4p-fp8-tri-wip`, repaired onto padded planes for the com
 against 0.75 s at 128 tokens, 1.97 against 2.00 at 256, 3.04 against 3.33 at 301, **8.34 against 9.49 at 512** -
 with no approximation to answer for. The FP8 pair transition stays (2.19 -> 1.97 at 256 on that card).
 
+### The fourth round (2026-11-14): bytes that are never written, and one read of z for two layers
+
+After the third round the pair update is bandwidth-bound almost end to end on an A100 - the batched contraction
+included (cuBLAS's pick is already the best of its 32 cuBLASLt candidates: 91 us at 256 tokens for 100 MB of
+operands, 1.1 TB/s) - so what is left is traffic.
+
+| a 60-step generation, `--fast`, the warm design | 128 tokens | 256 | 512 |
+|---|---:|---:|---:|
+| A100, after the third round | 1.28 s | 3.45 | 12.10 |
+| the triangles' input norms folded into the fused input kernel | 1.28 | 3.44 | 12.07 |
+| **two layers' pair bias off one read of z** | **1.25** | **3.37** | **11.83** |
+| L4, after the third round (two rounds) | 3.09 / 3.22 | 13.68 / 14.23 | 57.69 / 57.91 |
+| **L4, now** | **3.04 / 3.15** | **13.31 / 13.37** | **56.26 / 56.30** |
+
+- **`triin.cuh`'s raw form.** The kernel that writes z (the hadamard write, the first triangle's gated add) leaves
+  (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z itself against `W diag(g)`, the
+  fixup on its f32 accumulators before anything is rounded. Two 50 MB buffers a pair update are never made. Worth
+  1%, not the 4% their bytes promised: a write beside a read the kernel was making anyway is cheap.
+- **The pair tensor changes every other layer, so two token layers read the same z.** The layer after a pair
+  update computes its own pair bias and the next layer's in one pass (24 heads, three n-tiles), bit-identical to
+  two passes. 2%.
+- 🔴 **Measured and not taken: the plane statistics four pairs a thread** (one 8-byte load where it was a 2-byte
+  one). 3.45 -> 3.51 s at 256 tokens: the kernel is a 256-step dependent chain a thread, and a quarter of the
+  threads is a quarter of the chains in flight.
+
+Held to the CPU reference's stages at 1.09e-03 (`--fast`), the exact arm unchanged. On the L4 this build was timed
+against the third round's and not gated (the session was stopped at the timings); the A100's gate is green on a
+re-recorded baseline.
+
 ### Measured and NOT taken
 
 🔴 Each of these looked obviously right and is slower. They are here so nobody spends the afternoon

@@ -13,9 +13,15 @@
 
 namespace rfd4p {
 // X: the LN'd rows [pairs][C] f16; a, b: [H][cs] planes (cs the plane stride); t2: [pairs][C], linear_g's raw output
-template <int C, int H>
+// RAW: X is z itself, un-normed. A LayerNorm is affine a row, so LN(z) W = (z (g W) - mean u) / std + v with
+// u = sum_c g_c W_c and v = sum_c b_c W_c a column: the GEMM runs on the raw rows against the folded weight and the
+// fixup happens on the f32 accumulators, before anything is rounded. `stats` is (mean, 1/std) a pair, left by the
+// kernel that wrote z; `uv` (u, v) a column, [tile][128]. The normed copy of z - 50 MB at 256 tokens, written by one
+// kernel and read by this one - is never made.
+template <int C, int H, bool RAW>
 __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const float* __restrict__ mask,
-    const half* __restrict__ Wg, half* __restrict__ a, half* __restrict__ b, half* __restrict__ t2, size_t pp, size_t cs) {
+    const half* __restrict__ Wg, half* __restrict__ a, half* __restrict__ b, half* __restrict__ t2, size_t pp, size_t cs,
+    const float2* __restrict__ stats, const float2* __restrict__ uv) {
   constexpr int NAB = H / 32, NT = NAB + C / 128, LDT = 72;
   extern __shared__ __align__(16) unsigned char smem[];
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -36,6 +42,22 @@ __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const 
   }
   float acc[4][8][4] = {};
   tgMain<C>(X, Wt, row0, pp, smem, acc);
+  if constexpr (RAW) {
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const size_t q0 = row0 + wm * 64 + mi * 16 + g, q1 = q0 + 8;
+      const float2 s0 = q0 < pp ? stats[q0] : make_float2(0.f, 0.f), s1 = q1 < pp ? stats[q1] : make_float2(0.f, 0.f);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const int col = wn * 64 + j * 8 + 2 * tig;
+        const float2 c0 = uv[t * 128 + col], c1 = uv[t * 128 + col + 1];
+        acc[mi][j][0] = (acc[mi][j][0] - s0.x * c0.x) * s0.y + c0.y;
+        acc[mi][j][1] = (acc[mi][j][1] - s0.x * c1.x) * s0.y + c1.y;
+        acc[mi][j][2] = (acc[mi][j][2] - s1.x * c0.x) * s1.y + c0.y;
+        acc[mi][j][3] = (acc[mi][j][3] - s1.x * c1.x) * s1.y + c1.y;
+      }
+    }
+  }
   __syncthreads();
   if (t < NAB) {
     half* Ta = (half*)smem + warp * 2 * 16 * LDT;
@@ -81,10 +103,13 @@ __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const 
 
 // The weights as tgMain's [tile][k][128] tiles: H / 32 tiles of [a/b projection 32 | their gates 32 | 32 | 32] - a
 // projection column 2ch being a's channel ch and 2ch + 1 b's, so a warp's 64 columns hold 32 products and their
-// gates - then C / 128 tiles of linear_g. Made once a triangle.
-inline const half* triInWeights(const std::string& pre, int C, int H) {
-  static std::map<std::string, const half*> cache;
-  auto it = cache.find(pre);
+// gates - then C / 128 tiles of linear_g. `raw`: the triangle's layer_norm_in folded in (g into the weight; u, v a
+// column beside it). Made once a triangle and form.
+struct TriInW { const half* w; const float2* uv; };
+inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw) {
+  static std::map<std::string, TriInW> cache;
+  const std::string key = pre + (raw ? "|raw" : "");
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   auto host = [&](const std::string& name, size_t want) {
     const std::string k = "w/" + pre + name;      // (trunk.cuh's wn())
@@ -96,39 +121,61 @@ inline const half* triInWeights(const std::string& pre, int C, int H) {
   const std::vector<float> ap = host(".linear_a_p.weight", (size_t)H * C), ag = host(".linear_a_g.weight", (size_t)H * C),
                            bp = host(".linear_b_p.weight", (size_t)H * C), bg = host(".linear_b_g.weight", (size_t)H * C),
                            gl = host(".linear_g.weight", (size_t)C * C);
+  std::vector<float> g(C, 1.f), be(C, 0.f);
+  if (raw) {
+    g = host(".layer_norm_in.weight", C);
+    if (hasW("w/" + pre + ".layer_norm_in.bias")) be = host(".layer_norm_in.bias", C);
+  }
   const int NAB = H / 32, NT = NAB + C / 128;
   std::vector<half> q((size_t)NT * C * 128);
+  std::vector<float2> uv((size_t)NT * 128);
   for (int t = 0; t < NT; ++t)
-    for (int k = 0; k < C; ++k)
-      for (int cl = 0; cl < 128; ++cl) {
-        float v;
-        if (t < NAB) {
-          const int seg = cl >> 5, p = t * 64 + (seg >> 1) * 32 + (cl & 31), ch = p >> 1;
-          const std::vector<float>& w = (p & 1) ? ((seg & 1) ? bg : bp) : ((seg & 1) ? ag : ap);
-          v = w[(size_t)ch * C + k];
-        } else {
-          v = gl[(size_t)((t - NAB) * 128 + cl) * C + k];
-        }
-        q[((size_t)t * C + k) * 128 + cl] = __float2half(v);
+    for (int cl = 0; cl < 128; ++cl) {
+      const float* w;
+      if (t < NAB) {
+        const int seg = cl >> 5, p = t * 64 + (seg >> 1) * 32 + (cl & 31), ch = p >> 1;
+        const std::vector<float>& m = (p & 1) ? ((seg & 1) ? bg : bp) : ((seg & 1) ? ag : ap);
+        w = m.data() + (size_t)ch * C;
+      } else {
+        w = gl.data() + (size_t)((t - NAB) * 128 + cl) * C;
       }
-  half* d;
+      double u = 0, v = 0;
+      for (int k = 0; k < C; ++k) {
+        const half hq = __float2half(w[k] * g[k]);
+        q[((size_t)t * C + k) * 128 + cl] = hq;
+        u += (double)__half2float(hq);          // (the rounded weight the GEMM multiplies by: the mean cancels exactly)
+        v += (double)w[k] * be[k];
+      }
+      uv[(size_t)t * 128 + cl] = make_float2((float)u, (float)v);
+    }
+  half* d; float2* duv;
   CK(cudaMalloc(&d, q.size() * sizeof(half)));
   CK(cudaMemcpy(d, q.data(), q.size() * sizeof(half), cudaMemcpyHostToDevice));
-  return cache.emplace(pre, d).first->second;
+  CK(cudaMalloc(&duv, uv.size() * sizeof(float2)));
+  CK(cudaMemcpy(duv, uv.data(), uv.size() * sizeof(float2), cudaMemcpyHostToDevice));
+  return cache.emplace(key, TriInW{d, duv}).first->second;
 }
 
+inline bool triInAvailable(int C, int H) { return ccOf() >= 80 && C == 384 && H == 256 && fitsSmem(triInGemmSmem()); }
 // True if it ran: a, b at planes[0], planes[2 H cs] (linearPlanes' places for the gated a and b), t2 [pairs][C].
+// `stats` non-null: X is the raw z and its layer_norm_in is folded (triInK's RAW form).
 inline bool triIn(const half* X, const float* mask, const std::string& pre, half* a, half* b, half* t2, size_t pairs,
-                  size_t cs, int C, int H) {
+                  size_t cs, int C, int H, const float2* stats = nullptr) {
   constexpr size_t smem = triInGemmSmem();
-  if (ccOf() < 80 || C != 384 || H != 256 || !fitsSmem(smem)) return false;
-  const half* Wg = triInWeights(pre, C, H);
+  if (!triInAvailable(C, H)) return false;
+  const TriInW w = triInWeights(pre, C, H, stats != nullptr);
   const size_t rowTiles = (pairs + 127) / 128;
   constexpr int NT = 256 / 32 + 384 / 128;
   const dim3 grid = rowTiles <= 65535 ? dim3(NT, (unsigned)rowTiles) : dim3((unsigned)(rowTiles * NT), 1);
-  static bool attr = false;
-  if (!attr) { smemAttr((triInK<384, 256>), (int)smem); attr = true; }
-  triInK<384, 256><<<grid, 128, smem, STREAM>>>(X, mask, Wg, a, b, t2, pairs, cs);
+  if (stats) {
+    static bool attr = false;
+    if (!attr) { smemAttr((triInK<384, 256, true>), (int)smem); attr = true; }
+    triInK<384, 256, true><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, stats, w.uv);
+  } else {
+    static bool attr = false;
+    if (!attr) { smemAttr((triInK<384, 256, false>), (int)smem); attr = true; }
+    triInK<384, 256, false><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, nullptr, nullptr);
+  }
   return true;
 }
 }  // namespace rfd4p
