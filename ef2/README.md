@@ -458,6 +458,27 @@ tile alone 708-711, both 709-714). The same product, the same values (the gate t
 what the next kernel finds in the cache is part of a GEMM's cost, and a GEMM timed alone cannot see it. Not taken; the
 sweep is kept here so it is not re-run.
 
+### The e4m3 transition's warps: measured three ways, and 8 stays (2026-11-15)
+
+`tf8::transitionUpF8K` is 16% of a 783-token fold's kernels on a Colab RTX PRO 6000, the last unswept geometry in that
+trunk. Three forms built from ONE tree, each patch echoed before its build, benched interleaved over two rounds:
+
+| | 261 tokens | 522 | 783 | the kernel at 783 | registers |
+|---|---:|---:|---:|---:|---:|
+| **8 warps, 2 blocks an SM (shipped)** | **90.7-91.4 ms** | **315.2-315.9** | **675.9-678.6** | 99.6 ms | 117 |
+| 16 warps, 1 block | 94.3-96.5 | 319.8-320.2 | 689.8-690.6 | 114.3 | 116 |
+| 16 warps, 2 blocks | 100.7-105.4 | 349.0-352.0 | 746.2-748.7 | 135.5 | 64 (squeezed) |
+
+So the shipped form wins at every size; 256 rows a block halve the blocks the card can schedule against this kernel's
+own prologue, and asking for two of them squeezes it to 64 registers. Not taken.
+
+🔴 **AND THE FIRST RUN SAID THE OPPOSITE, BECAUSE A `sed` PATCH FAILED IN SILENCE.** An arm meant to be "16 warps, 1
+block" had only its warp count changed - the launch-bounds line never matched - so what was built was the 16/2 form, and
+it read 690 ms against the 8-warp tree's 715 in that session: the slowest form here, measured as the fastest there. The
+8-warp tree itself read 715 ms in that run and 676 in this one, the same code on the same card an hour apart. A patch
+applied by a pattern is checked by printing the patched line, and an arm is compared only against another arm of the
+same run.
+
 ## Start-up
 
 `fold`, sequence to PDB in a cold process: 6MRR **1.15 → 0.64 s**, 5CAJ **1.97 → 0.99 s**.
