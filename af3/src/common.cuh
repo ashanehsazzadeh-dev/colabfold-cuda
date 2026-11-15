@@ -208,6 +208,28 @@ inline LF_TLS size_t MEM_BUDGET = 0, MEM_FREE0 = 0;
 // 256 tokens declined three whole forms of under 1 GB together with 4 GB free (1.03x that fold)
 inline LF_TLS size_t MEM_RESERVE = 0;
 inline size_t spareKept(size_t total, int fraction) { return MEM_RESERVE ? MEM_RESERVE : total / fraction; }
+// 🔴 ON A GPU THAT SHARES THE HOST'S MEMORY (a DGX Spark's GB10: cudaDevAttrIntegrated) cudaMemGetInfo's free memory is
+// Linux's MemFree, which leaves out the file cache the kernel gives back on demand - 52.9 GB "free" with 124 GB
+// available, ~70 GB of it the cache of weight files read earlier. Every short-of-room rule then took its big-input path
+// with the memory there: ESMFold2 at 1024 tokens folded its trunk in the blocked forms, without the FP8 kernels, 86.9 s
+// where the whole forms are 38.5 (2026-11-15) - and by how much depended on what the cache happened to hold. There,
+// free is MemAvailable (/proc/meminfo); 0 off such a device or where it cannot be read. LOCALFOLD_UNIFIED_AVAILABLE=0:
+// the driver's figure, as before
+inline size_t unifiedAvailable() {
+  static const bool unified = [] {
+    if (getenv("LOCALFOLD_UNIFIED_AVAILABLE") && atoi(getenv("LOCALFOLD_UNIFIED_AVAILABLE")) == 0) return false;
+    int d = 0, v = 0;
+    return cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, d) == cudaSuccess && v != 0;
+  }();
+  if (!unified) return 0;
+  FILE* m = fopen("/proc/meminfo", "r");
+  if (!m) return 0;
+  char line[256];
+  unsigned long long kb = 0;
+  while (fgets(line, sizeof line, m)) if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+  fclose(m);
+  return (size_t)kb * 1024;
+}
 inline void deviceMemInfo(size_t* f, size_t* t) {
   static LF_TLS size_t lastF = 0, lastT = 0;
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
@@ -220,8 +242,11 @@ inline void deviceMemInfo(size_t* f, size_t* t) {
   if (lastT != 0 && lastGen == MEM_GEN) { *f = lastF; *t = lastT; return; }
   CK(cudaMemGetInfo(f, t));
   const size_t idle = poolIdle() + pages::idle();
-  if (MEM_BUDGET) {     // (what this process holds, its pool's idle pages among it)
-    const size_t held = MEM_FREE0 > *f ? MEM_FREE0 - *f : 0;
+  const size_t driverFree = *f;
+  if (const size_t available = unifiedAvailable(); available > *f) *f = std::min(available, *t);
+  if (MEM_BUDGET) {     // (what this process holds, its pool's idle pages among it - on the driver's figure, which
+                        // memBudget's MEM_FREE0 is)
+    const size_t held = MEM_FREE0 > driverFree ? MEM_FREE0 - driverFree : 0;
     *f = std::min(*f, MEM_BUDGET > held ? MEM_BUDGET - held : 0);
   }
   *f += idle;
