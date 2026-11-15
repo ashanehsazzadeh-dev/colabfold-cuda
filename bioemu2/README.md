@@ -74,21 +74,25 @@ tensor's relRMS against float32 is 9.544e-3 on both sides, to four digits), so t
 output is compared over the REAL atoms: a padding atom's coordinates are undefined on both sides (under f16 its
 state saturates where the reference's grows).
 
-## How it is made fast (`--fast`)
+## How it is made fast
 
-- **The samples go through each denoiser call together**, and everything that depends on sigma alone - the single
+Two of these run in both paths, because they leave the arithmetic unchanged - the batching of samples and the
+four-lane window attention; the other two are what `--fast` adds (f16/bf16 tensor cores and ef2's fused trunk kernels).
+
+- **The samples go through each denoiser call together (both paths)**, and everything that depends on sigma alone - the single
   conditioning and every layer's conditioning projections, the atom side's too - is computed once a call on the T
   token rows: the atom stream is conditioned on its token's row broadcast to atoms, so its `cond_2` is the same for
   every atom of a token and every sample (an atom row reads it through a map; a padding atom reads a zero row, as the
   reference conditions it). Exact: the float32 oracle is unchanged by it.
-- **The trunk's pair track is ef2's** fused 256-channel kernels (`triangle256` / `transition256`, the
+- **The trunk's pair track is ef2's** (`--fast`) fused 256-channel kernels (`triangle256` / `transition256`, the
   ESMFold2 trunk's), each block's weights re-laid once into ef2's layout (`fasttrunk.cuh`; 🔴 the incoming
   triangle's a and b swap, because ef2's incoming contraction is `sum_k a[k][j] b[k][i]` and Boltz's
   `sum_k a[k][i] b[k][j]`): 494 tokens 7.4 -> 1.6 s for four passes.
-- **The denoiser's GEMMs are f16** on the tensor cores, their inputs written in f16 by the norm or gate before them,
+- **The denoiser's GEMMs are f16** (`--fast`) on the tensor cores, their inputs written in f16 by the norm or gate before them,
   fc1 | fc2 one GEMM - except 🔴 **fc3, whose input is a SwiGLU product reaching 1.3e5** (f16 stops at 65,504: the
   first fold came back NaN), which takes bf16. fc1 | fc2's own outputs peak at 1,059 over a whole fold.
-- The windowed atom attention splits each query's 128 keys over four lanes, merged by shuffles.
+- The windowed atom attention splits each query's 128 keys over four lanes, merged by shuffles (both paths: the
+  float32 kernel is the same four-lane form).
 
 ## Timings
 

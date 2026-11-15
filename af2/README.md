@@ -218,8 +218,14 @@ Every intermediate seam is 1e-8 to 5e-7 in float32 (the monomer template's torsi
 - The triangle's three projections as one GEMM, a channel-major centre norm, and a batched f16
   contraction.
 - The MSA transition's second bias carried by the product, through a ones column.
-- Masks skipped when they are all ones.
-- CUDA graphs from 2 passes up, captured while the GPU runs the pass before (below).
+- The flash, grid-output and transition kernels accumulate in f16 (`LF_ACC16`, AF2's binary only: P against max + 8,
+  16 fewer registers a thread) - an approximation beyond f16 storage, which AF3's binary leaves off because its
+  rounding grows with the key count.
+
+Two things listed here before run in BOTH paths, because they do not change the arithmetic: masks that are all ones
+are skipped (they add 1e9 (1 - 1) = 0 to every logit; the f32 path skips them too since 2026-11-15), and CUDA graphs
+from 2 passes up, captured while the GPU runs the pass before (below) - gated on there being no `--oracle`, not on
+`--fast`.
 
 On the A100, 5CAJ (261 residues, 512 + 1024 rows):
 

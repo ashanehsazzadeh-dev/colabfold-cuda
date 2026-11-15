@@ -1059,7 +1059,7 @@ __global__ void flashGridF32(const float* __restrict__ qkvg, const float* __rest
     }
     if (threadIdx.x < BK) {
       int j = j0 + threadIdx.x;
-      Ms[threadIdx.x] = j < n ? (mask[tr ? ((size_t)j * n + r) : (r * n + j)] > 0 ? 0.f : -1e9f) : -INFINITY;
+      Ms[threadIdx.x] = j < n ? (!mask || mask[tr ? ((size_t)j * n + r) : (r * n + j)] > 0 ? 0.f : -1e9f) : -INFINITY;
     }
     __syncthreads();
     for (int jj = 0; jj < BK && j0 + jj < n; ++jj) {

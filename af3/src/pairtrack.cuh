@@ -1123,7 +1123,7 @@ void triangleBlocked(float* pair, const float* mask, int n, int C, const std::st
 template <class T>
 void triangle(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
               bool divideByLength) {
-  if constexpr (std::is_same_v<T, half>) { if (MASK_ALL_ONES) mask = nullptr; }
+  if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
   // a, b and their product live in a PADDED np x np space per channel, np a multiple of 8, the
   // padding zero: the contraction is unchanged and cuBLAS's GEMM runs twice as fast on an aligned
@@ -2003,7 +2003,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
     }
     T* gathered = scratch<T>("grid.gathered", prs * Wd);
-    flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES && std::is_same_v<T, half> ? nullptr : mask, gathered, n, heads, D,
+    flashGrid<T>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D,
                  r0, rows, tr, scale);       // (no mask when every token is real: the unmasked kernel)
     if (!tr && !outBias) {
       linearIntoPairRows<T>(gathered, into(pair), r0 * n, prs, Wd, C, pre + ".outputProjection");

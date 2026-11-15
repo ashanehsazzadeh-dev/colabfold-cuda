@@ -4,19 +4,6 @@
 #pragma once
 #include "../../plm/esmc.cuh"
 
-__global__ void axpyK(float* __restrict__ y, const float* __restrict__ x, float a, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((n & 3) == 0 && (((uintptr_t)y | (uintptr_t)x) & 15) == 0) {
-    size_t n4 = n >> 2;
-    if (t < n4) {
-      float4 yv = reinterpret_cast<const float4*>(y)[t];
-      float4 xv = __ldg(reinterpret_cast<const float4*>(x) + t);
-      reinterpret_cast<float4*>(y)[t] = make_float4(yv.x + a * xv.x, yv.y + a * xv.y, yv.z + a * xv.z, yv.w + a * xv.w);
-    }
-    return;
-  }
-  if (t < n) y[t] += a * x[t];
-}
 // the tower's rows onto the tokens; a token the tower never saw takes the shim at a zero state
 __global__ void scatterRowsK(const float* __restrict__ rows, const int* __restrict__ tokenToRow, const float* __restrict__ zero,
                              float* __restrict__ out, int T, int C) {
@@ -154,21 +141,15 @@ inline void languageModel(const Esmc& e, const int* ids, const int* seq, const i
       for (auto& m : mix) m /= s;
     } }
   float* acc = scratch<float>("shim.acc", R * P);
-  if (!FAST) CK(cudaMemsetAsync(acc, 0, R * P * 4, STREAM));
   float* xn = scratch<float>("shim.xn", R * C);
-  float* proj = FAST ? nullptr : scratch<float>("shim.proj", R * P);
   const float* lmScale = Cw("lm/norm/scale");
   const float* lmOffset = Cw("lm/norm/offset");
   auto mixIn = [&](int k, const float* state) {
     if (onState) onState(k, state);
     if (k == e.layers) layerNorm(state, xn, R, C, lmScale, lmOffset);
-    if (FAST) {
-      gemm(xn, Cw("lm/projection/weights"), acc, R, C, P, k == 0 ? 0.f : 1.f, 0, 0, mix[k]);
-    } else {
-      gemm(xn, Cw("lm/projection/weights"), proj, R, C, P);
-      size_t n = R * P;
-      axpyK<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(acc, proj, mix[k], n);
-    }
+    // each layer's projection accumulated in the GEMM itself (alpha = its mix weight, beta = 1 after the first): the
+    // same sum as a projection and an axpy pass, in one call and without the R x P buffer - both paths
+    gemm(xn, Cw("lm/projection/weights"), acc, R, C, P, k == 0 ? 0.f : 1.f, 0, 0, mix[k]);
   };
   esmcTower(e, ids, seq, mixIn, xn, lmScale, lmOffset);
   gemm(acc, Cw("lm/downproject/weights"), single, R, P, P);

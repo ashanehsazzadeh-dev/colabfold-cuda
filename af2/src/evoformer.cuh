@@ -641,11 +641,13 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
   float* proj = scratch<float>("row.proj", pairs * H);
   gemm(pn, P(R + "/feat_2d_weights", blk), proj, pairs, 128, H);
   float* bias = scratch<float>("row.bias", pairs * H);
-  pairBiasK<<<blocks(pairs * H), 256, 0, STREAM>>>(proj, t.pairMask, bias, L, H);
+  // all-ones masks add exactly zero to every logit: skipped, as the f16 path does
+  const bool rowOnes = msa == t.msa ? t.msaOnes : t.extraOnes;
+  pairBiasK<<<blocks(pairs * H), 256, 0, STREAM>>>(proj, t.pairOnes ? nullptr : t.pairMask, bias, L, H);
   float* xn = scratch<float>("row.xn", rows * C);
   layerNorm(msa, xn, rows, C, R + "/query_norm", blk);
   float* out = scratch<float>("row.out", rows * C);
-  gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, msaMask, bias, out, msa);
+  gatedAttention(xn, rowsN, L, C, R + "/attention", blk, H, D, rowOnes ? nullptr : msaMask, bias, out, msa);
 }
 inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                                const float* msaMask) {
@@ -768,9 +770,9 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     return;
   }
   float* tr = scratch<float>("col.tr", rows * C);
-  float* mt = scratch<float>("col.mask", rows);
+  float* mt = nullptr;                          // an all-ones mask is skipped (it adds zero), and never transposed
   swap01(msa, tr, rowsN, L, C);                 // [L, N, C]
-  swap01(msaMask, mt, rowsN, L, 1);
+  if (!(msa == t.msa ? t.msaOnes : t.extraOnes)) { mt = scratch<float>("col.mask", rows); swap01(msaMask, mt, rowsN, L, 1); }
   float* xn = scratch<float>("col.xn", rows * C);
   layerNorm(tr, xn, rows, C, A + "/query_norm", blk);
   float* out = scratch<float>("col.out", rows * C);
@@ -1895,12 +1897,14 @@ inline void triangleAttention(float* pair, const float* pairMask, int L, int C, 
   const float* x = pair; const float* mask = pairMask;
   float* tr = starting ? nullptr : scratch<float>("tatt.tr", pairs * C);
   float* mt = starting ? nullptr : scratch<float>("tatt.mask", pairs);
-  if (!starting) { swap01(pair, tr, L, L, C); if (!FAST || !pairOnes) swap01(pairMask, mt, L, L, 1); x = tr; mask = mt; }
+  // an all-ones mask adds 1e9 (1 - 1) = 0 to every logit, so it is skipped in both paths and never transposed
+  if (!starting) { swap01(pair, tr, L, L, C); if (!pairOnes) swap01(pairMask, mt, L, L, 1); x = tr; mask = mt; }
+  if (pairOnes) mask = nullptr;
   if (FAST) {
     half* xn = scratch<half>("ftatt.xn", pairs * C);
     layerNormH(x, xn, pairs, C, A + "/query_norm", blk);
     const half* bias = pairBiasFast(xn, L, C, H, P(A + "/feat_2d_weights", blk), nullptr);
-    attentionCore(xn, L, L, C, A + "/attention", blk, pairOnes ? nullptr : mask, bias, pair, !starting);
+    attentionCore(xn, L, L, C, A + "/attention", blk, mask, bias, pair, !starting);
     return;
   }
   float* xn = scratch<float>("tatt.xn", pairs * C);
