@@ -130,7 +130,7 @@ def oracle_cases():
 
 def run_oracle(data, fast):
     cmd = [os.path.join(REPO, "cf-ef2"), data, f"--weights={os.path.join(HERE, 'weights')}",
-           f"--oracle={data}/oracle-f32att", "--atom-f32", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else [])
+           f"--oracle={data}/oracle-f32att", "--atom-f32", f"--out={TMP}/oracle.pdb"] + (["--fast"] if fast else ["--exact"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     got = {}

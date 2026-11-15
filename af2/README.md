@@ -206,7 +206,7 @@ goes.
 Every intermediate seam is 1e-8 to 5e-7 in float32 (the monomer template's torsion rows are
 1.5e-5, computed in double because a degenerate dihedral is ill-conditioned in f32).
 
-## `--fast`
+## `--fast` (the default since 2026-11-16; `--exact` is the float32 oracle path)
 
 - f16 tensor-core GEMMs through cuBLASLt, with bias and ReLU in the epilogue and residual adds as
   beta.

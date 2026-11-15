@@ -71,7 +71,7 @@ def run_oracle(name, job, dump, export, flags, weights, fast):
         subprocess.run([os.path.join(REPO, "cpp", "featurise", "bioemu2-featurise"), data, "--job=" + job, *export], check=True,
                        capture_output=True)
     cmd = [os.path.join(REPO, "cf-bioemu2"), data, f"--weights={weights}", f"--oracle={odir}", "--samples=0",
-           *flags] + (["--fast"] if fast else [])
+           *flags] + (["--fast"] if fast else ["--exact"])
     p = subprocess.run(cmd, capture_output=True, text=True)
     text = p.stdout + p.stderr
     got = {m.group(1).strip(): float(m.group(2)) for m in re.finditer(r"^\s+(\S.*?)\s+relRMS ([\d.e+-]+|nan)", text, re.M)}

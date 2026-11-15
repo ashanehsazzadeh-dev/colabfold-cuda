@@ -71,8 +71,8 @@ and a timing.
 
 | | one recycle | two recycles |
 |---|---|---|
-| exact (the default) | **5.80e-07** | **5.32e-07** |
-| `--fast` (TF32 and f16) | **9.85e-04** | **9.48e-04** |
+| `--exact` | **5.80e-07** | **5.32e-07** |
+| the default (TF32 and f16; `--fast` is still accepted) | **9.85e-04** | **9.48e-04** |
 
 Each stage is compared the moment it is produced, so the first one that moves is the one named. The
 two-recycle arm is the one that exercises the cycle projections and the second conditioning; three of

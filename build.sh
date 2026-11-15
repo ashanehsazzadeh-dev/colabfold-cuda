@@ -136,8 +136,8 @@ for port in "${ports[@]}"; do
   # (the object a port links, and the stamp file that says it is the current one: the link waits
   # for that stamp, so a featuriser compiling beside it is never linked half-built or stale)
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
-  [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh); link=(); }
-  [ "$port" != bioemu2 ] || extra=("$here"/ef2/src/*.cuh)
+  [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
+  [ "$port" != bioemu2 ] || extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu)
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
   # cpp/rfd4p/featurise, whose pipeline shares nothing with AF3's - so `--job=<spec>` featurises
   # and folds in one process)
@@ -160,6 +160,8 @@ for port in "${ports[@]}"; do
   # (a port's other src/*.cu - af2's fp8pair.cu - compiled as units of their own and linked: a kernel's code depends on the
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
+  # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
+  case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \

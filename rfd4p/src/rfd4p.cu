@@ -47,7 +47,7 @@ struct Opts {
   int recycles = 0;  // 0 = whatever the input directory says
   int repeat = 0;    // time the forward this many times after a warm-up
   int designs = 1;   // generate this many times, so a WARM one can be timed
-  bool fast = false; // TF32 on the tensor cores, as every other port's --fast does
+  bool fast = true;  // TF32 and f16 on the tensor cores (the default); --exact: float32 throughout
   bool insertion = true;
 };
 
@@ -897,6 +897,11 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 int foldMain(int argc, char** argv) {
   Opts o;
   o.dir = argv[1];
+  // the fast path is the default; --exact is the float32 path the stage oracles hold to 1e-5 (--fast is still accepted)
+  { bool ex = false, fa = false;
+    for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
+    if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
+    o.fast = !ex; }
   for (int i = 2; i < argc; ++i) {
     std::string f = argv[i];
     auto value = [&](const char* name) { return f.substr(strlen(name) + 3); };
@@ -913,7 +918,7 @@ int foldMain(int argc, char** argv) {
     else if (!f.compare(0, 11, "--recycles=")) o.recycles = atoi(f.c_str() + 11);
     else if (!f.compare(0, 9, "--repeat=")) o.repeat = atoi(f.c_str() + 9);
     else if (!f.compare(0, 10, "--designs=")) o.designs = atoi(f.c_str() + 10);
-    else if (f == "--fast") o.fast = true;
+    else if (f == "--fast" || f == "--exact") {}   // (above)
     else if (f == "--no-insertion") o.insertion = false;
     else if (!f.compare(0, 14, "--dump-sample=")) o.dumpSample = f.substr(14);
     else if (!f.compare(0, 10, "--metrics=")) o.metrics = f.substr(10);

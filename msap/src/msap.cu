@@ -767,7 +767,7 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--jacobian=", 11)) jacobian = argv[i] + 11;
     else if (!strcmp(argv[i], "--jacobian-full")) jacobianFull = true;
     else if (!strncmp(argv[i], "--batch=", 8)) batchArg = atoi(argv[i] + 8);
-    else if (!strcmp(argv[i], "--f32")) FAST = false;
+    else if (!strcmp(argv[i], "--f32") || !strcmp(argv[i], "--exact")) FAST = false;   // --exact, as every port names it
     else if (!strcmp(argv[i], "--check")) checking = true;
     else if (!strncmp(argv[i], "--repeat=", 9)) repeats = atoi(argv[i] + 9);
     else { fprintf(stderr, "unknown flag %s\n%s", argv[i], USAGE); return 1; }

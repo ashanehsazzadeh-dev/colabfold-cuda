@@ -45,7 +45,7 @@ names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle)
 | `--steps=N` | 200 | sampler steps (at least 2) |
 | `--seed=N` | 0 | this port's own draws (a seeded mt19937 per sample): a different sample from the reference's |
 | `--step-scale=S` | the mode's | |
-| `--fast` | off in the binary, on in `fold` | f16/bf16 tensor cores; without it every GEMM is float32 (the oracle's arm) |
+| `--exact` | off | float32 throughout - the oracle's arm; the default is the fast path (f16/bf16 tensor cores; `--fast` is still accepted) |
 | `--serve=<dir>` | | stay resident (common.cuh's serveJobs), each `<id>.job` an input dir and flags |
 | `--oracle=<dir>` | | `oracle_input.mjs`'s conversion of a `tools/oracle/dump_bioemu2.py` dump: every stage's relRMS |
 

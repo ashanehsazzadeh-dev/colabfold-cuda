@@ -101,6 +101,10 @@ OUTPUT (for --out=fold.pdb)
   fold_sample<k>.*, fold_ranking_scores.csv   with several samples or seeds
   fold.a3m                        the searched alignment
 
+PRECISION
+  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
+
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
   LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3   accept DeepMind's terms without the prompt
@@ -161,6 +165,10 @@ OUTPUT (for --out=fold.pdb)
   fold_summary_confidences.json   pTM, ipTM, mean pLDDT
   fold.a3m                        the searched alignment
 
+PRECISION
+  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
+
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
 
@@ -211,6 +219,10 @@ OUTPUT (for --out=fold.pdb)
   fold.pdb                        the structure, B-factors pLDDT
   fold_confidences.json           per-atom pLDDT, PAE, contact probabilities (AlphaFold 3's layout)
   fold_summary_confidences.json   pTM, ipTM, mean pLDDT
+
+PRECISION
+  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
 
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
@@ -264,6 +276,10 @@ FOLD
 OUTPUT (for --out=fold.pdb)
   fold.pdb, fold_sample-<k>.pdb   the samples
   fold_confidences.json           the contact probabilities (AlphaFold 3's layout); pLDDT and PAE null
+
+PRECISION
+  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
 
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
@@ -450,6 +466,13 @@ static int af3Batch(Run& run, const std::vector<std::string>& foldArgs, const st
   return runFold(fold, a);
 }
 
+// The fold's precision: --fast unless the command names --exact (the float32 oracle path), which reaches the fold
+// through foldFlags() itself. Both repositories' ports take --fast; colabfold-cuda's take it as their default as well.
+inline std::vector<std::string> precisionFlag(const Run& run) {
+  for (auto& a : run.list) if (a == "--exact") return {};
+  return {"--fast"};
+}
+
 static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   // (option(), not has(): has() matches a bare --flag, and each of these takes a value)
   if (!run.args.option("server").empty()) return af3Client(run);
@@ -463,7 +486,7 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   std::vector<std::string> foldArgs = {"--bundle=" + w.dirs[0], "--family=" + run.model};
   if (w.dirs.size() > 1) foldArgs.push_back("--esm-bundle=" + w.dirs[1]);       // (chai-1's ESM2 3B)
   foldArgs.push_back("--fold");
-  foldArgs.push_back("--fast");
+  for (auto& f : precisionFlag(run)) foldArgs.push_back(f);
   for (auto& f : without(run.foldFlags(), {"batch", "out"})) foldArgs.push_back(f);
   std::vector<std::string> extra = {"--no-weights", "--family=" + run.model};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
@@ -487,7 +510,8 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
 static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   fetch::ModelWeights w = weightsFor(run, "af2");
   std::string bundle = w.dirs[0];
-  std::vector<std::string> foldArgs = {"--bundle=" + bundle, "--fast"};
+  std::vector<std::string> foldArgs = {"--bundle=" + bundle};
+  for (auto& f : precisionFlag(run)) foldArgs.push_back(f);
   // models 2-5 of each are published as deltas on model 1, read as the page reads them
   if (w.dirs.size() > 1) foldArgs.push_back("--delta=" + w.dirs[1]);
   std::string warm = af2WarmShape(run.args);
@@ -504,7 +528,8 @@ static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
   std::string trunk = w.dirs[0], tower = w.dirs[1];
   // (the experimental tier zeroes the alignment's features and has no MSA encoder: an alignment there is read by
   // nothing, so it was refused above rather than dropped; the released ef2-fast reads its profile, ef2 also encodes it)
-  std::vector<std::string> foldArgs = {"--fold-bundle=" + trunk, "--esmc-bundle=" + tower, "--fast"};
+  std::vector<std::string> foldArgs = {"--fold-bundle=" + trunk, "--esmc-bundle=" + tower};
+  for (auto& f : precisionFlag(run)) foldArgs.push_back(f);
   std::string warm = ef2WarmShape(run.args);
   if (!warm.empty()) foldArgs.push_back("--warm=" + warm);
   for (auto& f : run.foldFlags()) foldArgs.push_back(f);
@@ -534,7 +559,8 @@ static const std::set<std::string> BIOEMU2_INPUT = {"mode", "contacts", "propaga
 
 static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
   fetch::ModelWeights w = weightsFor(run, "bioemu2");
-  std::vector<std::string> foldArgs = {"--weights=" + w.dirs[0], "--fast"};
+  std::vector<std::string> foldArgs = {"--weights=" + w.dirs[0]};
+  for (auto& f : precisionFlag(run)) foldArgs.push_back(f);
   for (auto& f : run.foldFlags()) if (!BIOEMU2_INPUT.count(flagName(f))) foldArgs.push_back(f);
   std::vector<std::string> extra;
   for (auto& f : ccdFlag(run)) extra.push_back(f);
