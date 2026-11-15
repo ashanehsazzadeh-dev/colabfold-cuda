@@ -239,8 +239,7 @@ this A100: model_1_ptm, 4 passes with early stop off, no relax, exact lengths, 5
 budget, warm (ColabFold's per-model `took` on a repeated length, its compile excluded; native's fold
 time after its warm-up pass, median of five; re-run after the 2026-10-05 overnight kernel work). Peak is GPU memory over idle, sampled at 100 ms
 (ColabFold with `XLA_PYTHON_CLIENT_PREALLOCATE=false`; its single-sequence figure is the run's peak,
-so the 522-residue one). Harness and inputs: `/tmp/claude-1000/af2bench` (the scripts are short; native's is
-`native_bench.sh`).
+so the 522-residue one). (The harness was a short local script beside each binary: ColabFold timed on its second, warm copy of a query.)
 
 | | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
 |---|---:|---:|---:|---:|

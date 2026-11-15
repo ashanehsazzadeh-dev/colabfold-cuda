@@ -25,26 +25,6 @@ inline void forgetRowMaps() {
   ROW_MAPS = {};
 }
 
-__global__ void scaleMaskedBatchK(const float* x, const int* mask, float* r, size_t N, size_t n, float s) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n * 3) r[t] = mask[(t / 3) % N] ? x[t] * s : 0.f;
-}
-__global__ void repeatRowsK(const float* __restrict__ src, float* __restrict__ dst, size_t elems, size_t total) {   // dst = src, src, ...
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((elems & 3) == 0 && (total & 3) == 0 && (((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
-    size_t e4 = elems >> 2, tot4 = total >> 2;
-    if (t < tot4) {
-      reinterpret_cast<float4*>(dst)[t] = __ldg(reinterpret_cast<const float4*>(src) + (t % e4));
-    }
-    return;
-  }
-  if (t < total) dst[t] = src[t % elems];
-}
-inline void repeatRows(const float* src, float* dst, size_t elems, size_t total) {
-  size_t nt = ((elems & 3) == 0 && (total & 3) == 0 && (((uintptr_t)src | (uintptr_t)dst) & 15) == 0) ? (total >> 2) : total;
-  repeatRowsK<<<blocks(nt), 256, 0, STREAM>>>(src, dst, elems, total);
-}
-
 __global__ void initCondK(const float* __restrict__ sc0, const float* __restrict__ f768,
                           float* __restrict__ cnd, int T, int Dt) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

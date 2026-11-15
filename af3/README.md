@@ -226,23 +226,20 @@ its codes decoded on the device and a weight walk naming each tensor's slice of 
 first fetch asks you to accept them, or `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` says you have (the
 CUDA worker sets it, the page having asked). Then `fold` featurises the input with the **native featuriser**
 (`cpp/featurise/af3-featurise`, below) into a temporary directory (10-200 ms, while `af3` starts) and folds it
-(`--fold --fast`); everything after `--` goes to `af3`. **No JavaScript runs anywhere on that path.** An alignment keeps a seeded 1024 of its rows, AF3's own `num_msa`
+(`--fold`, on the fast path); everything after `--` goes to `af3`. **No JavaScript runs anywhere on that path.** An alignment keeps a seeded 1024 of its rows, AF3's own `num_msa`
 (`--max-msa=N` to change it: 512 is 3.6% less trunk on 5CAJ's 7907-row search, pLDDT 95.08
 against 95.20). A job JSON to a PDB is 1.5 s of wall clock (KRAS with sotorasib), 6MRR from
 its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
 
 ```
 bash build.sh af3                       # cf-af3, the featuriser linked in (cpp/featurise/standalone.o)
-cd af3
-../featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>    # or --sequence=<SEQ> [--a3m=...]
-./cf-af3 in --bundle=../../af3am-af3 --family=af3 --fold --fast --out=fold.pdb
-python3 score.py fold.pdb ../fixtures/5caj-crystal.pdb A
-node --js-float16array --max-old-space-size=24000 export-model.mjs data   # + every oracle
-./cf-af3 data                         # f32 path, every stage against AF3
+cpp/featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>   # or --sequence=<SEQ> [--a3m=...]
+./cf-af3 in --bundle=<weights dir>/af3am-af3 --family=af3 --fold --out=fold.pdb      # --exact: the float32 path
+python3 af3/score.py fold.pdb fixtures/5caj-crystal.pdb A
 ```
 
-The oracles want the float32 weights (`export-model.mjs weights --weights-only
---bundle=<f32 manifest>`, then `--weights=weights`), which are not published.
+The float32 path's stage-by-stage oracles (`--oracle=`) want the reference's dumps and float32 weights, which are
+LocalFold's tooling (its `cuda/af3/export-model.mjs`) and not published.
 
 🔴 **NO MAP FILE: THE WEIGHTS ARE WALKED FROM THE BUNDLE** (cpp/featurise/af3_weights.h, the port of
 shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table generated from
@@ -1869,8 +1866,8 @@ no SM held):
 All byte-identical to the push kernels on 2 and 3 ranks sharing one card. On 8 x A100 an all-to-all ran at 233 GB/s a
 GPU by copy engines against 120 by kernels (both rotated), so the waited-on bytes should also move faster.
 
-Unmeasured, and the next box's question: `~/megacomplexes/box-scripts/ab.sh` builds commits side by side on an 8-GPU
-box and folds one pass of a job with each, twice interleaved (`BOX=ubuntu@<ip> ab.sh abd4088 opus-55-opt archive/mg-ring-ce`).
+Unmeasured: the copy-engine form against the kernel form on an 8-GPU NVLink box, building both commits side by side and
+folding one pass of a job with each, twice interleaved.
 🔴 **AND A PCIe BOX TOO**: over the 4 x A6000's host bridge a peer READ by copy engine ran at 0.4-0.9 GB/s; these are
 writes from the sender, which kernels did at 15-20 GB/s there, but a copy engine's posted write through that bridge has
 not been timed - check it before trusting copy engines on PCIe.

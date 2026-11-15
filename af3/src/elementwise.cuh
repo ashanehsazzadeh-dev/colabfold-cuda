@@ -128,11 +128,6 @@ __global__ void gateMulAddHK(float* __restrict__ pair, const float* __restrict__
   pair[t] += out[t] / (1.f + __expf(-__half2float(gate[r * ld + c])));
 }
 
-__global__ void channelMajorToRowsK(const float* x, float* y, size_t pairs, int C) {   // [c][ij] -> [ij][c]
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < pairs * C) y[t] = x[(t % C) * pairs + t / C];
-}
-
 __global__ void __launch_bounds__(256, 8)
 channelMajorToRowsTileK(const float* __restrict__ x, float* __restrict__ y, size_t pairs, int C) {
   __shared__ float tile[32][33];

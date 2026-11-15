@@ -1,12 +1,12 @@
 // BioEmu2 (microsoft/bioemu2, checkpoint bioemu2-preview) in CUDA: the windowed atom encoder, the PairMixer trunk
 // (4 MSA layers, 48 triangle-multiplication blocks, 4 passes), the distogram, and the dual-stream denoiser under its
 // EDM sampler - each stage held to af3-any-model's port (network/bioemu2.py, itself held to the vendor at 0.000 A)
-// on the same input (bioemu2/oracle.py).
+// on the same input (bioemu2/oracle_input.py converts its dump).
 //
 //   cf-bioemu2 <input dir> --weights=<dir with bioemu2*.bin.zst> [--oracle=<dir>] [--out=fold.pdb]
-//       [--samples=5] [--steps=200] [--seed=N] [--fast] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk] [--potentials=<yaml>]
-// <input dir> is bioemu2/export_input.mjs's; its mode (structure, equilibrium, propagation) is the input's.
-// --sampler=edm_gd / edm_fk: BioEmu2's steered samplers (src/steer.h, held to shared/bioemu2/sampler.js to the bit on a
+//       [--samples=5] [--steps=200] [--seed=N] [--exact] [--serve=<dir>] [--sampler=edm|edm_gd|edm_fk|edm_fkc] [--potentials=<yaml>]
+// <input dir> is the native featuriser's (cpp/featurise bioemu2-featurise); its mode (structure, equilibrium, propagation) is the input's.
+// --sampler=edm_gd / edm_fk: BioEmu2's steered samplers (cpp/bioemu2/src/steer.h, held to LocalFold's shared/bioemu2/sampler.js to the bit on a
 // toy denoiser), every sample a particle through this denoiser, the potentials on the host; --sampler=edm_fkc the
 // Feynman-Kac corrector, which takes the potentials' gradient back THROUGH the denoiser (src/vjp.cuh); the input needs its
 // steering tables (featurised with --steering). --potentials replaces the default potentials, as the vendor's flag.

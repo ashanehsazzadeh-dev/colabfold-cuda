@@ -586,12 +586,6 @@ __device__ __forceinline__ void cpWait1() { asm volatile("cp.async.wait_group 1;
 __device__ __forceinline__ void cToA(uint32_t* f, const float* c0, const float* c1) {
   f[0] = bf2(c0[0], c0[1]); f[1] = bf2(c0[2], c0[3]); f[2] = bf2(c1[0], c1[1]); f[3] = bf2(c1[2], c1[3]);
 }
-// rows r, r + 8 and columns c .. c + 15 of a head-major [rows][DP] bf16 block, as an A fragment
-template <int DP>
-__device__ __forceinline__ void aFragH(uint32_t* f, const uint16_t* x, int r, int c) {
-#pragma unroll
-  for (int i = 0; i < 4; ++i) f[i] = word(x, (r + (i & 1) * 8) * DP + c + (i >> 1) * 8);
-}
 // where a [B, N, H, D] operand's rows are: a head-major padded copy (headsBf), or the projection's own row-major
 // bf16 output read in place (16-byte rows: ld a multiple of 8) - element (b, h, n, c) at p + b sB + h sH + n sN + c,
 // zero where n >= N or c >= W

@@ -19,16 +19,16 @@ softmaxed (f/lm/combineSoftmaxed, shim.cuh), and distogram/bias, which it holds 
 trunk.cuh).
 Sources are the loader's names: a blob record's `scope/name`, the npz's arrays `lm/<key>`.
 
-    ~/.venv-lfjax/bin/python ef2/make_walk.py <name> <blob.bin.zst> <export dir> >> walks.inc   (af3-any-model's
-    converters/common.py read_blob on the path; run for esmfold2 and esmfold2_fast)
+    <python with af3-any-model> ef2/make_walk.py <af3-any-model's converters dir> <name> <blob.bin.zst> <export dir>
+        >> walks.inc   (its converters/common.py read_blob; run for esmfold2 and esmfold2_fast)
 """
 import json, os, sys
 import numpy as np
 
-sys.path.insert(0, os.path.expanduser("~/beta/af3am-src/converters"))
+sys.path.insert(0, sys.argv[1])
 from common import read_blob  # noqa: E402
 
-key, blob, export = sys.argv[1], sys.argv[2], sys.argv[3]
+key, blob, export = sys.argv[2], sys.argv[3], sys.argv[4]
 recs = {f"{s}/{n}": np.asarray(a) for s, n, a in read_blob(blob) if s != "__meta__" and not n.endswith("__q_scale")}
 npz = blob.replace(".bin.zst", ".lm.npz")
 for k, a in np.load(npz).items(): recs["lm/" + k] = a

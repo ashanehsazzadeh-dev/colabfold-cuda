@@ -166,12 +166,15 @@ def main():
     write = "--write" in sys.argv
     only = option("only", None)
     only = only.split(",") if only else None
-    weights_f32 = option("weights-f32", os.path.expanduser("~/ported/bioemu2"))
+    weights_f32 = option("weights-f32", "")      # BioEmu2's float32 export (the oracle arm's weights): --weights-f32=<dir>
     weights = option("weights", "")
     base = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     failed = 0
     if not only or "oracles" in only:
         for name, job, dump, export, flags in oracle_cases():
+            if not weights_f32 or not os.path.isdir(weights_f32):
+                print(f"{name:24s} skipped: no float32 export (--weights-f32=<dir>)")
+                continue
             if not os.path.exists(dump):
                 print(f"{name:24s} skipped: no {os.path.relpath(dump, REPO)} (tools/oracle/dump_bioemu2.py)")
                 continue

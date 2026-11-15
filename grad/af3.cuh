@@ -503,19 +503,6 @@ struct Pairformer {
   unsigned long long dropSeed = 0;
   bool dropLines = false;   // Boltz-2's masks: a draw a row (or column), every channel and position of it alike
 };
-inline void dropAdd(real* out, const real* in, const real* u, int A, int B, int C, bool perRow, float rate, unsigned long long seed, int module) {
-  Scratch sc;
-  const unsigned char* keep = rate > 0 ? dropTable(A, B, C, perRow, rate, dropMix(seed * 8 + module)) : nullptr;
-  const size_t n = (size_t)A * B * C;
-#ifndef GRAD_F64
-  if (C % 4 == 0 && ((uintptr_t)out | (uintptr_t)in | (uintptr_t)u) % 16 == 0) {
-    dropAdd4K<<<blocks(n / 4), 256, 0, STREAM>>>(reinterpret_cast<float4*>(out), reinterpret_cast<const float4*>(in),
-                                                  reinterpret_cast<const float4*>(u), keep, A, B, C, perRow, rate);
-    return;
-  }
-#endif
-  dropAddK<<<blocks(n), 256, 0, STREAM>>>(out, in, u, keep, A, B, C, perRow, rate);
-}
 inline void drop3(real* x, int A, int B, int C, bool perRow, float rate, unsigned long long seed, int module, bool lines = false) {
   if (rate <= 0) return;
   Scratch sc;

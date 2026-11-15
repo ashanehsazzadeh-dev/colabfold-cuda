@@ -169,14 +169,6 @@ __global__ void opmPermuteHK(const half* prod, half* out, int Ib, int L, const f
     dst[v] = q;
   }
 }
-template <class PT>
-__global__ void opmGateAddHK(const half* h, PT* pair, size_t rows) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= rows * 256) return;
-  size_t r = t / 256; int c = (int)(t % 256);
-  float g = __half2float(h[r * 512 + c]), x = __half2float(h[r * 512 + 256 + c]);
-  pair[t] = fromF<PT>(toF(pair[t]) + g / (1.f + expf(-g)) * x);
-}
 // one layer's query-biased outer product: pair += SwiGLU(Linear(outer(a sqrt w, b sqrt w) / sum w))
 // The sequence weights with the query biasing off (--no-query-bias; the reference's turn_off_query_biasing): uniform
 __global__ void seqWeightsUniformK(float* w, float* sumOut, int S) {

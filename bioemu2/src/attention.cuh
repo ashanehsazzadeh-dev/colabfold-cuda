@@ -5,45 +5,8 @@
 #include "../../af3/src/flash.cuh"
 
 namespace be2 {
-
 // ---------------------------------------------------------------- attentions
-// AttentionPairBiasSlidingWindow: a block per (window, head), a thread per query; online softmax over the 128
-// keys. qkv [rows, 3D] as the vendor fuses it: q (+ q_bias) at [0, D), then k at [D, 2D) and v at [2D, 3D) - its
-// (2, heads, hd) reshape of the key/value half. out [rows, D], head-major. Several samples are stacked on the
-// rows, N atoms each: a window's keys stay inside its sample, and every sample reads one bias.
-template <int HD>
-__global__ void windowAttentionK(const float* qkv, const float* qBias, const float* bias, const int* pad, float* out,
-                                 int N, int H) {
-  const int wg = blockIdx.x, h = blockIdx.y, i = threadIdx.x, D = H * HD;
-  const int NW = N / WQ, smp = wg / NW, w = wg % NW;
-  const size_t base = (size_t)smp * N;
-  __shared__ float sk[WK][HD], sv[WK][HD];
-  __shared__ int sm[WK];
-  for (int e = threadIdx.x; e < WK * HD; e += blockDim.x) {
-    int j = e / HD, d = e % HD, ka = w * WQ - CTX + j;
-    bool ok = ka >= 0 && ka < N;
-    sk[j][d] = ok ? qkv[(base + ka) * 3 * D + D + h * HD + d] : 0.f;
-    sv[j][d] = ok ? qkv[(base + ka) * 3 * D + 2 * D + h * HD + d] : 0.f;
-  }
-  for (int j = threadIdx.x; j < WK; j += blockDim.x) { int ka = w * WQ - CTX + j; sm[j] = ka >= 0 && ka < N && pad[ka]; }
-  __syncthreads();
-  const size_t qa = base + w * WQ + i;
-  float q[HD];
-  const float scale = rsqrtf((float)HD);
-  for (int d = 0; d < HD; ++d) q[d] = (qkv[qa * 3 * D + h * HD + d] + qBias[h * HD + d]) * scale;
-  const float* b = bias + (((size_t)w * H + h) * WQ + i) * WK;
-  float mx = -INFINITY, sum = 0, acc[HD];
-  for (int d = 0; d < HD; ++d) acc[d] = 0;
-  for (int j = 0; j < WK; ++j) {
-    float l = 0; for (int d = 0; d < HD; ++d) l += q[d] * sk[j][d];
-    l = sm[j] ? l + b[j] : NEG_INF;
-    float nm = fmaxf(mx, l), f = expf(mx - nm), e = expf(l - nm);
-    sum = sum * f + e;
-    for (int d = 0; d < HD; ++d) acc[d] = acc[d] * f + e * sv[j][d];
-    mx = nm;
-  }
-  for (int d = 0; d < HD; ++d) out[qa * D + h * HD + d] = acc[d] / sum;
-}
+
 
 // ...the same with four lanes a query, each a quarter of the 128 keys (its own online softmax), merged by shuffles:
 // 128 threads a (window, head) block where the form above has 32 - 9.5 ms of an 82 ms step at 494 tokens.

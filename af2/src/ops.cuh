@@ -563,23 +563,6 @@ inline void attention(int D, const float* q, const float* k, const float* v, con
     }
   } else { fprintf(stderr, "attention: no kernel for head width %d\n", D); exit(1); }
 }
-// add the gate's bias [H*D] to g, a [rows, H*D] block with row stride `ld`
-__global__ void addStridedBiasK(float* __restrict__ g, const float* __restrict__ b, size_t rows, int W, int ld) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((W & 3) == 0 && (ld & 3) == 0 && (((uintptr_t)g | (uintptr_t)b) & 15) == 0) {
-    int w4 = W >> 2, ld4 = ld >> 2;
-    size_t n4 = rows * (size_t)w4;
-    if (t < n4) {
-      size_t r = (n4 <= UINT32_MAX) ? (unsigned)t / (unsigned)w4 : t / (size_t)w4;
-      int c4 = (int)(t - r * (size_t)w4);
-      float4 gv = reinterpret_cast<const float4*>(g)[r * ld4 + c4];
-      float4 bv = __ldg(reinterpret_cast<const float4*>(b) + c4);
-      reinterpret_cast<float4*>(g)[r * ld4 + c4] = make_float4(gv.x + bv.x, gv.y + bv.y, gv.z + bv.z, gv.w + bv.w);
-    }
-    return;
-  }
-  if (t < rows * W) g[(t / W) * ld + t % W] += __ldg(b + t % W);
-}
 
 // ---------------------------------------------------------------- global (column) attention
 // AF2's MSAColumnGlobalAttention core for one column b (a block a column): the query the masked
@@ -762,11 +745,6 @@ __global__ void globalGateK(const float* __restrict__ avg, const float* __restri
   int w = (int)(t % W); size_t b = t / W / n;
   float gv = gate[t] + (gBias ? __ldg(gBias + w) : 0.f);
   out[t] = avg[b * W + w] / (1.f + __expf(-gv));
-}
-
-__global__ void scaleRowsK2(float* x, const float* mask, size_t rows, int C) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < rows * C) x[t] *= mask[t / C];
 }
 
 // ---------------------------------------------------------------- checks

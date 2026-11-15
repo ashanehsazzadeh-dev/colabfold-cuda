@@ -1,7 +1,7 @@
 """AlphaFold 2's weights for the native CUDA port, as af3-any-model's JAX AF2 loads them.
 
-    ~/.venv-lfjax/bin/python af2/export_weights.py --model model_1_ptm \
-        --reference /tmp/claude-1000/ref --out af2/weights-model_1_ptm
+    <python with af3-any-model> af2/export_weights.py --model model_1_ptm \
+        --params <params dir> --reference <af3-any-model checkout> --out af2/weights-model_1_ptm
 
 ONE GRAPH: the reference runs every AF2 checkpoint on the MULTIMER network, converting a monomer's
 params at load (alphafold3/af2/convert.py, verified bit-exact against the retired monomer graph), so
@@ -25,8 +25,8 @@ import numpy as np
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="model_1_ptm")
-    parser.add_argument("--params", default=os.path.expanduser("~/lfjax/af2_params"))
-    parser.add_argument("--reference", default="/tmp/claude-1000/ref")
+    parser.add_argument("--params", required=True, help="DeepMind's AF2 parameters (params_model_*.npz)")
+    parser.add_argument("--reference", required=True, help="a checkout of the reference (af3-any-model)")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     sys.path[:0] = [os.path.join(args.reference, "dev", "oracles")]

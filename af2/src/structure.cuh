@@ -28,16 +28,6 @@ __global__ void identityRigidK(float* r, int L) {
   for (int k = 0; k < 12; ++k) x[k] = 0;
   x[0] = x[4] = x[8] = 1;
 }
-// points [L, H*3*P] from the projection (per head: x[0:P] y[P:2P] z[2P:3P]) -> global [L, H, P, 3]
-__global__ void pointsToGlobalK(const float* proj, const float* rig, float* out, int L, int Hh, int Pp) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)L * Hh * Pp) return;
-  int p = (int)(t % Pp); size_t r = t / Pp; int h = (int)(r % Hh); int i = (int)(r / Hh);
-  const float* s = proj + (size_t)i * Hh * 3 * Pp + h * 3 * Pp;
-  float loc[3] = {s[p], s[Pp + p], s[2 * Pp + p]}, g[3];
-  rapply(rig + i * 12, loc, g);
-  for (int a = 0; a < 3; ++a) out[t * 3 + a] = g[a];
-}
 // IPA logits -> attention weights, a warp a (query, head): logits[q, k, h] then softmax over k
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 __global__ void __launch_bounds__(256, 3)

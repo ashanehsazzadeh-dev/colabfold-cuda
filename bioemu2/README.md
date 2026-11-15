@@ -3,7 +3,8 @@
 A native CUDA/cuBLAS BioEmu2 (microsoft/bioemu2, checkpoint `bioemu2-preview`, MIT), held stage by stage to
 af3-any-model's port (`network/bioemu2.py` on its colab branch, itself held to the vendor at 0.000 A) on the same
 input. It reads af3-any-model's own blob (`diffuser/~/bioemu2`: the vendor's PyTorch names and `(out, in)`
-layouts), and its input is `shared/bioemu2/featurise.js` - the page's featuriser - through `export_input.mjs`.
+layouts), and its input comes from the native featuriser (`cpp/featurise`, `bioemu2-featurise`; LocalFold's page featuriser,
+`shared/bioemu2/featurise.js`, byte for byte). Steering runs here too: `--sampler=edm_gd|edm_fk|edm_fkc`.
 
 It runs:
 - the input embedder: per-atom features and the windowed atom pair, three sliding-window conditioned layers
@@ -28,11 +29,11 @@ bash build.sh bioemu2                     # the binary for this GPU
 ./cf-bioemu2 --out=out.pdb --sequence=GWSTELEKHREEL... --samples=8 --steps=200 --seed=3
 ```
 
-It featurises into a scratch directory and folds with `--fast`; the int8 weights (490 MB) are fetched once into
+It featurises into a scratch directory and folds (on the fast path unless `--exact`); the int8 weights (490 MB) are fetched once into
 `~/.cache/localfold/af3am-bioemu2` (`cpp/featurise/fetch-weights bioemu2`, pinned in fetch.h) unless `--weights=<dir>`
 names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle).
 
-| input flag (export_input.mjs) | |
+| input flag (the native featuriser's) | |
 |---|---|
 | `--job=<json>` / `--sequence=A:B` | an AlphaFold 3 job (protein, RNA, DNA, CCD and SMILES ligands, modified residues, declared bonds, inline MSAs) |
 | `--mode=equilibrium` | sample the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
@@ -47,7 +48,9 @@ names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle)
 | `--step-scale=S` | the mode's | |
 | `--exact` | off | float32 throughout - the oracle's arm; the default is the fast path (f16/bf16 tensor cores; `--fast` is still accepted) |
 | `--serve=<dir>` | | stay resident (common.cuh's serveJobs), each `<id>.job` an input dir and flags |
-| `--oracle=<dir>` | | `oracle_input.mjs`'s conversion of a `tools/oracle/dump_bioemu2.py` dump: every stage's relRMS |
+| `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers; the steered three read the input's steering tables (featurised with `--steering`) |
+| `--potentials=<yaml>` | the vendor's | steering potentials, as the vendor's flag |
+| `--oracle=<dir>` | | `oracle_input.py`'s conversion of a reference dump: every stage's relRMS |
 
 Outputs for `--out=fold.pdb`: `fold.pdb` (sample 0), `fold_sample-<k>.pdb`, `fold_confidences.json` (contact
 probabilities, token chain/residue ids, null confidences), `fold_summary_confidences.json`.
@@ -116,13 +119,5 @@ against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 
 
 ## Not done
 
-- **Steering** (`edm_gd`, `edm_fk`, `edm_fkc`) and the physicality report. `sampler.cuh` steps all particles
-  together and carries a `StepHook` (`guide` on the denoised estimates, `resample` over states and companions) at
-  exactly the seams the reference's steered samplers need; `edm_fkc` also needs the denoiser's VJP, which this port
-  does not have.
-- **The native featuriser and the worker**: `export_input.mjs` is the input path. The C++ twin
-  (`cpp/featurise/bioemu2_features.h`) produces the same named arrays, so the native path is a serialisation of
-  them into these entries (the list at the top of `export_input.mjs`, plus `pdb.template` and
-  `confidence.template.json`).
 - The token attention is cuBLAS (per sample, a softmax kernel between): ~10 ms of a 58 ms step at 494 tokens.
   BioEmu2's token heads are 48 wide, which none of af3's flash kernels take.

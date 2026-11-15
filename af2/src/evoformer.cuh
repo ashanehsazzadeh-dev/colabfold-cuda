@@ -50,21 +50,7 @@ inline const float* pairAdvance(const float* p, size_t elems) {
 }
 
 // ---------------------------------------------------------------- the embedder
-// pseudo-beta (CB; CA for glycine) from atom37 positions, then the 15-bin distogram AF2 recycles
-__global__ void prevDgramK(const float* pos37, const int* aatype, float* out, int L) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)L * L) return;
-  int i = (int)(t / L), j = (int)(t % L);
-  auto pb = [&](int r, int k) { int a = aatype[r] == 7 ? 1 : 3; return pos37[((size_t)r * 37 + a) * 3 + k]; };
-  float d2 = 0;
-  for (int k = 0; k < 3; ++k) { float d = pb(i, k) - pb(j, k); d2 += d * d; }
-  for (int b = 0; b < 15; ++b) {
-    float lo = 3.25f + (20.75f - 3.25f) * b / 14.f;
-    float lower = lo * lo;
-    float upper = b + 1 < 15 ? (3.25f + (20.75f - 3.25f) * (b + 1) / 14.f) * (3.25f + (20.75f - 3.25f) * (b + 1) / 14.f) : 1e8f;
-    out[t * 15 + b] = (d2 > lower && d2 < upper) ? 1.f : 0.f;
-  }
-}
+
 __global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-hot 20 (X as V), a zero 21st
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * 21) return;
@@ -163,13 +149,6 @@ inline const float* pairF32(const float* pair, size_t n) {
   float* f = scratch<float>("p16.view", n);
   pairBf16ToF32K<<<blocks((n + 3) / 4), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(pair), f, n);
   return f;
-}
-template <class PT = float>
-__global__ void pairOuterSumK(float* pair, const float* left, const float* right, int L, int C) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)L * L * C) return;
-  int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / L), j = (int)(ij % L);
-  pairSt<PT>(pair, t, left[(size_t)i * C + c] + right[(size_t)j * C + c]);
 }
 __global__ void msaEmbedAddK(float* __restrict__ msa, const float* __restrict__ bias, const int* __restrict__ aatype,
                              const float* __restrict__ wP1d, const float* __restrict__ bP1d,

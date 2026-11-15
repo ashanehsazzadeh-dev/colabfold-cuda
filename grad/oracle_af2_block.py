@@ -1,6 +1,6 @@
 """One AlphaFold 2 Evoformer block's forward AND its gradient, from af3-any-model's JAX AF2, in float64.
 
-    ~/.venv-lfjax/bin/python grad/oracle_af2_block.py --out grad/data/af2-block \
+    <python with af3-any-model> grad/oracle_af2_block.py --out grad/data/af2-block \
         [--extra] [--opm-last] [--L 37 --S 5] [--model model_1_multimer_v3] [--block 0]
 
 The reference every CUDA backward in grad/af2 is held to. One EvoformerIteration (the main stack's, or with
@@ -29,8 +29,8 @@ def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--out", required=True)
   ap.add_argument("--model", default="model_1_multimer_v3")
-  ap.add_argument("--params", default=os.path.expanduser("~/lfjax/af2_params"))
-  ap.add_argument("--reference", default=os.path.expanduser("~/lfjax/branch_src"))
+  ap.add_argument("--params", required=True, help="DeepMind's AF2 parameters (params_model_*.npz)")
+  ap.add_argument("--reference", required=True, help="a checkout of the reference (af3-any-model)")
   ap.add_argument("--block", type=int, default=0)
   ap.add_argument("--extra", action="store_true")
   ap.add_argument("--opm-last", action="store_true")

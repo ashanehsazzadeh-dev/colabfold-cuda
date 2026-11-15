@@ -1,3 +1,6 @@
 weights*/
 data*/
 *.o
+# a fold's output
+*.pdb
+*_confidences.json

@@ -516,23 +516,6 @@ __global__ void widenK(const T* __restrict__ x, float* __restrict__ y, size_t n)
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) y[i] = (float)x[i];
 }
-// y += x, but only where the row's mask is set (a masked row must stay exactly zero).
-__global__ void addIntoMaskedK(float* __restrict__ y, const float* __restrict__ x,
-                               const float* __restrict__ mask, size_t rows, int C) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)C) return;
-  if (mask && mask[i / C] == 0.f) return;
-  y[i] += x[i];
-}
-// `z += a * sigmoid(b)` on the live pairs - the triangle's output gate and the residual it feeds.
-__global__ void mulSigmoidAddK(const float* __restrict__ a, const float* __restrict__ b,
-                               const float* __restrict__ pairMask, float* __restrict__ z,
-                               size_t rows, int C) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)C) return;
-  if (pairMask && pairMask[i / C] == 0.f) return;
-  z[i] += a[i] * (1.f / (1.f + __expf(-b[i])));
-}
 // As above, with the gate read CHANNEL-MAJOR: it comes out of the triangle's fused projection in
 // plane layout, and an index is cheaper than the GEMM that producing it separately would cost.
 template <class TA, class T, class TZ>
@@ -547,33 +530,6 @@ __global__ void mulSigmoidAddPlaneGateK(const TA* __restrict__ a, const T* __res
   z[i] = (TZ)((float)z[i] + (float)a[i] * (1.f / (1.f + __expf(-g))));
 }
 
-template <class TA, class T, class TZ>
-__global__ void mulSigmoidAddGateK(const TA* __restrict__ a, const T* __restrict__ gate,
-                                   const float* __restrict__ pairMask, TZ* __restrict__ z,
-                                   size_t rows, int C) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)C) return;
-  if (pairMask && pairMask[i / C] == 0.f) return;
-  z[i] = (TZ)((float)z[i] + (float)a[i] * (1.f / (1.f + __expf(-(float)gate[i]))));
-}
-template <class T>
-__global__ void mulSigmoidAddGate4K(const float4* __restrict__ a, const T* __restrict__ gate,
-                                    const float* __restrict__ pairMask, float4* __restrict__ z,
-                                    size_t rows, int C4) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)C4) return;
-  if (pairMask && pairMask[i / C4] == 0.f) return;
-  const float4 aa = a[i];
-  float4 zz = z[i];
-  float g[4];
-  #pragma unroll
-  for (int k = 0; k < 4; ++k) g[k] = (float)gate[4 * i + k];
-  zz.x += aa.x / (1.f + __expf(-g[0]));
-  zz.y += aa.y / (1.f + __expf(-g[1]));
-  zz.z += aa.z / (1.f + __expf(-g[2]));
-  zz.w += aa.w / (1.f + __expf(-g[3]));
-  z[i] = zz;
-}
 // The same for the gated add. The gate stays a strided read - that is the layout the fused
 // projection produces and the short form keeps - but x, z and the sigmoid go four at a time.
 template <class TA4, class T>
@@ -589,26 +545,6 @@ __global__ void mulSigmoidAddPlaneGate4HK(const TA4* __restrict__ a, const T* __
   float g[4];
   #pragma unroll
   for (int k = 0; k < 4; ++k) g[k] = (float)gPlanes[(size_t)(c0 + k) * rows + p];
-  float2 lo = __half22float2(z[2 * i]), hi = __half22float2(z[2 * i + 1]);
-  lo.x += aa.x / (1.f + __expf(-g[0]));
-  lo.y += aa.y / (1.f + __expf(-g[1]));
-  hi.x += aa.z / (1.f + __expf(-g[2]));
-  hi.y += aa.w / (1.f + __expf(-g[3]));
-  z[2 * i] = __floats2half2_rn(lo.x, lo.y);
-  z[2 * i + 1] = __floats2half2_rn(hi.x, hi.y);
-}
-
-template <class TA4, class T>
-__global__ void mulSigmoidAddGate4HK(const TA4* __restrict__ a, const T* __restrict__ gate,
-                                     const float* __restrict__ pairMask, __half2* __restrict__ z,
-                                     size_t rows, int C4) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * (size_t)C4) return;
-  if (pairMask && pairMask[i / C4] == 0.f) return;
-  const float4 aa = quad(a, i);
-  float g[4];
-  #pragma unroll
-  for (int k = 0; k < 4; ++k) g[k] = (float)gate[4 * i + k];
   float2 lo = __half22float2(z[2 * i]), hi = __half22float2(z[2 * i + 1]);
   lo.x += aa.x / (1.f + __expf(-g[0]));
   lo.y += aa.y / (1.f + __expf(-g[1]));
@@ -636,34 +572,6 @@ inline void mulSigmoidAddPlaneGate(const TA* a, const T* gPlanes, const float* p
   }
   mulSigmoidAddPlaneGateK<TA, T, TZ><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(
       a, gPlanes, pairMask, z, rows, C);
-}
-
-template <class TA, class T, class TZ>
-inline void mulSigmoidAddGate(const TA* a, const T* gate, const float* pairMask, TZ* z,
-                              size_t rows, int C) {
-  constexpr size_t align = std::is_same_v<TA, float> ? 15 : 7;
-  if constexpr (std::is_same_v<TZ, float> && std::is_same_v<TA, float>) {
-    if ((C & 3) == 0 && ((((uintptr_t)a | (uintptr_t)z) & 15) == 0)) {
-      mulSigmoidAddGate4K<T><<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
-          (const float4*)a, gate, pairMask, (float4*)z, rows, C >> 2);
-      return;
-    }
-  }
-  if constexpr (std::is_same_v<TZ, half>) {
-    // The dense-gate form of the kernel above: the gate is row-major here, so it reads four in a row.
-    if ((C & 3) == 0 && ((uintptr_t)a & align) == 0 && ((uintptr_t)z & 7) == 0) {
-      if constexpr (std::is_same_v<TA, float>) {
-        mulSigmoidAddGate4HK<float4, T><<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
-            (const float4*)a, gate, pairMask, (__half2*)z, rows, C >> 2);
-      } else {
-        mulSigmoidAddGate4HK<__half2, T><<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
-            (const __half2*)a, gate, pairMask, (__half2*)z, rows, C >> 2);
-      }
-      return;
-    }
-  }
-  mulSigmoidAddGateK<TA, T, TZ><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(a, gate, pairMask, z,
-                                                                              rows, C);
 }
 
 // `x = relu(x + bias)` - the pair transition's up projection, whose bias was its own launch.
@@ -790,21 +698,7 @@ inline void linearPlanes(const T* X, T* Y, size_t rows, int in, int out, const s
 }
 
 // ---------------------------------------------------------------- channel planes
-//
-// `[pair][channel]` <-> `[channel][pair]`.
-//
-// 🔴 THE TRIANGLE'S CONTRACTION CANNOT READ THE INTERLEAVED FORM, AND THE FAILURE IS SILENT. A
-// column-major GEMM operand's column must be contiguous; in `[i][k][C]` the elements a channel's
-// matrix needs are `C` apart, so handing cuBLAS `lda = C` makes it read a column out of the WRONG
-// channels and return a full tensor of plausible numbers. One `n x n` plane a channel is why AF3's
-// pairtrack transposes before it contracts, and this is that transpose.
-__global__ void toPlanesK(const float* __restrict__ in, float* __restrict__ out, size_t pairs, int C) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= pairs * (size_t)C) return;
-  size_t p = i / C;
-  int c = (int)(i - p * C);
-  out[(size_t)c * pairs + p] = in[i];
-}
+
 // The triangle's gating, in plane layout and in one launch: `a = aP * sigmoid(aG) * mask` and
 // `b = bP * sigmoid(bG) * mask`, reading the four quarters of one fused projection and writing over
 // the first and third. Replaces two sigmoid-multiplies, two mask passes and two transposes.
@@ -862,14 +756,6 @@ inline void gatePlanes(T* p, const float* pairMask, size_t pairs, int cH, size_t
     }
   }
   gatePlanesK<T><<<blocks(pairs * (size_t)cH), 256, 0, STREAM>>>(p, pairMask, pairs, cH, stride);
-}
-
-__global__ void fromPlanesK(const float* __restrict__ in, float* __restrict__ out, size_t pairs, int C) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= pairs * (size_t)C) return;
-  size_t p = i / C;
-  int c = (int)(i - p * C);
-  out[i] = in[(size_t)c * pairs + p];
 }
 
 // 🔴 AND FUSING THAT TRANSPOSE INTO THE LayerNorm THAT FOLLOWS IT WAS MEASURED AND IS WORSE: 66.5 ->

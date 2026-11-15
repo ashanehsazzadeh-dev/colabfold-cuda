@@ -118,26 +118,6 @@ __global__ void channelsTBf(const X* __restrict__ x, const bf* __restrict__ y, v
     }
   }
 }
-__global__ void mergeGateBwdTBf(const bf* __restrict__ dab, const bf* __restrict__ proj, const bf* __restrict__ gate,
-                                const real* __restrict__ mask, bf* __restrict__ dproj, bf* __restrict__ dgp,
-                                size_t rows, int C2, bool inter) {
-  __shared__ float tile[32][33];
-  const size_t r0 = (size_t)blockIdx.x * 32;
-  const int c0 = blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
-  for (int k = ty; k < 32; k += 8) {
-    int c = c0 + k; size_t r = r0 + tx;
-    if (r < rows && c < C2) tile[tx][k] = bfv(dab[(size_t)planeOf(c, C2, inter) * rows + r]);
-  }
-  __syncthreads();
-  for (int k = ty; k < 32; k += 8) {
-    size_t r = r0 + k; int c = c0 + tx;
-    if (r >= rows || c >= C2) continue;
-    size_t i = r * C2 + c;
-    const float d = tile[k][tx], sg = bfv(gate[i]);
-    bfs(dproj + i, mask ? d * sg * mask[r] : d * sg);
-    bfs(dgp + i, d * bfv(proj[i]) * sg * (1.f - sg));
-  }
-}
 // BF16, after bindcraft2's projGateK: the projection, its gate and the output gate are one packed GEMM into
 // pre [rows, P] (P = 2I + 2I + C; their biases in its epilogue), then one pass masks the projection, takes both
 // sigmoids in place and writes the gated a, b channel-major. pre is the save: [proj masked | sigmoid gate | sigmoid
@@ -277,10 +257,6 @@ __global__ void outGateBwdLdBfK(const DY* dy, const bf* a, const bf* og, bf* da,
   if (threadIdx.y || c >= C) return;
   for (int y = 1; y < 8; ++y) acc += part[y][threadIdx.x];
   atomicAdd(gGating + c, acc);
-}
-__global__ void mulLdBfK(real* y, const bf* g, size_t rows, int C, int P) {   // y[r, c] *= g[r * P + c]
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < rows * C) y[t] *= bfv(g[(t / C) * P + t % C]);
 }
 __global__ void gateSigCopyBfK(const bf* __restrict__ x, int ldx, bf* __restrict__ y, int ldy, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;   // y[r, c] = sigmoid(x[r, c])

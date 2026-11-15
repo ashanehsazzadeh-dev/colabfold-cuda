@@ -142,7 +142,4 @@ struct GradCheck {
   }
 };
 
-// sum(out * ct) in double, for a loss closure
-inline double lossDot(const real* out, const real* ct, size_t n) { return dot(out, ct, n); }
-
 }  // namespace grad

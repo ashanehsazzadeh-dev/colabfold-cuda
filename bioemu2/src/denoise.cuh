@@ -302,11 +302,6 @@ inline void freeDenoiser(Denoiser& d) {
   d = Denoiser{};
 }
 
-// r = x c_in on real atoms
-__global__ void scaleMaskedK(const float* x, const int* mask, float* r, size_t N, float s) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < N * 3) r[t] = mask[t / 3] ? x[t] * s : 0.f;
-}
 // out = [tokens_to_atoms(a) | q] (s_to_q's input) or [centre(q) | a] (q_to_s's)
 __global__ void edmOutK(const float* x, const float* out, float* d, size_t n, float skip, float cout) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -315,19 +310,6 @@ __global__ void edmOutK(const float* x, const float* out, float* d, size_t n, fl
 __global__ void cosEmbedK(const float* w, const float* b, float* out, float t, int n) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   if (k < n) out[k] = fastCosF(2.f * (float)M_PI * (t * w[k] + b[k]));
-}
-__global__ void scaledAddK(float* __restrict__ y, const float* __restrict__ x, float s, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((n & 3) == 0 && (((uintptr_t)y | (uintptr_t)x) & 15) == 0) {
-    size_t n4 = n >> 2;
-    if (t < n4) {
-      float4 yv = reinterpret_cast<const float4*>(y)[t];
-      float4 xv = __ldg(reinterpret_cast<const float4*>(x) + t);
-      reinterpret_cast<float4*>(y)[t] = make_float4(yv.x + s * xv.x, yv.y + s * xv.y, yv.z + s * xv.z, yv.w + s * xv.w);
-    }
-    return;
-  }
-  if (t < n) y[t] += s * x[t];
 }
 
 

@@ -342,43 +342,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
 }
 
 // ---------------------------------------------------------------- the transformer
-// softmax over keys of logits[h][i][j] * scale + mask + pairLogits[h][i][j], in place
-__global__ void tokenSoftmaxK(float* logits, const float* pairLogits, const float* mask, int n, float scale) {
-  size_t rowId = blockIdx.x;
-  float* L = logits + rowId * n; const float* B = pairLogits + rowId * n;
-  __shared__ float red[32];
-  float mx = -INFINITY;
-  for (int j = threadIdx.x; j < n; j += blockDim.x) {
-    float v = L[j] * scale + 1e9f * (mask[j] - 1.f) + B[j]; L[j] = v; mx = fmaxf(mx, v);
-  }
-  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = mx;
-  __syncthreads();
-  if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : -INFINITY;
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o)); if (threadIdx.x == 0) red[0] = v; }
-  __syncthreads(); mx = red[0]; __syncthreads();
-  float s = 0;
-  for (int j = threadIdx.x; j < n; j += blockDim.x) { float e = expf(L[j] - mx); L[j] = e; s += e; }
-  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x / 32] = s;
-  __syncthreads();
-  if (threadIdx.x < 32) { float v = threadIdx.x < blockDim.x / 32 ? red[threadIdx.x] : 0.f;
-    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o); if (threadIdx.x == 0) red[0] = v; }
-  __syncthreads();
-  float inv = 1.f / red[0];
-  for (int j = threadIdx.x; j < n; j += blockDim.x) L[j] *= inv;
-}
-__global__ void gateFromQkvgK(float* o, const float* qkvg, int n, int Wd) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)n * Wd) return;
-  size_t i = t / Wd; int c = (int)(t % Wd);
-  o[t] *= sigm(qkvg[i * 4 * Wd + 3 * Wd + c]);
-}
-__global__ void addQBiasF32K(float* qkvg, const float* b, int n, int Wd) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)n * Wd) return;
-  qkvg[(t / Wd) * 4 * Wd + (t % Wd)] += b[t % Wd];
-}
+
 // LN without affine, two-pass variance, to T
 template <class TO>
 __global__ void __launch_bounds__(256, 8)
@@ -509,24 +473,6 @@ __global__ void adaLnStridedTK(const float* x, const float* scale, const float* 
   float inv = rsqrtf(v / C + ADA_EPS);
   for (int c = lane; c < C; c += 32)
     out[row * C + c] = fromF<TO>(ADA(scale[row * ld + c]) * ((xr[c] - mean) * inv) + shift[row * ld + c]);
-}
-// sigmoid(scale) * LN(x) + shift with scale/shift read at a row stride (a column slice)
-template <bool RAW = false>
-__global__ void adaLnStridedK(const float* x, const float* scale, const float* shift, int ld, float* out,
-                              size_t rows, int C) {
-  size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  int lane = threadIdx.x & 31;
-  if (row >= rows) return;
-  const float* xr = x + row * C;
-  float s = 0;
-  for (int c = lane; c < C; c += 32) s += xr[c];
-  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float mean = s / C, v = 0;
-  for (int c = lane; c < C; c += 32) { float d = xr[c] - mean; v += d * d; }
-  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-  float inv = rsqrtf(v / C + ADA_EPS);
-  for (int c = lane; c < C; c += 32)
-    out[row * C + c] = ADA(scale[row * ld + c]) * ((xr[c] - mean) * inv) + shift[row * ld + c];
 }
 // One row a block: act += y * sigmoid(gate) (if y), then out = sigmoid(scale) * LN(act) + shift,
 // scale/shift/gate read at their row strides. Fuses a residual add with the next adaptive LN.
@@ -778,10 +724,6 @@ __global__ void addGatedStridedK(float* x, const TI* y, const TI* gate, int ld, 
   float v = x[t] + toF(y[t]) * sigm(toF(gate[(size_t)pr * ld + c]));
   if (y2) v += toF(y2[t]) * sigm(toF(gate2[(size_t)pr * ld + c]));
   x[t] = v;
-}
-// x[k * n + i] += v[i] for every sample k (n elements a sample)
-__global__ void addBroadcastK(float* __restrict__ x, const float* __restrict__ v, size_t n, size_t total) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (t < total) x[t] += v[t % n];
 }
 // out[k * n + i] = src[k * n + i] + v[i] (fused copy + broadcast add)
 __global__ void copyAddBroadcastK(const float* __restrict__ src, const float* __restrict__ v,
@@ -1478,12 +1420,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 }
 
 // ---------------------------------------------------------------- the decoder
-__global__ void broadcastTokensK(const float* proj, float* perAtom, int tokens, int dense, int C) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)tokens * dense * C) return;
-  int c = (int)(t % C); size_t ta = t / C; int token = (int)(ta / dense);
-  perAtom[t] = proj[(size_t)token * C + c];
-}
+
 // act[q] = (t2q.mask[q] ? proj[token of t2q.idx[q]] : 0) + skip[q], times the query's mask - what
 // broadcastTokensK, convert(t2q, ...) and addSkipMaskK computed in three passes
 template <class TO = float, bool RAW = false>
@@ -1610,10 +1547,6 @@ maskLnProject3K(const float* __restrict__ act, const float* __restrict__ qMask, 
     y0 += __shfl_xor_sync(~0u, y0, o); y1 += __shfl_xor_sync(~0u, y1, o); y2 += __shfl_xor_sync(~0u, y2, o);
   }
   if (lane == 0) { upd[row * 3] = y0; upd[row * 3 + 1] = y1; upd[row * 3 + 2] = y2; }
-}
-__global__ void addSkipMaskK(float* act, const float* skip, const float* mask, size_t rows, int C, size_t period) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < rows * C) act[t] = (act[t] + skip[t]) * mask[(t / C) % period];
 }
 struct DecoderCache { std::vector<AtomBlockCache> blocks; int C, heads, D, perToken; };
 inline DecoderCache prepareDecoder(const EncoderOut& enc) {

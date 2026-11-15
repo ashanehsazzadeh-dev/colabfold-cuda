@@ -8,6 +8,9 @@ cpp/featurise/msa-search
 cpp/featurise/standalone.o
 cpp/featurise/*.stamp
 cpp/featurise/*.building
+# the rfd4p featuriser's probes (build.sh)
+cpp/rfd4p/featurise/assign-probe
+cpp/rfd4p/featurise/superpose-probe
 
 # what a checkout may keep beside the code (bundles a tool exports or is handed, oracle dumps):
 # the published bundles, af3-any-model's blobs, wwPDB's dictionary, oracle dumps

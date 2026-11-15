@@ -349,14 +349,6 @@ __global__ void interChainLogitsChunkK(float* chunk, const float* inter, const i
   size_t ij = r0 + t / bins; int i = (int)(ij / n), j = (int)(ij % n);
   if (asym[i] != asym[j]) chunk[t] = inter[t];
 }
-// the same over pairs [r0, r0 + cnt) of logits, from a chunk of inter-chain logits
-__global__ void interChainLogitsRowsK(float* logits, const float* inter, const int* asym, int n, int bins, size_t r0,
-                                      size_t cnt) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= cnt * bins) return;
-  size_t ij = r0 + t / bins; int i = (int)(ij / n), j = (int)(ij % n);
-  if (asym[i] != asym[j]) logits[r0 * bins + t] = inter[t];
-}
 __global__ void interChainLogitsK(float* logits, const float* inter, const int* asym, int n, int bins) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * n * bins) return;

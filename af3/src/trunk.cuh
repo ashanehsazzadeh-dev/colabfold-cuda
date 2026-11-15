@@ -41,9 +41,6 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
   size_t gw = std::is_same_v<T, half> && (C & 7) == 0 && rows * (C >> 3) < (1ull << 32) ? rows * (C >> 3) : rows * C;
   scaleRowsK<T><<<blocks(gw), 256, 0, STREAM>>>(x, mask, rows, C, y);
 }
-__global__ void addDiffK(float* acc, const float* work, const float* base, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) acc[i] += work[i] - base[i];
-}
 // chai-1's PARALLEL pair track (af3-any-model modules.py, PairFormerIteration under chai): every update reads the
 // stage's input z0 and they are summed, z = z0 + f1(z0) + f2(z0) + ..., where AlphaFold 3 applies them one after
 // another. Each update after the first reads a copy of z0 and adds its residual into the pair (pairtrack.cuh's
@@ -1548,19 +1545,6 @@ __global__ void keyMaskK(const float* msaMask, float* keyMask, int S, int n) {
   int j = blockIdx.x * blockDim.x + threadIdx.x; if (j >= n) return;
   float m = 0; for (int s = 0; s < S; ++s) m = fmaxf(m, msaMask[(size_t)s * n + j]);
   keyMask[j] = m;
-}
-// v [s][j][h*d+e] -> [h][j][s][e]
-template <class T>
-__global__ void castK(const float* in, T* out, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) out[i] = fromF<T>(in[i]);
-}
-// rows of `cols` floats into rows of `ld` (the padding zero)
-template <class T>
-__global__ void castRowsPadK(const float* in, T* out, size_t rows, int cols, int ld) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= rows * ld) return;
-  int c = (int)(t % ld); size_t r = t / ld;
-  out[t] = fromF<T>(c < cols ? in[r * cols + c] : 0.f);
 }
 template <class T>
 __global__ void msaVToHeadsK(const T* v, T* out, int S, int n, int heads, int d, int np) {

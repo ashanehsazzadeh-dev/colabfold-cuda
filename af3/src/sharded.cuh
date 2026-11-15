@@ -138,7 +138,6 @@ inline PeerPlanes peerPlanes(const mg::Shared& a, const mg::Shared* b, int n) {
   }
   return pp;
 }
-__device__ __forceinline__ int ownerOf(const PeerPlanes& pp, int i) { int r = 0; while (r + 1 < pp.world && i >= pp.lo[r + 1]) ++r; return r; }
 // ...the operands exchanged e4m3 (LOCALFOLD_MG_FP8_EXCHANGE=1: half the bytes of the largest exchange there is) and
 // widened to bf16 here for the GEMM - 8 values a thread, vecs8 = np / 8 a row
 __device__ __forceinline__ uint4 widen8(uint2 s) {

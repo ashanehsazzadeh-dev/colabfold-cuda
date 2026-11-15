@@ -710,11 +710,6 @@ inline LF_TLS int FUSED_WIDE_MIN_TOKENS = getenv("LOCALFOLD_WIDE_MIN") ? atoi(ge
 // one block an SM there and once lost to the unfused path (262 tokens: trunk 2160 against 1925 ms, 3360 against 2821);
 // re-measured 2026-10-07 on the kernels as they stand, each wins on its own - see README, "The wider pair tracks"
 inline const bool FUSED_WIDER = !getenv("LOCALFOLD_NO_WIDER");
-constexpr size_t wideTriInSmem(int C) { return (size_t)128 * (C + 8) * 2; }                       // 8 warps
-constexpr size_t wideTriOutSmem(int C) { return (size_t)C * 65 * 4 + 2 * 64 * 4; }               // 4 warps
-constexpr size_t wideUpSmem(int C) {
-  return C == 384 ? transitionUpSmem<384, 8>() : C == 512 ? transitionUpSmem<512, 8>() : transitionUpSmem<256, 8>();
-}
 constexpr size_t wideUpFitsSmem(int C) {
   return C == 384 ? transitionUpSmem<384, 8, 16, 4>()
        : C == 512 ? transitionUpSmem<512, 8, 16, 8>() : transitionUpSmem<256, 8>();

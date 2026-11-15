@@ -181,7 +181,6 @@ inline void launch(int world) {
 
 // rows [begin, end) of n that rank r owns: the first n % world ranks take one row more
 inline int rowBegin(int n, int r) { int q = n / WORLD, m = n % WORLD; return r * q + std::min(r, m); }
-inline int rowEnd(int n, int r) { return rowBegin(n, r + 1); }
 
 struct Shared {
   void* local = nullptr; void* peer[MAX_RANKS] = {}; size_t bytes = 0; int world = 1;

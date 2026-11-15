@@ -333,10 +333,6 @@ inline void forEachParam(Block& b, const std::function<void(const std::string&, 
   lin("pair_transition/transition2", b.pairTrans.l2, 4 * Cz, Cz);
 }
 
-inline void allocBlock(Block& b) {
-  forEachParam(b, [&](const std::string& n, Param& p, size_t len) { allocParam(p, n, len); b.params.add(p); });
-}
-
 // AF2's apply_dropout on an update [A, B, C] in place: keep / (1 - rate), one draw per position with the broadcast
 // axis (per_row: A, per_column: B) dropped. trans: the update is held [B, A, C] (an ending-node or column
 // update before it is swapped back), its draws still those of [A, B, C]. The forward scales the update, the backward
@@ -385,10 +381,6 @@ struct BlockSave {
   real *pairOpm;                 // the pair after OPM when opm runs last
 };
 
-__global__ void copyK(real* d, const real* s, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) d[t] = s[t];
-}
 inline real* clone(const real* x, size_t n) {
   real* y = ARENA.get(n);
   GK(cudaMemcpyAsync(y, x, n * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));

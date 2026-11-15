@@ -176,32 +176,6 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed = 0) {
   return reinterpret_cast<float*>(base);
 }
 
-// rank 0's parked pair: every rank's rows copied into its pinned host memory (PARK_HOST, as EF2_Z16 parks the whole
-// pair - the confidence head reads it from there), every shared buffer given back, the others gone
-inline void pairOntoRank0HostEf2(int T, int C) {
-  const size_t row = (size_t)T * C * 2, whole = (size_t)T * row;
-  releaseScratch();
-  if (mg::RANK == 0 && PARK_HAVE < whole) {
-    if (PARK_HOST) CK(cudaFreeHost(PARK_HOST));
-    if (cudaMallocHost(&PARK_HOST, whole) != cudaSuccess) {
-      fprintf(stderr, "cannot pin %.2f GB of host memory for the gathered pair: this input needs more host RAM\n", whole / 1e9); exit(1);
-    }
-    PARK_HAVE = whole;
-  }
-  mg::fence();
-  if (mg::RANK == 0)
-    for (int r = 0; r < mg::WORLD; ++r) {
-      int a, e; sh::rowsOf(T, r, a, e); const int rn = sh::storedRows(T, r);
-      if (rn) CK(cudaMemcpyAsync((char*)PARK_HOST + (size_t)a * row, EF2_ZS->peer[r], (size_t)rn * row, cudaMemcpyDefault, STREAM));
-    }
-  CK(cudaStreamSynchronize(STREAM));
-  mg::fence();
-  mg::release({ "" }, mg::FINAL);
-  if (mg::RANK != 0) mg::leave();
-  mg::finish();
-  mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr;
-}
-
 // this rank's share in its own pinned host buffer through the sampler (which never reads it), and back - or kept on the
 // device where every rank has the room for it to stay through the sampler and the confidence head beside it: the head's
 // residual (a share's size) and the sharded triangle's whole form (its own estimate) past an eighth of the card. Parking was

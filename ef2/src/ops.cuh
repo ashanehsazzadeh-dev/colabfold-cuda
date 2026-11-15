@@ -121,17 +121,6 @@ inline void gemmHPre(const half* xh, const half* Wt, float* Y, size_t rows, int 
                   ldx ? ldx : in, &beta, Y, CUDA_R_32F, ldy ? ldy : out, CUBLAS_COMPUTE_32F,
                   CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
-inline void gemmHPreOutH(const half* xh, const half* Wt, half* Y, size_t rows, int in, int out, float beta = 0.f,
-                         float alpha = 1.f, int ldx = 0, int ldy = 0) {
-  if (alpha == 1.f && (out & 7) == 0 && (in & 7) == 0) {
-    ltGemm(xh, Wt, Y, true, rows, in, out, nullptr, false, beta, ldx, ldy);
-    return;
-  }
-  const float one = alpha;
-  CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one, Wt, CUDA_R_16F, out, xh, CUDA_R_16F,
-                  ldx ? ldx : in, &beta, Y, CUDA_R_16F, ldy ? ldy : out, CUBLAS_COMPUTE_32F,
-                  CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-}
 inline void gemmH(const float* X, const half* Wt, float* Y, size_t rows, int in, int out, float beta = 0.f,
                   float alpha = 1.f) {
   half* xh = scratch<half>("gemmh.x", rows * in);

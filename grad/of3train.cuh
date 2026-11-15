@@ -22,24 +22,6 @@
 
 namespace grad {
 
-__global__ void scaleAddK(real* __restrict__ acc, const real* __restrict__ g, real s, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) acc[t] += s * g[t];
-}
-__global__ void adamOf3K(real* __restrict__ w, const real* __restrict__ acc, real* __restrict__ m, real* __restrict__ v, size_t n,
-                         real lr, real b1, real b2, real eps, real c1, real c2, real inv) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= n) return;
-  const real g = acc[t] * inv;
-  const real mt = b1 * m[t] + (1 - b1) * g, vt = b2 * v[t] + (1 - b2) * g * g;
-  m[t] = mt; v[t] = vt;
-  w[t] -= lr * (mt / c1) / (sqrt(vt / c2) + eps);
-}
-__global__ void emaK(real* __restrict__ e, const real* __restrict__ w, real decay, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) e[t] -= (1 - decay) * (e[t] - w[t]);
-}
-
 // The optimiser's passes over EVERY parameter in one launch each (a chunk list of 16K-element pieces, a table of each
 // parameter's pointers): a launch a tensor was four kernels x 3,760 tensors a step - 15K launches, ~37 ms of a 256-token
 // step's GPU time in kernels of a few blocks, and the host's time to issue them. The arithmetic per element unchanged.

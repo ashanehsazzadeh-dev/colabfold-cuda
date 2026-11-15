@@ -74,20 +74,6 @@ __global__ void __launch_bounds__(1024) centroidK(const float* x, const float* m
     if (lane < 3) c[blockIdx.x * 3 + lane] = (lane == 0 ? a[0] : lane == 1 ? a[1] : a[2]) / (a[3] + 1e-6f);
   }
 }
-// rot = e0, e1, e2 (rows) and the translation, 12 a sample; noisy = augmented x + injected * noise
-__global__ void augmentNoiseK(float* x, float* noisy, const float* mask, const float* c, const float* rot,
-                              const uint64_t* seeds, uint32_t step, float injected, size_t atoms, size_t total) {
-  size_t a = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (a >= total) return;
-  size_t k = a / atoms; const float* r = rot + k * 12; const float* ck = c + k * 3;
-  float p[3] = {x[a * 3] - ck[0], x[a * 3 + 1] - ck[1], x[a * 3 + 2] - ck[2]};
-  bool live = mask[a % atoms] != 0;
-  for (int d = 0; d < 3; ++d) {
-    float v = live ? p[0] * r[d] + p[1] * r[3 + d] + p[2] * r[6 + d] + r[9 + d] : 0.f;
-    x[a * 3 + d] = v;
-    noisy[a * 3 + d] = v + injected * gaussian(seeds[k], step, (a % atoms) * 3 + d);
-  }
-}
 __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict__ x, float* __restrict__ noisy,
                                                               const float* __restrict__ mask, float* __restrict__ c,
                                                               const float* __restrict__ rot, const uint64_t* __restrict__ seeds,

@@ -177,19 +177,6 @@ __global__ void rowPoolK(const float* __restrict__ z, const float* __restrict__ 
     pooled[(size_t)i * C + c] = acc;
   }
 }
-__global__ void gatherAtomsK(const float* __restrict__ tok, const int* __restrict__ atomToToken, float* __restrict__ out, int A, int C) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if ((C & 3) == 0 && (((uintptr_t)tok | (uintptr_t)out) & 15) == 0) {
-    int c4 = C >> 2;
-    size_t n4 = (size_t)A * c4;
-    if (t < n4) {
-      int a = (int)(t / (size_t)c4), c = (int)(t % (size_t)c4);
-      reinterpret_cast<float4*>(out)[t] = __ldg(reinterpret_cast<const float4*>(tok + (size_t)atomToToken[a] * C) + c);
-    }
-    return;
-  }
-  if (t < (size_t)A * C) out[t] = tok[(size_t)atomToToken[t / C] * C + t % C];
-}
 // per atom: logits over bins from its slot's table, then the expectation over [0, 1]
 __global__ void plddtAtomK(const float* __restrict__ s, const int* __restrict__ atomToToken,
                            const int* __restrict__ slot, const float* __restrict__ table,

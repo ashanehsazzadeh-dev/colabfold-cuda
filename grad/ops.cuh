@@ -808,38 +808,6 @@ inline void swap01(const bf* in, bf* out, int A, int B, int C, bool accumulate =
   swap01BfK<<<blocks((size_t)A * B * C / 2), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat162*>(in),
                                                               reinterpret_cast<__nv_bfloat162*>(out), A, B, C / 2, accumulate);
 }
-// og = o * gate (bf16 out), and its backward: dO = dog gate, dgate_pre = dog o gate (1 - gate)
-__global__ void mulOgBfK(bf* og, const float* o, const bf* g, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) og[t] = __float2bfloat16(o[t] * __bfloat162float(g[t]));
-}
-// the same, a warp a (row, head), also forming the softmax backward's row term Di[b, h, q] = sum_d dO o (rows are
-// b Q + q of [B, Q, H D]: what rowDot would read again)
-__global__ void ogBwdDiBfK(const float* __restrict__ dog, const float* __restrict__ o, const bf* __restrict__ g,
-                           float* __restrict__ dO, bf* __restrict__ dg, float* __restrict__ Di, size_t rows, int H,
-                           int D, int Q) {
-  const size_t w = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
-  const int lane = threadIdx.x & 31;
-  if (w >= rows * H) return;
-  const size_t row = w / H; const int h = (int)(w % H);
-  float acc = 0.f;
-  for (int d = lane; d < D; d += 32) {
-    const size_t t = row * H * D + (size_t)h * D + d;
-    const float s = __bfloat162float(g[t]), x = dog[t] * s;
-    dO[t] = x;
-    dg[t] = __float2bfloat16(dog[t] * o[t] * s * (1.f - s));
-    acc += x * o[t];
-  }
-  for (int off = 16; off; off >>= 1) acc += __shfl_xor_sync(~0u, acc, off);
-  if (!lane) { const size_t b = row / Q, q = row % Q; Di[(b * H + h) * Q + q] = acc; }
-}
-__global__ void ogBwdBfK(const float* dog, const float* o, const bf* g, float* dO, bf* dg, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= n) return;
-  const float s = __bfloat162float(g[t]);
-  dO[t] = dog[t] * s;
-  dg[t] = __float2bfloat16(dog[t] * o[t] * s * (1.f - s));
-}
 #endif
 
 // ---------------------------------------------------------------- AF2's gated attention on top of it
@@ -922,15 +890,6 @@ template <class OT>
 __global__ void gateMulBfK(bf* og, const OT* o, const bf* g, size_t rows, int HD, int ld) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * HD) og[t] = __float2bfloat16(ldr(o + t) * __bfloat162float(g[(t / HD) * ld + t % HD]));
-}
-__global__ void gateBwdLdBfK(const real* dog, const real* o, const bf* g, real* dO, bf* dgp, size_t rows, int HD,
-                             int ld) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= rows * HD) return;
-  size_t i = (t / HD) * ld + t % HD;
-  const float s = __bfloat162float(g[i]);
-  dO[t] = dog[t] * s;
-  dgp[i] = __float2bfloat16(dog[t] * o[t] * s * (1.f - s));
 }
 __device__ __forceinline__ float stR(float* p, float v) { *p = v; return v; }
 __device__ __forceinline__ float stR(bf* p, float v) { *p = __float2bfloat16(v); return __bfloat162float(*p); }
@@ -1278,25 +1237,9 @@ template <class Y> __global__ void biasAddK(Y* y, const float* b, size_t rows, i
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) bfs(y + t, bfv(y[t]) + b[t % C]);
 }
-__global__ void sigmoidBfK(bf* x, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) bfs(x + t, 1.f / (1.f + __expf(-bfv(x[t]))));
-}
 __global__ void rowMaskBfK(bf* x, const float* mask, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) bfs(x + t, bfv(x[t]) * mask[t / C]);
-}
-__global__ void mulBfK(float* y, const bf* g, size_t n) {   // y *= g
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n) y[t] *= bfv(g[t]);
-}
-// gateBwdK with the sigmoid saved in bf16 and the two gradients written in bf16
-__global__ void gateBwdBfK(const float* dy, const float* a, const bf* sig, bf* da, bf* dpre, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= n) return;
-  const float s = bfv(sig[t]);
-  bfs(da + t, dy[t] * s);
-  bfs(dpre + t, dy[t] * a[t] * s * (1.f - s));
 }
 // g[c] += sum over rows of d[r, c], d bf16: two columns a thread, 8 row lanes, one atomic a column a block
 __global__ void colSumBfK(float* g, const __nv_bfloat162* d, size_t rows, int C2, int ld2) {
@@ -1413,10 +1356,6 @@ struct Transition {
 };
 struct TransSave { LnSave ln; real* xn; real* h; size_t rows; bool bf = false; };   // h: the hidden layer AFTER the relu
 #ifndef GRAD_F64
-__global__ void reluBfK(bf* x, size_t n) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n && !(__bfloat162float(x[t]) > 0.f)) x[t] = __float2bfloat16(0.f);
-}
 __global__ void reluBwdBfK(bf* d, const bf* h, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < n && !(__bfloat162float(h[t]) > 0.f)) d[t] = __float2bfloat16(0.f);

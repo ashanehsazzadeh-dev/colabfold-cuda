@@ -182,13 +182,6 @@ __global__ void reluK(const float* __restrict__ x, float* __restrict__ y, size_t
   }
   if (i < n) y[i] = x[i] > 0 ? x[i] : 0;
 }
-__global__ void adaLnCombineK(const float* xn, const float* scale, const float* shift, float* out, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = sigm(scale[i]) * xn[i] + shift[i];
-}
-__global__ void mulSigmoidK(float* x, const float* g, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) x[i] *= sigm(g[i]);
-}
 template <bool SIGM = false>
 __global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -210,70 +203,6 @@ __global__ void addBiasRowsK(float* __restrict__ y, const float* __restrict__ b,
     if constexpr (SIGM) r = sigm(r);
     y[i] = r;
   }
-}
-// sigmoid(cond' W + b) * LN(x) + cond' Wshift, cond' = LN_scale_only(cond)
-inline void adaptiveLayerNorm(const float* x, const float* cond, float* out, size_t rows, int C, int condC,
-                              const std::string& w) {
-  float* xn = scratch<float>("ada.xn", rows * C);
-  float* cn = scratch<float>("ada.cn", rows * condC);
-  float* sc = scratch<float>("ada.scale", rows * C);
-  float* sh = scratch<float>("ada.shift", rows * C);
-  layerNormSlow(x, xn, rows, C, nullptr, nullptr);
-  layerNormSlow(cond, cn, rows, condC, W(w + "SingleCondLayerNormScale"), nullptr);
-  linear<float, float>(cn, sc, rows, condC, C, w + "SingleCondScaleWeights");
-  addBiasRowsK<<<blocks((C & 3) == 0 ? (rows * (C >> 2)) : (rows * C)), 256, 0, STREAM>>>(sc, W(w + "SingleCondScaleBias"), rows, C);
-  linear<float, float>(cn, sh, rows, condC, C, w + "SingleCondBias");
-  adaLnCombineK<<<blocks(rows * C), 256, 0, STREAM>>>(xn, sc, sh, out, rows * C);
-}
-
-// One subset's attention: 32 queries against 128 keys, one warp a query, lanes over keys.
-// logits = q k^T / sqrt(d) + mask + pair logits; out = softmax . v
-__global__ void atomAttentionK(const float* q, const float* k, const float* v, const float* qMask,
-                               const float* kMask, const float* pairLogits, float* out, int subsets,
-                               int queries, int keys, int heads, int D, bool keyMasked) {
-  int s = blockIdx.x, h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x & 31;
-  int nw = blockDim.x / 32, Wd = heads * D;
-  extern __shared__ float sm[];
-  float* Ks = sm; float* Vs = sm + keys * (D + 1); float* P = Vs + keys * (D + 1);   // P: nw x keys
-  for (int t = threadIdx.x; t < keys * D; t += blockDim.x) {
-    int key = t / D, e = t % D; size_t row = (size_t)s * keys + key;
-    Ks[key * (D + 1) + e] = k[row * Wd + h * D + e];
-    Vs[key * (D + 1) + e] = v[row * Wd + h * D + e];
-  }
-  __syncthreads();
-  float scale = 1.f / sqrtf((float)D);
-  for (int qi = warp; qi < queries; qi += nw) {
-    size_t qrow = (size_t)s * queries + qi;
-    const float* qp = q + qrow * Wd + h * D;
-    float* Pw = P + warp * keys;
-    float mx = -INFINITY;
-    for (int key = lane; key < keys; key += 32) {
-      float dot = 0;
-      for (int e = 0; e < D; ++e) dot += qp[e] * Ks[key * (D + 1) + e];
-      size_t krow = (size_t)s * keys + key;
-      float maskBias = keyMasked ? -1e9f * ((1.f - qMask[qrow]) + (1.f - kMask[krow]))
-                                 : 1e9f * (qMask[qrow] - 1.f) * (kMask[krow] - 1.f);
-      float l = dot * scale + maskBias + pairLogits[(((size_t)s * heads + h) * queries + qi) * keys + key];
-      Pw[key] = l; mx = fmaxf(mx, l);
-    }
-    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-    float sum = 0;
-    for (int key = lane; key < keys; key += 32) { float e = expf(Pw[key] - mx); Pw[key] = e; sum += e; }
-    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(~0u, sum, o);
-    __syncwarp();
-    for (int e = lane; e < D; e += 32) {
-      float acc = 0;
-      for (int key = 0; key < keys; ++key) acc += Pw[key] * Vs[key * (D + 1) + e];
-      out[qrow * Wd + h * D + e] = acc / sum;
-    }
-    __syncwarp();
-  }
-}
-// out = act + attention + projected * sigmoid(gate)
-__global__ void atomBlockOutK(const float* act, const float* attention, const float* projected,
-                              const float* gate, float* out, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = act[i] + attention[i] + projected[i] * sigm(gate[i]);
 }
 
 struct AtomShape { int tokens, dense, subsets, queries, keys; };
@@ -506,27 +435,6 @@ struct AtomStep {
 // [a | b] as one (C, 2W) matrix, both stored (in, out)
 inline std::string pairedWeight(const std::string& a, const std::string& b, int C, int Wd) {
   return concatColumns(a + "|" + b + "~", C, {{a, Wd, false}, {b, Wd, false}});
-}
-// a key row gathered from the queries (zero where masked), then its adaptive LN; warp per row
-template <class TO, bool RAW = false>
-__global__ void gatherAdaLnK(const float* __restrict__ act, const int* __restrict__ idx, const float* __restrict__ gmask,
-                             const float* __restrict__ scale, const float* __restrict__ shift, TO* __restrict__ out, size_t rows, int C) {
-  size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-  int lane = threadIdx.x & 31;
-  if (row >= rows) return;
-  bool live = gmask[row] != 0;
-  const float* xr = act + (size_t)idx[row] * C;
-  float s = 0;
-  for (int c = lane; c < C; c += 32) s += live ? xr[c] : 0.f;
-  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-  float mean = s / C, v = 0;
-  for (int c = lane; c < C; c += 32) { float d = (live ? xr[c] : 0.f) - mean; v += d * d; }
-  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
-  float inv = rsqrtf(v / C + ADA_EPS);
-  for (int c = lane; c < C; c += 32) {
-    size_t k = row * C + c;
-    out[k] = fromF<TO>(ADA(scale[k]) * (((live ? xr[c] : 0.f) - mean) * inv) + shift[k]);
-  }
 }
 // act += y * sigmoid(gate); out = sigmoid(scale) * LN(act) + shift; warp per row
 template <class TO, bool RAW = false, class TY = TO>
@@ -787,29 +695,6 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   }
 }
 
-// out[r] = mask[g] ? in[idx[g] + k * srcRows] : 0 for r = k * count + g, rows of `chunks` 16-byte pieces
-template <class T>
-__global__ void gatherRowsK(const T* in, const int* idx, const float* mask, T* out, size_t rows, int chunks,
-                            size_t count, size_t srcRows) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= rows * chunks) return;
-  size_t r; int c;
-  if (chunks == 32) { r = t >> 5; c = (int)(t & 31); }
-  else if (chunks == 64) { r = t >> 6; c = (int)(t & 63); }
-  else if (rows * chunks < (1ull << 32)) {
-    unsigned u = (unsigned)t, ch = (unsigned)chunks, ru = u / ch;
-    r = ru; c = (int)(u - ru * ch);
-  } else { r = t / chunks; c = (int)(t % chunks); }
-  size_t g, k;
-  if (rows <= count) { g = r; k = 0; }
-  else if (rows < (1ull << 32)) {
-    unsigned ru = (unsigned)r, cu = (unsigned)count, ku = ru / cu;
-    k = ku; g = ru - ku * cu;
-  } else { g = r % count; k = r / count; }
-  uint4 v = mask[g] != 0 ? reinterpret_cast<const uint4*>(in)[((size_t)idx[g] + k * srcRows) * chunks + c]
-                         : make_uint4(0, 0, 0, 0);
-  reinterpret_cast<uint4*>(out)[t] = v;
-}
 // rf3's q/k LayerNorm in an atom block: per atom row, q (with its bias, which the attention then
 // does not add again) and k each normalised over heads x dimension, scale and offset; a warp a row.
 // Keys are normalised per atom before the gather - the same arithmetic on every real key (a padded
@@ -859,10 +744,6 @@ inline const float* zeros(size_t n) {          // a device vector of zeros, at l
   static LF_TLS float* z = nullptr; static LF_TLS size_t have = 0;
   if (n > have) { if (z) CK(cudaFree(z)); z = dalloc(n); CK(cudaMemset(z, 0, n * 4)); have = n; }
   return z;
-}
-template <class T, class TO = float>
-__global__ void castScaleK(const T* x, TO* y, float a, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; if (i < n) y[i] = fromF<TO>(a * toF(x[i]));
 }
 // One block of the cross-attention transformer, in place on act [queryRows][C], from the block's cache.
 // T is the GEMM inputs' type (f16 on the fast path); the residual stream stays f32.

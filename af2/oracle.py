@@ -1,6 +1,6 @@
 """af3-any-model's JAX AlphaFold 2 on the native port's OWN input: the oracle every CUDA stage is held to.
 
-    ~/.venv-lfjax/bin/python af2/oracle.py af2/data-test59 \
+    <python with af3-any-model> af2/oracle.py af2/data-test59 \
         --weights af2/weights-model_1_ptm --out af2/data-test59/oracle
 
 It reads the features af2/export_input.mjs wrote (pass 0), builds the batch the reference's
@@ -61,8 +61,8 @@ def main():
     parser.add_argument("input")
     parser.add_argument("--weights", required=True)
     parser.add_argument("--model", default="model_1_ptm")
-    parser.add_argument("--params", default=os.path.expanduser("~/lfjax/af2_params"))
-    parser.add_argument("--reference", default="/tmp/claude-1000/ref")
+    parser.add_argument("--params", required=True, help="DeepMind's AF2 parameters (params_model_*.npz)")
+    parser.add_argument("--reference", required=True, help="a checkout of the reference (af3-any-model)")
     parser.add_argument("--out", required=True)
     parser.add_argument("--taps", default="embed,extra1,extra,evo1,full")
     parser.add_argument("--pass", dest="pass_index", type=int, default=0)
