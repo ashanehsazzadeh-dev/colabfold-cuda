@@ -1502,8 +1502,6 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
 // tokens with 32-key tiles (the occupancy the 48-key form keeps with two stages), and 5.77 -> 7.58 at 48
 // keys where the third stage costs a block an SM - three warps a scheduler already overlap one warp's
 // softmax with another's MMAs.
-// (af2's evoformer.cuh and flash2.cuh still test FLASH_2R and FLASH_SPEC, which are always on)
-inline constexpr bool FLASH_2R = true;
 // the blocks' order (flashGrid2R's sw): four row groups a query tile once a head's bias (n^2 halves) is past ~24 MB of
 // L2 - --bench-grid at 256 rows 75.6 -> 72.3 ms at 8,000 tokens, 42.5 -> 40.3 at 6,000, level at 3,000 and ~1% behind
 // at 1,000; byte-identical (the same blocks, another order)
@@ -1536,7 +1534,6 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
 // each; 5CAJ self-templated 0.005 A from the plain softmax. The 48-key form too (a 100 KB-an-SM card's - an A6000, or an
 // L4 with FP8 off): on a Colab L4 17.4-17.9 against 19.1-19.3 ms at 2,048 tokens, level at 512 (three alternations each;
 // 256 rows); on the A100 9.65 against 10.19 at 3,072
-inline constexpr bool FLASH_SPEC = true;
 inline bool flash2RWideKeys() {
   static const bool v = [] {
     int dev, perSm = 0; CK(cudaGetDevice(&dev));
@@ -2019,9 +2016,13 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
       }
       flashGridHalfAt<D, 4, BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias); break;
     case 2:
-      if constexpr (D == 48)
+      // (only the 48-wide form has a 2-warp build; every other width fits 4 warps on any supported card)
+      if constexpr (D == 48) {
         flashGridHalfAt<D, 2, BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
-      break;
+        break;
+      }
+      fprintf(stderr, "flashGridHalfLaunch: %d-wide heads do not fit 4 warps' shared memory on this card\n", D);
+      exit(1);
   }
 }
 // an 8-wide head unpadded (AF2's extra stack): flashGrid2R's D 8 form, where it takes the call - unmasked, cp.async

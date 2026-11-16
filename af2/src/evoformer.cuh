@@ -370,7 +370,7 @@ inline const half* zeroBias(int H, int n, int stride) {        // a bias-free at
   return z;
 }
 // the MSA16 stack's row (NB false: the pair bias) and column (NB: none) attention, bf16 out, with the pair track's
-// speculative softmax (FLASH_SPEC), and the row attention its 64-key tiles where an SM holds two blocks of them
+// speculative softmax (flashGrid2R's SPEC), and the row attention its 64-key tiles where an SM holds two blocks of them
 // (flash2RWideKeysFor: unless 48-key tiles pad n meaningfully less). A100, 1,000 residues, 508 rows: the row attention 914 -> 862 ms, the column 524 -> 511 (64 keys
 // there 545: no bias tile for the wider tile to amortise)
 template <bool NB, class B16>
@@ -382,11 +382,10 @@ inline void msaFlash(const half* qkvg, const half* bias, int stride, B16* o, int
       return;
     }
   }
-  if (FLASH_SPEC && !NB && flash2RWideKeysFor(n))
+  if (!NB && flash2RWideKeysFor(n))
     flashGrid2RRun<32, 2, 64, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
-  else if (FLASH_SPEC)
+  else
     flashGrid2RRun<32, 2, 48, 2, 2, NB, false, B16, true>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
-  else flashGrid2RRun<32, 2, 48, 2, 2, NB, false, B16>(qkvg, bias, stride, o, n, heads, rows, scale, nullptr, rowStride, posStride, outRowStride, outPosStride);
 }
 // --fast: from the normalised input xn (f16): one q/k/v/gate GEMM straight into the flash kernel's
 // layout -> flash attention -> the output projection with its bias, added into `residual` (transposed
@@ -438,7 +437,7 @@ inline void attentionCoreAcross(const half* xn, int Bt, int n, int C, const std:
   half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
   ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
   // no bias (the column attention): the grid kernel takes none and loads no zeros; any other form wants them
-  if (!bias && !(!keyMask && FLASH_2R && w.Dp == 32 && (!flashRegStaged() || flash2R1Takes()))) bias = zeroBias(w.H, n, stride);
+  if (!bias && !(!keyMask && w.Dp == 32 && (!flashRegStaged() || flash2R1Takes()))) bias = zeroBias(w.H, n, stride);
   half* o = scratch<half>("fatt.o", rows * Wp);
   flashGridStrided(qkvg, bias, stride, keyMask, o, n, w.H, w.Dp, Bt, 1.f / sqrtf((float)w.D),
                    (size_t)4 * Wp, (size_t)Bt * 4 * Wp, (size_t)Wp, (size_t)Bt * Wp);

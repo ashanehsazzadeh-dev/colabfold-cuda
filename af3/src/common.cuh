@@ -1906,7 +1906,7 @@ template <class T> T* scratch(const std::string& name, size_t n, bool fatal = tr
 
 // The process's end once its outputs are written: flushed first. (std::exit, not _exit: _exit measured no
 // faster - the time is the driver's release of the device, which --detach-output takes off a caller's
-// clock - and it skipped the atexit reports, AF2_GEMM_TIMES among them.)
+// clock - and it skipped the atexit reports.)
 [[noreturn]] inline void finish(int rc) {
   fflush(stdout); fflush(stderr);
   std::exit(rc);
