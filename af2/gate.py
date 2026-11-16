@@ -4,10 +4,10 @@
              (af3/score.py: CA RMSD after superposition, the chain check). Each case's
              signature (CA RMSD, mean pLDDT, pTM) is held to gate-baseline.json.
   oracles  - every af2/data-*/ that carries an oracle/ (oracle.py: af3-any-model's JAX AF2 on
-             the same features), run in float32 and in --fast, its atoms held to the reference:
-             relRMS 1e-4 in float32 (it is 1e-7..2e-5), 1e-2 in --fast (1e-4..1.5e-3). The data
-             directories are gitignored and built by hand (export_input.mjs + oracle.py), so this arm
-             checks what this machine has.
+             the same features), run in float32 and in --fast: the pair after the first Evoformer block,
+             the pair after the stack and the atoms, held to ORACLE_BOUND (below: what each reads, and why
+             the undetermined 1BRS has its own). The data directories are gitignored and built by hand
+             (export_input.mjs + oracle.py), so this arm checks what this machine has.
   served   - the fold cases again on one resident server a model, as the worker runs it (served.py), each
              held to its own cold fold: what a fresh process cannot see (state one job leaves the next).
 
@@ -49,10 +49,22 @@ SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
 TOL_RMSD, TOL_RMSD_REL, TOL_PLDDT = 0.05, 0.01, 0.5
-# atoms, and the Evoformer's pair (the seam a kernel change reaches first): on an unconverged fold
-# (1BRS from its sequences, pLDDT 36) the structure module turns a 3e-4 change in its input into
-# 4e-3 in its atoms, so atoms alone cannot tell a reordered sum from a defect there
-ORACLE_BOUND = {"f32": (1e-4, 1e-4), "fast": (2e-2, 5e-3)}   # (f32 pair: the template torsions are 1.2e-5)
+# (atoms, the Evoformer's pair after the stack, its pair after block 0), relRMS against the reference after one
+# pass. Block 0 is the seam a kernel change reaches before 47 more blocks can amplify it, so it is held to the same
+# bound on every input. Measured on an A100 (2026-11-16): float32 atoms 3e-7..2e-5, pair 2.6e-7..1.2e-5 (the
+# template torsions), block 0 2.5e-7..2.6e-6; --fast on the three determined inputs atoms 1.7e-3..2.4e-3, pair
+# 6.5e-4..1.4e-3, block 0 5.7e-4..1.1e-3.
+ORACLE_BOUND = {"f32": (1e-4, 1e-4, 1e-5), "fast": (2e-2, 5e-3, 2e-3)}
+# 1BRS from its two sequences alone is UNDETERMINED (pLDDT 36, 17-19 A from the crystal), and the reference itself
+# is unstable there: one bf16 rounding of the pair before the Evoformer, everything else float32, GROWS to 2.8e-3
+# on its pair and 1.6e-2 on its atoms (the three determined inputs damp the same rounding to 3e-4..7e-4 and
+# 1e-4..1.2e-3), and moves the fold 0.26 A (CA, superposed) - in barstar's 57-64, where the --fast fold differs
+# from the float32 one (0.40 A; both 18.9 / 18.8 A from the crystal, pLDDT 36.55 both). So its --fast figures are a
+# draw from that noise, not a measure of the arithmetic: a same-precision change of cuBLAS tile for the triangle
+# contraction (c57ef1b) moved its pair 3.5e-3 -> 5.0e-3, and f16 accumulation (ffaaf69) moved it back to 4.2e-3
+# while its atoms went 1.4e-2 -> 2.2e-2. Its block-0 pair (8.6e-4) is held to the common bound above; its
+# whole-pass pair and atoms to twice the largest draw seen (dev/af2.md, "Gate").
+ORACLE_BOUND_CASE = {("data-1brs", "fast"): (5e-2, 1e-2, 2e-3)}
 MULTIMER = "model_1_multimer_v3"
 
 
@@ -137,9 +149,10 @@ def run_oracle(data, passes, weights, fast):
     text = p.stdout + p.stderr
     worst = [float(v) for v in re.findall(r"atom37 positions\s+relRMS ([\d.e+-]+)", text)]
     pair = [float(v) for v in re.findall(r"evoformer pair\s+relRMS ([\d.e+-]+)", text)]
-    if p.returncode or not worst or not pair:
+    block0 = [float(v) for v in re.findall(r"evoformer block 0 pair\s+relRMS ([\d.e+-]+)", text)]
+    if p.returncode or not worst or not pair or not block0:
         return None, text.strip().splitlines()[-1] if text.strip() else f"exit {p.returncode}"
-    return (max(worst), max(pair)), None
+    return (max(worst), max(pair), max(block0)), None
 
 
 def main():
@@ -175,11 +188,13 @@ def main():
                 worst, error = run_oracle(data, passes, weights, fast)
                 if error:
                     print(f"{name + ' ' + arm:24s} FAILED: {error}"); failed += 1; continue
-                (atoms, pair), (atomBound, pairBound) = worst, ORACLE_BOUND[arm]
-                ok = atoms <= atomBound and pair <= pairBound
+                (atoms, pair, block0) = worst
+                atomBound, pairBound, block0Bound = ORACLE_BOUND_CASE.get((name, arm), ORACLE_BOUND[arm])
+                ok = atoms <= atomBound and pair <= pairBound and block0 <= block0Bound
                 failed += not ok
                 print(f"{name + ' ' + arm:24s} atoms {atoms:.2e} (bound {atomBound:.0e})  pair {pair:.2e} (bound "
-                      f"{pairBound:.0e})  {passes} pass{'es' if passes > 1 else ''}  {'ok' if ok else 'FAILED'}", flush=True)
+                      f"{pairBound:.0e})  block 0 {block0:.2e} (bound {block0Bound:.0e})  "
+                      f"{passes} pass{'es' if passes > 1 else ''}  {'ok' if ok else 'FAILED'}", flush=True)
     if not only or "served" in only:
         failed += served_arm()
     if write:

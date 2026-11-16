@@ -703,6 +703,40 @@ The oracles compare against af3-any-model on DeepMind's float32 weights, so thei
 `export_weights.py`'s export (`af2 ... --weights=<dir>`), which is not published. The gate fails when its bounds are tightened under the measured figures (all eight oracle arms
 and the fold). The baseline is this machine's.
 
+### The undetermined 1BRS's own bound (2026-11-16)
+
+`data-1brs fast` (barnase-barstar from its two sequences, no alignment, no template) read atoms 2.17e-2 against
+2e-2 on every commit from 13 November, and the gate was red for it. It is not a defect; the input is unstable in
+the reference's own arithmetic, so its `--fast` figures are a draw from noise. Measured on the A100:
+
+- **Deterministic**: the same 2.166e-2 / 4.202e-3 on every run. Bisected from 45a8037 (3 October: atoms 9.2e-3,
+  pair 1.35e-3) to **c57ef1b**, which moved the pair 3.51e-3 -> 5.04e-3 (over 5e-3) by changing the triangle
+  contraction's cuBLASLt tile at single sequence - the same bf16 inputs, f32 compute, no split-K: a summation
+  order. The next commit, ffaaf69 (`LF_ACC16`), moved the pair back to 4.20e-3 and the atoms 1.42e-2 -> 2.17e-2;
+  built with `LF_ACC16 0` at HEAD it reads 5.04e-3 / 1.42e-2 again. Neither number moves monotonically with any
+  approximation.
+- **The reference amplifies, not the port**: a build that rounds the pair to bf16 ONCE, after the extra stack,
+  and runs everything else in float32 (`--exact`) reads after the 48 blocks:
+
+  | input | rounding | block 0 pair | pair | atoms | fold moved (CA, superposed) |
+  |---|---:|---:|---:|---:|---:|
+  | 1BRS, sequences | 1.85e-3 | 1.79e-3 | **2.78e-3** | **1.57e-2** | 0.262 A |
+  | 1BRS, its crystal | 1.79e-3 | 1.75e-3 | 7.3e-4 | 4.9e-4 | 0.001 A |
+  | 5CAJ, its crystal | 1.32e-3 | 1.10e-3 | 6.4e-4 | 1.2e-3 | |
+  | 59 residues, 512 rows | 1.98e-3 | 1.85e-3 | 2.9e-4 | 1.2e-4 | |
+
+  The determined inputs damp one rounding 3-6x through the stack; the undetermined one grows it, and its
+  structure module (pLDDT 36) turns a 5e-4 single into 1e-2 on the atoms.
+- **The structure is not worse**: the `--fast` fold and the float32 one (one pass, no oracle) are 18.95 and 18.81 A
+  from the crystal (CA, complex), pLDDT 36.55 both; 0.40 A apart, worst in barstar's residues 51-61 (the fold's chain B) - those the single
+  bf16 rounding above moves (57-64, 0.26 A). With four passes 16.94 against 16.93 A. Its templated twin's `--fast`
+  fold is 0.013 A from the float32 one.
+
+So the gate holds the pair after the FIRST Evoformer block on every input, before 47 blocks can amplify it (fast
+5.7e-4..1.1e-3 against 2e-3; float32 2.5e-7..2.6e-6 against 1e-5; tightened to 5e-4 all four fast arms fail), and
+`ORACLE_BOUND_CASE` gives `data-1brs fast` alone atoms 5e-2 and pair 1e-2 after the stack - twice the largest draw
+seen (2.17e-2, 5.04e-3). Its block-0 pair (8.6e-4) is held to the common bound.
+
 ## Traps it cost
 
 - **The flash bias's pad columns must be zero.** The bias is laid out at a stride rounded up to
