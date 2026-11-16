@@ -42,7 +42,7 @@ build grad/test-af2sm -O1 grad/test_af2sm.cu
 build grad/test-af2io -O1 grad/test_af2io.cu
 build grad/test-af2io-f64 -O2 -DGRAD_F64 grad/test_af2io.cu
 build grad/test-af2sm-f64 -O2 -DGRAD_F64 grad/test_af2sm.cu
-build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu
+build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu af2/src/fp8pair.cu
 build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
@@ -64,7 +64,7 @@ build grad/test-boltz2contact-f64 -O2 -DGRAD_F64 grad/test_boltz2contact.cu
 build grad/test-protenixcrop -O2 grad/test_protenixcrop.cu
 build grad/test-protenixperm -O2 grad/test_protenixperm.cu
 build grad/test-droplines -O2 grad/test_droplines.cu
-build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu
+build grad/test-af2tmpl-f64 -O2 -DGRAD_F64 grad/test_af2tmpl.cu af2/src/fp8pair.cu
 build grad/test-plm -O2 grad/test_plm.cu
 build grad/test-plm-f64 -O2 -DGRAD_F64 grad/test_plm.cu
 build grad/test-af3 -O1 --default-stream per-thread grad/test_af3.cu
@@ -100,8 +100,8 @@ build grad/test-af3conf -O1 --default-stream per-thread grad/test_af3conf.cu
 build grad/test-af3tmpl -O1 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3tmpl-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3conf-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3conf.cu
-build grad/test-opendde -O1 --default-stream per-thread grad/test_opendde.cu
-build grad/test-opendde-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_opendde.cu
+build grad/test-opendde -O1 --default-stream per-thread grad/test_opendde.cu af3/src/fp8pair.cu
+build grad/test-opendde-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_opendde.cu af3/src/fp8pair.cu
 build grad/test-rfd4p -O1 grad/test_rfd4p.cu
 build grad/test-rfd4p-f64 -O2 -DGRAD_F64 grad/test_rfd4p.cu
 build grad/test-rfd4trunk -O1 grad/test_rfd4trunk.cu
