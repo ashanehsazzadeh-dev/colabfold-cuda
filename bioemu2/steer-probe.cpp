@@ -5,6 +5,10 @@
 //                                                          weights, on the dump's frames at its recorded times
 //   steer-probe sample <steering dump> <topology dump>     edm_gd and edm_fk on the dump's toy denoiser and draws
 //   steer-probe specs <potentials.yaml>                    the file's potentials and their parameters over t
+//   steer-probe bench <topology dump> [--shrink=<f>]       each potential's gradient, timed (the frame scaled by f: a
+//                                                          collapsed early estimate, where the overlap sums are dense)
+//   steer-probe toy <steering dump> <steps> [--compact]    a whole steered run on the toy denoiser (--compact: it
+//                                                          returns the reference outright at every sigma)
 //
 // The tables are the dump's own host tables (tools/oracle/dump_bioemu2_topology.py), as the JavaScript checks read
 // them, so a difference is in the potentials or the sampler and never in a table. Built with the featuriser's flags
@@ -105,9 +109,27 @@ static void printArray(const std::vector<double>& v) {
   std::cout << "]";
 }
 
-int main(int argc, char** argv) {
+int main(int argc0, char** argv0) {
   try {
+    // the flags out of the command (bench's --shrink=<factor>, toy's --compact), the words left as argv
+    double shrink = 0;
+    bool compact = false;
+    std::vector<char*> words = {argv0[0]};
+    for (int i = 1; i < argc0; ++i) {
+      const std::string a = argv0[i];
+      if (a.compare(0, 9, "--shrink=") == 0) {
+        char* end = nullptr;
+        shrink = strtod(a.c_str() + 9, &end);
+        if (a.size() == 9 || *end || !(shrink > 0)) throw std::runtime_error("--shrink= takes a positive factor, not '" + a.substr(9) + "'");
+      } else if (a == "--compact") compact = true;
+      else if (a.compare(0, 2, "--") == 0) throw std::runtime_error("unknown flag " + a + " (--shrink=<factor>, --compact)");
+      else words.push_back(argv0[i]);
+    }
+    const int argc = (int)words.size();
+    char** argv = words.data();
     std::string what = argc > 1 ? argv[1] : "";
+    if (shrink > 0 && what != "bench") throw std::runtime_error("--shrink is bench's");
+    if (compact && what != "toy") throw std::runtime_error("--compact is toy's");
     if (what == "potentials" && argc == 3) {
       lf::Json dump = load(argv[2]);
       const lf::Json& steer = *dump.get("steer");
@@ -229,7 +251,7 @@ int main(int argc, char** argv) {
       std::vector<double> x = flat(dump.get("coords")->a[0]);
       // (a denoised estimate early in sampling is a COLLAPSED molecule: the sample shrunk toward its centre, which is
       // where the overlap sums are dense)
-      if (const char* f = getenv("SHRINK")) for (auto& v : x) v *= atof(f);
+      if (shrink > 0) for (auto& v : x) v *= shrink;
       StepParams p = stepParameters(0.9, specs);
       for (size_t i = 0; i < specs.size(); ++i) {
         std::vector<double> w(specs.size(), 0.0), grad(x.size());
@@ -257,7 +279,7 @@ int main(int argc, char** argv) {
       };
       draws.uniform = [&](int, int groups) { return std::vector<double>(groups, 0.5); };
       Denoise toy = [&](const Particles& x, double sigma, const Particles*) {
-        const double c = getenv("COMPACT") ? 0.0 : 256 / (sigma * sigma + 256);
+        const double c = compact ? 0.0 : 256 / (sigma * sigma + 256);
         Particles out(x.size(), std::vector<double>(n * 3));
         for (size_t p = 0; p < x.size(); ++p) for (int i = 0; i < n * 3; ++i) out[p][i] = c * x[p][i] + (1 - c) * ref[i];
         return out;

@@ -16,29 +16,43 @@
 # built for this card from these sources is left alone.
 #
 # For a prebuilt binary that runs on any card (the wheel, .github/workflows/wheel.yml - no GPU needed to build):
-#   LOCALFOLD_CUDA_ARCHS="75 80 86 89 90 100 120"   compile for each of these, plus PTX of the last for newer cards
-#   LOCALFOLD_RPATH='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
+#   --archs="75 80 86 89 90 100 120"           compile for each of these, plus PTX of the last for newer cards
+#   --rpath='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
+# and --cuda-home=<toolkit dir> where CUPTI's header is looked for (default: the toolkit of the nvcc on the PATH).
+# No environment variable is read: every setting is one of these flags.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-ports=("$@"); [ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
+archs=""; rpath_dir=""; cuda_home=""; ports=()
+for a in "$@"; do
+  case "$a" in
+    --archs=?*) archs="${a#--archs=}" ;;
+    --rpath=?*) rpath_dir="${a#--rpath=}" ;;
+    --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, each with a value)" >&2; exit 1 ;;
+    *) ports+=("$a") ;;
+  esac
+done
+for a in $archs; do
+  case "$a" in *[!0-9a]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
+done
+[ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|ef2|msap|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, ef2, msap, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
 done
 cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
 archflags="-arch=$arch"
-archs="${LOCALFOLD_CUDA_ARCHS:-}"
 if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
   archflags="--threads 0"; for a in $archs; do archflags+=" -gencode arch=compute_$a,code=sm_$a"; done
   archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi
-rpath=(); [ -z "${LOCALFOLD_RPATH:-}" ] || rpath=(-Xlinker -rpath -Xlinker "$LOCALFOLD_RPATH")
+rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
 # CUPTI's header (af3/src/profile.cuh; the library itself is dlopen'd only for --profile): a toolkit from NVIDIA's
 # runfile or .deb puts it in <cuda>/extras/CUPTI/include, which nvcc does not search - python/manylinux_build.sh adds it
 # through CPATH, and this is the same directory for a local build. Absent (a conda toolkit has it in include/), nothing.
 cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
-for root in "${CUDA_HOME:-}" "${CUDA_PATH:-}" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
+for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
 done
 marker=/tmp/localfold-cuda-build log=/tmp/localfold-cuda-build.log
@@ -152,7 +166,7 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch ${LOCALFOLD_RPATH:-} ${cupti[*]} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/af3/src/*.cuh "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+  stamp="$arch $rpath_dir ${cupti[*]} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/af3/src/*.cuh "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then continue; fi
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical
   # - and host -O3 was 40% of AF3's compile for no measurable run time; -O0 costs a fold 7%)

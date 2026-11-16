@@ -7,6 +7,7 @@ case again on one resident server a model, as the worker does, and holds each to
     python3 af3/gate.py                    # check against the baseline
     python3 af3/gate.py --write            # re-record it (after a deliberate change)
     python3 af3/gate.py --only=boltz2,af3  # a subset
+    python3 af3/gate.py --tmp=<dir>        # its folds' files there (default /tmp/af3-gate)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -24,7 +25,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 FIX = os.path.join(REPO, "fixtures")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
-TMP = os.environ.get("GATE_TMP", "/tmp/af3-gate")
+def tmp_dir(default):
+    """--tmp=<dir>: where the gate's folds write their files (default: a fixed directory under /tmp)."""
+    named = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--tmp=")]
+    if any(a == "--tmp" for a in sys.argv) or (named and not named[-1]):
+        sys.exit("--tmp= names a directory: --tmp=<dir>")
+    return named[-1] if named else default
+
+
+TMP = tmp_dir("/tmp/af3-gate")
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move this much (A), pLDDT this much (points) before the gate fails: an f16 path
 # reorders sums, so a kernel change that is right still moves the last digits

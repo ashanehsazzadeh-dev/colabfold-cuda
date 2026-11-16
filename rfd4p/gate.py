@@ -2,7 +2,7 @@
 """RFD4-Proteina's gate, natively: every job through ./cf-rfd4p --job=<spec> from the published int8 bundle alone - no
 JavaScript, no float checkpoint.
 
-    python3 rfd4p/gate.py [--write] [--only=<case or arm>] [--int8=<bundle dir>]
+    python3 rfd4p/gate.py [--write] [--only=<case or arm>] [--int8=<bundle dir>] [--tmp=<dir>]
 
 Four arms:
 
@@ -41,7 +41,15 @@ REPO = os.path.dirname(HERE)
 JOBS = os.path.join(REPO, "cpp", "rfd4p", "featurise")      # the job files (their inputs relative to here)
 BINARY = os.path.join(REPO, "cf-rfd4p")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
-TMP = os.environ.get("GATE_TMP", "/tmp/rfd4p-gate")
+def tmp_dir(default):
+    """--tmp=<dir>: where the gate's folds write their files (default: a fixed directory under /tmp)."""
+    named = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--tmp=")]
+    if any(a == "--tmp" for a in sys.argv) or (named and not named[-1]):
+        sys.exit("--tmp= names a directory: --tmp=<dir>")
+    return named[-1] if named else default
+
+
+TMP = tmp_dir("/tmp/rfd4p-gate")
 # On a Mac the same jobs run through colabfold-metal's ./cf-rfd4p (this file is the same in both repositories), held
 # to this chip's own baseline (gate_baseline.py)
 METAL = sys.platform == "darwin"
@@ -49,7 +57,7 @@ if METAL:
     sys.path.insert(0, REPO)
     import gate_baseline  # noqa: E402
     BASELINE = gate_baseline.baseline(HERE, write="--write" in sys.argv)
-    TMP = os.environ.get("GATE_TMP", "/tmp/metal-native-rfd4p-gate")
+    TMP = tmp_dir("/tmp/metal-native-rfd4p-gate")
 TOL_CACA, TOL_MOTIF = 0.02, 0.05          # (A) a --fast fold reorders sums; a right change still moves last digits
 
 # the converged jobs, scored as designs

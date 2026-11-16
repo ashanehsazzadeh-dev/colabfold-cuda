@@ -78,8 +78,8 @@ publishes and from
 research:
 
 - **AlphaFold 3** is Google DeepMind's, for academic non-commercial use only. The first download asks you to accept
-  the [terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md); setting
-  `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` accepts them.
+  the [terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md); passing
+  `--accept-model-terms=alphafold3` (to `cf-af3` or `cpp/featurise/fetch-weights`) accepts them.
 - **AlphaFold 2** is under DeepMind's
   [CC BY 4.0 parameters licence](https://github.com/google-deepmind/alphafold/blob/main/WEIGHTS_LICENSE).
 - **RFD4-Proteina**'s weights are [BSD 3-Clause](https://huggingface.co/nvidia/RFD4-Proteina/blob/main/LICENSE) (the Institute for Protein Design, University of
@@ -128,6 +128,6 @@ each model's own released code. For the method, cite the original publications, 
 
 > Jumper J, et al. Highly accurate protein structure prediction with AlphaFold. *Nature* 596, 583–589 (2021).
 
-The `--search` alignments come from the ColabFold MMseqs2 server:
+The `--search` alignments come from the ColabFold MMseqs2 server (`--msa-server=<url>` names another):
 
 > Mirdita M, et al. ColabFold: making protein folding accessible to all. *Nature Methods* 19, 679–682 (2022).

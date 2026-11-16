@@ -9,6 +9,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-opendde grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-opendde [--bundle=model-opendde-full-f32] [--input=grad/data/af3-in-opendde]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-opendde-f64 grad/test_opendde.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
 #include "../af3/src/sampler.cuh"
@@ -59,9 +60,12 @@ static std::vector<double> expect(const std::vector<double>& l, size_t rows, int
 int main(int argc, char** argv) {
   int failed = 0;
   std::string bundle = "model-opendde-full-f32", input = "grad/data/af3-in-opendde";
+  bool verbose = false;          // --verbose: every tensor's check
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
+    else if (!strcmp(argv[i], "--verbose")) verbose = true;
+    else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
@@ -201,7 +205,7 @@ int main(int argc, char** argv) {
   g::dde::expandBackward(x, L, es, tp, dsIn, dsingle, dpair, dbias, dts, dtp, dtf);
   GK(cudaStreamSynchronize(STREAM));
   g::GradCheck gc;
-  gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
+  gc.verbose = verbose;
   gc.add("in/trunkSingle", ts, dts, (size_t)nRes * Cs);
   gc.add("in/trunkPair", tp, dtp, rr * C);
   gc.add("in/targetFeat", tf, dtf, (size_t)nRes * F);

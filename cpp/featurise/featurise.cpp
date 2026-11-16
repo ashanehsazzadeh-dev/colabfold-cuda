@@ -5,7 +5,7 @@
 //   ef2-featurise <out dir> (--job=<job.json> | --sequence=...)                              (esmfold2_export.h)
 //   bioemu2-featurise <out dir> (--job=<job.json> | --sequence=...)                           (bioemu2_export.h)
 //   resolve-templates <request.json> <out dir>                                                   (below)
-//   fetch-weights [--weights-dir=<dir>] <model>...          what each model's binary reads (fetch.h), by its --model
+//   fetch-weights [--weights-dir=<dir>] [--accept-model-terms=alphafold3] <model>...   what each model's binary reads (fetch.h), by its --model
 //                                                            name (boltz2, model_3_ptm, ef2-fast-600m, ...), and
 //                                                            `ccd`: wwPDB's whole component dictionary
 //   chem-probe < smiles.txt         each SMILES's component, one line, as tools/chem-probe.mjs prints the page's
@@ -30,6 +30,7 @@
 static int af3Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
+  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   if (args.positional.empty()) {
     fprintf(stderr, "usage: af3-featurise <out dir> --no-weights --family=<model> (--job=<job.json> | --sequence=...)\n");
     return 2;
@@ -49,6 +50,7 @@ static int af3Main(int argc, char** argv) {
 static int af2Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
+  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   if (args.positional.empty()) {
     fprintf(stderr, "usage: af2-featurise <out dir> (--bundle=<dir> | --weights=<dir>) (--job=<job.json> | --sequence=...)\n");
     return 1;
@@ -65,6 +67,7 @@ static int af2Main(int argc, char** argv) {
 static int esmfold2Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
+  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   try {
     lf::featuriseEsmfold2Into(args, args.positional);
   } catch (const std::exception& e) {
@@ -77,6 +80,7 @@ static int esmfold2Main(int argc, char** argv) {
 static int bioemu2Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
+  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   try {
     lf::featuriseBioemu2Into(args, args.positional);
   } catch (const std::exception& e) {
@@ -223,12 +227,15 @@ static int fetchMain(int argc, char** argv) {
   bool help = false;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights-dir=", 14)) root = argv[i] + 14;
+    else if (!strncmp(argv[i], "--accept-model-terms=", 21)) {
+      try { lf::fetch::acceptModelTerms(argv[i] + 21); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
+    }
     else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) help = true;
-    else if (argv[i][0] == '-') { fprintf(stderr, "Error: unknown flag %s (--weights-dir=<dir> takes an =)\n", argv[i]); return 2; }
+    else if (argv[i][0] == '-') { fprintf(stderr, "Error: unknown flag %s (--weights-dir=<dir> and --accept-model-terms=alphafold3 take an =)\n", argv[i]); return 2; }
     else names.push_back(argv[i]);
   }
   if (names.empty() || help) {
-    fprintf(stderr, "usage: fetch-weights [--weights-dir=<dir>] <model>|ccd ...\n  models: %s\n  ccd: wwPDB's whole chemical component dictionary, for folding offline\n",
+    fprintf(stderr, "usage: fetch-weights [--weights-dir=<dir>] [--accept-model-terms=alphafold3] <model>|ccd ...\n  models: %s\n  ccd: wwPDB's whole chemical component dictionary, for folding offline\n  --accept-model-terms=alphafold3: accept DeepMind's AlphaFold 3 weight terms without the prompt\n",
             lf::fetch::modelNames().c_str());
     return help ? 0 : 2;
   }
@@ -249,7 +256,7 @@ static int fetchMain(int argc, char** argv) {
 // chain searched once, the distinct chains paired - written as an AlphaFold 3 job (the alphafold3 dialect) carrying
 // every protein's unpairedMsa and pairedMsa inline, identical chains one entity with several ids. Any port folds it with
 // --job=, so a search runs once, ahead of the GPUs, and the job is the input as published. SENDS THE SEQUENCES TO
-// api.colabfold.com
+// api.colabfold.com (or the server --msa-server=<url> names)
 static std::string jsonQuoted(const std::string& s) {
   std::string o = "\"";
   o.reserve(s.size() + 2);
@@ -327,8 +334,9 @@ static std::string keptSearch(const std::string& dir, const std::string& key, co
 static int msaMain(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
+  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   if (args.positional.empty() || args.option("sequence").empty()) {
-    fprintf(stderr, "usage: msa-search <out.json> --sequence=<A>:<B>:... [--name=<name>]\n");
+    fprintf(stderr, "usage: msa-search <out.json> --sequence=<A>:<B>:... [--name=<name>] [--msa-server=<url>]\n");
     return 1;
   }
   try {

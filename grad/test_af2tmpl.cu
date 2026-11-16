@@ -7,6 +7,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2tmpl grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af2tmpl [--weights=af2/weights-model_1_multimer_v3] [--input=af2/data-1brs-t]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2tmpl-f64 grad/test_af2tmpl.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../af2/src/evoformer.cuh"
 #include "../af2/src/templates.cuh"
 #include "af2tmpl.cuh"
@@ -38,9 +39,12 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 int main(int argc, char** argv) {
   int failed = 0;
   std::string weights = "af2/weights-model_1_multimer_v3", input = "af2/data-1brs-t";
+  bool verbose = false;         // --verbose: every tensor's check
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
+    else if (!strcmp(argv[i], "--verbose")) verbose = true;
+    else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
@@ -141,7 +145,7 @@ int main(int argc, char** argv) {
     auto rs = g::af2::rowsForward(rw, feat, ro, R);
     g::af2::rowsBackward(rw, rs, feat, ctr, R);
     g::GradCheck gc;
-    gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
+    gc.verbose = verbose;
     gc.rel = 1e-8;      // (the stack's and the rows' ReLUs)
     gc.add("in/pair", pair, dp, pr * 128);
     for (auto* p : ps.all) gc.add(*p);

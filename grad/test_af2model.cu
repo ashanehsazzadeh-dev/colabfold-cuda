@@ -9,6 +9,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2model grad/test_af2model.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af2model [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2model-f64 grad/test_af2model.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../af2/src/evoformer.cuh"
 #include "af2.cuh"
 #include "af2io.cuh"
@@ -43,9 +44,16 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 int main(int argc, char** argv) {
   int failed = 0;
   std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59";
+  int extraRows = -1;           // --extra-rows=<n>: the alignment's first n extra rows only
+  double rel = 1e-8;            // --rel=<x>: the gradient check's relative step (the transitions' and side chain's ReLUs)
+  bool verbose = false;         // --verbose: every tensor's check
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
+    else if (auto v = g::cli::value(argv[i], "--extra-rows")) extraRows = g::cli::count(argv[i], v);
+    else if (auto v = g::cli::value(argv[i], "--rel")) rel = g::cli::number(argv[i], v);
+    else if (!strcmp(argv[i], "--verbose")) verbose = true;
+    else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
@@ -56,7 +64,7 @@ int main(int argc, char** argv) {
   const bool multimer = M.flag("meta/multimer");
   const int L = (int)M.len("aatype"), N = (int)(M.len("f0/msa_mask") / L);
   int E = (int)(M.len("f0/extra_msa_mask") / L);
-  if (getenv("GRAD_EXTRA_ROWS")) E = std::min(E, atoi(getenv("GRAD_EXTRA_ROWS")));     // (the alignment's first rows only)
+  if (extraRows >= 0) E = std::min(E, extraRows);     // (the alignment's first rows only)
   const size_t pairs = (size_t)L * L;
   g::Params ps;
   auto load = [&](const std::string& nm, g::Param& p, size_t len, int block) {
@@ -219,8 +227,8 @@ int main(int argc, char** argv) {
   g::af2::embedBackward(emb, in, r.es, dm, dz, de);
   GK(cudaStreamSynchronize(STREAM));
   g::GradCheck gc;
-  gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
-  gc.rel = getenv("GRAD_REL") ? atof(getenv("GRAD_REL")) : 1e-8;     // (the transitions' and side chain's ReLUs)
+  gc.verbose = verbose;
+  gc.rel = rel;
   for (auto* p : ps.all) gc.add(*p);
   gc.output(oT, ctT, nTraj); gc.output(oP, ctP, (size_t)L * hd.plddtBins); if (oA) gc.output(oA, ctA, pairs * hd.paeBins);
   gc.output(oD, ctD, pairs * hd.dgBins); gc.output(oM, ctM, (size_t)N * L * hd.msaClasses); gc.output(oR, ctR, (size_t)L * 37);

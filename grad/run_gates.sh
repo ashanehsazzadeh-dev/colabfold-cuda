@@ -2,15 +2,25 @@
 # Every grad gate, built and run. Float32: the training forward against each port; float64 (-DGRAD_F64): the
 # backward against central differences of the same forward. Needs the bundles under the repository root and the AF2
 # oracle dumps (grad/README.md); a missing bundle is reported, not skipped silently.
-#   bash grad/run_gates.sh            (from the repository root)
+#   bash grad/run_gates.sh [--sm=80] [--jobs=16]     (from the repository root)
+#     --sm=<cc>    the card the tests are compiled for (sm_80 by default: an A100)
+#     --jobs=<n>   builds at a time (below)
 set -u
+SM=80; J=16
+for a in "$@"; do
+  case "$a" in
+    --sm=[0-9]*) SM="${a#--sm=}" ;;
+    --jobs=[1-9]*) J="${a#--jobs=}" ;;
+    *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>)" >&2; exit 1 ;;
+  esac
+done
+case "$SM$J" in *[!0-9a]*) echo "--sm= takes a compute capability (80, 90a) and --jobs= a count" >&2; exit 1 ;; esac
 cd "$(dirname "$0")/.."   # (this repository's root)
-NV="nvcc -std=c++17 -arch=sm_${LOCALFOLD_SM:-80}"
+NV="nvcc -std=c++17 -arch=sm_$SM"
 fail=0
 run() { echo "== $*"; "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst" || true; "$@" > /dev/null 2>&1 || fail=1; }
-# the builds run LOCALFOLD_JOBS at a time (16 by default): each is one nvcc of the whole header set, ~2 min, and
+# the builds run --jobs=<n> at a time (16 by default): each is one nvcc of the whole header set, ~2 min, and
 # one after another the 55 of them were most of the suite's two hours with the box's other cores idle
-J=${LOCALFOLD_JOBS:-16}
 BL=$(mktemp -d)
 build() {
   local out=$1; shift

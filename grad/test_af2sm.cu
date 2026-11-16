@@ -9,6 +9,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2sm grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af2sm [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2sm-f64 grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../af2/src/evoformer.cuh"
 #include "../af2/src/structure.cuh"
 #include "af2sm.cuh"
@@ -55,9 +56,12 @@ static g::af2::ResidueTables tables(const int* aatype) {
 int main(int argc, char** argv) {
   int failed = 0;
   std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59";
+  bool sens = false;            // --sens: the port against itself, its inputs moved by float32's last place
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
+    else if (!strcmp(argv[i], "--sens")) sens = true;
+    else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
@@ -93,7 +97,7 @@ int main(int argc, char** argv) {
   g::af2::smForward(m, r, single, pair, mask, T, L);
   StructureOut o = structureModule(sD, zD, L, 10.f);
   CK(cudaStreamSynchronize(STREAM));
-  if (getenv("GRAD_SENS")) {          // the port against itself, its inputs moved by float32's last place
+  if (sens) {          // the port against itself, its inputs moved by float32's last place
     auto a0 = hostF(o.act, (size_t)L * m.C), p0 = hostF(o.pos14, (size_t)L * 42);
     auto nz = gauss(sF.size(), 41, 1e-7), nzz = gauss(zF.size(), 42, 1e-7);
     std::vector<float> s2(sF), z2(zF);

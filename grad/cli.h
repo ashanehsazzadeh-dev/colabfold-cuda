@@ -1,0 +1,31 @@
+// A grad test's command line: every setting is a flag (no environment is read), an unknown flag is refused, and a
+// value that does not parse is refused.
+#pragma once
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace grad::cli {
+
+// `--name=<value>`'s value when `a` is that flag, else nullptr (`name` is given with its dashes, without the =)
+inline const char* value(const char* a, const char* name) {
+  const size_t n = strlen(name);
+  return !strncmp(a, name, n) && a[n] == '=' ? a + n + 1 : nullptr;
+}
+[[noreturn]] inline void refuse(const char* a, const char* why) { fprintf(stderr, "%s: %s\n", a, why); exit(2); }
+inline double number(const char* a, const char* v) {
+  char* end = nullptr;
+  const double x = strtod(v, &end);
+  if (!*v || *end) refuse(a, "not a number");
+  return x;
+}
+inline int count(const char* a, const char* v) {
+  char* end = nullptr;
+  const long x = strtol(v, &end, 10);
+  if (!*v || *end || x < 0) refuse(a, "not a count");
+  return (int)x;
+}
+inline const char* path(const char* a, const char* v) { if (!*v) refuse(a, "names no file"); return v; }
+[[noreturn]] inline void unknown(const char* a) { fprintf(stderr, "unknown flag %s\n", a); exit(2); }
+
+}  // namespace grad::cli

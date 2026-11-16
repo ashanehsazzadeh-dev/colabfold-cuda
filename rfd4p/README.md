@@ -1007,7 +1007,7 @@ pinned checkpoint revision) found, and this round fixed:
   resolved, and 1BRS's chain A could not be named from residue 1 at all. `pipeline/fresh.js` and
   `featurise/fresh.h` now rewrite the `_atom_site` rows and hand the block to the ordinary reader,
   completing non-standard components from dictionary entries fetched as the page fetches them
-  (`--ccd=` reads a local CCD instead). `tools/check-rfd4p-load.py` (a `gate.py` arm) holds the
+  (`--ccd=` reads a local CCD instead; `--ccd-dir=<dir>` moves their cache from ~/.cache/localfold/ccd). `tools/check-rfd4p-load.py` (a `gate.py` arm) holds the
   load to atomworks atom for atom over the shipped examples and five deposited entries in both
   modes - **24 loads, all exact but one asserted difference** (5O45's link chemistry, ported since:
   see "An authored link is a product, built and checked") - and the whole batch of five raw-input jobs matches upstream's

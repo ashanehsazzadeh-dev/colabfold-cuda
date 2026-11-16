@@ -15,7 +15,7 @@
 // notebook prefetches the default model while a fold may already be asking for it.
 //
 // AlphaFold 3's blob is Google DeepMind's, for academic non-commercial use: it is fetched only once its terms are
-// accepted - LOCALFOLD_ACCEPT_MODEL_TERMS naming alphafold3, or a yes at a terminal's prompt.
+// accepted - the command's --accept-model-terms=alphafold3, or a yes at a terminal's prompt.
 //
 // 🔴 NO LIBRARY, AS search.h: curl runs as a child, eight at a time (one connection to Hugging Face is ~21 MB/s
 // from here, eight 112 - AF3's 277 MB in 2.5 s against 13.5).
@@ -155,12 +155,24 @@ inline void inParallel(const std::vector<std::function<void()>>& jobs, const std
   if (!failure.empty()) throw std::runtime_error(failure);
 }
 
-inline bool acceptedAf3Terms() {
-  if (const char* named = std::getenv("LOCALFOLD_ACCEPT_MODEL_TERMS")) {
-    std::string list = std::string(",") + named + ",", padded;
-    for (char c : list) if (c != ' ' && c != '\t') padded += c;
-    if (padded.find(",alphafold3,") != std::string::npos) return true;
+// --accept-model-terms=<model>[,...]: the models whose weight terms the command accepts without the prompt (set once,
+// at startup, before any fetch). One has terms to accept: alphafold3. Any other name is refused rather than ignored.
+inline std::set<std::string>& acceptedModelTerms() { static std::set<std::string> names; return names; }
+inline void acceptModelTerms(const std::string& list) {
+  std::set<std::string> names;
+  size_t at = 0;
+  while (true) {
+    size_t end = list.find(',', at);
+    std::string n = trimWs(list.substr(at, end == std::string::npos ? std::string::npos : end - at));
+    if (n != "alphafold3") throw std::runtime_error("--accept-model-terms= takes alphafold3 (the one model whose terms are asked), not '" + n + "'");
+    names.insert(n);
+    if (end == std::string::npos) break;
+    at = end + 1;
   }
+  acceptedModelTerms() = names;
+}
+inline bool acceptedAf3Terms() {
+  if (acceptedModelTerms().count("alphafold3")) return true;
   std::cerr << AF3_TERMS;
   if (!isatty(0)) return false;
   std::cerr << "Do you accept these terms? [y/N] " << std::flush;
@@ -186,7 +198,7 @@ inline std::string blob(const std::string& root, const std::string& name) {
   };
   if (current()) return dest;
   if (name == "af3" && !acceptedAf3Terms())
-    throw std::runtime_error("AlphaFold 3's parameters need its terms accepted first: set LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3");
+    throw std::runtime_error("AlphaFold 3's parameters need its terms accepted first: pass --accept-model-terms=alphafold3");
   makeDirs(dest);
   Lock lock(dest);
   if (current()) return dest;

@@ -926,6 +926,10 @@ int jobMain(int argc, char** argv) {
     else if (!f.compare(0, 7, "--step="))
       { fprintf(stderr, "%s: a --job= design runs every sampler step; --step= picks the one a single-forward export "
                         "(rfd4p-featurise) is taken at\n", f.c_str()); return 1; }
+    else if (!f.compare(0, 10, "--ccd-dir=")) {      // (where a structure's components fetched from the RCSB are cached)
+      if (f.size() == 10) { fprintf(stderr, "--ccd-dir= names no directory\n"); return 1; }
+      lf::setCcdCacheDir(f.substr(10));
+    }
     else keep.push_back(f);
   }
   // (neither named: the published int8 bundle, fetched the first time - as every other port's --model is)

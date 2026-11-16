@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include "cli.h"
 #include "af2.cuh"
 #include "gradcheck.cuh"
 
@@ -54,13 +55,18 @@ __global__ void nanK(real* x, size_t n) {
 }
 
 int main(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: test-af2-block <dump dir> [--bar=1e-4] [--tf32] [--repeat=N]\n"); return 2; }
+  if (argc < 2) { fprintf(stderr, "usage: test-af2-block <dump dir> [--bar=1e-4] [--tf32] [--repeat=N] [--gradcheck] [--gc-rel=<x>] [--show=<param>]\n"); return 2; }
   double bar = 1e-4; int repeat = 1; bool fd = false;
+  double gcRel = -1;            // --gc-rel=<x>: the reference-free check's relative step (gradcheck.cuh's default when absent)
+  std::string show;             // --show=<param>: that parameter's worst elements, ours against the reference
   for (int i = 2; i < argc; ++i) {
     if (!strncmp(argv[i], "--bar=", 6)) bar = atof(argv[i] + 6);
     else if (!strcmp(argv[i], "--tf32")) TF32 = true;
     else if (!strncmp(argv[i], "--repeat=", 9)) repeat = atoi(argv[i] + 9);
     else if (!strcmp(argv[i], "--gradcheck")) fd = true;
+    else if (auto v = grad::cli::value(argv[i], "--gc-rel")) gcRel = grad::cli::number(argv[i], v);
+    else if (auto v = grad::cli::value(argv[i], "--show")) show = grad::cli::path(argv[i], v);
+    else grad::cli::unknown(argv[i]);
   }
   init();
   Dump d(argv[1]);
@@ -151,7 +157,7 @@ int main(int argc, char** argv) {
     pw = std::max(pw, std::isnan(e) ? INFINITY : e / std::max(bar, 3.0 * d.at("e32/g/p/" + p->name)[0]));
     check("g/p/" + p->name, p->g, d.at("g/p/" + p->name), true);
   }
-  if (const char* who = getenv("GRAD_SHOW")) for (auto* p : all.all) if (p->name == who) {
+  if (!show.empty()) for (auto* p : all.all) if (p->name == show) {
     auto h = host(p->g, p->n); const auto& r = d.at("g/p/" + p->name);
     std::vector<size_t> ix(h.size()); for (size_t i = 0; i < ix.size(); ++i) ix[i] = i;
     std::sort(ix.begin(), ix.end(), [&](size_t a, size_t c) { return fabs(h[a] - r[a]) > fabs(h[c] - r[c]); });
@@ -162,7 +168,7 @@ int main(int argc, char** argv) {
          ARENA.high / 1048576.0, ARENA.held() / 1048576.0);
   if (fd) {        // the reference-free check (gradcheck.cuh) on the same block: it must agree with the oracle's verdict
     GradCheck gc;
-    if (getenv("GC_REL")) gc.rel = atof(getenv("GC_REL"));
+    if (gcRel >= 0) gc.rel = gcRel;
     gc.add("in/msa", msa, dm, mr);
     gc.add("in/pair", pair, dp, pr);
     for (auto* p : all.all) gc.add(*p);

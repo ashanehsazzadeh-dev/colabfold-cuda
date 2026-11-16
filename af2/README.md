@@ -63,7 +63,7 @@ carrying any of them is refused by name rather than folded without it, and so ar
 **The alignment**: none (single sequence) by default;
 - `--search` - from the ColabFold MMseqs2 server: each distinct chain searched, the paired block added for a
   complex, merged the way the chosen weights read it. **It sends your sequences to api.colabfold.com.** The
-  alignment is kept as `<out>.a3m`.
+  alignment is kept as `<out>.a3m`. `--msa-server=<url>` sends them to another MMseqs2 server instead (your own).
 - `--a3m=<a.a3m>[,<b.a3m>]` - one per chain (one file for a single chain); `--paired-a3m=` for a complex's paired rows.
 - `--max-msa=512`, `--max-extra=1024` - cluster centres and extra rows; `--seed=N` seeds which rows are sampled.
 

@@ -7,6 +7,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3tmpl grad/test_af3tmpl.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af3tmpl [--bundle=model-af3-full-f32] [--family=af3] [--input=grad/data/af3-tmpl-af3]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-af3tmpl-f64 grad/test_af3tmpl.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
 #include "../cpp/featurise/af3_weights.h"
@@ -43,10 +44,15 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 int main(int argc, char** argv) {
   int failed = 0;
   std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-tmpl-af3";
+  bool verbose = false;          // --verbose: every tensor's check
+  double rel = -1;               // --rel=<x>: the gradient check's relative step (gradcheck.cuh's when absent)
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
+    else if (!strcmp(argv[i], "--verbose")) verbose = true;
+    else if (auto v = g::cli::value(argv[i], "--rel")) rel = g::cli::number(argv[i], v);
+    else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
@@ -167,8 +173,8 @@ int main(int argc, char** argv) {
     auto s = g::af3::templateForward(m, slots, templates, p0, mask, n, out);
     g::af3::templateBackward(m, slots, s, mask, ct, dp);
     g::GradCheck gc;
-    gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
-    if (getenv("GRAD_REL")) gc.rel = atof(getenv("GRAD_REL"));
+    gc.verbose = verbose;
+    if (rel >= 0) gc.rel = rel;
     gc.add("in/pair", p0, dp, nn * Cq);
     for (auto* p : ps.all) gc.add(*p);
     gc.output(out, ct, nn * Cq);
