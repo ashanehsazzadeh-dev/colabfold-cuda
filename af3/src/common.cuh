@@ -1777,9 +1777,16 @@ template <class T> T* scratchNamed(const std::string& name, size_t n, bool fatal
 // ones written once and relied on).
 // 🔴 A NEW LARGE BUFFER IN A FAMILY IS A CLAIM ABOUT ITS LIFETIME, AND THE PROOF IS A SCRIBBLE: fill every slot at each
 // change of family (but those of a family nested with either side) and require a fold bit-identical to the unshared
-// build - also with every buffer over 64 KB shared, which stands in for a long fold. That instrument, and the bisection
-// of the family list that found every rule below and in each port's main, is 872a136's common.cuh (git show 872a136:
-// af3/src/common.cuh); it was taken out with its env knobs, so put it back to prove a change.
+// build - also with every buffer over 64 KB shared, which stands in for a long fold. The instrument is a COMPILE-TIME
+// switch of a test build, never of the shipped one (no environment variable, no flag): build.sh --define=
+// LF_SCRATCH_PROOF=<mode>, and dev/scratch_proof.py builds the three and compares their folds, cold and served -
+//   LF_SCRATCH_PROOF=0   the unshared control: no buffer takes a slot, whatever the port's families
+//   LF_SCRATCH_PROOF=1   the scribble: every slot filled with LF_SCRIBBLE_PATTERN (0x5A) at each change of family
+//   LF_SCRATCH_PROOF=2   the scribble with every buffer of a family over 64 KB shared (SHARED_MIN), a long fold's
+//                        sharing on a short one
+// (and -DLF_SCRIBBLE_LOG prints each buffer as it takes a slot, =2 each change of family too; -DLF_SCRATCH_PROOF_FAMILIES='"tri.,ftr."' shares only those
+// families, scribbled at every other family's turn - the bisection that names a family whose claim fails). The bisection of the family list that found every rule below
+// and in each port's main was 872a136's common.cuh; this is its instrument, its env knobs made defines.
 // The families are each PORT's (its main sets them, none by default): AF2 and ESMFold2 compile this file and use the
 // same prefixes with other lifetimes, so a port shares only what its own scribbled folds have proved.
 inline LF_TLS std::vector<std::string> SHARED_FAMILIES;
@@ -1790,10 +1797,17 @@ inline bool nested(const std::string& a, const std::string& b) {
   for (auto& [o, i] : SHARED_NESTED) if ((a == o && b == i) || (a == i && b == o)) return true;
   return false;
 }
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF == 2
+inline const size_t SHARED_MIN = (size_t)64 << 10;   // (the stress build: a long fold's sharing on a short one)
+#else
 inline const size_t SHARED_MIN = (size_t)32 << 20;
+#endif
 inline LF_TLS std::vector<std::vector<std::string>> SLOT_FAMILIES;   // the families holding each slot
 inline LF_TLS std::vector<size_t> SLOT_MOST;                         // the most each slot has been asked for
 inline const char* sharedFamily(const std::string& name, size_t bytes) {
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF == 0
+  (void)name; (void)bytes; return nullptr;            // (the unshared control build)
+#endif
   for (const std::string& f : SHARED_FAMILIES)
     if (!name.compare(0, f.size(), f)) return SHARED_SLOT.count(name) || bytes >= SHARED_MIN ? f.c_str() : nullptr;
   return nullptr;
@@ -1815,6 +1829,9 @@ inline std::string sharedSlot(const std::string& name, const char* family, size_
     if (k < 0) { k = (int)SLOT_MOST.size(); SLOT_MOST.push_back(0); SLOT_FAMILIES.push_back({}); }
     SLOT_FAMILIES[k].push_back(family);
     SHARED_SLOT[name] = k;
+#ifdef LF_SCRIBBLE_LOG
+    fprintf(stderr, "slot.%d <- %s (%.1f MB)\n", k, name.c_str(), bytes / 1e6);   // (the proof build's: what took a slot)
+#endif
   }
   SLOT_MOST[k] = std::max(SLOT_MOST[k], bytes);
   return "slot." + std::to_string(k);
@@ -1844,9 +1861,41 @@ inline bool sizeScratchForCapture() {
   }
   return true;
 }
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+#ifndef LF_SCRIBBLE_PATTERN
+#define LF_SCRIBBLE_PATTERN 0x5A
+#endif
+inline LF_TLS const char* SCRIBBLE_LAST = nullptr;   // the family that last took a slot (one for every T)
+// the scribble: at each change of family every slot is filled, but those of a family nested with either side (nested
+// families interleave - AF2's multimer template and template attention each survive the other's turns). In a graph
+// capture the fill is captured too, so a replayed pass scribbles where the eager one did
+inline void scribbleSlots(const char* family, const std::string& name) {
+  if (family == SCRIBBLE_LAST) return;
+#if defined(LF_SCRIBBLE_LOG) && LF_SCRIBBLE_LOG >= 2
+  fprintf(stderr, "switch %s -> %s at %s\n", SCRIBBLE_LAST ? SCRIBBLE_LAST : "-", family, name.c_str());
+#else
+  (void)name;
+#endif
+  for (auto& [k, v] : SCRATCH) {
+    if (k.compare(0, 5, "slot.") || !v.first) continue;
+    bool open = false;
+    for (auto& f : SLOT_FAMILIES[atoi(k.c_str() + 5)]) if (nested(f, family) || (SCRIBBLE_LAST && nested(f, SCRIBBLE_LAST))) open = true;
+    if (!open) CK(cudaMemsetAsync(v.first, LF_SCRIBBLE_PATTERN, v.second, STREAM));
+  }
+  SCRIBBLE_LAST = family;
+}
+#endif
 template <class T> T* scratch(const std::string& name, size_t n, bool fatal = true) {
   const char* family = sharedFamily(name, n * sizeof(T));
   if (!family) return scratchNamed<T>(name, n, fatal);
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+  scribbleSlots(family, name);
+#endif
+#ifdef LF_SCRATCH_PROOF_FAMILIES
+  // (the bisection: only these families share - and are scribbled at every other family's turn; the rest stay private)
+  static const std::string proving = std::string(",") + LF_SCRATCH_PROOF_FAMILIES + ",";
+  if (proving.find("," + std::string(family) + ",") == std::string::npos) return scratchNamed<T>(name, n, fatal);
+#endif
   const std::string slot = sharedSlot(name, family, n * sizeof(T));
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
   if (capturing != cudaStreamCaptureStatusNone) SLOT_CAPTURED.insert(SHARED_SLOT[name]);

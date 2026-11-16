@@ -645,7 +645,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
                                                                               P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
       const std::string ln = S + "msa_transition/input_layer_norm";
-      const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { "ftr.xnfull" }));
+      const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }));
       if (L > 262 && rowsN == 1 && t.msaOnes && emit) {
         half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
         f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
@@ -691,10 +691,10 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(A + "/query_norm/scale", blk),
                                                                                 P(A + "/query_norm/offset", blk));
     const std::string ln = S + "msa_transition/input_layer_norm";
-    if (L > 262 && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { "ftr.xnfull" }))) {
+    if (L > 262 && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
       ltGemm(xn, attnVgWeight(w, C), vg, true, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f);
-      B16* xt = scratch<B16>("ftr.xnfull", rows * C);
+      B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                     P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
       EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
@@ -709,8 +709,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       half* oh = scratch<half>("fatt.o", rows * Wp);
       flashGridStrided(qkvg, zbias, stride, m, oh, rowsN, w.H, w.Dp, L, 1.f / sqrtf((float)w.D),
                        (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
-      if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { "ftr.xnfull" }))) {
-        B16* xt = scratch<B16>("ftr.xnfull", rows * C);
+      if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+        B16* xt = scratch<B16>(TR_LN, rows * C);
         outLn256<B16, B16, half>(oh, w.out, P(A + "/attention/output_b", blk), m16,
                                  P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
@@ -723,8 +723,8 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
                                                      (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
     // ...and its output projection writes the MSA transition's LayerNorm'd rows (outln.cuh), where room allows them whole
-    if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { "ftr.xnfull" }))) {
-      B16* xt = scratch<B16>("ftr.xnfull", rows * C);
+    if (BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+      B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                          P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
       EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };

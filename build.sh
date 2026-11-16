@@ -19,16 +19,19 @@
 #   --archs="75 80 86 89 90 100 120"           compile for each of these, plus PTX of the last for newer cards
 #   --rpath='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
 # and --cuda-home=<toolkit dir> where CUPTI's header is looked for (default: the toolkit of the nvcc on the PATH).
+# A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch proof
+# (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
 # No environment variable is read: every setting is one of these flags.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-archs=""; rpath_dir=""; cuda_home=""; ports=()
+archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=()
 for a in "$@"; do
   case "$a" in
     --archs=?*) archs="${a#--archs=}" ;;
     --rpath=?*) rpath_dir="${a#--rpath=}" ;;
     --cuda-home=?*) cuda_home="${a#--cuda-home=}" ;;
-    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, each with a value)" >&2; exit 1 ;;
+    --define=?*) defines+=("-D${a#--define=}") ;;
+    --*) echo "unknown flag $a (--archs=\"<cc> ...\", --rpath=<dir>, --cuda-home=<dir>, --define=NAME[=VALUE], each with a value)" >&2; exit 1 ;;
     *) ports+=("$a") ;;
   esac
 done
@@ -166,7 +169,7 @@ for port in "${ports[@]}"; do
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \
     link=("$here/cpp/rfd4p/featurise/featurise.o"); linkstamp="$rfbin.stamp"; linkwant="$rfstamp"; }
-  stamp="$arch $rpath_dir ${cupti[*]} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/af3/src/*.cuh "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
+  stamp="$arch $rpath_dir ${cupti[*]} ${defines[*]+${defines[*]}} $(cat "$here/$port"/src/*.cu* "${extra[@]}" "$here"/af3/src/*.cuh "$here"/cpp/af3/src/*.cuh "$here"/cpp/bioemu2/src/*.h "$here"/plm/*.cuh "$here"/cpp/featurise/*.h "$here"/cpp/featurise/*.inc "$here"/cpp/featurise/*.cpp | sha256sum | cut -c1-16)"
   if [ -x "$out" ] && [ "$(cat "$out.arch" 2>/dev/null)" = "$stamp" ]; then continue; fi
   # (-O1: nvcc's -O is the HOST code's level - the device code is optimised either way, its SASS byte-identical
   # - and host -O3 was 40% of AF3's compile for no measurable run time; -O0 costs a fold 7%)
@@ -176,10 +179,10 @@ for port in "${ports[@]}"; do
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
-  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" -c src/$port.cu \
+  ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \
-         -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
+         ${defines[@]+"${defines[@]}"} -c "$x" -o "$out.$(basename "$x" .cu).o" >> "$log" 2>&1 || exit 1; done \
     && until [ ${#link[@]} = 0 ] || [ "$(cat "$linkstamp" 2>/dev/null)" = "$linkwant" ]; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }

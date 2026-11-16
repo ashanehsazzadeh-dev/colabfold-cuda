@@ -623,6 +623,50 @@ The chunked GEMMs round differently. A converged fold is unmoved (5CAJ 0.000 Å)
 783 residues at pLDDT 34, lands somewhere else, 31.6 Å away, with pLDDT and pTM the same to four digits.
 `--mem` prints what is in use after the Evoformer.
 
+## Shared scratch, and its proof (2026-11-16)
+
+`--fast` aliases each module's large scratch (>= 32 MB) to a slot other modules' buffers also use
+(af3/src/common.cuh, SHARED SCRATCH; the families and their nesting are `SHARED_FAMILIES`/`SHARED_NESTED` in
+af2.cu). A buffer in a family is a claim that it is dead outside its family's turn, and a fold cannot see a
+claim that is false until another family writes the slot first - which depends on the length, the card and,
+in a resident server, on which earlier job first made each buffer large. 🔴 **The claim is proved by a
+scribble, never by a gate**: `python3 dev/scratch_proof.py` builds three TEST binaries of cf-af2
+(`build.sh --define=LF_SCRATCH_PROOF=<0|1|2>`; the shipped binary has no switch, no flag and reads no
+environment) and folds the gate's seven cases cold, and on resident servers in the gate's served order and in
+816-residue -> 5CAJ (7,907 rows) -> 816-residue, holding every fold's ATOM records byte for byte to the
+unshared control (0). Mode 1 fills every slot at each change of family, mode 2 does it with every family
+buffer over 64 KB shared (a long fold's sharing on a short one), and the shipped build is compared too.
+`--define=LF_SCRIBBLE_PATTERN=0xFF` scribbles NaN in f16 and e4m3 alike, `--define=LF_SCRIBBLE_LOG=1`
+prints each buffer as it takes a slot (which says whether a path under proof ran at all), and
+`--define=LF_SCRATCH_PROOF_FAMILIES='"ftr.,fatt."'` shares only those families - the bisection. Run it where
+the path under proof runs: **the FP8 path only on sm_89 and newer** - the A100 that proved the families has
+none, which is how 5476ba9's two e4m3 handoff buffers went unproved.
+
+Run 2026-11-16, Colab L4 (sm_89, CUDA 13) and this A100:
+
+| | L4 (FP8 path) | A100 (bf16 path) |
+|---|---|---|
+| control run twice | identical | |
+| mode 1, 0x5A and 0xFF | identical, 7 cold + 12 served | **5CAJ deep alignment 45 A off**, cold and served, and the 816-residue job after it |
+| mode 2, 0x5A and 0xFF | identical | **every case run but 6MRR's cold fold, 45-56 A off** (5CAJ's template, the 816-residue job, both served) |
+| ...with `ftr.xnfull` private (`TR_LN`) | identical | identical, all 7 cold + 12 served, modes 1 and 2 |
+| shipped build | identical | |
+
+The FP8 buffers, by what the slot log says took a slot: `frow.xn8` (34 MB at 5CAJ's 512 rows, so in mode 1
+too), `ftri.a8`/`ftri.b8` (85 MB each at 816 residues), `fopm.l8`/`fopm.r8` (mode 2) - all proved where they
+are. `ftr.xn8` and `ftr.mid8` belong to the two-GEMM FP8 transition, which no FP8 card reaches (the
+one-kernel `transition256` fits every one of their shared memories); proved on the L4 with that kernel refused
+in a copy of the tree (its first line `return false`): both took slots (mode 1 and 2), and 6MRR, 1BRS, the
+816-residue job and 5CAJ's deep alignment are identical to that copy's control, cold and in both served orders.
+
+🔴 **THE ONE THAT FAILED WAS NOT AN FP8 BUFFER**: the bf16 path's column attention asks for `ftr.xnfull`
+(the transition's LayerNorm'd rows, emitted by its output projection) while its own output (`fatt.o16`,
+`fatt.o`) is still to be read, and `ftr.` and `fatt.` are not nested - so the two could take one slot, and
+under the scribble the projection read the scribble. 5476ba9 made the e4m3 twin of exactly this buffer private
+and left the bf16 one shared; it is `TR_LN` now, in no family (outln.cuh). The row attention's rows for the
+column attention (`fcol.xn`) stay shared: `fcol.` and `fatt.` are nested and nothing runs between the two
+modules, and the scribble agrees.
+
 ## Gate
 
 ```

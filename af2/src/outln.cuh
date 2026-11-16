@@ -338,6 +338,12 @@ inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,
 // different amount each run, exact under compute-sanitizer, which moves every allocation. Both names are in no family.
 inline const char* const F8_COL_LN = "f8.col.xn";      // the row attention's emitted rows, for the column attention
 inline const char* const F8_TR_LN = "f8.tr.xnfull";    // the column attention's, for the transition
+// 🔴 ...AND THE bf16 PATH'S COLUMN-TO-TRANSITION ROWS TOO (an A100's, with no FP8): ftr.xnfull is asked for while the
+// column attention's output (fatt.o16, fatt.o) is still to be read, and ftr. and fatt. are not nested, so the two could
+// take one slot - the scribble (common.cuh, LF_SCRATCH_PROOF) moved 5CAJ's deep-alignment fold 45 A on the A100 itself,
+// and a served one after it. (The row attention's rows for the column attention, fcol.xn, stay shared: fcol. and fatt.
+// are nested and nothing runs between the two modules - proved by the same scribble.)
+inline const char* const TR_LN = "ln.tr.xnfull";
 // the LN'd rows a projection emitted for the next module: that module's LN prefix, its block, the MSA it normalised
 struct EmittedLn { std::string ln; int blk = -1; const void* msa = nullptr; void* xn = nullptr; size_t rows = 0; };
 inline LF_TLS EmittedLn EMITTED_LN;
