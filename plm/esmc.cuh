@@ -229,11 +229,7 @@ inline bool towerResident(const std::string& w) { return M.isResident("c/" + w +
 // scale (448 / max|W|), made once from its f16 mirror on the device; each GEMM's f16 input scaled per tensor the same way
 // (its max found on the device - ESM-C 6B's states are large, so no fixed range), both scales handed to cuBLASLt as device
 // pointers. 1.7x on the tower's GEMMs at 514 and at 1,026 rows on a GB10 (60 against 102 ms of 80 layers at 514). An
-// approximation; LOCALFOLD_ESMC_FP8=0 keeps f16.
-inline bool towerFp8() {
-  static const bool on = fp8Tensor() && (!getenv("LOCALFOLD_ESMC_FP8") || atoi(getenv("LOCALFOLD_ESMC_FP8")) != 0);
-  return on;
-}
+// approximation.
 __global__ void absMaxHK(const half* __restrict__ x, size_t n, unsigned* __restrict__ amax) {
   float m = 0.f;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
@@ -349,7 +345,7 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
                     Y, CUDA_R_32F, out, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     return;
   }
-  if (FAST && towerFp8() && (in & 15) == 0 && (out & 15) == 0) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
+  if (FAST && fp8Tensor() && (in & 15) == 0 && (out & 15) == 0) { towerGemmFp8(xh, w, Y, rows, in, out, beta, alpha); return; }
   gemmHPre(xh, Wh(towerKey(w)), Y, rows, in, out, beta, alpha);
 }
 inline void towerGemm(const float* X, const std::string& w, float* Y, size_t rows, int in, int out, float beta = 0.f,
@@ -371,12 +367,7 @@ inline void towerGemm(const float* X, const std::string& w, float* Y, size_t row
 // [q | k | v | gate] row of 4C a position and a bias: the gate at f16's largest (sigmoid of it is 1.0 in f32) and a
 // single zero bias row read at stride 0 by every head and query. Not byte-identical to the f32 path: biohub's own
 // model runs ESM-C in bf16 on CUDA. Several chains (keys of another chain excluded) keep the f32 path.
-// LOCALFOLD_ESMC_FLASH=0 keeps the f32 path everywhere.
 inline LF_TLS bool ESMC_ONE_CHAIN = false;
-inline bool esmcFlash() {
-  static const bool on = !getenv("LOCALFOLD_ESMC_FLASH") || atoi(getenv("LOCALFOLD_ESMC_FLASH")) != 0;
-  return on;
-}
 __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ qkv,
                               half* __restrict__ qkvg, size_t R, int C) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -406,7 +397,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
   float* q = scratch<float>("esmc.q", R * C); float* k = scratch<float>("esmc.k", R * C);
   const float* qScale = Cw(B + "q_norm/scale");
   const float* kScale = Cw(B + "k_norm/scale");
-  const bool flashHere = useHalf && ESMC_ONE_CHAIN && esmcFlash() && C == e.heads * 64;
+  const bool flashHere = useHalf && ESMC_ONE_CHAIN && C == e.heads * 64;
   bool packedQkvg = false;
   if (flashHere && cosSin && (C == 960 || C == 1152 || C == 2560)) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
@@ -425,7 +416,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
     ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(q, (int)R, e.heads, C);
     ropeK<<<blocks((size_t)R * e.heads * 32), 256, 0, STREAM>>>(k, (int)R, e.heads, C);
   }
-  if (useHalf && ESMC_ONE_CHAIN && esmcFlash() && C == e.heads * 64) {
+  if (flashHere) {
     half* qkvg = scratch<half>("esmc.qkvg", R * 4 * C);
     if (!packedQkvg) esmcPackQkvgK<<<blocks(R * C), 256, 0, STREAM>>>(q, k, qkv, qkvg, R, C);
     half* zeroBias = scratch<half>("esmc.zerobias", R + 256);
@@ -480,7 +471,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   ESMC_ONE_CHAIN = false;
   {
     cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
-    if (capturing == cudaStreamCaptureStatusNone && R > 0 && esmcFlash()) {
+    if (capturing == cudaStreamCaptureStatusNone && R > 0) {
       std::vector<int> h(R);
       CK(cudaMemcpyAsync(h.data(), seq, R * sizeof(int), cudaMemcpyDeviceToHost, STREAM));
       CK(cudaStreamSynchronize(STREAM));
