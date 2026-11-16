@@ -16,7 +16,7 @@ model's own and lives with it.
   `alphafold3/model/esm.py` does. Weights under `e/`; its kernels are af3's.
 
 Both are held to their references through the models that read them: ESM-C stage by stage in ESMFold2's oracle
-checks (ef2/README.md, "Exactness"), ESM2 within 1.0e-2 of the float32 model (af3/README.md,
+checks (ef2/README.md, "Exactness"), ESM2 within 1.0e-2 of the float32 model (dev/af3.md,
 Chai-1). Moving them here changed no fold: Chai-1 and ESMFold2 are byte-identical across the move.
 
 Chai-1 stays in the AlphaFold 3 family: apart from these embeddings its network is AlphaFold 3's - a pairformer

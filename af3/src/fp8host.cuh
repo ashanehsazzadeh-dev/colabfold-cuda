@@ -1,6 +1,7 @@
 // The host half of AF3's e4m3 pair-track kernels (fp8pair.cu, through fp8pair.h): when a form applies, the e4m3 weights
 // (once a weight, by name, forgotten with the derived weights), the geometry, the launch. On a card with the FP8 tensor
-// cores (fp8Tensor) at 128 channels; measured on a Colab RTX PRO 6000 (af3/README.md).
+// cores (fp8Tensor) at 128 channels; measured on a Colab RTX PRO 6000 (dev/af3.md,
+// "The pair track on e4m3 MMAs, on an FP8 card").
 #pragma once
 #include "fp8pair.h"
 

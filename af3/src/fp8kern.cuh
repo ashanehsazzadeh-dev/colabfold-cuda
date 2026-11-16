@@ -5,7 +5,7 @@
 // AlphaFold 2's biases or without), and the pair transition (ReLU with biases, AlphaFold 2's; or SwiGLU, AF3's
 // lineage's). The LayerNorm'd rows e4m3 at XN_SCALE as A fragments of m16n8k32 e4m3 MMAs, the weights e4m3 at a
 // power-of-two scale and K-contiguous, f32 accumulators scaled back by alpha; the few device helpers copied in, nothing
-// of the ports' headers. Measured on a Colab RTX PRO 6000 (af2/README.md, af3/README.md).
+// of the ports' headers. Measured on a Colab RTX PRO 6000 (af2/README.md, dev/af3.md).
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -529,7 +529,7 @@ __global__ void __launch_bounds__(WM * 64, WM == 4 ? 2 : 1) pairTransition8K(flo
 #if LF_P8_DEVICE
   // SWIGLU (AF3's lineage): the HYBRID form - W1t [2 I][C] e4m3 (a's rows then b's), no biases, h = a sigmoid(a) b written
   // f16 and the second GEMM on f16 MMAs over W2 f16 as stored ([I][C], W2p, s2 1): the intermediate in e4m3 was the whole
-  // of a 3x trunk deviation whatever its scale (af3/README.md). Else (AlphaFold 2's) ReLU(a + b1) with b2, the intermediate
+  // of a 3x trunk deviation whatever its scale (dev/af3.md). Else (AlphaFold 2's) ReLU(a + b1) with b2, the intermediate
   // e4m3 at MID_SCALE and W2 e4m3 [C][I]
   constexpr int C = 128, NC = PT8_NC, WARPS = 2 * WM, NTH = 32 * WARPS, R = 16 * WM, KS = C / 32, NTO = C / 16;
   constexpr size_t HS = SWIGLU ? (size_t)2 * R * NC * 2 : (size_t)2 * R * NC;      // the intermediate's two buffers
