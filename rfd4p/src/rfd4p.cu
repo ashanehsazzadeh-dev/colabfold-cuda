@@ -96,6 +96,7 @@ int run(const Opts& o) {
   const int nRecycle = (int)M.meta("meta/nRecycle");     // (the input directory's)
   const size_t n = d.n, pairs = d.pairs();
   printf("rfd4p: %d tokens, %d layers, %d recycle%s\n", d.n, d.nlayers, nRecycle, nRecycle == 1 ? "" : "s");
+  memReport("weights and input");     // (--mem: af3/src/common.cuh)
 
   rfd4p::Trunk t;
   t.d = d;
@@ -857,6 +858,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 
   CK(cudaStreamSynchronize(STREAM));
   loopMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  memReport("sampling");
   if (int rc = finishDesign(design)) return rc;
   }
   return 0;

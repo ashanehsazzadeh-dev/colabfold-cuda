@@ -896,6 +896,7 @@ int main(int argc, char** argv) {
   STAGE.end();
   CK(cudaStreamSynchronize(STREAM));
   printf("msap: %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  memReport("the pass");     // (--mem: af3/src/common.cuh)
   STAGE.report();
   }
   // ---- the variant passes
@@ -943,6 +944,7 @@ int main(int argc, char** argv) {
     const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv).count();
     fprintf(stderr, "\n");
     printf("msap: %zu variant passes in %.1f s (%.1f ms each)\n", vars.size(), el, 1e3 * el / vars.size());
+    memReport("the variant passes");
     if (conservation) {
       consOut.resize((size_t)L * 20);
       for (int n = 0; n < L; ++n) {

@@ -313,6 +313,7 @@ static int foldInput(const Opts& o) {
     tap((ks + ".pair").c_str(), z, Pn * C);
   }
   CK(cudaStreamSynchronize(STREAM));
+  memReport("trunk");      // (--mem: af3/src/common.cuh)
   printf("trunk %.1f ms (%d passes)\n", ms(t0), o.passes); t0 = std::chrono::steady_clock::now();
   CK(cudaFree(sInit)); if (zInit) CK(cudaFree(zInit));
   releaseScratch();      // (the trunk's buffers - a gigabyte of triangle operands at 500 tokens - are the denoiser's room)
@@ -448,6 +449,7 @@ static int foldInput(const Opts& o) {
       out = sample(d, ss, o.seed, o.samples);
     }
     CK(cudaStreamSynchronize(STREAM));
+    memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     const std::string stem = stemOf(o.out);
     for (size_t k = 0; k < out.size(); ++k) {
@@ -523,6 +525,7 @@ static int foldMain(int argc, char** argv) {
   FAST_PATH = fast;
   if (fast) { FAST = true; TRIMUL = trimulFast; PAIR_TRANSITION = pairTransitionFast; }   // (ef2's FAST: its fused forms)
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
+  memReport("weights up");
   const int weightSegs = (int)M.segs.size();
   if (!serveDir.empty()) {
     serveJobs(serveDir, "bioemu2", [&](const std::string& input, const std::vector<std::string>& flags) {
