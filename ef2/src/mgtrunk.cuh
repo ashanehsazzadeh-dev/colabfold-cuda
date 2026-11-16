@@ -328,7 +328,9 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   const double width = 32.0 / pb, d0 = 1.24 * cbrt(std::max(T, 19) - 15.0) - 1.8;
   InterfaceTm itm = interfaceTm(asymH, pb, width);
   const int nc = itm.L.nc();
-  mg::Shared& chainS = mg::shared("ef2.cf.tmchain", (size_t)T * nc * 8);
+  // (padded to whole 16-row shares and gathered so: a row is nc doubles, and a rank's stored rows times an odd nc is not
+  // on the 16 bytes allGather moves - 117 rows of one chain at 261 tokens on 2; a share of [lo, hi) always is)
+  mg::Shared& chainS = mg::shared("ef2.cf.tmchain", (size_t)sh::padded(T) * nc * 8);
   double* chainRows = (double*)chainS.local;
   int* dChainOf = itm.chainOf;
   {
@@ -361,7 +363,7 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   }
   mg::allGather(pooledS, (size_t)lo * C * 4, (size_t)rows * C * 4);
   mg::allGather(tmS, (size_t)lo * 16, (size_t)rows * 16);
-  mg::allGather(chainS, (size_t)lo * nc * 8, (size_t)rows * nc * 8);
+  mg::allGather(chainS, (size_t)lo * nc * 8, (size_t)(hi - lo) * nc * 8);
   CK(cudaFree(dChainOf)); CK(cudaFree(itm.tables));
   mg::allGather(paeS, (size_t)lo * Tp * 4, (size_t)rows * Tp * 4);
   // the single and the per-atom pLDDT (confidenceHead's, on the gathered pooling) - every rank alike
