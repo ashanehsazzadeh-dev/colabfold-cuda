@@ -1,5 +1,5 @@
 // AF3's unit of the pair track's e4m3 kernels (fp8kern.cuh): gridIn8K, triIn8K without biases, pairTransition8K's SwiGLU
-// form - a translation unit of its own (a kernel's code depends on the size of the unit it is compiled in: af2/README.md).
+// form - a translation unit of its own (a kernel's code depends on the size of the unit it is compiled in: dev/af2.md).
 // The host side (fp8host.cuh, in af3.cu's unit) prepares the weights and calls the launchers below.
 #include "fp8kern.cuh"
 #include "fp8pair.h"

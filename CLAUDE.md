@@ -43,7 +43,7 @@ Guard each instruction by `__CUDA_ARCH__` with a fallback, and run `npm run test
 
 🔴 **A HAND KERNEL'S WIN IS ONE CARD'S.** argon-ptx's tensor-core GEMM beat cuBLASLt on the A10 it was tuned on and lost
 to it on this A100 (51-55% of the tensor pipe against 75-78%). A/B a hand kernel against the library on each card it
-will run on, and keep the library where it wins (af2/README.md, "What hand-written PTX taught").
+will run on, and keep the library where it wins (dev/af2.md, "What hand-written PTX taught").
 
 
 🔴 **AND COLAB COMPILES THE NATIVE PORTS WITH CUDA 13; THIS BOX HAS 12.2.** A construct one accepts the other can

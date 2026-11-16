@@ -7,7 +7,7 @@
 // triIn8K (af2/src/fp8pair.cu) is the same kernel at 128 channels with AlphaFold 2's biases.
 //
 // 🔴 A TRANSLATION UNIT OF ITS OWN, with the few device helpers it uses copied in and nothing of the port's headers: with
-// two such kernels in af2.cu, nvcc compiled their NEIGHBOURS differently and the fold lost what they gained (af2/README.md).
+// two such kernels in af2.cu, nvcc compiled their NEIGHBOURS differently and the fold lost what they gained (dev/af2.md).
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
