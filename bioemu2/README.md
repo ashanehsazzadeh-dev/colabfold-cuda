@@ -71,7 +71,7 @@ reference's own. Worst stage relRMS on the float32 blob:
 | 6MRR equilibrium, two contacts | 2.1e-6 | 3.2e-3 |
 | heteromer (156 tokens, 41 paired MSA rows; one pass) | 1.6e-6 | 1.7e-3 |
 
-The int8 blob decodes to af3-any-model's own dequantised values (`--compare-weights=<float32 dir>`: the worst
+The int8 blob decodes to af3-any-model's own dequantised values (`--compare-weights=<float32 dir>`, removed in PURGED-IN: the worst
 tensor's relRMS against float32 is 9.544e-3 on both sides, to four digits), so the int8 fold's residual - trunk
 5e-3 to 7e-3, distogram 2.7e-2, denoiser 2.4e-2 at sigma 160 - is the quantisation, not this port. 🔴 A denoiser
 output is compared over the REAL atoms: a padding atom's coordinates are undefined on both sides (under f16 its

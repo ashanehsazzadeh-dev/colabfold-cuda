@@ -36,7 +36,7 @@ Options:
 - `--cov=70 --qid=15` set the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P.
 - `--no-query-bias` uses uniform sequence weights in the outer product (the reference's `turn_off_query_biasing`).
 - `seq_weights.npy` [layers][S] holds the outer product's sequence weights, rows in `subsample.a3m`'s order.
-- `--exact` (or `--f32`, its older name) runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 (`--pair-f32` keeps only the pair f32) - called `--fast` below.
+- `--exact` runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - called `--fast` below. (`--f32`, `--exact`'s older name, and `--pair-f32`, the pair alone in f32, were removed in PURGED-IN.)
 
 ## Conservation and the categorical Jacobian
 
@@ -134,7 +134,7 @@ The reference is run in bf16 with cuEquivariance, its README's settings. The tim
 With all but 15 GiB of the card held by another process (a T4's room, though a T4 itself keeps the pair f32), 512 × 3,069 runs in 16.1 s.
 
 What the `--fast` path does (each step's numbers are in its commit message):
-- **The pair is bf16** from its first value to the last layer, as ef2 keeps ESMFold2's (`--pair-f32` keeps it f32). Contacts on 5CAJ move 7.8e-4 -> 3.2e-3 from the float32 reference, still inside the reference's own bf16 (5.3e-3).
+- **The pair is bf16** from its first value to the last layer, as ef2 keeps ESMFold2's (`--pair-f32` kept it f32, until PURGED-IN). Contacts on 5CAJ move 7.8e-4 -> 3.2e-3 from the float32 reference, still inside the reference's own bf16 (5.3e-3).
 - **The MSA transition's SwiGLU is fused into its up-projection** (`swiglu.cuh`). It is a GEMM shaped as cuBLAS's own kernel for this product, the gate applied in registers; the 3,712-wide intermediate never reaches memory. 133,632 rows: 2.61 ms against cuBLASLt plus the SwiGLU pass's 3.61.
 - **The pair-weighted averaging's per-head sum is one GEMM a head** (`pwaHeadK`). It reads the values in place and gates them on the way out, at 149 TFLOPS where cuBLAS's per-(sequence, head) form ran 35. Values and gates come from one GEMM.
 - **The query-biased outer product:**
