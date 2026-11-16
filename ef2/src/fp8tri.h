@@ -18,8 +18,8 @@ size_t triIn8Smem256(int form);
 void launchTriTiles8(const half* wt, __nv_fp8_e4m3* out, int C, float s, cudaStream_t stream);
 // |w| over n halves into *out (an unsigned holding the float's bits, max'd), as a 256-block reduction
 void launchAbsMaxHalf(const half* w, size_t n, unsigned* out, cudaStream_t stream);
-// a, b e4m3 channel-major padded planes (their gated projections, masked); t2 the gating linear's raw output, f16 or e4m3
-void launchTriIn8_256(int form, bool pairBf16, bool t2e4m3, const float* pair, const float* mask, const float* lnScale,
-                      const float* lnOffset, const __nv_fp8_e4m3* Wt8, float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, void* t2,
+// a, b e4m3 channel-major padded planes (their gated projections, masked); t2 the gating linear's raw output, e4m3
+void launchTriIn8_256(int form, bool pairBf16, const float* pair, const float* mask, const float* lnScale,
+                      const float* lnOffset, const __nv_fp8_e4m3* Wt8, float alpha, __nv_fp8_e4m3* a, __nv_fp8_e4m3* b, __nv_fp8_e4m3* t2,
                       int n, int np, size_t cs, Rect rm, cudaStream_t stream);
 }

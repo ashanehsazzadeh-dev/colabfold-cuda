@@ -483,9 +483,8 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
   float* tTok  = scratch<float>("be2.dn.tTok",  RT * Dt);
   const std::string cp = L + "coupling/";
   const std::string ap = L + "atom_block/transformer_layer/", tp = L + "token_block/";
-  const bool debugHalf = getenv("BE2_DEBUG_HALF") != nullptr;
-  half* qhLast = (GEMM_HALF && !debugHalf) ? scratch<half>("be2.dn.qhL", RN * Ca) : nullptr;
-  half* ahLast = (GEMM_HALF && !debugHalf) ? scratch<half>("be2.dn.ahL", RT * Dt) : nullptr;
+  half* qhLast = GEMM_HALF ? scratch<half>("be2.dn.qhL", RN * Ca) : nullptr;
+  half* ahLast = GEMM_HALF ? scratch<half>("be2.dn.ahL", RT * Dt) : nullptr;
   for (int l = 0; l < d.layers; ++l) {
     const size_t lb = (size_t)l * preCond->stepBatch + preCond->stepIdx;
     const size_t lbPrev = l > 0 ? ((size_t)(l - 1) * preCond->stepBatch + preCond->stepIdx) : 0;
@@ -552,7 +551,7 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
   }
   const float s2 = sigma * sigma, sd2 = SIGMA_DATA * SIGMA_DATA;
   const float skip = sd2 / (s2 + sd2), cout = sigma * SIGMA_DATA / sqrtf(sd2 + s2);
-  if (!debugHalf && Hd == 384) {
+  if (Hd == 384) {
     readoutTailK<<<(unsigned)((RN + 7) / 8), 256, 0, STREAM>>>(
         h, ah, atomTokDev, atomPadDev, P(ro + "to_out_0/weight"), P(ro + "to_out_1/weight"),
         x, den, RN, N, T, skip, cout);
@@ -563,13 +562,6 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
   float* out = scratch<float>("be2.dn.out", RN * 3);
   linear(h, P(ro + "to_out_1/weight"), out, RN, Hd, 3);
   edmOutK<<<blocks(RN * 3), 256, 0, STREAM>>>(x, out, den, RN * 3, skip, cout);
-  if (debugHalf) {
-    auto bad = [&](const char* n, const float* p, size_t k) {
-      auto h = download(p, k); size_t b = 0; for (float v : h) b += !std::isfinite(v);
-      printf("  %s: %zu of %zu nonfinite\n", n, b, k);
-    };
-    bad("q", q, RN * Ca); bad("a", a, RT * Dt); bad("h", h, RN * Hd); bad("out", out, RN * 3); bad("x", x, RN * 3);
-  }
 }
 
 }  // namespace be2

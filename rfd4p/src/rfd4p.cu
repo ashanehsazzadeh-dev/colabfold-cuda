@@ -153,17 +153,7 @@ int run(const Opts& o) {
   std::function<void(const char*, const float*, size_t)> tap;
   if (!o.oracle.empty() || !o.encOracle.empty()) {
     tap = [&](const char* name, const float* p, size_t count) {
-      // 🔴 relRMS ALONE CANNOT TELL A GROWING ERROR FROM A SHRINKING SIGNAL, and the decoder's
-      // stages bulge in the middle of the stack and come back - which is one or the other. The
-      // oracle's own RMS is printed beside it, so the absolute error is visible.
       double r = checkOracle(name, p, count, name);
-      if (r >= 0 && getenv("LOCALFOLD_RFD4P_ABS")) {
-        const float* ref = M.f(name);
-        double sq = 0;
-        for (size_t i = 0; i < count; ++i) sq += (double)ref[i] * ref[i];
-        const double rms = sqrt(sq / count);
-        printf("      |oracle| rms %.4e, absolute error %.3e\n", rms, r * rms);
-      }
       if (r >= 0 && r > worst) { worst = r; worstAt = name; }
       if (r > boundFor(name)) ++bad;
     };

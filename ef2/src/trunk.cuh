@@ -208,9 +208,6 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
-// a and b in bf16 and the product written bf16 (AF3's triangle: TRI_BF16), half the bytes of the f32 product
-// both ways; LOCALFOLD_EF2_TRI_F16=1 keeps f16 operands and the f32 product
-inline bool EF2_TRI_BF16 = !getenv("LOCALFOLD_EF2_TRI_F16");
 template <class TA, class TP>
 inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp) {
@@ -218,38 +215,30 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   half* t2 = scratch<half>("ftri.t2", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // FP8 operands where the card has FP8 tensor instructions (fp8Tensor): both directions in the outgoing layout - the
-    // incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3 GEMM into the bf16 product.
-    // LOCALFOLD_TRI_TN=1 takes the same layouts in bf16 (the check of the transposed form on a card without FP8)
-    static const bool tn = getenv("LOCALFOLD_TRI_TN") && atoi(getenv("LOCALFOLD_TRI_TN"));
-    if (fp8Tensor() || tn) {
-      const bool f8 = fp8Tensor();
+    // incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3 GEMM into the bf16 product
+    if (fp8Tensor()) {
+      using F8 = __nv_fp8_e4m3;
       // (an FP8 GEMM's leading dimensions are whole multiples of 16 elements: the padded plane to 16, not 8)
       Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp;
-      t2 = scratch<half>("ftri.t2", plane * C);
-      void* a = f8 ? (void*)scratch<__nv_fp8_e4m3>("ftri.a8", plane * C) : (void*)scratch<TA>("ftri.a", plane * C);
-      void* b = f8 ? (void*)scratch<__nv_fp8_e4m3>("ftri.b8", plane * C) : (void*)scratch<TA>("ftri.b", plane * C);
+      F8* a = scratch<F8>("ftri.a8", plane * C);
+      F8* b = scratch<F8>("ftri.b8", plane * C);
       RectMap rm; rm.T = !outgoing;
-      // ...and on the FP8 form the output gate t2 e4m3 as well (an approximation: the sigmoid's argument to 3 mantissa bits;
-      // half the bytes of the [rows, C] gate the input kernel writes and the output kernel reads). LOCALFOLD_EF2_T2_FP8=0: f16
-      static const bool t28 = !getenv("LOCALFOLD_EF2_T2_FP8") || atoi(getenv("LOCALFOLD_EF2_T2_FP8")) != 0;
-      __nv_fp8_e4m3* t2q = f8 && t28 ? scratch<__nv_fp8_e4m3>("ftri.t28", plane * C) : nullptr;
+      // ...and the output gate t2 e4m3 as well (an approximation: the sigmoid's argument to 3 mantissa bits; half the
+      // bytes of the [rows, C] gate the input kernel writes and the output kernel reads)
+      F8* t2q = scratch<F8>("ftri.t28", plane * C);
       // ...and the input kernel itself on e4m3 MMAs where the card has them (fp8tri.cuh: triIn256K's form, half its
       // fragments and stage bytes), the f16-MMA kernel where that form does not apply
-      if (f8 && f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b,
-                           t2q ? (void*)t2q : (void*)t2, t2q != nullptr, L, Lp, plane, rm, C)) {}
-      else if (f8 && t2q) triIn256<__nv_fp8_e4m3, __nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2q, L, Lp, plane, rm);
-      else if (f8) triIn256<__nv_fp8_e4m3>(pair, mask, Tn, (__nv_fp8_e4m3*)a, (__nv_fp8_e4m3*)b, t2, L, Lp, plane, rm);
-      else triIn256<TA>(pair, mask, Tn, (TA*)a, (TA*)b, t2, L, Lp, plane, rm);
+      if (!f8t::triIn(Tn, pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), a, b, t2q, L, Lp, plane, rm, C))
+        triIn256<F8, F8>(pair, mask, Tn, a, b, t2q, L, Lp, plane, rm);
       TP* prod = scratch<TP>("ftri.prod", plane * C);
       // (incoming P[i][j] = sum_k a[k][j] b[k][i]: with a', b' the transposed operands, sum_k b'[i][k] a'[j][k])
-      if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, f8);
-      else triContractTN(Lp, plane, C, 1.f, b, a, prod, f8);
+      if (outgoing) triContractTN(Lp, plane, C, 1.f, a, b, prod, true);
+      else triContractTN(Lp, plane, C, 1.f, b, a, prod, true);
       // (the output kernel's weight stages 32 columns wide on sm_12x - half the stage barriers for twice the stage bytes,
       // two 44 KB blocks an SM where the 16-column form's 37 KB fit two as well: on a Colab RTX PRO 6000 the kernel 159 ->
       // 152 ms of a 783-token fold, the fold 684 -> 674; 8-warp blocks lost, 167. ef2/README.md)
-      if (t2q && ccMajor() == 12) triangleOut<4, TP, __nv_fp8_e4m3, 32>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), (const __nv_fp8_e4m3*)t2q, pair, L, Lp);
-      else if (t2q) triangleOut<4, TP, __nv_fp8_e4m3>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), (const __nv_fp8_e4m3*)t2q, pair, L, Lp);
-      else triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
+      if (ccMajor() == 12) triangleOut<4, TP, F8, 32>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
+      else triangleOut<4, TP, F8>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2q, pair, L, Lp);
       return;
     }
   }
@@ -274,7 +263,7 @@ inline bool bf16Mma() {          // bf16 MMA: Ampere on (a T4's contraction stay
   return major >= 8;
 }
 inline void triangle256(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
-  if (EF2_TRI_BF16 && bf16Mma()) triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF);
+  if (bf16Mma()) triangle256As<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing, CUDA_R_16BF, CUDA_R_16BF);
   else triangle256As<half, float>(pair, mask, L, C, Tn, outgoing, CUDA_R_16F, CUDA_R_32F);
 }
 #include "transf8.cuh"
@@ -352,10 +341,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     // A card whose multiprocessor holds ONE block of the 8-warp form (67.6 KB: a GB10's ~99 KB an SM, where an A100's
     // 164 KB holds two) takes the mid form - the same 8 warps with 16-column stages and the rows normed in four
     // rounds, 33 KB held to 128 registers so two blocks an SM run. Every form sums in the same order (byte-identical).
-    // LOCALFOLD_EF2_TRANS_FORM=big|mid forces one.
     static const bool mid = [] {
-      const char* e = getenv("LOCALFOLD_EF2_TRANS_FORM");
-      if (e) return std::string(e) == "mid";
       int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       return (size_t)perSm < 2 * (transitionUpSmem<256, 8>() + 1024);
@@ -364,9 +350,8 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     // FP8 (fp8GemmTN, accumulating into the bf16 pair): half the bytes of the [rows, I] rows both ways - the GEMM and the
     // widening are memory-bound there. W2 is held e4m3 transposed (the TN layout an FP8 GEMM takes) at a per-tensor scale
     // (448 / max|W2|: its ~0.04 weights would otherwise sit in e4m3's subnormals), undone by alpha; the gated rows unscaled,
-    // as the triangle's FP8 operands are. LOCALFOLD_EF2_TRANS_FP8=0 keeps bf16.
-    static const bool f8 = fp8Tensor() && (!getenv("LOCALFOLD_EF2_TRANS_FP8") || atoi(getenv("LOCALFOLD_EF2_TRANS_FP8")) != 0);
-    if (mid && f8) {
+    // as the triangle's FP8 operands are.
+    if (mid && fp8Tensor()) {
       using F8 = __nv_fp8_e4m3;
       struct W8 { const F8* w; float alpha; };
       static std::map<std::string, W8> w8Cache;
@@ -390,14 +375,13 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       static bool attrF = false;
       if (!attrF) { smemAttr((transitionUpK<256, WU, 16, 4, B16, F8, 2>), (int)smemM); attrF = true; }
       // ...and the widening itself on the FP8 tensor cores (transf8.cuh: e4m3 LN'd rows and W1, m16n8k32), W1 held e4m3 at a
-      // per-tensor scale in the kernel's chunk layout. LOCALFOLD_EF2_TRANSUP_FP8=0 keeps transitionUpK's f16 widening
-      static const bool up8 = !getenv("LOCALFOLD_EF2_TRANSUP_FP8") || atoi(getenv("LOCALFOLD_EF2_TRANSUP_FP8")) != 0;
+      // per-tensor scale in the kernel's chunk layout; transitionUpK's f16 widening where that kernel's shape does not apply
       struct W1q { const F8* w; float invS; };
       static std::map<std::string, W1q> w1qCache;
       static const bool w1qHook = (FORGET_HOOKS.push_back([] { w1qCache.clear(); }), true);
       (void)w1qHook;
       W1q w1q{nullptr, 1.f};
-      if (up8 && tf8::BUILT && C == tf8::C && I % tf8::NC == 0) {
+      if (tf8::BUILT && C == tf8::C && I % tf8::NC == 0) {
         auto qit = w1qCache.find(Tn);
         if (qit == w1qCache.end()) {
           std::vector<half> w1h((size_t)C * 2 * I);                                  // [C][2I]: the a (gate) half, then b
@@ -502,12 +486,10 @@ inline void triangleBlockedEf2(float* pair, const float* mask, int L, int C, con
 // on the way out. 2,470 tokens forced big: the fold's GPU time 43.3 -> 24.3 s (the whole form 20.3); 5CAJ forced big
 // 0.023 A from the whole form (the old blocks 0.025)
 // ...in FP8 where the card has FP8 tensor instructions, both directions in the outgoing GEMM's layout (as af3's
-// triangleBlockedTN: the incoming operands read transposed, the plane and blocks padded to 16); LOCALFOLD_TRI_TN=1 the
-// same layouts in bf16
-template <class TQ>
+// triangleBlockedTN: the incoming operands read transposed, the plane and blocks padded to 16)
 inline void triangleBlockedTNEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   using B16 = __nv_bfloat16;
-  constexpr bool F8 = sizeof(TQ) == 1;
+  using TQ = __nv_fp8_e4m3;
   const int Lp = (L + 15) / 16 * 16; const size_t plane = (size_t)Lp * Lp;
   TQ* b = scratch<TQ>("trib.bq", plane * C);
   int width = (int)std::max<size_t>(16, std::min<size_t>(Lp, ((size_t)64 << 20) / C / Lp / 16 * 16));
@@ -520,8 +502,7 @@ inline void triangleBlockedTNEf2(float* pair, const float* mask, int L, int C, c
   B16* prod = scratch<B16>("trib.pbf", (size_t)width * Lp * C);
   half* t2 = scratch<half>("trib.t2", (size_t)width * Lp * C);
   auto gemm = [&](int m, int nn, const TQ* A, int lda, long long sA, const TQ* B, long long sB, int ldc, long long sC) {
-    if constexpr (F8) fp8GemmTN(m, nn, Lp, 1.f, A, lda, sA, B, Lp, sB, prod, ldc, sC, C);
-    else bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, m, nn, Lp, 1.f, A, lda, sA, B, Lp, sB, prod, ldc, sC, C);
+    fp8GemmTN(m, nn, Lp, 1.f, A, lda, sA, B, Lp, sB, prod, ldc, sC, C);
   };
   RectMap whole; whole.T = !outgoing;
   triIn256<TQ>(pair, mask, Tn, nullptr, b, nullptr, L, Lp, plane, whole);
@@ -587,9 +568,7 @@ inline void triangleBlockedFusedAs(float* pair, const float* mask, int L, int C,
   releaseScratch({ "trib." });
 }
 inline void triangleBlockedFusedEf2(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
-  static const bool tnBf16 = getenv("LOCALFOLD_TRI_TN") && atoi(getenv("LOCALFOLD_TRI_TN"));
-  if (fp8Tensor()) { triangleBlockedTNEf2<__nv_fp8_e4m3>(pair, mask, L, C, Tn, outgoing); return; }
-  if (tnBf16) { triangleBlockedTNEf2<__nv_bfloat16>(pair, mask, L, C, Tn, outgoing); return; }
+  if (fp8Tensor()) { triangleBlockedTNEf2(pair, mask, L, C, Tn, outgoing); return; }
   if (bf16Mma()) triangleBlockedFusedAs<__nv_bfloat16, __nv_bfloat16>(pair, mask, L, C, Tn, outgoing);
   else triangleBlockedFusedAs<half, float>(pair, mask, L, C, Tn, outgoing);
 }
@@ -601,8 +580,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
-      static const bool fusedBlocks = !getenv("LOCALFOLD_TRIB_FUSED") || atoi(getenv("LOCALFOLD_TRIB_FUSED"));
-      if (fusedBlocks && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() && (EF2_TRI_BF16 || !bf16Mma()) &&
+      if (FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() &&
           (bf16Mma() || PAIR16)) {      // (a T4: the fused blocks where its pair is 16-bit - ef2.cu, EF2_Z16)
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
@@ -701,11 +679,10 @@ __global__ void decayUpdateK(float* __restrict__ z, const float* __restrict__ y,
   z[t] = v;
   if (z16Out) z16Out[t] = __float2bfloat16(v);
 }
-// Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row
-template <class TO = float>
+// Fused bf16->f32 + add(zInit) + LayerNorm(recycle/norm) for C == 256, a warp per row, the normed rows f16
 __global__ void __launch_bounds__(256, 4)
 recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const float* __restrict__ zInit,
-                 TO* __restrict__ out, size_t rows,
+                 half* __restrict__ out, size_t rows,
                  const float* __restrict__ scale, const float* __restrict__ offset) {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + (threadIdx.x / 32);
   if (row >= rows) return;
@@ -732,11 +709,11 @@ recycleNormBf16K(const __nv_bfloat16* __restrict__ p16, const float* __restrict_
   #pragma unroll
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   float inv = rsqrtf(v / 256.f + 1e-5f);
-  TO* yr = out + row * 256;
+  half* yr = out + row * 256;
   #pragma unroll
   for (int k = 0; k < 8; ++k) {
     int c = k * 32 + lane;
-    yr[c] = (TO)((xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
+    yr[c] = (half)((xv[k] - mean) * inv * __ldg(scale + c) + __ldg(offset + c));
   }
 }
 inline bool parcaeRecycle() { return M.has("f/recycle/decay"); }
@@ -837,9 +814,8 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     // bf16 pair, so the decay reading that pair (decayUpdate16K) computes the same bits - and the widening after each
     // pass's blocks and the decay's f32 traffic go. The language-model encoder then takes a bf16 buffer of its own
     // ("ef2.p16lm"), since z now lives in "ef2.p16" across its pass. The first pass's decay reads the f32 noise as before;
-    // the last pass widens for the readout. Byte-identical; LOCALFOLD_EF2_Z16LOOP=0 keeps the widen-each-pass form.
-    static const bool zLoopOn = !getenv("LOCALFOLD_EF2_Z16LOOP") || atoi(getenv("LOCALFOLD_EF2_Z16LOOP")) != 0;
-    const bool zLoop = zLoopOn && p16Lm && blocksN > 0 && roomFor(P * C * 2, {"ef2.p16lm"});
+    // the last pass widens for the readout. Byte-identical.
+    const bool zLoop = p16Lm && blocksN > 0 && roomFor(P * C * 2, {"ef2.p16lm"});
     const char* lmBuf = zLoop ? "ef2.p16lm" : "ef2.p16";
     __nv_bfloat16* p16Buf = p16 ? scratch<__nv_bfloat16>("ef2.p16", P * C) : nullptr;
     __nv_bfloat16* lmBuf16 = zLoop ? scratch<__nv_bfloat16>(lmBuf, P * C) : p16Buf;
@@ -864,20 +840,14 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
       for (size_t r0 = 0; r0 < P; r0 += chunk) {
         size_t r = std::min(chunk, P - r0);
         // (--fast, the language model's pair bf16: the normed rows f16 into the projection on the f16 tensor cores, where
-        // they were f32 rows on TF32 - an approximation at the trunk's own activation precision; LOCALFOLD_EF2_RECYCLE16=0)
-        static const bool rec16 = !getenv("LOCALFOLD_EF2_RECYCLE16") || atoi(getenv("LOCALFOLD_EF2_RECYCLE16")) != 0;
-        if (p16Lm && rec16) {
+        // they were f32 rows on TF32 - an approximation at the trunk's own activation precision)
+        if (p16Lm) {
           half* xnh = reinterpret_cast<half*>(xn);
-          recycleNormBf16K<half><<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
+          recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
               lmBuf16 + r0 * C, zInitP + r0 * C, xnh, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
           gemmHPre(xnh, Fh("recycle/projection"), y, r, C, C);
         } else {
-          if (p16Lm) {
-            recycleNormBf16K<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(
-                lmBuf16 + r0 * C, zInitP + r0 * C, xn, r, F("recycle/norm/scale"), F("recycle/norm/offset"));
-          } else {
-            layerNorm(inject + r0 * C, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
-          }
+          layerNorm(inject + r0 * C, xn, r, C, F("recycle/norm/scale"), F("recycle/norm/offset"));
           gemm(xn, F("recycle/projection"), y, r, C, C);
         }
         size_t rc = r * C;
@@ -889,13 +859,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
       }
       trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, p16 && blocksN > 0, !zLoop || loop == loops - 1);
     }
-    auto dumpPair = [&](const char* env) {             // (comparison aids: the pair at a seam, raw float32)
-      if (!getenv(env)) return;
-      std::vector<float> h(P * C); CK(cudaMemcpy(h.data(), z, P * C * 4, cudaMemcpyDeviceToHost));
-      FILE* f = fopen(getenv(env), "wb"); fwrite(h.data(), 4, h.size(), f); fclose(f);
-    };
-    dumpPair("EF2_SAVE_PRE_READOUT");
-    const bool p16Coda = p16 && codaBlocks > 0 && !getenv("EF2_SAVE_PRE_CODA");
+    const bool p16Coda = p16 && codaBlocks > 0;
     for (size_t r0 = 0; r0 < P; r0 += chunk) {          // the readout, a chunk of rows at a time, in place
       size_t r = std::min(chunk, P - r0);
       gemm(z + r0 * C, F("readout"), y, r, C, C);
@@ -906,7 +870,6 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         CK(cudaMemcpyAsync(z + r0 * C, y, r * C * 4, cudaMemcpyDeviceToDevice, STREAM));
       }
     }
-    dumpPair("EF2_SAVE_PRE_CODA");
     trunkBlocks(z, mask, T, C, "coda/blocks", 0, codaBlocks, p16Coda, true);
     return;
   }
@@ -944,11 +907,6 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     if (check) for (int b = 0; b < blocksN; ++b) trunkBlock(z, mask, T, C, "blocks", b);   // (an oracle reads f32)
     else trunkBlocks(z, mask, T, C, "blocks", 0, blocksN);
     if (check) checkOracle(("trunk pass " + std::to_string(loop) + " out").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/out");
-    if (getenv("EF2_PASS_TIMES")) {
-      static auto t0 = std::chrono::steady_clock::now();
-      CK(cudaStreamSynchronize(STREAM));
-      printf("    pass %d done at %.1f ms\n", loop, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    }
   }
 }
 

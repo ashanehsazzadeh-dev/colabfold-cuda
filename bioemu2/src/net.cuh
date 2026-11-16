@@ -1064,13 +1064,6 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
       const float one = 1.f, zero = 0.f;
       CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, 2 * I, (int)r, C, &one, w12, CUDA_R_16F, C, xChunk, CUDA_R_16F, C,
                       &zero, h12, CUDA_R_16F, 2 * I, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-      if (getenv("BE2_DEBUG_HALF")) {
-        CK(cudaStreamSynchronize(STREAM));
-        std::vector<half> hh(r * 2 * I); CK(cudaMemcpy(hh.data(), h12, hh.size() * 2, cudaMemcpyDeviceToHost));
-        float mx = 0; for (auto v : hh) mx = fmaxf(mx, fabsf(__half2float(v)));
-        static float worst = 0;
-        if (mx > worst) { worst = mx; printf("fc1|fc2 max %g (%s)\n", mx, p.c_str()); }
-      }
     }
     if (useInterleaved8 && (((uintptr_t)h12 | (uintptr_t)g) & 15) == 0) {
       size_t n8 = r * (size_t)(I >> 3);

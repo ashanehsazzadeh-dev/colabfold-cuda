@@ -156,15 +156,12 @@ static int foldInput(const Opts& o, bool warm) {
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     t0 = std::chrono::steady_clock::now();
   }
-  bool profLm = profile && getenv("EF2_PROFILE") && std::string(getenv("EF2_PROFILE")) == "lm";
-  if (profLm) { prof::init(); prof::start(); }
   languageModel(e, Idev("lm/ids"), Idev("lm/sequence_id"), Idev("lm/token_to_row"), T, lmZ,
                 [&](int k, const float* x) {
                   if (check) gatherStateK<<<blocks((size_t)T * e.model), 256, 0, STREAM>>>(x, Idev("lm/token_to_row"),
                                                                                          hidden, T, states, k, e.model);
                 });
   CK(cudaStreamSynchronize(STREAM));
-  if (profLm) prof::stop(15);
   say("language model %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   // the resident tower is idle until the next fold: on a card without room beside it for the trunk's three pairs
   // (z_init, z and the injection) it leaves the device, and the next fold reads it back (1,500 tokens on a T4 ran out
@@ -201,29 +198,13 @@ static int foldInput(const Opts& o, bool warm) {
   }
   if (check) {
     checkOracle("lm hidden states (37)", hidden, (size_t)T * states * e.model, "o/lm_hidden");
-    if (getenv("EF2_PER_STATE")) {
-      auto h = download(hidden, (size_t)T * states * e.model); const float* o = M.f("o/lm_hidden");
-      for (int k = 0; k < states; ++k) {
-        double num = 0, den = 0;
-        for (int t = 0; t < T; ++t) for (int c = 0; c < e.model; ++c) {
-          size_t at = ((size_t)t * states + k) * e.model + c; double d = h[at] - o[at]; num += d * d; den += (double)o[at] * o[at]; }
-        say("    state %2d  %.3e\n", k, sqrt(num / den));
-      }
-    }
     checkOracle("lm pair", lmZ, (size_t)T * T * e.pair, "o/lm_z");
-  }
-  if (getenv("EF2_SAVE_LMZ") && lmZ && !warm) {   // the language model's pair, raw float32 [T, T, P] (a comparison aid)
-    auto h = download(lmZ, (size_t)T * T * e.pair); FILE* f = fopen(getenv("EF2_SAVE_LMZ"), "wb");
-    fwrite(h.data(), 4, h.size(), f); fclose(f);
   }
   int A = (int)M.meta("meta/atoms"), Si = (int)M.meta("meta/singleInputs");
   float* sInputs = dalloc((size_t)T * Si);
   t0 = std::chrono::steady_clock::now();
-  bool profIn = profile && getenv("EF2_PROFILE") && std::string(getenv("EF2_PROFILE")) == "inputs";
-  if (profIn) { prof::init(); prof::start(); }
   inputsEmbedder(T, A, sInputs, Si, check);
   CK(cudaStreamSynchronize(STREAM));
-  if (profIn) prof::stop(15);
   say("inputs embedder %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   if (check) checkOracle("s_inputs", sInputs, (size_t)T * Si, "o/s_inputs");
   int C = e.pair;
@@ -245,20 +226,10 @@ static int foldInput(const Opts& o, bool warm) {
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();
-      if (getenv("EF2_SAVE_ZINIT") && !warm) {       // (comparison aids: the encoder's two inputs, raw float32)
-        auto h = download(zi, (size_t)T * T * C); FILE* f = fopen(getenv("EF2_SAVE_ZINIT"), "wb");
-        fwrite(h.data(), 4, h.size(), f); fclose(f);
-        auto s = download(sInputs, (size_t)T * Si); f = fopen((std::string(getenv("EF2_SAVE_ZINIT")) + ".s").c_str(), "wb");
-        fwrite(s.data(), 4, s.size(), f); fclose(f);
-      }
       msaEncode(zi, sInputs, T, C, Si, seed);
       CK(cudaStreamSynchronize(STREAM));
       say("msa encoder %.1f ms (%d rows)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count(),
           std::min((int)M.meta("meta/msa_depth"), (int)M.meta("meta/msaMaxDepth")));
-      if (getenv("EF2_SAVE_INJECT") && !warm) {      // (a comparison aid: the encoder's pair, raw float32)
-        auto h = download(zi, (size_t)T * T * C); FILE* f = fopen(getenv("EF2_SAVE_INJECT"), "wb");
-        fwrite(h.data(), 4, h.size(), f); fclose(f);
-      }
     }
     if (!parcae) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   }
@@ -266,8 +237,8 @@ static int foldInput(const Opts& o, bool warm) {
   // 128 MB, ~350 tokens). Below that the scratch is kept - re-allocating it cost every phase cudaMallocs
   // (the trunk's pair bf16 where z_init streams and every block takes the fused bf16 forms: trunk.cuh's EF2_Z16;
   // LOCALFOLD_PAIR_F32=1 keeps it f32)
-  EF2_Z16 = streamZ && !getenv("LOCALFOLD_PAIR_F32") && !getenv("EF2_SAVE_PAIR") && FAST && FUSED256 && C == 256 &&
-            T >= FUSED256_MIN_TOKENS && fused256Fits() && (EF2_TRI_BF16 || !bf16Mma());
+  EF2_Z16 = streamZ && !getenv("LOCALFOLD_PAIR_F32") && FAST && FUSED256 && C == 256 &&
+            T >= FUSED256_MIN_TOKENS && fused256Fits();
   // 🔴 AND ON A CARD WITH NO bf16 TENSOR INSTRUCTIONS TOO (a T4, sm_75; 2026-11-14). The pair's STORAGE type and the
   // triangle's OPERAND type are two things: the fused kernels read and write a bf16 pair whatever they multiply, so a
   // T4 holds z in 16 bits with f16 operands into an f32 product a block at a time (trunk.cuh, triangleBlockedFusedAs;
@@ -280,10 +251,8 @@ static int foldInput(const Opts& o, bool warm) {
   bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   if (tight) releaseScratch();
   t0 = std::chrono::steady_clock::now();
-  // --profile times one stage's kernels: EF2_PROFILE=trunk (the default), lm, inputs, sampler or confidence
-  std::string profStage = getenv("EF2_PROFILE") ? getenv("EF2_PROFILE") : "trunk";
-  bool profTrunk = profile && profStage == "trunk";
-  if (profTrunk) { prof::init(); prof::start(); }
+  // --profile times the trunk's kernels
+  if (profile) { prof::init(); prof::start(); }
   const int passes = getenv("EF2_PASSES") ? atoi(getenv("EF2_PASSES")) : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
   if (mg::WORLD > 1) {
     const int world = mg::WORLD;
@@ -295,11 +264,7 @@ static int foldInput(const Opts& o, bool warm) {
     say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost);
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
-  if (getenv("EF2_SAVE_PAIR") && !warm) {         // the trunk's final pair, raw float32 [T, T, C] (a comparison aid)
-    auto h = download(z, (size_t)T * T * C); FILE* f = fopen(getenv("EF2_SAVE_PAIR"), "wb");
-    fwrite(h.data(), 4, h.size(), f); fclose(f);
-  }
-  if (profTrunk) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
+  if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   CK(cudaStreamSynchronize(STREAM));
   say("trunk %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   mem("trunk");
@@ -385,8 +350,6 @@ static int foldInput(const Opts& o, bool warm) {
   }
   t0 = std::chrono::steady_clock::now();
   int stepsRun = 0;
-  bool profSampler = profile && profStage == "sampler";
-  if (profSampler) { prof::init(); prof::start(); }
   // --frames: each sampler step's prediction, superposed onto the first (as the page draws its frames),
   // written off the fold's path by the tap's thread
   std::vector<double> frameRef; double frameCentre[3] = {};
@@ -419,7 +382,6 @@ static int foldInput(const Opts& o, bool warm) {
   std::vector<float> coords = sample(dn, sampler, seed, &stepsRun);
   FRAME_HOOK = nullptr;
   if (!FRAMES_DIR.empty()) TAP().drain();
-  if (profSampler) { CK(cudaStreamSynchronize(STREAM)); prof::stop(30); }
   mem("sampler");
   freeDenoiser(dn); if (tight) releaseScratch();
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through
@@ -436,8 +398,6 @@ static int foldInput(const Opts& o, bool warm) {
   }
   t0 = std::chrono::steady_clock::now();
   float* xd = upload(coords.data(), (size_t)A * 3);
-  bool profConf = profile && profStage == "confidence";
-  if (profConf) { prof::init(); prof::start(); }
   Confidence conf;
   if (mg::WORLD > 1) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
@@ -450,7 +410,6 @@ static int foldInput(const Opts& o, bool warm) {
     if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
     conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)
   }
-  if (profConf) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   mem("confidence");
   say("confidence %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   std::vector<float> bf(A);
@@ -462,7 +421,6 @@ static int foldInput(const Opts& o, bool warm) {
   say("\n");
   if (!warm) { writePdb(o.dir + "/pdb.template", out, coords, &bf); writeConfidences(out, T, conf, contacts); }
   say("-> %s\n", out.c_str());
-  if (getenv("EF2_DUMP")) { auto h = download(sInputs, (size_t)T * Si); FILE* f = fopen(getenv("EF2_DUMP"), "wb"); fwrite(h.data(), 4, h.size(), f); fclose(f); }
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
   for (float* p : {z, sInputs, xd, hidden}) if (p) CK(cudaFree(p));

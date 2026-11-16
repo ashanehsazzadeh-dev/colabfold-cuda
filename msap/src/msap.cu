@@ -820,7 +820,7 @@ int main(int argc, char** argv) {
   for (int b : breaks) if (b <= 0 || b >= L) { fprintf(stderr, "a chain break at %d is outside 1..%d\n", b, L - 1); return 1; }
   const int C = 256, Cm = 464;
   // (the conditions ef2 keeps ESMFold2's pair bf16 under; --pair-f32 keeps it f32)
-  PAIR_BF16 = !pairF32Flag && FAST && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() && EF2_TRI_BF16 && bf16Mma();
+  PAIR_BF16 = !pairF32Flag && FAST && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() && bf16Mma();
   const int depth = (int)M.meta("meta/depth"), cbLayer = (int)M.meta("meta/contactLayer"), cfLayer = (int)M.meta("meta/confindContactLayer");
   size_t R = (size_t)S * L, P = (size_t)L * L;
   printf("msap: %d rows x %d columns, %zu chains, %d layers%s (input %.0f ms)\n", S, L, breaks.size() + 1, depth,
