@@ -106,8 +106,8 @@ fetches without folding (it takes `--weights-dir` too).
 ### Ligand and residue definitions (the CCD)
 
 A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By
-default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd` -
-as the website does - so a new component needs the network once. To fold with none:
+default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd`
+(`--ccd-dir=<dir>` names another) - as the website does - so a new component needs the network once. To fold with none:
 - `cpp/featurise/fetch-weights ccd` (`cf-fetch ccd` from the wheel) downloads the whole dictionary once into
   the weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no
   `--ccd` needed;
@@ -628,7 +628,7 @@ card runs exactly what it ran: its folds are byte-identical, ordinary and big-in
 🔴 **AND `--emulate-cc=75` (since removed) ALONE DID NOT REHEARSE THIS**: it changed the host's choices, and the device code
 is still the card's own build. The first two attempts died there in ways an sm_80 binary would have hidden - the
 output kernel's rectangle form refusing an f32 product, and the T4's transition writing f32 into a bf16 pair.
-`LOCALFOLD_CUDA_ARCHS=75 bash build.sh ef2` and the same environment runs the T4's device code on this card.
+`bash build.sh --archs=75 ef2` and the same build runs the T4's device code on this card.
 
 Still open, by size: AlphaFold 2's short-of-room forms in bf16 (about a fifth more length on every card: ~8,500 on
 40 GB, ~4,900 on a T4); a refusal up front for ESMFold2 and AlphaFold 2, which past their limits end in "out of

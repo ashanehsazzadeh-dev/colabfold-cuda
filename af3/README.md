@@ -44,7 +44,7 @@ weights (huggingface.co/sokrypton/af3-any-model), each with its own conventions 
 
 | `--model=` | | download |
 |---|---|---:|
-| `af3` (default) | AlphaFold 3 - Google DeepMind's parameters, **academic non-commercial use only**: the first download asks you to accept the [terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md), or set `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` | 350 MB |
+| `af3` (default) | AlphaFold 3 - Google DeepMind's parameters, **academic non-commercial use only**: the first download asks you to accept the [terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md), or pass `--accept-model-terms=alphafold3` | 350 MB |
 | `boltz2` | Boltz-2 | 487 MB |
 | `chai1` | Chai-1 - also downloads ESM2 3B (2.5 GB), whose embeddings it reads | 312 MB |
 | `protenix2` | Protenix-2 | 292 MB |
@@ -124,6 +124,8 @@ is the model's own.
 - `--search` - the protein chains' alignments from the ColabFold MMseqs2 server, the paired block included for a
   complex. **It sends your sequences to api.colabfold.com**, which is why it is a flag. The alignment is kept
   beside the structure as `<out>.a3m`, so a second fold can reuse it with `--a3m=`.
+- `--msa-server=<url>` - another MMseqs2 server (your own) for `--search` and `--search-templates`, in place of
+  https://api.colabfold.com.
 - `--a3m=<a.a3m>[,<b.a3m>]` - one per protein chain; `--paired-a3m=` for a complex's paired rows.
 - `--max-msa=1024` - rows kept.
 
@@ -179,8 +181,8 @@ fetches without folding (it takes `--weights-dir` too).
 ### Ligand and residue definitions (the CCD)
 
 A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By
-default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd` -
-as the website does - so a new component needs the network once. To fold with none:
+default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd`
+(`--ccd-dir=<dir>` names another) - as the website does - so a new component needs the network once. To fold with none:
 - `cpp/featurise/fetch-weights ccd` (`cf-fetch ccd` from the wheel) downloads the whole dictionary once into
   the weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no
   `--ccd` needed;
@@ -228,8 +230,8 @@ own int8 blob** for all eight (`af3am-<model>/`, fetched once by `cpp/featurise/
 its codes decoded on the device and a weight walk naming each tensor's slice of it (below).
 **AlphaFold 3's are Google DeepMind's parameters, hosted for academic, non-commercial use under its
 [AF3 terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md)**: the
-first fetch asks you to accept them, or `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` says you have (the
-CUDA worker sets it, the page having asked). Then `fold` featurises the input with the **native featuriser**
+first fetch asks you to accept them, or `--accept-model-terms=alphafold3` says you have (the
+CUDA worker passes it, the page having asked). Then `fold` featurises the input with the **native featuriser**
 (`cpp/featurise/af3-featurise`, below) into a temporary directory (10-200 ms, while `af3` starts) and folds it
 (`--fold`, on the fast path); everything after `--` goes to `af3`. **No JavaScript runs anywhere on that path.** An alignment keeps a seeded 1024 of its rows, AF3's own `num_msa`
 (`--max-msa=N` to change it: 512 is 3.6% less trunk on 5CAJ's 7907-row search, pLDDT 95.08
@@ -1944,7 +1946,7 @@ ranks. (`--out=/dev/null` for such runs: a 13K fold's `_confidences.json` is 2.2
 Volta has no m16n8k8/k16 MMA, no `ldmatrix`, no `tanh.approx` and no f16 `ex2`, which every fused kernel here is
 written on. Below `__CUDA_ARCH__` 750 flash.cuh computes the MMA from the fragments by warp shuffles and loads
 `ldmatrix`'s registers by shuffled addresses (both `__noinline__`: inlined into the unrolled kernels, cicc ran past
-35 minutes; called, the build is 5.4). Checked on the A100 by building `LOCALFOLD_CUDA_ARCHS=70` (the compute_70 PTX
+35 minutes; called, the build is 5.4). Checked on the A100 by building `--archs=70` (the compute_70 PTX
 the driver compiles here - a V100 itself runs its own SASS, no JIT) and running with `--emulate-cc=70
 --smem-limit=98304` (both removed in 6809482), which made every host-side choice a V100's (`ccOf` in common.cuh): 5CAJ self-templated
 0.171 A against the crystal, 0.009 A from the native fold; 6MRR 0.165 A from it. 🔴 It is SLOW: that trunk is 10.7 s

@@ -22,6 +22,12 @@ the float32 forward held to the PORT's own float32 path on its real weights, and
 to central differences of that same forward (`gradcheck.cuh`, below) - so the training graph computes what the
 port computes, and its gradient is the gradient of that.
 
+Every setting is a flag - no test reads an environment variable, and an unknown flag is refused (`cli.h`):
+`run_gates.sh [--sm=80] [--jobs=16]`; on the gradient checks `--verbose` (every tensor's line) and `--rel=<x>` (the
+relative step); `test-af2model --extra-rows=<n>`; `test-af2-block <dump> --gc-rel=<x> --show=<param>`;
+`test-af3denoise --falsify --stages --sens --kink --save=<file> --against=<file>`; `test-bioemu2den --layers --sens
+--save=<file> --against=<file>`; `test-af2sm --sens`; `test-bioemu2 --bundle=<dir>` (default ~/ported/bioemu2).
+
 | port | what trains | forward vs the port | backward |
 |---|---|---|---|
 | **AF2** (`af2.cuh`) | Evoformer block, main and extra-MSA stacks, OPM first/last; the rematerialised 48-block stack | JAX `jax.vjp` in float64 (`oracle_af2_block.py`) | <= 3.3e-5, and 0.00-0.03 of the JAX bar |
@@ -752,8 +758,8 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
 in the transformer's float32 and not in a convention: this denoiser in **float64** is as far from the port as in
 float32 (4.0e-4, 1.9e-4); its float32 is only 8.5e-5 / 4.4e-5 from its own float64; and `test-af3diff` - the
 transformer alone, on random inputs at 68 tokens - reads 7.4e-5 (af3) and 1.45e-4 (openbind0) against the port.
-Its bar is 1e-3, and `GRAD_FALSIFY=1` (pre-trunk queries and the padded-key mask flipped) reads **0.74 and 0.88**.
-`GRAD_STAGES=1` prints every seam; `GRAD_SENS=1` the port against itself with its inputs moved 1e-7.
+Its bar is 1e-3, and `test-af3denoise --falsify` (pre-trunk queries and the padded-key mask flipped) reads **0.74 and 0.88**.
+`--stages` prints every seam; `--sens` the port against itself with its inputs moved 1e-7.
 
 🔴 **THE STRUCTURE MODULE ON RANDOM INPUTS IS CHAOTIC, SO ITS GATE READS THE TRUNK'S REAL ONES.** With unit-variance
 random single and pair it read 9.3e-4 against the port - and the port moves 1.2e-3 against ITSELF when those inputs are
@@ -828,7 +834,7 @@ All five single-block dumps pass, the worst tensor at 0.26-0.45 of its bar (2026
 the pair transition's hidden layer within float32 rounding of zero, so its ReLU gate went the other way from
 float64 - one channel of `transition1/bias` off by 0.75 (or 2.3) with every other channel within 1e-6, and every
 tensor upstream inheriting it. A block has ~900k ReLU inputs, so a tie is a few-percent event, and JAX's float32
-happened to land on float64's side. `GRAD_SHOW=<param>` prints a tensor's worst elements; a single outlier
+happened to land on float64's side. `test-af2-block <dump> --show=<param>` prints a tensor's worst elements; a single outlier
 channel is the signature. The gate's seeds are chosen tie-free.
 
 🔴 **AND A FULLY MASKED SOFTMAX ROW HAS NO DEFINED GRADIENT.** A padded residue's query row is masked in every key,

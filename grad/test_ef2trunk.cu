@@ -21,6 +21,7 @@
 //   grad/test-ef2trunk [--weights=ef2/weights] [--input=ef2/data-6mrr] [--parcae=model-esmfold2-fast-f32]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-ef2trunk-f64 grad/test_ef2trunk.cu ef2/src/fp8tri.cu -lcublas -lcublasLt -ldl -lcurand
 #include <chrono>
+#include "cli.h"
 #include "../ef2/src/shim.cuh"
 #include "../ef2/src/atoms.cuh"
 #include "../ef2/src/trunk.cuh"
@@ -185,13 +186,18 @@ static void confArmFor(ConfArm& r, Loader& L, const std::string& lastPass) {
 int main(int argc, char** argv) {
   std::string weights = "ef2/weights", input = "ef2/data-6mrr", parcae;
   bool inputsOnly = false, msaArm = false, confArm = false;
+  bool verbose = false;          // --verbose: every tensor's check
+  double rel = 1e-7;             // --rel=<x>: the end-to-end gradient check's relative step
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--confidence")) confArm = true;
-    if (!strcmp(argv[i], "--msa")) msaArm = true;
-    if (!strcmp(argv[i], "--inputs")) inputsOnly = true;
-    if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
+    else if (!strcmp(argv[i], "--msa")) msaArm = true;
+    else if (!strcmp(argv[i], "--inputs")) inputsOnly = true;
+    else if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--parcae=", 9)) parcae = argv[i] + 9;
+    else if (!strcmp(argv[i], "--verbose")) verbose = true;
+    else if (auto v = g::cli::value(argv[i], "--rel")) rel = g::cli::number(argv[i], v);
+    else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
@@ -452,7 +458,7 @@ int main(int argc, char** argv) {
     GK(cudaMalloc(&dz, P * C * sizeof(g::real))); GK(cudaMemset(dz, 0, P * C * sizeof(g::real)));
     g::ef2::confBackward(ca.h, ca.in, cs, ca.sIn, ca.mask, g::ef2::ConfLogits{ctP, ctA}, ds, dz);
     g::GradCheck gc;
-    gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
+    gc.verbose = verbose;
     gc.add("in/sInputs", ca.sIn, ds, (size_t)T * ca.h.Si);
     gc.add("in/zTrunk", ca.z, dz, P * C);
     for (auto* q : L.ps.all) gc.add(*q);
@@ -481,7 +487,7 @@ int main(int argc, char** argv) {
     GK(cudaMemcpy(dz, ct, P * sizeof(g::real), cudaMemcpyDeviceToDevice)); GK(cudaMemset(ds, 0, (size_t)T * ma.Si * sizeof(g::real)));
     g::ef2::msaEncBackward(ma.e, ma.b, run, sIn, dz, ds);
     g::GradCheck gc;
-    gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
+    gc.verbose = verbose;
     gc.add("in/zInit", z0, dz, P);
     gc.add("in/sInputs", sIn, ds, (size_t)T * ma.Si);
     for (auto* q : L.ps.all) gc.add(*q);
@@ -503,7 +509,7 @@ int main(int argc, char** argv) {
     auto s1 = g::ef2::inputsForward(ia.e, ia.b, si);
     g::ef2::inputsBackward(ia.e, ia.b, s1, ct);
     g::GradCheck gc;
-    gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
+    gc.verbose = verbose;
     for (auto* q : L.ps.all) gc.add(*q);
     gc.output(si, ct, n);
     failed += gc.run(fwd);
@@ -564,8 +570,8 @@ int main(int argc, char** argv) {
   g::ef2::shimBackward(sh, ss, dlm, nullptr, dst);
   GK(cudaStreamSynchronize(STREAM));
   g::GradCheck gc;
-  gc.rel = getenv("GRAD_REL") ? atof(getenv("GRAD_REL")) : 1e-7;
-  gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
+  gc.rel = rel;
+  gc.verbose = verbose;
   for (int k = 0; k < S; k += 9) gc.add("in/state" + std::to_string(k), st[k], dst[k], (size_t)R * Cm);
   gc.add("in/sInputs", sIn, dsIn, (size_t)T * Si);
   if (par) gc.add("in/z0", z0, dz0, P);

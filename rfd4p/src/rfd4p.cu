@@ -940,6 +940,10 @@ int jobMain(int argc, char** argv) {
     else if (!f.compare(0, 7, "--int8=")) { int8 = f.substr(7); keep.push_back(f); }
     else if (!f.compare(0, 11, "--work-dir=")) outDir = f.substr(11);
     else if (!f.compare(0, 14, "--weights-dir=")) weightsDir = f.substr(14);
+    else if (!f.compare(0, 10, "--ccd-dir=")) {      // (where a structure's components fetched from the RCSB are cached)
+      if (f.size() == 10) { fprintf(stderr, "--ccd-dir= names no directory\n"); return 1; }
+      lf::setCcdCacheDir(f.substr(10));
+    }
     else keep.push_back(f);
   }
   // (neither named: the published int8 bundle, fetched the first time - as every other port's --model is)

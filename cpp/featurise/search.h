@@ -28,9 +28,15 @@
 
 namespace lf::search {
 
+// the MMseqs2 server: a command's --msa-server=<url> (set once, at startup, before any search), else ColabFold's
+inline std::string& msaServer() { static std::string url; return url; }
+inline void setMsaServer(const std::string& url) {
+  if (url.compare(0, 7, "http://") != 0 && url.compare(0, 8, "https://") != 0)
+    throw std::runtime_error("--msa-server= takes an http:// or https:// URL, not '" + url + "'");
+  msaServer() = url;
+}
 inline std::string apiUrl() {
-  const char* v = std::getenv("LOCALFOLD_MMSEQS_API");
-  std::string u = v && *v ? v : "https://api.colabfold.com";
+  std::string u = !msaServer().empty() ? msaServer() : "https://api.colabfold.com";
   if (u.back() != '/') u += '/';
   return u;
 }

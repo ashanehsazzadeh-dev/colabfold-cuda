@@ -9,6 +9,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 --default-stream per-thread -o grad/test-af3denoise grad/test_af3denoise.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-af3denoise [--bundle=model-af3-full-f32] [--family=af3] [--input=grad/data/af3-in-af3] [--sigma=5]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 --default-stream per-thread -o grad/test-af3denoise-f64 grad/test_af3denoise.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../af3/src/trunk.cuh"
 #include "../af3/src/diffusion.cuh"
 #include "../af3/src/sampler.cuh"
@@ -56,11 +57,25 @@ int main(int argc, char** argv) {
   int failed = 0;
   std::string bundle = "model-af3-full-f32", family = "af3", input = "grad/data/af3-in-af3";
   double sigma = 5;
+  // --falsify: a convention flipped (the gate must go red); --sens: the port against itself, its inputs moved by
+  // float32's last place; --stages: every seam; --kink: the aggregation's ReLU inputs near zero; --save=<file> this
+  // run's update, --against=<file> a saved one beside it; --rel=<x> the gradient check's relative step
+  bool falsify = false, sens = false, stages = false, kink = false;
+  std::string save, against;
+  double rel = -1;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--sigma=", 8)) sigma = atof(argv[i] + 8);
+    else if (!strcmp(argv[i], "--falsify")) falsify = true;
+    else if (!strcmp(argv[i], "--sens")) sens = true;
+    else if (!strcmp(argv[i], "--stages")) stages = true;
+    else if (!strcmp(argv[i], "--kink")) kink = true;
+    else if (auto v = g::cli::value(argv[i], "--save")) save = g::cli::path(argv[i], v);
+    else if (auto v = g::cli::value(argv[i], "--against")) against = g::cli::path(argv[i], v);
+    else if (auto v = g::cli::value(argv[i], "--rel")) rel = g::cli::number(argv[i], v);
+    else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
@@ -118,7 +133,7 @@ int main(int argc, char** argv) {
       b.noResidual = M.flag(B0 + ".diffusionNoResidual"); b.maskActPerBlock = M.flag(B0 + ".maskAtomActPerBlock");
     }
   }
-  if (getenv("GRAD_FALSIFY")) {       // a convention flipped: the gate must go red
+  if (falsify) {       // a convention flipped: the gate must go red
     e.preTrunkQuery = !e.preTrunkQuery; e.maskPaddedKeys = !e.maskPaddedKeys;
     printf("  FALSIFIED: preTrunkQuery %d, maskPaddedKeys %d\n", e.preTrunkQuery, e.maskPaddedKeys);
   }
@@ -162,7 +177,7 @@ int main(int argc, char** argv) {
   GRAPHS = false;
   const float* ref = denoise(devF(tsH), devF(tpH), devF(tfH), devF(smH), devF(xH), (float)sigma);
   CK(cudaStreamSynchronize(STREAM));
-  if (getenv("GRAD_SENS")) {          // the port against itself, its inputs moved by float32's last place
+  if (sens) {          // the port against itself, its inputs moved by float32's last place
     std::vector<float> r0 = hostF(ref, atoms * 3);
     auto nudge = [](std::vector<double> v, unsigned seed) { auto e = gauss(v.size(), seed, 1e-7); for (size_t i = 0; i < v.size(); ++i) v[i] *= 1 + e[i]; return v; };
     const float* r1 = denoise(devF(nudge(tsH, 31)), devF(nudge(tpH, 32)), devF(nudge(tfH, 33)), devF(smH), devF(nudge(xH, 34)), (float)sigma);
@@ -197,7 +212,7 @@ int main(int argc, char** argv) {
   }
   auto ds = g::af3::denoiseForward(m, b, ts, tp, tf, sm, x, (g::real)sigma, ri, ti, asym, ent, sym, out);
   CK(cudaStreamSynchronize(STREAM));
-  if (getenv("GRAD_STAGES")) {      // where a disagreement starts
+  if (stages) {      // where a disagreement starts
     auto cmp = [&](const char* what, const g::real* mine, const float* port, size_t len) {
       double e = g::relRms(g::host(mine, len), hostF(port, len));
       printf("  stage %-22s %.3e\n", what, e);
@@ -220,10 +235,10 @@ int main(int argc, char** argv) {
   for (size_t i = 0, j = 0; i < atoms; ++i) if (mk[i] != 0) for (int k = 0; k < 3; ++k, ++j) {
     ua.push_back(a[j] - sk * xH[i * 3 + k]); ub.push_back(bb[j] - sk * xH[i * 3 + k]);
   }
-  if (getenv("GRAD_SAVE")) { FILE* fp = fopen(getenv("GRAD_SAVE"), "wb"); fwrite(ua.data(), 4, ua.size(), fp); fclose(fp); }
-  if (getenv("GRAD_AGAINST")) {       // this denoiser's float32 run (GRAD_SAVE) against this one
-    std::vector<float> other(ua.size()); FILE* fp = fopen(getenv("GRAD_AGAINST"), "rb");
-    if (fp && fread(other.data(), 4, other.size(), fp) == other.size()) printf("  against %s: %.3e\n", getenv("GRAD_AGAINST"), g::relRms(ua, other));
+  if (!save.empty()) { FILE* fp = fopen(save.c_str(), "wb"); fwrite(ua.data(), 4, ua.size(), fp); fclose(fp); }
+  if (!against.empty()) {       // this denoiser's float32 run (--save) against this one
+    std::vector<float> other(ua.size()); FILE* fp = fopen(against.c_str(), "rb");
+    if (fp && fread(other.data(), 4, other.size(), fp) == other.size()) printf("  against %s: %.3e\n", against.c_str(), g::relRms(ua, other));
     if (fp) fclose(fp);
   }
   double eo = g::relRms(a, bb), eu = g::relRms(ua, ub);
@@ -233,7 +248,7 @@ int main(int argc, char** argv) {
 #else
   // 1e-3: the 24-block transformer's float32 is all that is left - this denoiser's float64 is as far from the port as
   // its float32 (boltz2 4.0e-4 / 4.1e-4), and the transformer alone reads 7e-5..1.5e-4 against the port on random
-  // inputs (test-af3diff --n=68); a convention flipped (GRAD_FALSIFY) reads 1e-2 and up
+  // inputs (test-af3diff --n=68); a convention flipped (--falsify) reads 1e-2 and up
   if (!(eu < 1e-3)) { printf("  <-- ABOVE 1e-3\n"); ++failed; }
 #endif
   }
@@ -251,7 +266,7 @@ int main(int argc, char** argv) {
   g::ARENA.reset();
   auto s = g::af3::denoiseForward(m, b, ts, tp, tf, sm, x, (g::real)sigma, ri, ti, asym, ent, sym, out);
   g::af3::denoiseBackward(m, b, s, ts, sm, ct, dts, dtp, dtf, dx);
-  if (getenv("GRAD_KINK")) {          // the aggregation's ReLU inputs on real queries: how many at or near zero
+  if (kink) {          // the aggregation's ReLU inputs on real queries: how many at or near zero
     const size_t Rq = (size_t)sh.subsets * sh.queries;
     auto pj = g::host(s.es.proj, Rq * e.perToken); auto qm = g::host(s.es.qMask, Rq);
     double rms = 0; size_t real_ = 0, zero = 0, near = 0;
@@ -287,7 +302,7 @@ int main(int argc, char** argv) {
   // their kink (pairMlp1 read 2e-4; at 1e-8 the worst tensor of all 688 is 1.1e-5)
   // (h = 1e-8 for the ReLU kinks of the atom pair MLP; OpenDDE's 130 structural tokens take 1e-7, where its zero-gate
   // biases' directional derivatives - 2.7e-9 - sit at 1e-8's difference floor: 1.06e-4 there, 1.2e-5 worst at 1e-7)
-  gc.rel = getenv("GRAD_REL") ? atof(getenv("GRAD_REL")) : M.flag("trunk.dialect.structuralTokens") ? 1e-7 : 1e-8;
+  gc.rel = rel >= 0 ? rel : M.flag("trunk.dialect.structuralTokens") ? 1e-7 : 1e-8;
   gc.add("in/trunkSingle", ts, dts, (size_t)n * c.Cst);
   gc.add("in/trunkPair", tp, dtp, nn * c.Czt);
   gc.add("in/targetFeat", tf, dtf, (size_t)n * c.F);

@@ -3,27 +3,36 @@ process, --designs=N, the same seeds), every design's own sequence is refolded b
 ESM-C 6B, 200 scheduled steps), and the design is scored against its refold - CA RMSD after superposition (scRMSD),
 designable at < 2 A - with the refold's pLDDT.
 
-    python3 rfd4p/bench/designability.py <out dir> <L:N,L:N,...> [seed]
+    python3 rfd4p/bench/designability.py <out dir> <L:N,L:N,...> [seed] [--arm-flag=<flag>] [--int8=<dir>]
+                                         [--ef2-trunk=<dir>] [--ef2-tower=<dir>]
 
-The arms: ARMFLAG names the flag the "off" arm adds (default --no-fp8, every FP8 form off: the pair transition and
-whatever else the card takes in FP8). Bundles, each overridable by environment variable:
-RFD4P_INT8 (~/.cache/localfold/model-rfd4p-int8), EF2_TRUNK (~/.cache/localfold/af3am-esmfold2_fast), EF2_TOWER
-(~/.cache/localfold/af3am-esmc) - af3-any-model's blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
+The arms: --arm-flag= names the flag the "off" arm adds (default --no-fp8, every FP8 form off: the pair transition and
+whatever else the card takes in FP8). Bundles, each a flag: --int8= (~/.cache/localfold/model-rfd4p-int8),
+--ef2-trunk= (~/.cache/localfold/af3am-esmfold2_fast), --ef2-tower= (~/.cache/localfold/af3am-esmc) - af3-any-model's
+blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
 Written on the DGX Spark (2026-11-13); see rfd4p/FP8-HANDOFF.md.
 """
-import glob, os, re, subprocess, sys, time
+import argparse, glob, os, re, subprocess, sys, time
 import numpy as np
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-OUT = sys.argv[1]
-SPEC = [tuple(int(v) for v in x.split(":")) for x in sys.argv[2].split(",")]
-SEED = [f"--seed={sys.argv[3]}"] if len(sys.argv) > 3 else []
+CACHE = os.path.expanduser("~/.cache/localfold")
+parser = argparse.ArgumentParser(description="cf-rfd4p's designability, one switch on against off",
+                                 allow_abbrev=False)
+parser.add_argument("out", help="the output directory")
+parser.add_argument("spec", help="L:N,L:N,... - N designs at each length L")
+parser.add_argument("seed", nargs="?", help="the designs' seed (cf-rfd4p --seed=)")
+parser.add_argument("--arm-flag", default="--no-fp8", help="the flag the off arm adds (default --no-fp8)")
+parser.add_argument("--int8", default=os.path.join(CACHE, "model-rfd4p-int8"), help="cf-rfd4p's int8 bundle")
+parser.add_argument("--ef2-trunk", default=os.path.join(CACHE, "af3am-esmfold2_fast"), help="the refolder's trunk blob")
+parser.add_argument("--ef2-tower", default=os.path.join(CACHE, "af3am-esmc"), help="the refolder's ESM-C blob")
+ARGS = parser.parse_args()
+OUT = ARGS.out
+SPEC = [tuple(int(v) for v in x.split(":")) for x in ARGS.spec.split(",")]
+SEED = [f"--seed={ARGS.seed}"] if ARGS.seed is not None else []
 THREE = dict(ALA="A", ARG="R", ASN="N", ASP="D", CYS="C", GLN="Q", GLU="E", GLY="G", HIS="H", ILE="I", LEU="L", LYS="K",
              MET="M", PHE="F", PRO="P", SER="S", THR="T", TRP="W", TYR="Y", VAL="V")
-CACHE = os.path.expanduser("~/.cache/localfold")
-TRUNK = os.environ.get("EF2_TRUNK", os.path.join(CACHE, "af3am-esmfold2_fast"))
-TOWER = os.environ.get("EF2_TOWER", os.path.join(CACHE, "af3am-esmc"))
-INT8 = os.environ.get("RFD4P_INT8", os.path.join(CACHE, "model-rfd4p-int8"))
+TRUNK, TOWER, INT8 = ARGS.ef2_trunk, ARGS.ef2_tower, ARGS.int8
 
 
 def cas(path):
@@ -45,7 +54,7 @@ def rmsd(a, b):
 
 os.makedirs(OUT, exist_ok=True)
 designs = []      # (arm, L, path)
-ARMFLAG = os.environ.get("ARMFLAG", "--no-fp8")     # (the flag the off arm adds)
+ARMFLAG = ARGS.arm_flag     # (the flag the off arm adds)
 for arm, extra in (("off", [ARMFLAG]), ("on", [])):
     for L, N in SPEC:
         job = os.path.join(OUT, f"job-{L}.json")
@@ -89,6 +98,6 @@ for L, _ in SPEC:
     for arm in ("off", "on"):
         r = [x for x in rows if x[0] == arm and x[1] == L]
         sc = np.array([x[2] for x in r]); pl = np.array([x[3] for x in r])
-        print(f"L={L} {ARMVAR} {arm:3s}  n={len(r):2d}  scRMSD median {np.median(sc):5.2f} mean {sc.mean():5.2f}  designable(<2A) "
+        print(f"L={L} {ARMFLAG} {arm:3s}  n={len(r):2d}  scRMSD median {np.median(sc):5.2f} mean {sc.mean():5.2f}  designable(<2A) "
               f"{(sc < 2).sum():2d}/{len(r)}  pLDDT mean {pl.mean():5.1f}   each: " + " ".join(f"{v:.1f}" for v in sc))
 print("DESIGNABILITY-DONE")

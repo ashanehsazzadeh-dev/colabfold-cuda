@@ -16,6 +16,7 @@
     python3 bioemu2/gate.py                 # both arms against the baseline
     python3 bioemu2/gate.py --write         # re-record the fold baseline
     python3 bioemu2/gate.py --only=folds    # one arm (or a case name)
+    python3 bioemu2/gate.py --tmp=<dir>     # its folds' files there (default /tmp/bioemu2-gate)
     python3 bioemu2/gate.py --weights-f32=<dir> --weights=<dir>   # (the oracle's float32 blob; the folds' weights dir)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
@@ -33,7 +34,15 @@ FIX = os.path.join(REPO, "fixtures")
 JOBS = os.path.join(FIX, "bioemu2")
 DUMPS = os.path.join(REPO, "oracle-dumps")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
-TMP = os.environ.get("GATE_TMP", "/tmp/bioemu2-gate")
+def tmp_dir(default):
+    """--tmp=<dir>: where the gate's folds write their files (default: a fixed directory under /tmp)."""
+    named = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--tmp=")]
+    if any(a == "--tmp" for a in sys.argv) or (named and not named[-1]):
+        sys.exit("--tmp= names a directory: --tmp=<dir>")
+    return named[-1] if named else default
+
+
+TMP = tmp_dir("/tmp/bioemu2-gate")
 ORACLE_BOUND = {"f32": 1e-5, "fast": 5e-3}
 # the denoiser's VJP (src/vjp.cuh, edm_fkc's reverse pass) against jax.grad: tools/check-bioemu2-denoiser.js's bars - the
 # network part of d/dx 1e-3, d/dsigma 5e-3 - because the reference's own float32 backward is ~1.4e-4 off its float64 and

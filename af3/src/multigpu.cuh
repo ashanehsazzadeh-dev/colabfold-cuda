@@ -10,6 +10,7 @@
 // input and writes the outputs; the others fold silently. A rank that dies takes the others down (the shared abort
 // flag), rather than leaving them at a barrier.
 #include "common.cuh"
+#include "../../cpp/featurise/rank.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -139,9 +140,9 @@ inline void launch(int world) {
   SHM->pid[RANK] = getpid();
   atexit(onExit);
   watchdog();
-  // (the standalone front end reads these: rank 0 alone featurises and fetches, cpp/featurise/standalone.h)
-  setenv("LOCALFOLD_RANK", std::to_string(RANK).c_str(), 1);
-  setenv("LOCALFOLD_MG_ID", runId.c_str(), 1);
+  // (the standalone front end reads these, in this process - no environment: rank 0 alone featurises and fetches,
+  // cpp/featurise/rank.h and standalone.h)
+  lf::standalone::multiGpu() = {RANK, runId};
   const int dev = RANK;
   CK(cudaSetDevice(dev));
   // CUDA IPC maps another GPU's memory only where the two can reach each other (NVLink, or PCIe peer-to-peer)

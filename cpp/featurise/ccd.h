@@ -1,7 +1,7 @@
 // A chemical component from the CCD, as shared/af3/featurise/ccd-component.js reads one: its heavy atoms with
 // ideal coordinates, its bonds, its parent - and the two reshapings the featuriser makes of one (a residue's
 // leaving atoms dropped, several bonded components as one ligand chain). Fetched from the RCSB, as the page
-// fetches it, into a cache (LOCALFOLD_CCD_DIR, default ~/.cache/localfold/ccd) - or, given a local CCD file
+// fetches it, into a cache (--ccd-dir=<dir>, default ~/.cache/localfold/ccd) - or, given a local CCD file
 // (--ccd=<components.cif[.gz]>, wwPDB's whole dictionary; `fetch-weights ccd` downloads it), read from that alone.
 #pragma once
 #include <cmath>
@@ -378,10 +378,17 @@ inline std::string ccdQuote(const std::string& s) {     // a path for /bin/sh, w
   for (char c : s) { if (c == '\'') out += "'\\''"; else out += c; }
   return out + "'";
 }
+// where fetched components are cached: a command's --ccd-dir=<dir> (set once, at startup, before any featurisation),
+// else ~/.cache/localfold/ccd
+inline std::string& ccdCacheDir() { static std::string dir; return dir; }
+inline void setCcdCacheDir(const std::string& dir) {
+  if (dir.empty()) throw std::runtime_error("--ccd-dir= names no directory");
+  ccdCacheDir() = dir;
+}
 inline std::string ccdText(const std::string& code) {
   std::string u = ccdCode(code);
-  const char* env = std::getenv("LOCALFOLD_CCD_DIR");
-  std::string dir = env ? env : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/localfold/ccd";
+  std::string dir = !ccdCacheDir().empty() ? ccdCacheDir()
+                    : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/localfold/ccd";
   std::string path = dir + "/" + u + ".cif";
   struct stat st;
   if (stat(path.c_str(), &st) == 0 && st.st_size > 0) return readFile(path);

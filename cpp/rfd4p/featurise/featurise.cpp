@@ -1439,6 +1439,10 @@ int run(int argc, char** argv) {
     if (!a.compare(0, 7, "--spec=")) specPath = a.substr(7);
     else if (!a.compare(0, 10, "--example=")) exampleId = a.substr(10);
     else if (!a.compare(0, 6, "--ccd=")) ccdFile = a.substr(6);
+    else if (!a.compare(0, 10, "--ccd-dir=")) {   // (the fetched-component cache, cpp/featurise/ccd.h)
+      if (a.size() == 10) { fprintf(stderr, "--ccd-dir= names no directory\n"); return 1; }
+      lf::setCcdCacheDir(a.substr(10));
+    }
     else if (!a.compare(0, 10, "--weights=")) weightsDir = a.substr(10);
     else if (!a.compare(0, 7, "--int8=")) int8Dir = a.substr(7);
     else if (!a.compare(0, 11, "--dump-cif=")) dumpCif = a.substr(11);

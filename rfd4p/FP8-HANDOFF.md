@@ -62,7 +62,7 @@ Write each result into the report section at the bottom.
 ### A. On a card WITHOUT FP8 (A100 or T4): the change must be invisible
 
 1. **Builds everywhere.** Build both `main` and `archive/rfd4p-fp8-tri` for the card, and also with
-   `LOCALFOLD_CUDA_ARCHS="75 80 89 90 120" bash build.sh rfd4p`. This compiles the FP8 code for targets the card cannot
+   `bash build.sh --archs="75 80 89 90 120" rfd4p`. This compiles the FP8 code for targets the card cannot
    run. Colab's nvcc is CUDA 13, and `fp8.cuh` uses `cuda_fp8.h` and the `__nv_fp8x2_e4m3` packing in `ops.cuh`'s
    `store4`. A build failure on any architecture blocks the change.
 2. **Bit-identical to before.**
@@ -109,7 +109,7 @@ Write each result into the report section at the bottom.
    python3 rfd4p/bench/designability.py /tmp/dsg 256:24,128:16
    ```
    - The Spark used ESMFold2-Fast on ESM-C 6B, which `fetch-weights ef2-fast` now downloads as published.
-   - The 600M refolder is fine here (`EF2_TRUNK=<fold dir> EF2_TOWER=<esmc dir>` from `fetch-weights ef2-fast-600m`). The comparison is on against off **with the same refolder**, not against the
+   - The 600M refolder is fine here (`--ef2-trunk=<fold dir> --ef2-tower=<esmc dir>` from `fetch-weights ef2-fast-600m`). The comparison is on against off **with the same refolder**, not against the
      Spark's absolute numbers.
    - **Pass:** the designable count and median scRMSD of "on" are within noise of "off". At n=24, a gap of 2-3 designs
      is noise; a gap of 6 or more is not.
@@ -124,7 +124,7 @@ Write each result into the report section at the bottom.
    - **(b)** Time the triangle with the transition on in both arms: that branch's `rfd4p/bench/ab.sh` takes the
        variable's name (`bash rfd4p/bench/ab.sh LOCALFOLD_RFD4_TRI_FP8`); on `main` the script takes the off arm's flag.
    - **(c)** Likewise that branch's `ARMVAR=LOCALFOLD_RFD4_TRI_FP8 python3 rfd4p/bench/designability.py /tmp/dsgt
-       256:24,128:16` (on `main`, `ARMFLAG=` names a flag), with the same pass rule as B5. Run two seeds if the first
+       256:24,128:16` (on `main`, `--arm-flag=<flag>` names a flag), with the same pass rule as B5. Run two seeds if the first
        is not clear-cut.
    - **(d)** Report one of two outcomes:
      - **Merge candidate:** structural checks pass, designability is within noise, and the time gained is clear.

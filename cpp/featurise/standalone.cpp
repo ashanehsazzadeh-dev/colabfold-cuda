@@ -36,7 +36,7 @@ fold writes the structure and its confidences.
 
 MODELS (--model=)
   af3            AlphaFold 3 (default) - Google DeepMind's parameters, academic non-commercial use only: the
-                 first download asks you to accept the terms, or set LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3
+                 first download asks you to accept the terms, or pass --accept-model-terms=alphafold3
   boltz2  chai1  protenix2  intellifold2  rosettafold3  opendde  openbind0
                  (chai1 also downloads ESM2 3B, 2.5 GB; rosettafold3 and chai1 have no Flow sampler)
 
@@ -52,10 +52,13 @@ INPUT
   --ccd=<components.cif>   read every CCD component from this local dictionary (wwPDB's components.cif, or .gz)
                            instead of fetching each from the RCSB; `fetch-weights ccd` downloads one into the weights
                            directory, which is then read by default
+  --ccd-dir=<dir>          where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)
 
 ALIGNMENT (none by default: single sequence)
   --search                 the protein chains' alignments from the ColabFold MMseqs2 server, paired for a
                            complex - SENDS YOUR SEQUENCES TO api.colabfold.com; kept as <out>.a3m
+  --msa-server=<url>       the MMseqs2 server --search (and --search-templates) asks, in place of
+                           https://api.colabfold.com - your own, for one
   --a3m=<a.a3m>[,<b.a3m>]  one alignment per protein chain
   --paired-a3m=<...>       a complex's paired rows
   --max-msa=1024           rows kept
@@ -109,7 +112,7 @@ PRECISION
 
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
-  LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3   accept DeepMind's terms without the prompt
+  --accept-model-terms=alphafold3  accept DeepMind's terms without the prompt
 
 A refusal is one line, 'Error: ...', and a nonzero exit. More: af3/README.md.
 )";
@@ -141,6 +144,7 @@ INPUT
 ALIGNMENT (none by default: single sequence)
   --search                 from the ColabFold MMseqs2 server, paired for a complex - SENDS YOUR SEQUENCES TO
                            api.colabfold.com; kept as <out>.a3m
+  --msa-server=<url>       the MMseqs2 server --search asks, in place of https://api.colabfold.com
   --a3m=<a.a3m>[,<b.a3m>]  one alignment per chain
   --paired-a3m=<...>       a complex's paired rows
   --max-msa=512            cluster centres
@@ -206,6 +210,7 @@ INPUT
   --modify=SEP@3[@<chain>] modified residues: CODE@position (1-based), comma-separated
   --a3m=<a.a3m>[,<b.a3m>]  the released ef2-fast and ef2 only; the fast 600M/300M read no alignment
   --ccd=<components.cif>   read CCD components from this local dictionary instead of the RCSB (as af3 does)
+  --ccd-dir=<dir>          where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)
   (no templates)
 
 FOLD
@@ -256,6 +261,7 @@ INPUT
   --a3m=<a.a3m>[,<b.a3m>]  an alignment: one merged over the protein chains, or one a protein chain
   --paired-a3m=<...>       ...and the paired rows of a complex, the same way
   --ccd=<components.cif>   read CCD components from this local dictionary instead of the RCSB
+  --ccd-dir=<dir>          where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)
   (no templates, no search: search with msa-search, or fold through the page)
 
 MODE
@@ -592,6 +598,14 @@ static const std::set<std::string>& readsInput(const std::string& port) {
   return port == "af3" ? AF3 : port == "af2" ? AF2 : port == "bioemu2" ? BIOEMU2 : EF2;
 }
 
+// the process's settings (standalone.h applyProcessFlags) a port has a use for: the MMseqs2 server where it searches,
+// the CCD cache where it reads components, AlphaFold 3's terms where its weights are fetched - the others refused by name
+static bool takesProcessFlag(const std::string& port, const std::string& n) {
+  if (n == "msa-server") return port == "af3" || port == "af2";
+  if (n == "ccd-dir") return port != "af2";
+  return port == "af3";     // (--accept-model-terms)
+}
+
 int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
   std::string name = port;
   try {
@@ -603,6 +617,7 @@ int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
     for (auto& a : run.list) {
       std::string n = flagName(a);
       if (inputFlags().count(n) && !readsInput(name).count(n)) throw std::runtime_error(name + " takes no --" + n);
+      if (processFlags().count(n) && !takesProcessFlag(name, n)) throw std::runtime_error(name + " takes no --" + n);
     }
     if (name == "af3") return af3(run, fold, argv[0]);
     if (name == "af2") return af2(run, fold, argv[0]);

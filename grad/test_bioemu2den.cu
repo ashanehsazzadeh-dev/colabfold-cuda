@@ -8,6 +8,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-bioemu2den grad/test_bioemu2den.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-bioemu2den [--weights=~/ported/bioemu2] [--input=grad/data/be2-6mrr] [--sigma=5]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-bioemu2den-f64 grad/test_bioemu2den.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../bioemu2/src/fasttrunk.cuh"
 #include "../bioemu2/src/vjp.cuh"
 #include "bioemu2den.cuh"
@@ -47,12 +48,21 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = std::string(getenv("HOME")) + "/ported/bioemu2", input = "grad/data/be2-6mrr";
+  std::string weights = std::string(getenv("HOME") ? getenv("HOME") : "") + "/ported/bioemu2", input = "grad/data/be2-6mrr";
   double sigma = 5;
+  // --layers: both sides cut to the same depths; --sens: the port against itself; --save=<file> this run's update and
+  // d/dx, --against=<file> a saved one beside it
+  bool cutLayers = false, sens = false;
+  std::string save, against;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--sigma=", 8)) sigma = atof(argv[i] + 8);
+    else if (!strcmp(argv[i], "--layers")) cutLayers = true;
+    else if (!strcmp(argv[i], "--sens")) sens = true;
+    else if (auto v = g::cli::value(argv[i], "--save")) save = g::cli::path(argv[i], v);
+    else if (auto v = g::cli::value(argv[i], "--against")) against = g::cli::path(argv[i], v);
+    else g::cli::unknown(argv[i]);
   }
   M.loadBundle(weights, "w");
   for (int s = 0; s < (int)M.segs.size(); ++s) M.upload(s);
@@ -126,7 +136,7 @@ int main(int argc, char** argv) {
     a.push_back(mine[i * 3 + k] - cSkip * xH[i * 3 + k]); p.push_back(port[i * 3 + k] - cSkip * xH[i * 3 + k]);
     ga.push_back(gx[i * 3 + k] - cSkip * ctH[i * 3 + k]); gp.push_back(vj.gx[i * 3 + k] - cSkip * ctH[i * 3 + k]);
   }
-  if (getenv("GRAD_LAYERS")) {     // both sides cut to the same depth: where a difference starts
+  if (cutLayers) {     // both sides cut to the same depth: where a difference starts
     for (int Lc : {0, 1, 2, 4, 16}) {
       be2::Denoiser dc = d; dc.layers = Lc;
       be2::denoise(dc, devF(xH), (float)sigma, den);
@@ -144,7 +154,7 @@ int main(int argc, char** argv) {
       printf("  %2d layers: %.3e\n", Lc, g::relRms(u, v));
     }
   }
-  if (getenv("GRAD_SENS")) {        // the port against itself, x moved by float32's last place
+  if (sens) {        // the port against itself, x moved by float32's last place
     auto nz = gauss(xH.size(), 77, 1e-7); auto x2 = xH; for (size_t k = 0; k < x2.size(); ++k) x2[k] *= 1 + nz[k];
     be2::denoise(d, devF(x2), (float)sigma, den);
     CK(cudaStreamSynchronize(STREAM));
@@ -176,9 +186,9 @@ int main(int argc, char** argv) {
     double nn = 0, nw = 0; for (size_t k = 0; k < gp.size(); ++k) { nn += gp[k] * gp[k]; } for (double v : ctH) nw += v * v;
     printf("  (|network part of d/dx| %.3e against |c_skip w| %.3e)\n", std::sqrt(nn), cSkip * std::sqrt(nw));
   }
-  if (getenv("GRAD_SAVE")) { FILE* fp = fopen(getenv("GRAD_SAVE"), "wb"); fwrite(a.data(), 8, a.size(), fp); fwrite(ga.data(), 8, ga.size(), fp); fclose(fp); }
-  if (getenv("GRAD_AGAINST")) {       // this denoiser's float32 run (GRAD_SAVE) against this one
-    std::vector<double> oa(a.size()), og(ga.size()); FILE* fp = fopen(getenv("GRAD_AGAINST"), "rb");
+  if (!save.empty()) { FILE* fp = fopen(save.c_str(), "wb"); fwrite(a.data(), 8, a.size(), fp); fwrite(ga.data(), 8, ga.size(), fp); fclose(fp); }
+  if (!against.empty()) {       // this denoiser's float32 run (--save) against this one
+    std::vector<double> oa(a.size()), og(ga.size()); FILE* fp = fopen(against.c_str(), "rb");
     if (fp && fread(oa.data(), 8, oa.size(), fp) == oa.size() && fread(og.data(), 8, og.size(), fp) == og.size())
       printf("  against the float32 run: its update %.3e, the network's d/dx %.3e\n", g::relRms(oa, a), g::relRms(og, ga));
     if (fp) fclose(fp);
@@ -189,7 +199,7 @@ int main(int argc, char** argv) {
 #ifndef GRAD_F64
   if (!(e < 1e-4)) { printf("  <-- ABOVE 1e-4\n"); ++failed; }
   // d/dx's bar is float32's own floor on it: the network's part of d/dx nearly cancels and float32 resolves it to ~1e-2
-  // on this random input - this denoiser's float32 is 1.0e-2 from its own float64 (GRAD_SAVE / GRAD_AGAINST), and that
+  // on this random input - this denoiser's float32 is 1.0e-2 from its own float64 (--save / --against), and that
   // float64 is 1.45e-2 from the port's float32 vjp (the port's two float32 paths agree closer, 8e-6 on D, sharing
   // cuBLAS's rounding). The float64 gradcheck is the backward's gate; this arm catches a d/dx that is wrong outright.
   if (!(eg < 5e-2)) { printf("  <-- ABOVE 5e-2\n"); ++failed; }

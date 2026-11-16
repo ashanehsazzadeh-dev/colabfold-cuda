@@ -131,7 +131,9 @@ print(f"{len(lines)} samples by Boltz's process_token_features: {conditioned} co
 
 # ---- the module, on the checkpoint's trunk weights: pip boltz's (cp's model package wants cuequivariance), so the cp
 # checkout leaves sys.path and its modules are forgotten
-sys.path[:] = [q for q in sys.path if "boltz-cp" not in q and q not in os.environ.get("PYTHONPATH", "").split(":")]
+# (the directory the cp checkout's `boltz` was imported from: <src>/boltz/data/feature/featurizerv2_train.py)
+CP_SRC = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(F.__file__)))))
+sys.path[:] = [q for q in sys.path if "boltz-cp" not in q and os.path.abspath(q or ".") != CP_SRC]
 for name in [k for k in sys.modules if k == "boltz" or k.startswith("boltz.")]:
     del sys.modules[name]
 from boltz.model.modules.trunkv2 import ContactConditioning   # noqa: E402

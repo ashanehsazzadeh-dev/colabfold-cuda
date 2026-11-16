@@ -8,6 +8,7 @@
 //   grad/test-bioemu2 [--bundle=<dir with bioemu2.bin.zst: af3-any-model's float32 blob, ~/ported/bioemu2>] [--S=5] [--T=29] [--layer=0]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-bioemu2-f64 grad/test_bioemu2.cu -lcublas -lcurand
 #ifndef GRAD_F64
+#include "cli.h"
 #include "../bioemu2/src/layers.cuh"
 #include "../bioemu2/src/trunk.cuh"
 #endif
@@ -46,13 +47,14 @@ __global__ void toRealK(const float* x, g::real* y, size_t n) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string bundle = getenv("BIOEMU2_WEIGHTS") ? getenv("BIOEMU2_WEIGHTS") : std::string(getenv("HOME")) + "/ported/bioemu2";
+  std::string bundle = std::string(getenv("HOME") ? getenv("HOME") : "") + "/ported/bioemu2";    // (--bundle=<dir> names another)
   int S = 5, T = 29, layer = 0;
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--bundle=", 9)) bundle = argv[i] + 9;
     else if (!strncmp(argv[i], "--S=", 4)) S = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "--T=", 4)) T = atoi(argv[i] + 4);
     else if (!strncmp(argv[i], "--layer=", 8)) layer = atoi(argv[i] + 8);
+    else g::cli::unknown(argv[i]);
   }
 #ifdef GRAD_F64
   g::init();

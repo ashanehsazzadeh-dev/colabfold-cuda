@@ -8,6 +8,7 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-bioemu2trunk grad/test_bioemu2trunk.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-bioemu2trunk [--weights=~/ported/bioemu2] [--input=grad/data/be2-6mrr] [--passes=2]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-bioemu2trunk-f64 grad/test_bioemu2trunk.cu -lcublas -lcublasLt -ldl -lcurand
+#include "cli.h"
 #include "../bioemu2/src/fasttrunk.cuh"
 #include "../bioemu2/src/vjp.cuh"
 #include "bioemu2trunk.cuh"
@@ -45,12 +46,17 @@ static std::vector<double> gauss(size_t n, unsigned seed, double sd) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = std::string(getenv("HOME")) + "/ported/bioemu2", input = "grad/data/be2-6mrr";
+  std::string weights = std::string(getenv("HOME") ? getenv("HOME") : "") + "/ported/bioemu2", input = "grad/data/be2-6mrr";
   int passes = 2;
+  bool verbose = false;          // --verbose: every tensor's check
+  double rel = 1e-8;             // --rel=<x>: the gradient check's relative step (the atom pair MLP's ReLUs)
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--passes=", 9)) passes = atoi(argv[i] + 9);
+    else if (!strcmp(argv[i], "--verbose")) verbose = true;
+    else if (auto v = g::cli::value(argv[i], "--rel")) rel = g::cli::number(argv[i], v);
+    else g::cli::unknown(argv[i]);
   }
   M.loadBundle(weights, "w");
   for (int s = 0; s < (int)M.segs.size(); ++s) M.upload(s);
@@ -200,8 +206,8 @@ int main(int argc, char** argv) {
   run.t.backward(run.sIn, dsIn);
   GK(cudaStreamSynchronize(STREAM));
   g::GradCheck gc;
-  gc.verbose = getenv("GRAD_VERBOSE") != nullptr;
-  gc.rel = getenv("GRAD_REL") ? atof(getenv("GRAD_REL")) : 1e-8;       // (the atom pair MLP's ReLUs)
+  gc.verbose = verbose;
+  gc.rel = rel;
   for (auto* p : tps.all) gc.add(*p);
   for (auto* p : W.all.all) gc.add(*p);
   gc.output(lg, ctL, P * m.B); gc.output(oS, ctS, (size_t)T * Cs);

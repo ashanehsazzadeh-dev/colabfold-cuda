@@ -33,6 +33,7 @@
 #include "esmfold2_export.h"
 #include "bioemu2_export.h"
 #include "fetch.h"
+#include "rank.h"
 
 namespace lf {
 
@@ -106,6 +107,26 @@ inline std::string flagName(const std::string& a) {
   return a.substr(2, eq == std::string::npos ? std::string::npos : eq - 2);
 }
 
+// the process's own settings, read from the command once at startup (no environment): --msa-server=<url> (the MMseqs2
+// server, search.h), --ccd-dir=<dir> (the fetched-component cache, ccd.h) and --accept-model-terms=alphafold3 (fetch.h).
+// Each takes a value, and one that does not parse is refused. The front end below and each featuriser binary call this.
+inline const std::set<std::string>& processFlags() {
+  static const std::set<std::string> s = {"msa-server", "ccd-dir", "accept-model-terms"};
+  return s;
+}
+inline void applyProcessFlags(const Args& args) {
+  for (auto& a : args.list) {
+    const std::string n = flagName(a);
+    if (!processFlags().count(n)) continue;
+    const size_t eq = a.find('=');
+    if (eq == std::string::npos) throw std::runtime_error(a + " takes a value: " + a + "=<...>");
+    const std::string v = a.substr(eq + 1);
+    if (n == "msa-server") search::setMsaServer(v);
+    else if (n == "ccd-dir") setCcdCacheDir(v);
+    else fetch::acceptModelTerms(v);
+  }
+}
+
 struct Run {
   std::vector<std::string> list;    // the command's flags
   Args args{std::vector<std::string>{}};
@@ -115,6 +136,7 @@ struct Run {
     out = args.option("out", "fold.pdb");
     home = args.option("weights-dir");          // where the weights are (fetched into it when absent)
     if (home.empty()) home = fetch::home();
+    applyProcessFlags(args);                    // (--msa-server, --ccd-dir, --accept-model-terms: before any fetch or search)
   }
   // the flags for the fold: the command's own, minus the featuriser's and this file's (--model, --weights-dir; and the shared
   // ones the caller names)
@@ -122,21 +144,21 @@ struct Run {
     std::vector<std::string> f;
     for (auto& a : list) {
       std::string n = flagName(a);
-      if (n == "model" || n == "weights-dir" || (inputFlags().count(n) && !alsoInput.count(n))) continue;
+      if (n == "model" || n == "weights-dir" || processFlags().count(n) || (inputFlags().count(n) && !alsoInput.count(n))) continue;
       f.push_back(a);
     }
     return f;
   }
 };
 
-// several GPUs on one fold (af3's multigpu.cuh forks a process a GPU before this runs, LOCALFOLD_RANK and
-// LOCALFOLD_MG_ID in each one's environment): rank 0 alone featurises - one search, not one a rank - into a directory
-// named by the run, and the others fold from it, waiting for it as --wait-input waits for any featuriser
-inline int mgRank() { const char* r = getenv("LOCALFOLD_RANK"); return r ? atoi(r) : -1; }
+// several GPUs on one fold (af3's multigpu.cuh forks a process a GPU before this runs, and sets each one's rank and
+// the run's id: rank.h): rank 0 alone featurises - one search, not one a rank - into a directory named by the run, and
+// the others fold from it, waiting for it as --wait-input waits for any featuriser
+inline int mgRank() { return multiGpu().rank; }
 inline std::string tempDir() {
   struct stat st;
   std::string base = stat("/dev/shm", &st) == 0 && access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
-  if (mgRank() >= 0 && getenv("LOCALFOLD_MG_ID")) return base + "/localfold-in-mg-" + getenv("LOCALFOLD_MG_ID") + "/in";
+  if (mgRank() >= 0 && !multiGpu().id.empty()) return base + "/localfold-in-mg-" + multiGpu().id + "/in";
   std::string tmpl = base + "/localfold-in-XXXXXX";
   std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back(0);
   if (!mkdtemp(buf.data())) throw std::runtime_error("cannot make a temporary directory under " + base);

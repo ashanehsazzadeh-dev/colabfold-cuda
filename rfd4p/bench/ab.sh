@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Timing of one FP8 switch, on against off, interleaved (on off on off) at each length: an unconditioned monomer,
 # 60 steps, --fast, two designs a run (the second is the warm one; the last "sampling" line is reported).
-#   bash rfd4p/bench/ab.sh [the off arm's flag, default --no-fp8] [lengths, default "128 256 512"]
-# RFD4P_INT8 overrides the bundle (~/.cache/localfold/model-rfd4p-int8). See rfd4p/FP8-HANDOFF.md.
+#   bash rfd4p/bench/ab.sh [--int8=<bundle>] [the off arm's flag, default --no-fp8] [lengths, default "128 256 512"]
+# --int8=<bundle> names the bundle (default ~/.cache/localfold/model-rfd4p-int8). See rfd4p/FP8-HANDOFF.md.
 set -u
 here="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$here"
-sw="${1:---no-fp8}"; lens="${2:-128 256 512}"
-int8="${RFD4P_INT8:-$HOME/.cache/localfold/model-rfd4p-int8}"; tmp="$(mktemp -d)"
+int8="$HOME/.cache/localfold/model-rfd4p-int8"; words=()
+for a in "$@"; do
+  case "$a" in
+    --int8=?*) int8="${a#--int8=}" ;;
+    --int8|--int8=) echo "--int8= names a bundle directory" >&2; exit 1 ;;
+    *) words+=("$a") ;;
+  esac
+done
+sw="${words[0]:---no-fp8}"; lens="${words[1]:-128 256 512}"; tmp="$(mktemp -d)"
 for L in $lens; do
   echo "{\"contig\":\"a1:$L-${L}P\",\"nsteps\":60,\"recycleSchedule\":\"medium\"}" > "$tmp/job-$L.json"
   for arm in on off on off; do

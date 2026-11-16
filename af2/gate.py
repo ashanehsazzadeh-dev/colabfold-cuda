@@ -14,6 +14,7 @@
     python3 af2/gate.py                 # both arms against the baseline
     python3 af2/gate.py --write         # re-record the fold baseline
     python3 af2/gate.py --only=folds    # one arm (or a case name)
+    python3 af2/gate.py --tmp=<dir>     # its folds' files there (default /tmp/af2-gate)
 
 A baseline is this machine's: a fold does not reproduce to the digit on another GPU.
 """
@@ -27,7 +28,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 FIX = os.path.join(REPO, "fixtures")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
-TMP = os.environ.get("GATE_TMP", "/tmp/af2-gate")
+def tmp_dir(default):
+    """--tmp=<dir>: where the gate's folds write their files (default: a fixed directory under /tmp)."""
+    named = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--tmp=")]
+    if any(a == "--tmp" for a in sys.argv) or (named and not named[-1]):
+        sys.exit("--tmp= names a directory: --tmp=<dir>")
+    return named[-1] if named else default
+
+
+TMP = tmp_dir("/tmp/af2-gate")
 # On a Mac the same cases fold through colabfold-metal's ./cf-af2 (this file is the same in both repositories),
 # held to this chip's own baseline (gate_baseline.py) with the A100's printed beside it
 METAL = sys.platform == "darwin"
@@ -35,7 +44,7 @@ if METAL:
     sys.path.insert(0, REPO)
     import gate_baseline  # noqa: E402
     A100, BASELINE = BASELINE, gate_baseline.baseline(HERE, write="--write" in sys.argv)
-    TMP = os.environ.get("GATE_TMP", "/tmp/metal-native-af2-gate")
+    TMP = tmp_dir("/tmp/metal-native-af2-gate")
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points
