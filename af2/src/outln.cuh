@@ -329,6 +329,15 @@ inline void outLn256(const TI* O, const TI* W, const float* bias, M* msa,
   if (!attr) { smemAttr((outLnK<M, TO, TI, VG>), (int)oln::SMEM); attr = true; }
   outLnK<M, TO, TI, VG><<<(unsigned)((rows + oln::R - 1) / oln::R), oln::NTH, oln::SMEM, STREAM>>>(O, W, bias, msa, lnS, lnO, xn, rows);
 }
+// 🔴 THE FP8 PATH'S EMITTED ROWS ARE PRIVATE SCRATCH, NOT A SHARED FAMILY'S: they live from one module into the next
+// (the row attention's output into the column attention, the column attention's into the transition), and their
+// e4m3 buffers had joined fcol. and ftr. without the scribbled proof the families rest on (af2.cu's SHARED_FAMILIES) -
+// the A100 that proved them has no FP8. A served process fixes a buffer's slot by whichever job first makes it large,
+// so after an 816-residue fold a deep alignment's rows (512 x 255, 33 MB) landed where another buffer wrote between
+// emission and use: on an L4, 5CAJ came back 20-33 A from its own cold fold and the next 816-residue job 45-54 A - a
+// different amount each run, exact under compute-sanitizer, which moves every allocation. Both names are in no family.
+inline const char* const F8_COL_LN = "f8.col.xn";      // the row attention's emitted rows, for the column attention
+inline const char* const F8_TR_LN = "f8.tr.xnfull";    // the column attention's, for the transition
 // the LN'd rows a projection emitted for the next module: that module's LN prefix, its block, the MSA it normalised
 struct EmittedLn { std::string ln; int blk = -1; const void* msa = nullptr; void* xn = nullptr; size_t rows = 0; };
 inline LF_TLS EmittedLn EMITTED_LN;

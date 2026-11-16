@@ -538,7 +538,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
           half* oh = scratch<half>("fatt.o", rows * Wp);
           flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
           if (emit) {
-            F8* xn2 = scratch<F8>("fcol.xn8", rows * C);
+            F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
             outLn256<B16, F8, half>(oh, w.out, P(R + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
             EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
             return;
@@ -549,7 +549,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         B16* o = scratch<B16>("fatt.o16", rows * Wp);
         msaFlash<false>(qkvg, bias, stride, o, L, w.H, rowsN, 1.f / sqrtf((float)w.D));
         if (emit) {
-          F8* xn2 = scratch<F8>("fcol.xn8", rows * C);
+          F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
           outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(R + "/attention/output_b", blk), m16,
                             P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, rows);
           EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows };
@@ -640,7 +640,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     int Wp = w.H * w.Dp, stride = (rowsN + 7) / 8 * 8;
     if constexpr (BF) if (f8m::on()) {         // (fp8msa.cuh, as the row attention's)
       using f8m::F8;
-      F8* xn8 = scratch<F8>("fcol.xn8", rows * C);
+      F8* xn8 = scratch<F8>(F8_COL_LN, rows * C);
       if (takeEmittedLn(A + "/query_norm", blk, msa, rows) != xn8)
         layerNormVK<256, B16, F8><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn8, rows, P(A + "/query_norm/scale", blk),
                                                                               P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
@@ -649,7 +649,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       if (L > 262 && rowsN == 1 && t.msaOnes && emit) {
         half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
         f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
-        F8* xt = scratch<F8>("ftr.xn8full", rows * C);
+        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         outLn256<B16, F8, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                      P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
@@ -665,7 +665,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         flashGridStrided(qkvg, zbias, stride, m, oh, rowsN, w.H, w.Dp, L, 1.f / sqrtf((float)w.D),
                          (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
         if (emit) {
-          F8* xt = scratch<F8>("ftr.xn8full", rows * C);
+          F8* xt = scratch<F8>(F8_TR_LN, rows * C);
           outLn256<B16, F8, half>(oh, w.out, P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
           EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
           return;
@@ -677,7 +677,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       msaFlash<true>(qkvg, nullptr, stride, o, rowsN, w.H, L, 1.f / sqrtf((float)w.D),
                                                        (size_t)4 * Wp, (size_t)L * 4 * Wp, (size_t)Wp, (size_t)L * Wp);
       if (emit) {
-        F8* xt = scratch<F8>("ftr.xn8full", rows * C);
+        F8* xt = scratch<F8>(F8_TR_LN, rows * C);
         outLn256<B16, F8>(o, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C), P(A + "/attention/output_b", blk), m16,
                           P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
