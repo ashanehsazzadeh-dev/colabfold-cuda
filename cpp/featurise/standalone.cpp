@@ -104,6 +104,8 @@ OUTPUT (for --out=fold.pdb)
 PRECISION
   --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
+  --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
+                           without its FP8 GEMMs and attention - to match a fold made on a card without them
 
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
@@ -168,6 +170,8 @@ OUTPUT (for --out=fold.pdb)
 PRECISION
   --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
+  --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
+                           without its FP8 GEMMs and attention - to match a fold made on a card without them
 
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
@@ -209,6 +213,7 @@ FOLD
   --seed=N                 the sampler's noise (0)
   --steps=N                scheduled sampler steps: 15 (11 run), raised to 64 when the input has a ligand,
                            ion or modified residue, which fewer steps tear apart
+  --passes=N               the trunk's passes (the checkpoint's: its recycles + 1, else 4)
   --update=exponential     the sampler's step x = r^S x + (1 - r^S) d (Blitz's) rather than Euler's;
                            --schedule=geometric spaces the levels evenly in log sigma (15 scheduled then run 13);
                            --no-churn drops the noise injection. Measured in docs/EF2FAST.md: no default changes
@@ -223,6 +228,8 @@ OUTPUT (for --out=fold.pdb)
 PRECISION
   --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
+  --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
+                           without its FP8 GEMMs and attention - to match a fold made on a card without them
 
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)
@@ -280,6 +287,8 @@ OUTPUT (for --out=fold.pdb)
 PRECISION
   --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
+  --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
+                           without its FP8 GEMMs and attention - to match a fold made on a card without them
 
 WEIGHTS
   --weights-dir=<dir>             where the weights are kept, and downloaded to when absent (default below)

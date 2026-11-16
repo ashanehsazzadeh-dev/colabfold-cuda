@@ -1556,7 +1556,7 @@ inline bool flash2RWideKeysFor(int n) {
 // (32: the biased form's 32-key tiles, the bias-free form's 48 - Colab T4 --bench-grid, against 48 for both: biased
 // 0.79 / 0.83 / 0.93 the time at 261 / 512 / 1,024 tokens, bias-free level. Four warps of one query tile each at 32
 // keys measured the same; 16 keys, and two register-staged stages (one barrier a tile), won at one length and lost at
-// another; the 64-key and off arms removed in b843351)
+// another; the 64-key and off arms removed in 40aeaf6)
 // a T4's (register-staged) unmasked 32-wide grid attention through flashGrid2R's one-stage form - two query tiles a
 // warp at a register-staged kernel's footprint; false: not taken
 // will flash2R1Strided take this device's unmasked 32-wide attention (so a caller may pass no bias at all)
@@ -1588,7 +1588,7 @@ template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
 // On Colab's RTX PRO 6000 (--bench-grid, 256 rows): 249 / 301 TFLOP/s at 1,000 / 4,000 tokens against flashGrid2R's
 // 207 / 230, output relRMS 3.5e-2 from the f32-score reference (2R's 3.2e-4). In the fold the attention is 262 -> 208 ms
 // of a 988-token trunk (+18 of fp8VtK) and 6.43 -> 4.88 s at 2,964 (+0.17): the trunk 750 -> 707 ms and 11.18 -> 9.82
-// s; 5CAJ self-templated 0.171 -> 0.170 A, 1BRS 0.485 both, 1TIM 1.007 -> 1.006 (chunked, LOCALFOLD_BIG=1, the same),
+// s; 5CAJ self-templated 0.171 -> 0.170 A, 1BRS 0.485 both, 1TIM 1.007 -> 1.006 (chunked, --big, the same),
 // a single-sequence 68-mer 0.054 A from the f16 fold. 🔴 Its block asks for two an SM (__launch_bounds__ ..., 2): Q
 // rounded to e4m3 in the kernel took it to 97 registers, ONE 12-warp block an SM, and 30% slower than the same kernel
 // reading a pre-rounded Q at 80. (CUDA 12.8 on: the f16-accumulating e4m3 MMA)

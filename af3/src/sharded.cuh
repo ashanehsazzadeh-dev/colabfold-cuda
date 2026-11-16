@@ -234,7 +234,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   const half* wt = triInTiles(Wh(WNAME(pre, "projection")), Wh(WNAME(pre, "gate")), Wh(WNAME(pre, "gatingLinear")), C, 16);
   int maxShare = 0; for (int r = 0; r < mg::WORLD; ++r) { int a0, a1; rowsOf(n, r, a0, a1); maxShare = std::max(maxShare, a1 - a0); }
   const size_t mine = (size_t)maxShare * np * C;
-  // (the operands exchanged e4m3 and widened back to bf16 as they were pulled: an arm removed in b843351)
+  // (the operands exchanged e4m3 and widened back to bf16 as they were pulled: an arm removed in 40aeaf6)
   const std::string tag = std::to_string(C) + (F8 ? "f8" : "");
   // this rank's rows' product ([C][rows][np]) is written by every rank
   // ROUNDS (a card short of room): a and b made a window of K channels at a

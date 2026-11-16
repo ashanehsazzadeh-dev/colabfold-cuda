@@ -79,7 +79,7 @@ void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a
   // ...and where an SM holds ONE 8-warp block (~100 KB: an RTX PRO 6000, an L4), the T4's 16-warp form, its rows normed
   // in rounds, which fits two: measured on Colab's RTX PRO 6000 - 457 -> 428 ms of ESMFold2's 988-token fold, 4490 ->
   // 3882 at 2,964 tokens (the 8-warp form at one block an SM, Nsight Compute: the tensor pipe at 60%); byte-identical
-  // (the 8-warp form's arm removed in b843351)
+  // (the 8-warp form's arm removed in 40aeaf6)
   if (fused256Big() && twoTiles) triIn256Form<4, TA, 1, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
   else triIn256Form<16, TA, 8, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
 }

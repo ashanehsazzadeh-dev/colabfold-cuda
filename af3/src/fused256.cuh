@@ -787,7 +787,7 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
   return tiles[{Wout, NC}] = out;
 }
 
-// the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in b843351)
+// the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in 40aeaf6)
 // NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
 template <int C, int WARPS, class TP = float, class T2 = half, int NCO = 16>

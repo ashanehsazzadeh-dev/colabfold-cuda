@@ -1635,7 +1635,7 @@ inline void leverNote(const char* name, size_t bytes, bool yes) {
   l.most = std::max(l.most, bytes); (yes ? l.yes : l.no)++;
 }
 inline bool shortPairRule(size_t pairs, int C);
-// the ordinary paths (a lever: --lever=ordinary=0 takes every short-of-room path, as LOCALFOLD_BIG=1 does without
+// the ordinary paths (a lever: --lever=ordinary=0 takes every short-of-room path, as --big does without
 // declining the whole forms the room allows)
 inline bool shortPair(size_t pairs, int C) {
   bool ordinary;

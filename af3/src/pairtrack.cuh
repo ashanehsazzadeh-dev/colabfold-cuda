@@ -700,7 +700,7 @@ inline LF_TLS bool FUSED_WIDE = true;
 constexpr int FUSED_WIDE_MIN_TOKENS = 80;
 // ...and at OpenDDE's 384 and IntelliFold-2's 512 too, now. They fit one block an SM there and once lost to the unfused
 // path (262 tokens: trunk 2160 against 1925 ms, 3360 against 2821); re-measured 2026-10-07 on the kernels as they stand,
-// each wins on its own - see README, "The wider pair tracks" (the unfused arm removed in b843351)
+// each wins on its own - see README, "The wider pair tracks" (the unfused arm removed in 40aeaf6)
 constexpr size_t wideUpFitsSmem(int C) {
   return C == 384 ? transitionUpSmem<384, 8, 16, 4>()
        : C == 512 ? transitionUpSmem<512, 8, 16, 8>() : transitionUpSmem<256, 8>();
@@ -1829,7 +1829,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
-      // token pass (LOCALFOLD_BIG=1 keeps the 64M-element chunks, so a small input still crosses chunk boundaries)
+      // token pass (--big keeps the 64M-element chunks, so a small input still crosses chunk boundaries)
       if (!proc().big) {
         const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
         size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
@@ -1904,7 +1904,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // as many rows a chunk (up to max(256, 512K / n)) as what is free allows, as the fused form's: 64M elements is 31 rows
   // at 8,300 tokens, the template stack's attention 1,072 launches a pass, and capping at 256 split n = 261 (5CAJ, Wd 256)
   // into 256 + 5 rows and OpenDDE's n = 522 structural subtokens into 256 + 256 + 10 rows (protenix2 trunk 747.8 -> 704.3 ms,
-  // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms; LOCALFOLD_BIG=1 keeps the 64M-element chunks)
+  // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms; --big keeps the 64M-element chunks)
   if (!proc().big) {
     const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
     size_t maxR = shortPair("lean.grid", pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
@@ -1977,7 +1977,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     if constexpr (std::is_same_v<T, half>) {
       if (tr && !outBias && !PAIR16) {
         // the output projection added into the pair where it belongs, (j, r), by the GEMM itself (the unfused column
-        // direction's two GEMMs strided in place; the gathered-and-scattered arm removed in b843351)
+        // direction's two GEMMs strided in place; the gathered-and-scattered arm removed in 40aeaf6)
         linearStrided<T, float>(gathered, Wd, (size_t)n * Wd, into(pair) + r0 * C, (size_t)n * C, C, n, (int)rows, Wd, C,
                                 pre + ".outputProjection", 1.f);
         continue;
@@ -2002,7 +2002,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 // Whether a pairformer stack can hold its pair in bf16 (PAIR16): every update it would run has a bf16 form - the
 // 128-channel fused triangle (or, where that does not fit, the streaming one from FUSED_WIDE_MIN_TOKENS), the fused
 // grid attention and the fused transition - and nothing takes the big-input or parallel paths (the f32 pair's arm on
-// the fast path removed in b843351: --exact is the f32 path)
+// the fast path removed in 40aeaf6: --exact is the f32 path)
 inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   // the wider tracks (256, 384, 512): their streaming triangle, the unfused one, the 256-channel and unfused
   // transitions and the unfused grid attention all take a bf16 pair - their big-input forms too (the blocked

@@ -1775,7 +1775,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   // the values, the per-head weighted sums, the gate and the output - each MSA row's own, so on a card short of
   // room they run in blocks of rows (a 1024-row alignment at 10761 tokens held five 5.6 GB tensors whole);
-  // under LOCALFOLD_BIG a third of the rows, so a small input crosses blocks
+  // under --big a third of the rows, so a small input crosses blocks
   int Sc = shortPair("lean.msa", pairs, C) ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd))) : S;
   if (proc().big) Sc = std::max(1, std::min(Sc, (S + 2) / 3));
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);

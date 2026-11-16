@@ -1118,7 +1118,7 @@ static int foldMain(int argc, char** argv) {
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
         ranking.push_back(row);
       }
-      // (a simulated rank's fold is wrong by design - LOCALFOLD_MG_SIMULATE - and its scores may be too: it is timed, not scored)
+      // (a simulated rank's fold is wrong by design - --mg-simulate - and its scores may be too: it is timed, not scored)
       if (!std::isfinite(dp->score) && !mg::SIM) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); exit(1); }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;

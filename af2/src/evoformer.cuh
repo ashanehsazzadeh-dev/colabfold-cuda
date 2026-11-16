@@ -1767,7 +1767,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // every row in one pass whenever the card has the room for its q/k/v/gate and output (what they already
   // hold counted, so each pass decides alike) - not below a fixed 32nd of the card: at 1,566 residues
   // 17.43 -> 16.43 s, at 2,088 35.80 -> 34.19 s (peak 7.9 -> 10.7 and 12.0 -> 17.1 GB on 40 GB); the
-  // chunked form only where the memory is not there (LOCALFOLD_BIG=1 forces it, roomFor).
+  // chunked form only where the memory is not there (--big forces it, roomFor).
   // 🔴 The room asked for includes the triangle multiplication's whole form (five planes): these buffers
   // stay held while it runs, and starved of them it blocks - at 2,610 residues the one-pass grid took the
   // memory and the fold went 63.7 -> 104.4 s

@@ -6,7 +6,7 @@
 // under /dev/shm. A collective is: the stream drained, a barrier, the copies, the stream drained, a barrier - so a
 // rank never overwrites a buffer a peer is still reading.
 //
-// mg::launch(world) forks the ranks before any CUDA call; LOCALFOLD_GPU_MAP=0,0 puts two ranks on one GPU (what this
+// mg::launch(world) forks the ranks before any CUDA call; --gpu-map=0,0 puts two ranks on one GPU (what this
 // port's single-GPU development box checks with), otherwise rank r takes device r. Rank 0 is the one that reads the
 // input and writes the outputs; the others fold silently. A rank that dies takes the others down (the shared abort
 // flag), rather than leaving them at a barrier.
@@ -37,12 +37,12 @@ struct Shm {
   Slot slot[MAX_SLOTS];
 };
 inline LF_TLS Shm* SHM = nullptr;
-// LOCALFOLD_MG_SIMULATE=1 with --gpus=N: no fork - this one process is rank 0 of N, every peer's buffer its own (a
+// --mg-simulate with --gpus=N: no fork - this one process is rank 0 of N, every peer's buffer its own (a
 // peer copy becomes a copy on this card, a barrier nothing). The results are wrong; the TIMES are one rank's compute at
 // the real shapes and its real memory, which is what a box of N GPUs is short of when it is not N times faster - so
 // the per-rank work can be measured and tuned on one GPU. (The interconnect is the part it cannot see.)
 inline LF_TLS bool SIM = false;
-// ranks SHARING a GPU (LOCALFOLD_GPU_MAP=0,0 - how a one-GPU box checks a fold): their fences on the host, since a fence
+// ranks SHARING a GPU (--gpu-map=0,0 - how a one-GPU box checks a fold): their fences on the host, since a fence
 // waiting in a kernel holds the card while the peer it waits for needs it (two contexts on one card take turns by time
 // slice: a 3-rank trunk 14.4 s against 0.4)
 inline LF_TLS bool SHARED_DEVICE = false;
@@ -428,7 +428,7 @@ inline DevFlags devFlags() {
   return f;
 }
 inline void hostFence();
-// (DIAG LOCALFOLD_MG_FENCE_TIMES=1: every rank's time inside its fences, reported at each tick - not under a capture)
+// (--mg-times: every rank's time inside its fences, reported at each tick - not under a capture)
 inline LF_TLS std::vector<std::pair<cudaEvent_t, cudaEvent_t>> FENCE_EV;
 inline void fenceByStage(const char* name);
 inline void fence() {
@@ -452,7 +452,7 @@ inline void fenceByStage(const char* name) {
   FENCE_EV.clear();
 }
 // what this rank sent its peers, by kind: [0] on its own stream (the stream waits for it), [1] on a side stream beside
-// the work it overlaps - in bytes; reported with the fences under LOCALFOLD_MG_TIMES. The same in a simulated rank as on
+// the work it overlaps - in bytes; reported with the fences under --mg-times. The same in a simulated rank as on
 // a box, so a box's exposed time can be read off a simulation: bytes over the link's rate
 inline LF_TLS std::map<std::string, std::array<double, 2>> SENT;
 inline void sent(const char* kind, size_t bytes, bool side) { SENT[kind][side ? 1 : 0] += (double)bytes; }
