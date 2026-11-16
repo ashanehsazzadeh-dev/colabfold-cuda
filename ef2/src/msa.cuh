@@ -350,10 +350,9 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
 
 // z_init (in, out): the encoder's pair. The alignment's rows past 1024 are subsampled keeping the query and
 // the a3m's order, and 10% of the non-query rows' columns masked - both drawn from the seed, as biohub's
-// processor does at inference (msa_max_depth 1024, msa_column_mask_rate 0.1); --deterministic takes the first rows
-// and masks nothing (af3-any-model's reading, for a tensor comparison)
-inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed) {
-  const bool deterministic = proc().deterministic;
+// processor does at inference (msa_max_depth 1024, msa_column_mask_rate 0.1); `deterministic` takes the first rows
+// and masks nothing (af3-any-model's reading, for a tensor comparison: grad/test_ef2trunk.cu)
+inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false) {
   const int depth = (int)M.meta("meta/msa_depth"), Cm = (int)M.meta("meta/msaChannels");
   const int maxDepth = (int)M.meta("meta/msaMaxDepth");
   const float rate = deterministic ? 0.f : (float)M.meta("meta/msaColumnMaskRate");

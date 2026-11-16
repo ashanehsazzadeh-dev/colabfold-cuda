@@ -92,17 +92,11 @@ __device__ __forceinline__ void fenceAfter() {
 #endif
 }
 __device__ __forceinline__ void fenceProxy() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-// a 4-d TMA tile load into shared memory, completing on m
+// a 3-d TMA tile load into shared memory, completing on m
 __device__ __forceinline__ void tma3(void* dst, const CUtensorMap* map, int c0, int c1, int c2, uint64_t* m) {
 #if LF_TC5A
   asm volatile("cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                :: "r"(sa(dst)), "l"((uint64_t)map), "r"(c0), "r"(c1), "r"(c2), "r"(sa(m)) : "memory");
-#endif
-}
-__device__ __forceinline__ void tma4(void* dst, const CUtensorMap* map, int c0, int c1, int c2, int c3, uint64_t* m) {
-#if LF_TC5A
-  asm volatile("cp.async.bulk.tensor.4d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
-               :: "r"(sa(dst)), "l"((uint64_t)map), "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(sa(m)) : "memory");
 #endif
 }
 #define LF_TC5A_R32(r) "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), \
@@ -198,14 +192,6 @@ __device__ __forceinline__ unsigned short e4m3x2(float lo, float hi) {
 // the position fp8VtK gives key lk of a 64-key group
 __host__ __device__ constexpr int vtKeyPos(int lk) {
   return (lk & 32) + (lk & 16) + ((lk & 15) < 8 ? ((lk & 7) >> 1) * 4 + (lk & 1) : ((lk & 7) >> 1) * 4 + 2 + (lk & 1));
-}
-// which key fp8VtK put at position p of a 64-key group (its V columns run in mma.sync's fragment order; P follows)
-__host__ __device__ constexpr int vtKeyAt(int p) {
-  for (int lk = 0; lk < 64; ++lk) {
-    int g = lk & 31, q = (lk & 32) + (g & 16) + ((g & 15) < 8 ? ((g & 7) >> 1) * 4 + (g & 1) : ((g & 7) >> 1) * 4 + 2 + (g & 1));
-    if (q == p) return lk;
-  }
-  return -1;
 }
 // the key pairs whose exponentials go to the FMA pipe (ex2emu2): one in eight - with the rows apart (TC_PERROW) the
 // exponential unit is a limit: 363 -> 380 TFLOP/s at 2048 tokens, 405 -> 426 at 4096; one in four 372 / 414, three in
@@ -916,16 +902,6 @@ inline EncodeFn encoder() {
   }
   return fn;
 }
-// a 4-d map: dims (innermost first), byte strides of dims 1..3, the box
-inline CUtensorMap map4(CUtensorMapDataType t, const void* p, std::array<uint64_t, 4> dims, std::array<uint64_t, 3> strides,
-                        std::array<uint32_t, 4> box) {
-  CUtensorMap m;
-  const cuuint32_t es[4] = { 1, 1, 1, 1 };
-  CUresult r = encoder()(&m, t, 4, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                         CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); exit(1); }
-  return m;
-}
 inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
                         std::array<uint32_t, 3> box, CUtensorMapSwizzle sw) {
   CUtensorMap m;
@@ -935,7 +911,6 @@ inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_
   if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); exit(1); }
   return m;
 }
-inline LF_TLS bool TC_ATTN = true;  // --no-tc-attn: flash8 (mma.sync) on a B200 too
 constexpr int TC_GROUP = 8;     // the block order's row groups
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
 template <int R>

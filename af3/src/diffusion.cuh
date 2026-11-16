@@ -275,11 +275,8 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
           M.has("batch.declaredBondMatrix") ? Fdev("batch.declaredBondMatrix") : nullptr, W(P + ".structureBondWeights"), f2, n, Cz, p0, r);
         // ...and a job's pocket and contact constraints, through the structure half's restraint rows 149..162
         ConstraintTable ct = chai1ConstraintTable("chai.structure", P + ".structurePairWeights", 149, Cz);
-        if (ct.table != nullptr) {
-          if (p0 == 0) constraintSeam("chai_structure_pair_before", f2, r * width);
+        if (ct.table != nullptr)
           addConstraintRowsK<<<blocks(r * Cz), 256, 0, STREAM>>>(f2, ct.index, ct.table, p0, r, width, Czt, Cz);
-          if (p0 == 0) constraintSeam("chai_structure_pair_after", f2, r * width);
-        }
       } else if (!split && !relpe) features(f2, Czt);
       else {
         float* relRows = scratch<float>("dc.rel", per * rel);
@@ -955,7 +952,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
   // every block's now where they fit with room to spare, else a super block at a time in the step
   const bool given = pairCond == nullptr;
   if (given && !(DIFF_HALF && PN16_GIVEN)) { fprintf(stderr, "a streamed preparation needs the f16 path\n"); exit(1); }
-  if (DIFF_HALF && (given || shortPair("lean.diffusion", pairs, Cz))) {
+  if (DIFF_HALF && (given || shortPair(pairs, Cz))) {
     // as many super blocks' biases kept as the card has room for (what an earlier fold's bias and f16-pair buffers
     // hold counted), the rest made in the step - all or nothing it was: at 4,000 tokens the 12.3 GB of every
     // block's biases did not fit, so all six super blocks were remade at every step (diffusion 4.2 s at 3,000
@@ -1733,7 +1730,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); exit(1);
   }
   // (and always for a bf16 trunk pair - TRUNK_PAIR16 - which the conditioning reads only streamed)
-  if (DIFF_HALF && (shortPair("lean.diffusion", pairs, Cz) || shardedPair || TRUNK_PAIR16) && hasW(E + ".embedTrunkPairCond")) {
+  if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || TRUNK_PAIR16) && hasW(E + ".embedTrunkPairCond")) {
     // a card short of room: the conditioning pair streamed - each chunk of rows straight into the
     // encoder's pair projection and the transformer's f16 LayerNorm'd pair, never the f32 pair whole
     // (9 GB at 4192 tokens, beside the trunk's)
@@ -1905,8 +1902,6 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
-  if (proc().oracleTxInput && M.has("oracle.stages.stages.transformer.act"))    // the transformer alone, on the oracle's input
-    CK(cudaMemcpyAsync(act, Fdev("oracle.stages.stages.transformer.act"), rows * perToken * 4, cudaMemcpyDeviceToDevice, STREAM));
   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);
   stage("d.transformer");

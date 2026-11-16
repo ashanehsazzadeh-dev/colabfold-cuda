@@ -500,7 +500,6 @@ class Tape {
 inline const float* lv(const std::string& n, int l) { return PL(SM + n, l); }
 inline const float* lvOpt(const std::string& n, int l) { return PLopt(SM + n, l); }
 inline const float* pv(const std::string& n) { return P(SM + n); }
-inline const float* pvOpt(const std::string& n) { return Popt(SM + n); }
 
 // fc3(silu(fc1 x) * fc2 x) at layer l (no norm), or the unstacked module with its norm
 inline Node* swiglu(Tape& t, Node* x, const std::string& p, int l) {

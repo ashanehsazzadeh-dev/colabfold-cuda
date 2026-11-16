@@ -458,8 +458,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
 //   long form      51.2     148.0     507.6
 //
 // The crossover is about 40,000 pairs. 🔴 AND THE LONG FORM IS UNREACHABLE BY THE ORACLE, whose only
-// case is 54 tokens - so `--big` forces it at any size, exactly as af3's big-input
-// paths are checked. An untested branch that only runs on inputs nobody gates is how a port grows a
+// case is 54 tokens - so `--big` forced it at any size (removed in PURGED-IN), exactly as af3's big-input
+// paths were checked. An untested branch that only runs on inputs nobody gates is how a port grows a
 // second, wrong implementation.
 // 🔴 AND UNDER --fast THE LONG FORM IS NOW THE ONLY FORM (2026-11-14). The table above was measured before the pair
 // transition's passes went into its GEMMs and the output norm was folded (lt16.cuh); after them the long form wins at
@@ -467,7 +467,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
 // 128, 2.59 -> 2.44 at 192 - so `halfPair` (the f16 pair tensor, which is --fast) takes it always. The exact f32 arm
 // keeps the 40,000-pair rule it was measured with.
 inline bool longForm(size_t rows, bool halfPair) {
-  return proc().big || halfPair || rows >= 40000;
+  return halfPair || rows >= 40000;
 }
 
 template <class TZ, class TP, class TN = TP>

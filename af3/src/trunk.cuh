@@ -415,7 +415,6 @@ inline void parkShare(Trunk& t) {
   SHARE_PARKED = t.zS->bytes;
   mg::release({ "sh.z" }, mg::FREE);
   t.zS = nullptr; t.pair = nullptr;
-  mg::tick("share parked");
 }
 inline void unparkShare(Trunk& t) {
   trimPool();                            // (the caller's scratch given back first, and the idle pages here: 24 GB of
@@ -423,7 +422,6 @@ inline void unparkShare(Trunk& t) {
   t.zS = &mg::shared("sh.z", SHARE_PARKED);
   CK(cudaMemcpyAsync(t.zS->local, PARK_HOST, (size_t)t.shardRows * t.n * t.C * 2, cudaMemcpyHostToDevice, STREAM));
   t.pair = (float*)t.zS->local; SHARE_PARKED = 0;
-  mg::tick("share unparked");
 }
 // the pairs this rank holds, and the first of them (as a global pair index i*n + j)
 inline size_t heldPairs(const Trunk& t) { return sharded(t) ? (size_t)t.shardRows * t.n : (size_t)t.n * t.n; }
@@ -450,7 +448,6 @@ constexpr double PAIR16_FIT_TIMES = 1.15;
 // added into the pair before the next block's b is read from it (4632f67 did, and folded the wrong model)
 constexpr double PAIR16_FUSED_FIT_TIMES = 1.06;
 inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
-  if (proc().noFoldFits) return true;     // (--no-fold-fits: to find a ceiling by experiment)
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   const bool fusedTri = blockedFused(n, C) && !(C <= 256 && fp8Tensor());
@@ -494,7 +491,7 @@ inline void usePair16(Trunk& t, bool on) {
 inline void pairToF32(Trunk& t) {
   if (!t.p16) return;
   size_t pc = (size_t)t.n * t.n * t.C;
-  if (shortPair("lean.release", (size_t)t.n * t.n, t.C)) releaseScratch();   // (near the card's limit: the trunk's scratch first)
+  if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch();   // (near the card's limit: the trunk's scratch first)
   if (t.prevPair) { CK(cudaFreeAsync(t.prevPair, STREAM)); t.prevPair = nullptr; ++MEM_GEN; }
   float* f = poolAlloc(pc);
   fromBf16K<<<blocks((pc & 3) == 0 ? (pc >> 2) : pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), f, pc);
@@ -559,7 +556,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.msa = dalloc((size_t)t.S * t.n * t.Cm);
   // on a card short of room the recycled pair is the pair itself, re-embedded in place (embed): no second
   // pair-sized tensor - 9 GB at 4192 tokens - and the first pass starts from a zeroed pair
-  t.inPlaceRecycle = shortPair("lean.recycleInPlace", pairs, t.C);
+  t.inPlaceRecycle = shortPair(pairs, t.C);
   t.prevPair = t.inPlaceRecycle ? nullptr : t.p16 ? reinterpret_cast<float*>(poolAllocT<__nv_bfloat16>(pairs * t.C)) : poolAlloc(pairs * t.C);
   t.prevSingle = dalloc((size_t)t.n * t.Cs);
   CK(cudaMemsetAsync(t.inPlaceRecycle ? t.pair : t.prevPair, 0, pairs * t.C * e, STREAM));
@@ -791,7 +788,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / C));
     // (sized for the recycle passes, which take the branch below - whole where the card has the room: the trunk graph
     // is captured on the first of them, and a buffer growing inside a capture killed Chai-1 at 988 tokens)
-    T* ln = scratch<T>("emb.prevln", (t.inPlaceRecycle || shortPair("lean.embed", pairs, C) ? per : pairs) * C);
+    T* ln = scratch<T>("emb.prevln", (t.inPlaceRecycle || shortPair(pairs, C) ? per : pairs) * C);
     float* prev = scratch<float>("emb.prevproj", per * C);
     // (and linearIntoPair's bf16 staging, which those passes' projection into the pair takes - an empty template stack
     // sized it here by chance until it stopped running when no slot counts)
@@ -820,7 +817,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   } else {
   // the recycled pair: LayerNorm then projection, which is NOT zero on the first pass - on a card short
   // of room in row chunks
-  bool tight = shortPair("lean.embed", pairs, C);
+  bool tight = shortPair(pairs, C);
   size_t per = tight ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
   T* ln = scratch<T>("emb.prevln", per * C);
   if (t.p16 && !tight) scratch<float>("p16.tmp", std::max<size_t>(1, std::min(per, CHUNK / C)) * C);
@@ -869,7 +866,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   }
   bondTypeEmbed(base, hf + hp, C, E, t.p16, hf);
   onSeam("z_init_generic", t.pair, pairs * C);
-  if (shortPair("lean.release", pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
+  if (shortPair(pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
   templateEmbedding<T>(t, t.pair);     // its projection accumulated into the pair (it reads the pair first)
   onSeam("z_after_template", t.pair, pairs * C);
   // msa and single
@@ -1044,7 +1041,7 @@ void templateEmbedding(Trunk& t, float* out) {
   // where a rank is short; held from the template stack to the trunk's end they were 9 GB of a 10,127-token rank's
   // 37.4 GB peak, in the MSA stack)
   // (a card short of room alone: its passes run eagerly, where a captured pass holds its buffers for its replays)
-  const bool giveBack = sharded(t) && shortPair("lean.template", (size_t)n * n, Cq);
+  const bool giveBack = sharded(t) && shortPair((size_t)n * n, Cq);
   // (and the trunk's z^T slab, which nothing reads in this stack: its 64-channel f32 slabs are the 128-channel bf16 one's
   // size, so the stack takes it from the pool and gives it back at its end - a slab a rank, 4.7 GB at 13,091 tokens on 8)
   const size_t zTBytes = giveBack && t.zTS ? t.zTS->bytes : 0;
@@ -1068,7 +1065,7 @@ void templateEmbedding(Trunk& t, float* out) {
   // by the projection), which is a pair-sized tensor fewer for a LayerNorm and a narrow GEMM a pass.
   // (asked of the WHOLE pair: shortPair takes a rank's share itself - asked of the held rows, a sharded rank's stack was
   // never short of room and kept its query and LayerNorm whole, 12.4 GB of a simulated rank of 8's 13,832 tokens)
-  bool tight = shortPair("lean.template", allPairs, Cq);
+  bool tight = shortPair(allPairs, Cq);
   size_t per = tight ? std::max<size_t>(1, std::min(pairs, CHUNK / Cq)) : pairs;
   T* ln = scratch<T>("tmpl.ln", per * Cq);
   // one pass that counts (no templates, or one): its normalised activation IS the sum, scaled in place by
@@ -1651,7 +1648,7 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
   float* flat = scratch<float>("msaatt.flat", std::max<size_t>(hp, 1) * heads);
   bool headMajor = false;
   if constexpr (std::is_same_v<T, half>) {
-    if (hp && !shortPair("lean.msa", hp, C)) {
+    if (hp && !shortPair(hp, C)) {
       PAIR16 = t.p16;
       headMajor = lnNormHeads(t.pair, nullptr, flat, hp, C, heads, pre + ".pairNormScale",
                               pre + ".pairNormOffset", pre + ".pairLogits");
@@ -1713,7 +1710,6 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
     const int r = (mg::RANK + k) % mg::WORLD;
     int rlo, rhi; sh::rowsOf(n, r, rlo, rhi); const int rn = sh::storedRows(n, r);
     if (!rn) continue;
-    mg::sent("msa columns", (size_t)rn * Cm * 4 * S, false);
     CK(cudaMemcpy2DAsync(t.msa + (size_t)rlo * Cm, (size_t)n * Cm * 4,
                          (const char*)mg::sharedBuffers().at("trunk.msa").peer[r] + (size_t)rlo * Cm * 4, (size_t)n * Cm * 4,
                          (size_t)rn * Cm * 4, S, cudaMemcpyDefault, STREAM));
@@ -1739,7 +1735,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   float* flat = scratch<float>("msaatt.flat", pairs * heads);
   bool headMajor = false;
   if constexpr (std::is_same_v<T, half>) {
-    if (!shortPair("lean.msa", pairs, C)) {
+    if (!shortPair(pairs, C)) {
       PAIR16 = t.p16;
       headMajor = lnNormHeads(t.pair, nullptr, flat, pairs, C, heads, pre + ".pairNormScale",
                               pre + ".pairNormOffset", pre + ".pairLogits");
@@ -1748,7 +1744,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   if (!headMajor) {
     // the pair's LayerNorm feeds only the bias projection: on a card short of room it is taken in row chunks
-    size_t per = shortPair("lean.msa", pairs, C) ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
+    size_t per = shortPair(pairs, C) ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
     T* pln = scratch<T>("msaatt.pln", per * C);
     for (size_t r0 = 0; r0 < pairs; r0 += per) {
       size_t r = std::min(per, pairs - r0);
@@ -1774,10 +1770,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     wT = wh;
   }
   // the values, the per-head weighted sums, the gate and the output - each MSA row's own, so on a card short of
-  // room they run in blocks of rows (a 1024-row alignment at 10761 tokens held five 5.6 GB tensors whole);
-  // under --big a third of the rows, so a small input crosses blocks
-  int Sc = shortPair("lean.msa", pairs, C) ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd))) : S;
-  if (proc().big) Sc = std::max(1, std::min(Sc, (S + 2) / 3));
+  // room they run in blocks of rows (a 1024-row alignment at 10761 tokens held five 5.6 GB tensors whole)
+  int Sc = shortPair(pairs, C) ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd))) : S;
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
   T* gate = vg + (size_t)Sc * n * Wd;
@@ -1806,7 +1800,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     linear<T, float>(gated, t.msa + (size_t)s0 * n * Cm, cr, Wd, Cm, pre + ".outputProjection", false, 1.f);
   }
   // (on a card short of room its pair-sized buffers go now, before the block's pair track allocates)
-  if (shortPair("lean.release", pairs, C)) releaseScratch({ "msaatt." });
+  if (shortPair(pairs, C)) releaseScratch({ "msaatt." });
 }
 
 template <class T>
@@ -1827,7 +1821,7 @@ void msaBlock(Trunk& t, int k) {
   // the outer product off the pre-update MSA (AF3), or off the updated one (OpenDDE, boltz2)
   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
   T *lnOpm = nullptr, *lnAtt = nullptr;
-  if (!updateFirst && !sharded(t) && !shortPair("lean.msa", (size_t)t.n * t.n, t.C)) {
+  if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)) {
     size_t rows = (size_t)t.S * t.n;
     lnOpm = scratch<T>("opm.ln", rows * t.Cm);
     lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
@@ -1842,9 +1836,9 @@ void msaBlock(Trunk& t, int k) {
   PAIR16 = t.p16;
   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
   // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)
-  if (sharded(t) && shortPair("lean.msa", (size_t)t.n * t.n, t.C)) releaseScratch({ "msaatt.", "opm." });
+  if (sharded(t) && shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "msaatt.", "opm." });
   if (sharded(t)) sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
-  else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair("lean.pairUpdates", (size_t)t.n * t.n, t.C));
+  else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
   PAIR16 = false;
 }
 
@@ -2100,7 +2094,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   // (6.9 GB at 6000 tokens). The softmax is a row's alone and the projection is per pair position.
   const bool sharded = shardLo >= 0;
   if (sharded && extraBias) { fprintf(stderr, "sharded pair: no extra single-attention bias\n"); exit(1); }
-  if ((shortPair("lean.singleAttention", pairs, C) && !extraBias) || sharded) {
+  if ((shortPair(pairs, C) && !extraBias) || sharded) {
     int R = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)heads * n)));
     const int qlo = sharded ? shardLo : 0, qhi = sharded ? shardLo + sh::storedRows(n, mg::RANK) : n;
     float* pl = scratch<float>("st.pl", (size_t)heads * R * n);
@@ -2240,7 +2234,7 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
                    extraBias); stage("single");
     return;
   }
-  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair("lean.pairUpdates", (size_t)n * n, C));
+  pairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, shortPair((size_t)n * n, C));
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
 }
 template <class T>
@@ -2425,7 +2419,7 @@ inline std::vector<float> contactProbabilities(Trunk& t) {
   const int* contactBins = contactBinsDevice(t.n, bins);
   size_t pairs = (size_t)t.n * t.n;
   float* out = scratch<float>("disto.contact", pairs);
-  if (shortPair("lean.distogram", pairs, t.C)) {
+  if (shortPair(pairs, t.C)) {
     // on a card short of room in blocks of rows: a row's symmetrised logit is its own half-logit plus the
     // transposed pair's, so each block projects its rows and the column entries gathered from the pair -
     // never the [pairs, bins] logits whole (9.2 GB at 6000 tokens, twice)
@@ -2499,7 +2493,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   size_t pairs = (size_t)t.n * t.n;
   // on a card short of room, the embedder's and template stack's scratch given back before the MSA
   // stack, and the MSA stack's before the pairformer (see shortPair)
-  bool tight = shortPair("lean.release", pairs, t.C);
+  bool tight = shortPair(pairs, t.C);
   // ...and the template stack's own triangle buffers: it runs 64 channels through the unfused path,
   // whose names the 128-channel pairformer never asks for again (4.9 GB at 2620 tokens)
   // (and the target_feat atom encoder's: its pair conditioning and working rows, ~0.5 GB at 1530 tokens, which

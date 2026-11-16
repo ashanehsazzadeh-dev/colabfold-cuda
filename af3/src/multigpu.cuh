@@ -6,8 +6,7 @@
 // under /dev/shm. A collective is: the stream drained, a barrier, the copies, the stream drained, a barrier - so a
 // rank never overwrites a buffer a peer is still reading.
 //
-// mg::launch(world) forks the ranks before any CUDA call; --gpu-map=0,0 puts two ranks on one GPU (what this
-// port's single-GPU development box checks with), otherwise rank r takes device r. Rank 0 is the one that reads the
+// mg::launch(world) forks the ranks before any CUDA call, and rank r takes device r. Rank 0 is the one that reads the
 // input and writes the outputs; the others fold silently. A rank that dies takes the others down (the shared abort
 // flag), rather than leaving them at a barrier.
 #include "common.cuh"
@@ -37,15 +36,6 @@ struct Shm {
   Slot slot[MAX_SLOTS];
 };
 inline LF_TLS Shm* SHM = nullptr;
-// --mg-simulate with --gpus=N: no fork - this one process is rank 0 of N, every peer's buffer its own (a
-// peer copy becomes a copy on this card, a barrier nothing). The results are wrong; the TIMES are one rank's compute at
-// the real shapes and its real memory, which is what a box of N GPUs is short of when it is not N times faster - so
-// the per-rank work can be measured and tuned on one GPU. (The interconnect is the part it cannot see.)
-inline LF_TLS bool SIM = false;
-// ranks SHARING a GPU (--gpu-map=0,0 - how a one-GPU box checks a fold): their fences on the host, since a fence
-// waiting in a kernel holds the card while the peer it waits for needs it (two contexts on one card take turns by time
-// slice: a 3-rank trunk 14.4 s against 0.4)
-inline LF_TLS bool SHARED_DEVICE = false;
 inline LF_TLS bool FINISHED = false;
 inline LF_TLS std::vector<pid_t> CHILDREN;
 
@@ -91,7 +81,7 @@ inline void watchdog() {
   }).detach();
 }
 inline void barrier() {
-  if (WORLD == 1 || SIM) return;
+  if (WORLD == 1) return;
   const int gen = SHM->generation.load();
   if (SHM->arrived.fetch_add(1) == WORLD - 1) { SHM->arrived.store(0); SHM->generation.fetch_add(1); return; }
   for (long spin = 0; SHM->generation.load() == gen; ++spin) {
@@ -131,20 +121,8 @@ inline int gpusArg(int& argc, char** argv) {
 // before any CUDA call: fork world - 1 ranks, choose each one's device
 inline void launch(int world) {
   WORLD = world;
-  if (world <= 1 && (proc().mgSimulate || !proc().gpuMap.empty())) {
-    fprintf(stderr, "%s is for a fold across several GPUs: give --gpus=N too\n", proc().mgSimulate ? "--mg-simulate" : "--gpu-map");
-    exit(1);
-  }
   if (world <= 1) return;
   if (world > MAX_RANKS) { fprintf(stderr, "at most %d GPUs\n", MAX_RANKS); exit(1); }
-  const std::vector<int>& map = proc().gpuMap;
-  if (proc().mgSimulate) {
-    SIM = true;
-    fprintf(stderr, "mg: SIMULATING rank 0 of %d on one GPU (--mg-simulate): times only, the fold is wrong\n", world);
-    setenv("LOCALFOLD_RANK", "0", 1);
-    CK(cudaSetDevice(map.empty() ? 0 : map[0]));
-    return;
-  }
   std::string path = "/dev/shm/localfold-mg-" + std::to_string(getpid());
   int fd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
   if (fd < 0 || ftruncate(fd, sizeof(Shm)) != 0) { perror("mg shared mapping"); exit(1); }
@@ -164,25 +142,16 @@ inline void launch(int world) {
   // (the standalone front end reads these: rank 0 alone featurises and fetches, cpp/featurise/standalone.h)
   setenv("LOCALFOLD_RANK", std::to_string(RANK).c_str(), 1);
   setenv("LOCALFOLD_MG_ID", runId.c_str(), 1);
-  int dev = RANK;
-  if (!map.empty()) {       // --gpu-map=0,0 or 0,1,2,3
-    if ((int)map.size() < world) { fprintf(stderr, "--gpu-map names %zu devices for %d ranks\n", map.size(), world); exit(1); }
-    dev = map[RANK];
-    for (int a = 0; a < world; ++a) for (int b = a + 1; b < world; ++b) SHARED_DEVICE = SHARED_DEVICE || map[a] == map[b];
-  }
+  const int dev = RANK;
   CK(cudaSetDevice(dev));
   // CUDA IPC maps another GPU's memory only where the two can reach each other (NVLink, or PCIe peer-to-peer)
-  std::vector<int> devs = map; if (devs.empty()) for (int r = 0; r < world; ++r) devs.push_back(r);
   for (int r = 0; r < world; ++r) {
     int ok = 1;
-    if (devs[r] != dev) CK(cudaDeviceCanAccessPeer(&ok, dev, devs[r]));
-    if (!ok) { fprintf(stderr, "GPU %d cannot reach GPU %d's memory (no peer-to-peer): one fold cannot span them\n", dev, devs[r]); exit(1); }
+    if (r != dev) CK(cudaDeviceCanAccessPeer(&ok, dev, r));
+    if (!ok) { fprintf(stderr, "GPU %d cannot reach GPU %d's memory (no peer-to-peer): one fold cannot span them\n", dev, r); exit(1); }
   }
   if (RANK != 0) { fflush(stdout); if (!freopen("/dev/null", "w", stdout)) {} }   // (rank 0 reports)
 }
-
-// rows [begin, end) of n that rank r owns: the first n % world ranks take one row more
-inline int rowBegin(int n, int r) { int q = n / WORLD, m = n % WORLD; return r * q + std::min(r, m); }
 
 struct Shared {
   void* local = nullptr; void* peer[MAX_RANKS] = {}; size_t bytes = 0; int world = 1;
@@ -205,7 +174,7 @@ inline void freeIdle() {
   for (size_t i = 0; i < pl.size();) { if (!sg[pl[i].seg].live) pl.erase(pl.begin() + i); else ++i; }
   for (auto& g : sg)
     if (!g.dead && !g.live)
-      for (int r = 0; r < WORLD; ++r) if (r != RANK && g.peer[r]) { if (!SIM) CK(cudaIpcCloseMemHandle(g.peer[r])); g.peer[r] = nullptr; }
+      for (int r = 0; r < WORLD; ++r) if (r != RANK && g.peer[r]) { CK(cudaIpcCloseMemHandle(g.peer[r])); g.peer[r] = nullptr; }
   if (WORLD > 1) barrier();
   for (auto& g : sg) if (!g.dead && !g.live) { CK(cudaFree(g.local)); g.dead = true; }
 }
@@ -249,7 +218,7 @@ inline HostSlots hostSlots(const std::string& tag, size_t bytes) {
 inline void freeHostSlots(HostSlots& h) { if (h.base) munmap(h.base, h.bytes); h.base = nullptr; }
 // the least of every rank's `v` (collective)
 inline size_t minOverRanks(size_t v) {
-  if (WORLD == 1 || SIM) return v;
+  if (WORLD == 1) return v;
   SHM->value[RANK] = v;
   barrier();
   for (int r = 0; r < WORLD; ++r) v = std::min(v, SHM->value[r]);
@@ -260,7 +229,7 @@ inline size_t minOverRanks(size_t v) {
 inline bool everyRankHas(size_t bytes) {
   size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
   const bool mine = f >= bytes;
-  if (WORLD == 1 || SIM) return mine;
+  if (WORLD == 1) return mine;
   SHM->vote[RANK] = mine;
   barrier();
   bool all = true; for (int r = 0; r < WORLD; ++r) all = all && SHM->vote[r];
@@ -281,7 +250,6 @@ inline int openSegment(size_t bytes, const std::string& name) {
     scratchReportOOM("the shared buffer", bytes);
     exit(1);
   }
-  if (SIM) { for (int r = 0; r < WORLD; ++r) g.peer[r] = g.local; segments().push_back(g); return (int)segments().size() - 1; }
   int idx;
   if (RANK == 0) {
     idx = SHM ? SHM->slots.fetch_add(1) : 0;
@@ -348,7 +316,6 @@ inline Shared& shared(const std::string& name, size_t bytes) {
     for (int r = 0; r < WORLD; ++r) s.peer[r] = (char*)g.peer[r] + g.used;
     g.used += want;
   }
-  if (proc().mgTimes && RANK == 0) fprintf(stderr, "  shared %-16s %9.1f MB %s seg %d\n", name.c_str(), bytes / 1e6, best >= 0 ? "(pool)" : "NEW", s.seg);
   ++sg[s.seg].live;
   return m.emplace(name, s).first->second;
 }
@@ -427,77 +394,16 @@ inline DevFlags devFlags() {
   }
   return f;
 }
-inline void hostFence();
-// (--mg-times: every rank's time inside its fences, reported at each tick - not under a capture)
-inline LF_TLS std::vector<std::pair<cudaEvent_t, cudaEvent_t>> FENCE_EV;
-inline void fenceByStage(const char* name);
 inline void fence() {
-  if (WORLD == 1 || SIM) return;
-  if (SHARED_DEVICE) { hostFence(); return; }
-  const bool ft = proc().mgTimes;
-  if (ft && STAGES) STAGE_HOOK = fenceByStage;
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (ft) CK(cudaStreamIsCapturing(STREAM, &cap));
-  cudaEvent_t a = nullptr, b = nullptr;
-  if (ft && cap == cudaStreamCaptureStatusNone) { CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b)); CK(cudaEventRecord(a, STREAM)); }
+  if (WORLD == 1) return;
   arriveAndWaitK<<<1, 32, 0, STREAM>>>(devFlags());
   CK(cudaGetLastError());
-  if (a) { CK(cudaEventRecord(b, STREAM)); FENCE_EV.push_back({ a, b }); }
-}
-inline LF_TLS std::map<std::string, std::pair<double, int>> FENCE_BY_STAGE;
-inline void fenceByStage(const char* name) {
-  double tot = 0;
-  for (auto& [a, b] : FENCE_EV) { float m = 0; CK(cudaEventElapsedTime(&m, a, b)); tot += m; CK(cudaEventDestroy(a)); CK(cudaEventDestroy(b)); }
-  auto& e = FENCE_BY_STAGE[name]; e.first += tot; e.second += (int)FENCE_EV.size();
-  FENCE_EV.clear();
-}
-// what this rank sent its peers, by kind: [0] on its own stream (the stream waits for it), [1] on a side stream beside
-// the work it overlaps - in bytes; reported with the fences under --mg-times. The same in a simulated rank as on
-// a box, so a box's exposed time can be read off a simulation: bytes over the link's rate
-inline LF_TLS std::map<std::string, std::array<double, 2>> SENT;
-inline void sent(const char* kind, size_t bytes, bool side) { SENT[kind][side ? 1 : 0] += (double)bytes; }
-inline void sentReport(const char* what) {
-  if (RANK != 0 || SENT.empty()) return;
-  double own = 0, side = 0;
-  for (auto& [k, v] : SENT) {
-    fprintf(stderr, "  sent %-22s %9.2f GB on the stream, %9.2f GB beside it\n", k.c_str(), v[0] / 1e9, v[1] / 1e9);
-    own += v[0]; side += v[1];
-  }
-  fprintf(stderr, "  sent to %-19s %9.2f GB on the stream, %9.2f GB beside it\n", what, own / 1e9, side / 1e9);
-  SENT.clear();
-}
-inline void fenceTimes(const char* what) {
-  sentReport(what);
-  for (auto& [k, v] : FENCE_BY_STAGE)
-    fprintf(stderr, "  rank %d stage %-22s %5d fences %8.1f ms waiting of %8.1f -> working %8.1f\n", RANK, k.c_str(), v.second, v.first,
-            STAGE_MS[k], STAGE_MS[k] - v.first);
-  FENCE_BY_STAGE.clear();
-  if (FENCE_EV.empty()) return;
-  CK(cudaDeviceSynchronize());
-  double tot = 0, mx = 0;
-  for (auto& [a, b] : FENCE_EV) { float m = 0; CK(cudaEventElapsedTime(&m, a, b)); tot += m; mx = std::max(mx, (double)m); CK(cudaEventDestroy(a)); CK(cudaEventDestroy(b)); }
-  fprintf(stderr, "  rank %d %-24s %5zu fences, %8.1f ms waiting (longest %.2f)\n", RANK, what, FENCE_EV.size(), tot, mx);
-  FENCE_EV.clear();
 }
 // ...and on the host, where the HOST then reads what the others wrote (a synchronous copy off a peer's buffer)
 inline void hostFence() {
   if (WORLD == 1) return;
   CK(cudaStreamSynchronize(STREAM));
   barrier();
-}
-
-// --mg-times: every rank drained and met at named points, rank 0 printing the time since the last one (what a phase
-// costs across the ranks; the meeting itself adds a sync, so off by default)
-inline void tick(const char* what) {
-  if (!proc().mgTimes) return;
-  static LF_TLS auto last = std::chrono::steady_clock::now();
-  CK(cudaStreamSynchronize(STREAM));
-  if (WORLD > 1) barrier();
-  auto now = std::chrono::steady_clock::now();
-  if (RANK == 0) fprintf(stderr, "  mg %-30s %9.1f ms\n", what, std::chrono::duration<double, std::milli>(now - last).count());
-  segmentReport(what);
-  fenceTimes(what);
-  last = now;
 }
 
 // Every rank's own part [off, off + bytes) of its shared buffer `s` written into every other rank's (collective; each
@@ -518,12 +424,11 @@ inline void allGather(const Shared& s, size_t off, size_t bytes) {
   for (int r = 0; r < WORLD; ++r) pp.p[r] = (uint4*)s.peer[r];
   const size_t n16 = bytes / 16;
   if (n16 && WORLD > 1) pushPartK<<<(unsigned)((n16 * (WORLD - 1) + 255) / 256), 256, 0, STREAM>>>(pp, off / 16, n16);
-  sent("all-gathers", bytes * (WORLD - 1), false);
   fence();
 }
 // The rate a GPU pushes into its peers, bytes/s - every rank's 32 MB part into every other's at once, three times (the
 // first warm), the least over the ranks (collective): ~60 GB/s over NVLink (8 x A100), 15-20 through a PCIe host bridge
-// (4 x A6000). A simulated rank's peers are its own memory, so it measures a copy
+// (4 x A6000)
 inline double pushRate() {
   const size_t part = (size_t)32 << 20;
   Shared& s = shared("mg.probe", part * WORLD);

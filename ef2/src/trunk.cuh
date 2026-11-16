@@ -580,7 +580,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
-      if (FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() &&
+      if (C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() &&
           (bf16Mma() || PAIR16)) {      // (a T4: the fused blocks where its pair is 16-bit - ef2.cu, EF2_Z16)
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
@@ -588,7 +588,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
         triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
       }
-      if (FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) transition256(pair, (size_t)L * L, C, B + "pairTransition/");
+      if (C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) transition256(pair, (size_t)L * L, C, B + "pairTransition/");
       else transitionFast(pair, (size_t)L * L, C, B + "pairTransition/");
       return;
     }
@@ -596,7 +596,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // the fused kernels' 64-128-pair tiles leave a small pair track's device idle: measured, warm, trunk of
   // 4 passes - 68 tokens 43.2 ms unfused against 52.7 fused; 92: 71.5 / 58.3; 195: 201 / 190;
   // 261: 368 / 320; 476: 1131 / 953
-  if (FAST && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) {
+  if (FAST && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) {
     triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
     triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
     transition256(pair, (size_t)L * L, C, B + "pairTransition/");
@@ -766,7 +766,7 @@ __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restri
   if (i < n) y[i] += __bfloat162float(x[i]);
 }
 inline bool ef2Pair16(int L, int C) {
-  return FAST && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Big() && bf16Mma() &&
+  return FAST && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Big() && bf16Mma() &&
          !shortPair((size_t)L * L, C);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
@@ -788,8 +788,10 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }
 
+// deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
-                         const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr) {
+                         const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
+                         bool deterministic = false) {
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)
@@ -799,9 +801,8 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     // projected, into a per-channel decay of z, and runs the trunk; after the last pass the readout and the
     // coda (biohub's modeling_esmfold2.py _run_one_loop and forward)
     if (!zInitP || (!lmZ && !lmHost)) { fprintf(stderr, "the parcae recycle needs z_init and the language model's pair whole\n"); exit(1); }
-    // --deterministic: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from zeros),
+    // deterministic: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from zeros),
     // and with its LM_PAIR_DROPOUT set to 0 a fold the two can compare tensor for tensor
-    const bool deterministic = proc().deterministic;
     const float p = deterministic ? 0.f : (float)M.meta("meta/lmDropout");
     const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
               codaBlocks = (int)M.meta("meta/codaBlocks");

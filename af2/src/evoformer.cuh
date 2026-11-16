@@ -58,7 +58,7 @@ __global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-h
   int a = min(max(aatype[i], 0), 19);
   tf[t] = c == a ? 1.f : 0.f;
 }
-inline LF_TLS size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked tensor holds, on a card short of room
+constexpr size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked tensor holds, on a card short of room
 // ---------------------------------------------------------------- the pair in bf16 (AF2_P16)
 // Where every update the stacks run has a bf16-pair form (af2Pair16Ok), the pair is held in bf16 from the embedder
 // to the end of the Evoformer: the stacks' pair kernels take it through af3's PAIR16 (set around them in
@@ -1404,7 +1404,7 @@ inline bool af2Wide128() {
   static const bool wide128 = [] {
     int dev, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-    size_t lim = proc().smemLimit ? smemLimit() : (size_t)perSm;
+    const size_t lim = (size_t)perSm;
     return lim >= 96 * 1024 && ccMajor() >= 8;     // (an RTX PRO 6000's ~100 KB too: af3's pairtrack.cuh)
   }();
   return wide128;
@@ -1767,7 +1767,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
   // every row in one pass whenever the card has the room for its q/k/v/gate and output (what they already
   // hold counted, so each pass decides alike) - not below a fixed 32nd of the card: at 1,566 residues
   // 17.43 -> 16.43 s, at 2,088 35.80 -> 34.19 s (peak 7.9 -> 10.7 and 12.0 -> 17.1 GB on 40 GB); the
-  // chunked form only where the memory is not there (--big forces it, roomFor).
+  // chunked form only where the memory is not there (roomFor).
   // 🔴 The room asked for includes the triangle multiplication's whole form (five planes): these buffers
   // stay held while it runs, and starved of them it blocks - at 2,610 residues the one-pass grid took the
   // memory and the fold went 63.7 -> 104.4 s

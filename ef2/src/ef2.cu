@@ -132,8 +132,7 @@ static int foldInput(const Opts& o, bool warm) {
   if (mg::WORLD > 1 && warm) return 0;          // (no warm-up fold: the ranks meet at every collective of the real one)
   if (mg::WORLD > 1) {
     // several GPUs: the trunk sharded by rows (mgtrunk.cuh) - with the streamed z_init, and one room for every rank's
-    // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph)
-    SAMPLER_GRAPH = false;
+    // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph: sampler.cuh)
     if (hasMsaEncoder() || check) {
       fprintf(stderr, "several GPUs fold ESMFold2's single-sequence models and ESMFold2-Fast (not the alignment encoder's ESMFold2, not an oracle check) yet\n");
       return 1;
@@ -231,7 +230,7 @@ static int foldInput(const Opts& o, bool warm) {
   // a large input gives each phase the whole card: its predecessor's scratch released (a pair over
   // 128 MB, ~350 tokens). Below that the scratch is kept - re-allocating it cost every phase cudaMallocs
   // (the trunk's pair bf16 where z_init streams and every block takes the fused bf16 forms: trunk.cuh's EF2_Z16)
-  EF2_Z16 = streamZ && FAST && FUSED256 && C == 256 &&
+  EF2_Z16 = streamZ && FAST && C == 256 &&
             T >= FUSED256_MIN_TOKENS && fused256Fits();
   // 🔴 AND ON A CARD WITH NO bf16 TENSOR INSTRUCTIONS TOO (a T4, sm_75; 2026-11-14). The pair's STORAGE type and the
   // triangle's OPERAND type are two things: the fused kernels read and write a bf16 pair whatever they multiply, so a
@@ -327,7 +326,7 @@ static int foldInput(const Opts& o, bool warm) {
   else if (EF2_Z16) {
     // (kept on the device where there is the room for it and five pairs more beside it - the head's residual and its
     // triangle's operands, gate and product - else parked: pinning 4.5 GB was 3.1 s of a 2,964-token fold on 40 GB)
-    if (!proc().big && roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
+    if (roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
     else parkToHost(z, (size_t)T * T * C * 2);
   }
   mem("denoiser built");
@@ -442,19 +441,12 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
     else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
-    else if (!strcmp(argv[i], "--no-sampler16")) SAMPLER16 = false;
-    else if (!strcmp(argv[i], "--no-tower16")) TOWER16 = false;
-    else if (!strcmp(argv[i], "--no-sampler-graph")) SAMPLER_GRAPH = false;
-    else if (!strcmp(argv[i], "--no-token-flash")) TOKEN_FLASH = false;
-    else if (!strcmp(argv[i], "--atom-f32")) ATOM_BF16 = false;
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strncmp(argv[i], "--warm=", 7)) warmShape = argv[i] + 7;    // T,A: fold a synthetic input of that size meanwhile
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
-    else if (!strcmp(argv[i], "--no-fused")) FUSED = false;
-    else if (!strcmp(argv[i], "--no-fused256")) FUSED256 = false;
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
@@ -469,6 +461,10 @@ static int foldMain(int argc, char** argv) {
     }
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
   }
+  // the float32 path held to an oracle holds the atom attention in float32 too (atoms.cuh's ATOM_BF16): the oracles are
+  // oracle.py --float32-attention's, the module's one bf16 cast neutralised - with it left in, 6MRR's trunk is 6.5e-5
+  // and its first denoiser call 1.1e-4 from the oracle, where in float32 both are 1e-6 (README, "Exactness")
+  if (!FAST && !oracle.empty()) ATOM_BF16 = false;
   if (weights.empty() == (foldBundle.empty() || esmcBundle.empty())) {
     fprintf(stderr, "--weights=<dir> (LocalFold's tools/native-ref/ef2/export_weights.mjs), or --fold-bundle=<dir> and --esmc-bundle=<dir>\n");
     return 1;
@@ -595,7 +591,7 @@ static int foldMain(int argc, char** argv) {
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
 int main(int argc, char** argv) {
-  processSettings(argc, argv, "ef2");      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)
     if (world > 1)

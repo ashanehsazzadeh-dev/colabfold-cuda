@@ -307,7 +307,6 @@ __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUten
   }
 #endif
 }
-inline LF_TLS bool PAIR_TC = true;   // --no-tc-pair: the mma.sync pair-track kernels on a B200 too
 // gridInRaw's contract for its common AF3 form - a bf16 pair, C 128, kv8 (no vt8), calls covering whole grid rows (q0,
 // rows and the window multiples of n): true where it ran; false - the caller runs gridInK. qb as gridInRaw takes it:
 // indexed by the projected column (its gate quarter's from 3C)
@@ -315,7 +314,7 @@ inline bool gridInTcRun(bool pair16, const float* pair, const float* lnScale, co
                         half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride,
                         bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi) {
   const size_t wHi = std::min(whi, rows);
-  if (!PAIR_TC || !ready() || !pair16 || !kv8 || vt8 || (bias && heads > 16) || q0 % n || rows % n || wlo % n || wHi % n || wHi <= wlo) return false;
+  if (!ready() || !pair16 || !kv8 || vt8 || (bias && heads > 16) || q0 % n || rows % n || wlo % n || wHi % n || wHi <= wlo) return false;
   const half* WqT = kMajor(Wq, C, NQ);
   const half* WbT = bias ? kMajor(Wb, C, 16) : nullptr;
   const uint64_t N = (uint64_t)n, wA = (wHi - wlo) / n;
@@ -527,7 +526,7 @@ __global__ void __launch_bounds__(320, 1) triInTc(const __grid_constant__ CUtens
 // where it ran
 inline bool triInTcRun(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp,
                        const half* Wgate, const half* Wg, uint8_t* a8, uint8_t* b8, half* t2, int n, int np, size_t cs, bool T) {
-  if (!PAIR_TC || !ready() || !pair16 || cs != (size_t)np * np) return false;
+  if (!ready() || !pair16 || cs != (size_t)np * np) return false;
   const half *WpT = kMajor(Wp, C, 2 * C), *WgT = kMajor(Wgate, C, 2 * C), *WlT = kMajor(Wg, C, C);
   const uint64_t N = (uint64_t)n, NP = (uint64_t)np;
   const CUtensorMap mp = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, { (uint64_t)C, N, N },
@@ -814,7 +813,7 @@ __global__ void __launch_bounds__(448, 1) transTc(const __grid_constant__ CUtens
 // fusedTransitionRaw's AF3 form (C 128, I 512, SwiGLU, no biases) for a bf16 pair: true where it ran
 inline bool transTcRun(bool pair16, float* x, size_t rows, int Cin, int I, const float* lnScale, const float* lnOffset, const half* W1,
                        const half* W2) {
-  if (!PAIR_TC || !ready() || !pair16 || Cin != C || I != trs::I || rows == 0) return false;
+  if (!ready() || !pair16 || Cin != C || I != trs::I || rows == 0) return false;
   const half *w1 = trs::w1Chunks(W1), *w2 = trs::w2Chunks(W2);
   const CUtensorMap mx = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, x, { (uint64_t)C, rows, 1 }, { (uint64_t)C * 2, rows * C * 2 }, { 64, TM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap m1 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w1, { (uint64_t)C, 128, trs::NCH }, { (uint64_t)C * 2, (uint64_t)128 * C * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -958,7 +957,7 @@ __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUte
 }
 // gridOutRaw's form at C 128 for a bf16 pair, calls covering whole grid rows: true where it ran
 inline bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
-  if (!PAIR_TC || !ready() || !pair16 || q0 % n || rows % n || rows == 0) return false;
+  if (!ready() || !pair16 || q0 % n || rows % n || rows == 0) return false;
   const half* WoT = kMajor(Wout, C, C);
   const uint64_t N = (uint64_t)n, A = rows / n;
   const CUtensorMap mg = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, gathered, { (uint64_t)C, N, A }, { (uint64_t)C * 2, N * C * 2 }, { 64, TM, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1147,7 +1146,7 @@ __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUten
 // triangleOutRun's VEC form at C 128 (a bf16 product and pair, the whole plane): true where it ran
 inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wout, const half* t2,
                         float* pair, int L, int Lp, const float* ob) {
-  if (!PAIR_TC || !ready() || !pair16) return false;
+  if (!ready() || !pair16) return false;
   const half* WoT = kMajor(Wout, C, C);
   const uint64_t NL = (uint64_t)L, NP = (uint64_t)Lp;
   const CUtensorMap mprod = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, { NP, NP, (uint64_t)C }, { NP * 2, NP * NP * 2 }, { 128, 1, 128 }, CU_TENSOR_MAP_SWIZZLE_NONE);

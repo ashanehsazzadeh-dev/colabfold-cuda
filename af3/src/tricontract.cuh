@@ -8,7 +8,6 @@
 // and up, where the default takes it itself; below ~192 the default wins. So there, cuBLASLt with
 // the heuristic list's first 128x128 candidate: a fixed rule, never a timing, so the choice (and
 // the output) is the same every run.
-inline LF_TLS bool TRI_LT_TILE = true;
 // planAll (ESMFold2, whose single trunk pass has no CUDA graph to hide host time): a cached cuBLASLt plan
 // at every np - cuBLASLt's own first candidate outside the 128x128 window - because cuBLAS's per-call
 // choice for a bf16 batched GEMM cost ~60 us of host a call (ESMFold2 at 261 tokens: 11.5 ms of idle GPU)
@@ -124,7 +123,7 @@ inline void triContractTN(int np, size_t cs, int C, float alpha, const void* a, 
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const __nv_bfloat16* a,
                             const __nv_bfloat16* b, __nv_bfloat16* p, bool planAll = false) {
   const float zero = 0.f;
-  const bool window = TRI_LT_TILE && np >= 200 && np <= 352;
+  const bool window = np >= 200 && np <= 352;
   if (window || (planAll && (double)np * np * np < 1e10)) {
     struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t l; cublasLtMatmulAlgo_t algo; bool ok; };
     static LF_TLS cublasLtHandle_t lt = nullptr;

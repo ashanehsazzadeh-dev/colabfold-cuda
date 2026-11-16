@@ -102,7 +102,6 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
     }
     mg::release({ "sh.inj" }, mg::FREE);
     shardedBlocksEf2(mg::sharedBuffers().at("sh.z"), held, T, C, "blocks", 0, blocksN);
-    mg::tick("trunk pass");
   }
   for (size_t r0 = 0; r0 < held; r0 += chunk) {       // the readout, in place
     const size_t r = std::min(chunk, held - r0);
@@ -166,7 +165,6 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed = 0) {
       mg::fence();                                   // (the next block's triangle reads every rank's rows)
     }
     PAIR16 = false;
-    mg::tick("trunk pass");
   }
   // (the triangle's exchange buffers given back: its product share alone is a share - 12.5 GB a rank at 9,880 tokens on
   // 4, which the contacts' transposed share then could not find)
@@ -184,7 +182,7 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed = 0) {
 inline bool parkShareEf2(int T, int C) {
   const size_t bytes = (size_t)sh::storedRows(T, mg::RANK) * T * C * 2;
   size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
-  if (!proc().big && mg::everyRankHas(bytes + sh::wholeFormBytes(T, C, 2) + t / 8)) return true;
+  if (mg::everyRankHas(bytes + sh::wholeFormBytes(T, C, 2) + t / 8)) return true;
   shareHost(bytes);
   EF2_SHARE_HOST.bytes = EF2_ZS->bytes;
   if (bytes) CK(cudaMemcpyAsync(EF2_SHARE_HOST.p, EF2_ZS->local, bytes, cudaMemcpyDeviceToHost, STREAM));

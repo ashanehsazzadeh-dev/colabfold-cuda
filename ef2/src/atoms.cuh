@@ -17,7 +17,8 @@
 constexpr int ATOM_FEATURES = 3 + 1 + 1 + 128 + 4 * 64;   // 389
 constexpr float RMS_EPS = 1.1920928955078125e-7f;
 // the module narrows q, k, v to bfloat16 whatever the model's dtype; false is the control arm, held to
-// an oracle written with oracle.py --float32-attention (the rope table stays bfloat16 either way)
+// an oracle written with oracle.py --float32-attention (the rope table stays bfloat16 either way) - set by ef2.cu
+// for an --exact oracle check, and by grad's tests
 inline bool ATOM_BF16 = true;
 
 __device__ __forceinline__ float bf16Round(float v) {      // round to nearest even, back to float

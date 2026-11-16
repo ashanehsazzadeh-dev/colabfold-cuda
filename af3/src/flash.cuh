@@ -1581,14 +1581,15 @@ template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
 // FP8 (e4m3) grid attention where the card has FP8 tensor instructions (fp8Tensor): the unmasked, dense 32-wide form
 // flashGrid2R takes, its Q K^T and P V in m16n8k32 e4m3 MMAs (half the f16 form's MMAs). Q is rounded to e4m3 as it is
 // loaded (scale, log2(e) and a query bias folded in first), K and V by the projection (gridInK's kv8) into K8 and V8
-// [row][pos][W], V then by fp8VtK into Vt8 [row][W][NK] - transposed, since there is no 8-bit ldmatrix.trans, each 32-key group in vPerm's order so a
-// thread's P accumulators are already an m16n8k32 A fragment, the keys padded to 64 with zeros. P = 2^(s - m + 8), in
+// [row][pos][W], V then by fp8VtK into Vt8 [row][W][NK] - transposed, since there is no 8-bit ldmatrix.trans, each 32-key
+// group permuted (logical position p, r = p mod 16, t = r / 4, b = r mod 4, holds physical key 16 * (p / 16) + (b < 2 ?
+// 2t + b : 6 + 2t + b)) so a thread's P accumulators are already an m16n8k32 A fragment, the keys padded to 64 with zeros. P = 2^(s - m + 8), in
 // [0, 256] (e4m3's range used), rounded to e4m3; l summed from the rounded P by an MMA against ones, so it normalises
 // what P V summed. Emulated on the A100 first (q, k, v and P rounded through e4m3: 5CAJ 0.016 A from the f16 fold);
 // On Colab's RTX PRO 6000 (--bench-grid, 256 rows): 249 / 301 TFLOP/s at 1,000 / 4,000 tokens against flashGrid2R's
 // 207 / 230, output relRMS 3.5e-2 from the f32-score reference (2R's 3.2e-4). In the fold the attention is 262 -> 208 ms
 // of a 988-token trunk (+18 of fp8VtK) and 6.43 -> 4.88 s at 2,964 (+0.17): the trunk 750 -> 707 ms and 11.18 -> 9.82
-// s; 5CAJ self-templated 0.171 -> 0.170 A, 1BRS 0.485 both, 1TIM 1.007 -> 1.006 (chunked, --big, the same),
+// s; 5CAJ self-templated 0.171 -> 0.170 A, 1BRS 0.485 both, 1TIM 1.007 -> 1.006 (chunked, under the since-removed --big, the same),
 // a single-sequence 68-mer 0.054 A from the f16 fold. 🔴 Its block asks for two an SM (__launch_bounds__ ..., 2): Q
 // rounded to e4m3 in the kernel took it to 97 registers, ONE 12-warp block an SM, and 30% slower than the same kernel
 // reading a pre-rounded Q at 80. (CUDA 12.8 on: the f16-accumulating e4m3 MMA)
@@ -1604,10 +1605,6 @@ template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
 #else
 #define LF_FP8_DEVICE 0
 #endif
-__host__ __device__ inline int vPerm(int p) {     // the physical key at logical position p of a 32-key group
-  int hi = p >= 16 ? 16 : 0, r = p - hi, t = r / 4, b = r % 4;
-  return hi + (b < 2 ? 2 * t + b : 8 + 2 * t + b - 2);
-}
 #if LF_FP8_DEVICE
 __device__ __forceinline__ void mma8h(uint32_t* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
   asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
@@ -1622,7 +1619,7 @@ __device__ __forceinline__ uint32_t e4m3x2(uint32_t h) {    // two f16 -> two e4
 }
 #endif
 // Vt8 [row][W][NK] from V8 [row][pos][W] (both e4m3): a block a 64-key group of one row, the group staged transposed
-// (rows of 65 bytes: a lane's sixteen dims land in eight banks) in vPerm's order, padding zero
+// (rows of 65 bytes: a lane's sixteen dims land in eight banks) in that permuted order (above), padding zero
 __global__ void __launch_bounds__(256) fp8VtK(const uint8_t* __restrict__ V8, uint8_t* __restrict__ Vt8, int n, int NK, int W) {
   constexpr int LD = 65;
   extern __shared__ __align__(16) unsigned char vs[];             // [W][LD]
@@ -1867,8 +1864,10 @@ inline bool fp8Attn() {
 // 2.04 / 14.65 ms; 2 warps two tiles 3 rows 2.24 / 14.20, 4 warps 2 rows 2.18 / 15.74, 8 warps 2.33 / 19.44, 6 rows
 // 7.62 / 67.6 - every geometry byte-identical. Kept)
 inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
-                      int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false) {
-  // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped
+                      int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
+                      bool tc = true) {
+  // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
+  // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   constexpr int WARPS = 4, BK = 64, MT = 1, RR = 3, BQ = 16 * MT * WARPS;
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
   const uint8_t* Vt8 = V8;
@@ -1879,7 +1878,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
     fp8VtK<<<dim3(NK / 64, (unsigned)rows), 256, 65 * W, STREAM>>>(V8, vt, n, NK, W);
     Vt8 = vt;
   }
-  if (tc5a::TC_ATTN && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
+  if (tc && tc5a::ready()) { tc5a::flashTcRun(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias); return; }
   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
   static LF_TLS bool attr = false;
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
@@ -1893,16 +1892,8 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
   flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
 }
-inline LF_TLS bool FLASH_SPLIT = true;
-// the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a
-// T4 - unless --flash-reg says otherwise (0 or 1: to measure either form on any device)
-inline bool flashRegStaged() {
-  static LF_TLS int v = [] {
-    if (proc().flashReg >= 0) return proc().flashReg;
-    return ccMajor() < 8 ? 1 : 0;
-  }();
-  return v != 0;
-}
+// the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a T4
+inline bool flashRegStaged() { return ccMajor() < 8; }
 // several GPUs on a sharded pair (the diffusion transformer's token attention): this rank's queries [FLASH_QLO,
 // FLASH_QHI), its bias planes FLASH_BIAS_ROWS rows from query FLASH_QLO; 0 - every query, the whole bias
 inline LF_TLS int FLASH_QLO = 0, FLASH_QHI = 0, FLASH_BIAS_ROWS = 0;
@@ -1956,7 +1947,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   if (FLASH_QHI && D == 32 && flashRegStaged()) {        // (flash2R1Strided below computes every query)
     fprintf(stderr, "flashGridHalfLaunch: a query range does not take the register-staged 32-wide form\n"); exit(1);
   }
-  if (FLASH_SPLIT && !FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
+  if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     return;
@@ -2025,7 +2016,7 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
                               int n, int heads, int D, size_t rows, float scale, bool trOut = false,
                               const float* qBias = nullptr) {
   if (mask || flashRegStaged() || FLASH_QHI) return false;
-  if (rows == 1 && FLASH_SPLIT && n <= 192 && heads * ((n + 63) / 64) < 4 * 108) return false;
+  if (rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108) return false;
   const size_t W = (size_t)heads * D;
   const size_t rs = (size_t)n * 4 * W, ps = 4 * W;
   const size_t ors = trOut ? W : (size_t)n * W, ops = trOut ? (size_t)n * W : W;
@@ -2054,7 +2045,7 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
     // (the diffusion's token attention on a B200: flash_tc5.cuh's flashTcH - no mask, every query, rows from 0 - from 512
     // tokens, where it is measured faster: test_flash_tc5 h, 5 samples, 0.044 against 0.047 ms at 512, 0.084 / 0.112 at
     // 1,000, 0.242 / 0.458 at 2,048, 0.772 / 1.720 at 4,096; 0.025 / 0.022 at 256, its 96 work items short of the SMs)
-    else if (D == 48 && n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::TC_ATTN && tc5a::ready())
+    else if (D == 48 && n >= 512 && !mask && !FLASH_QHI && r0 == 0 && !tr && tc5a::ready())
       tc5a::flashTcHRun(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     else if (D == 48) flashGridHalfLaunch<48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else if (D == 16) flashGridHalfLaunch<16>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);

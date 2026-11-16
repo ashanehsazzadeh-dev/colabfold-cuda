@@ -68,97 +68,20 @@ namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
 // port's main - before --gpus forks the ranks (each inherits them) and before anything reads one - and read through
 // proc() after it, never at static initialisation (a namespace-scope initialiser runs before main and would see the
-// defaults). Nothing changes them afterwards. --no-fp8 is a user's setting; the rest are rehearsal hooks and diagnostics,
-// listed by --help-testing rather than the help.
+// defaults). Nothing changes them afterwards.
 struct ProcessSettings {
   bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
-  size_t smemLimit = 0;          // --smem-limit=<bytes>: shared memory a block, lowered to rehearse a smaller card (0: the device's)
-  int emulateCc = 0;             // --emulate-cc=<cc>: answer every host-side choice as compute capability <cc> (0: the device's)
-  int flashReg = -1;             // --flash-reg=0|1: the flash attention's register-staged form forced off or on (-1: the device's)
-  bool big = false;              // --big: every big-input path at any size
-  bool noFoldFits = false;       // --no-fold-fits: fold past af3's up-front fit check (to find a ceiling by experiment)
-  int slowUploadMs = 0;          // --slow-upload-ms=<ms>: every weight shard's upload delayed, a cold page cache on demand
-  bool mgSimulate = false;       // --mg-simulate: rank 0 of --gpus=N alone on this GPU (times only, the fold is wrong)
-  std::vector<int> gpuMap;       // --gpu-map=0,0: the device each rank of --gpus=N runs on (empty: rank r on device r)
-  bool deterministic = false;    // --deterministic (ef2): no random draw - af3-any-model's reading, for a tensor comparison
   bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
-  int profileGaps = 0;           // --profile-gaps=N: with --profile, the N longest stretches the device sat idle
-  bool unread = false;           // --unread (af3): after the first fold, every weight family it never read
-  std::string saveSeams;         // --save-seams=<dir> (af3): each seam as <dir>/<name>.npy
-  bool oracleTxInput = false;    // --oracle-tx-input (af3): the diffusion transformer run on the oracle's own input
-  bool mgTimes = false;          // --mg-times: --gpus=N's phase, fence and triangle times
 };
-inline ProcessSettings& processSettingsToSet() { static ProcessSettings s; return s; }   // (processSettings(); a test program)
-inline const ProcessSettings& proc() { return processSettingsToSet(); }
-inline const char* const TESTING_HELP = R"(TESTING (rehearsal hooks and diagnostics - not for a fold anybody reads; each is the whole process's)
-  --smem-limit=<bytes>     shared memory a block lowered to this, so the fused kernels step aside as on a smaller card
-                           (65536: a T4's)
-  --emulate-cc=<cc>        every host-side choice made as compute capability <cc> (75: a T4's; a binary built for that
-                           architecture runs its device code here)
-  --flash-reg=0|1          the flash attention's register-staged form off or on, whatever the card
-  --big                    every big-input path at any size, to check them against the ordinary ones on a small input
-  --no-fold-fits           (af3) fold past the up-front check that the input fits the card
-  --slow-upload-ms=<ms>    every weight shard's upload delayed this long: a slow disk on demand
-  --gpu-map=0,0            (af3, ef2) the device each rank of --gpus=N runs on: ranks sharing one card to test there
-  --mg-simulate            (af3, ef2) rank 0 of --gpus=N alone on this GPU: its times, and a wrong fold
-  --deterministic          (ef2) no random draw (noise, dropout, column mask, subsample): af3-any-model's reading
-  --mem                    device memory in use at each phase, and the largest scratch buffers
-  --profile-gaps=N         (with --profile) the N longest stretches the device sat idle, and the kernels either side
-  --mg-times               (af3, ef2) --gpus=N: each phase's time across the ranks, the fence waits, the triangle's phases
-  --unread                 (af3) after the first fold, every weight family it never read
-  --save-seams=<dir>       (af3) each seam as <dir>/<name>.npy
-  --oracle-tx-input        (af3) the diffusion transformer run on the oracle's own input
-)";
-// Every process flag taken out of argv (argc and argv rewritten); one a port does not take is refused by name, and a
-// value that does not parse is refused rather than read as 0. `port` is the binary's name (af3, af2, ef2, ...).
-inline void processSettings(int& argc, char** argv, const char* port) {
-  ProcessSettings& s = processSettingsToSet();
-  const std::string p = port;
+inline ProcessSettings& processSettingsHeld() { static ProcessSettings s; return s; }   // (processSettings() alone sets it)
+inline const ProcessSettings& proc() { return processSettingsHeld(); }
+// Both taken out of argv (argc and argv rewritten), whichever port's command line it is.
+inline void processSettings(int& argc, char** argv) {
+  ProcessSettings& s = processSettingsHeld();
   int kept = 1;
   for (int i = 1; i < argc; ++i) {
-    const char* a = argv[i];
-    auto value = [&](const char* name) -> const char* {
-      const size_t n = strlen(name);
-      return !strncmp(a, name, n) && a[n] == '=' ? a + n + 1 : nullptr;
-    };
-    auto number = [&](const char* v, long lo, long hi) {
-      char* end = nullptr; errno = 0;
-      const long x = strtol(v, &end, 10);
-      if (!*v || *end || errno || x < lo || x > hi) { fprintf(stderr, "%s: not a number from %ld to %ld\n", a, lo, hi); exit(1); }
-      return x;
-    };
-    auto only = [&](std::initializer_list<const char*> ports) {
-      for (const char* q : ports) if (p == q) return;
-      std::string list; for (const char* q : ports) list += (list.empty() ? "" : ", ") + std::string(q);
-      fprintf(stderr, "%s takes no %s (%s only)\n", port, a, list.c_str()); exit(1);
-    };
-    const char* v = nullptr;
-    if (!strcmp(a, "--help-testing")) { fputs(TESTING_HELP, stdout); exit(0); }
-    else if (!strcmp(a, "--no-fp8")) s.noFp8 = true;
-    else if ((v = value("--smem-limit"))) s.smemLimit = (size_t)number(v, 1, 1L << 30);
-    else if ((v = value("--emulate-cc"))) s.emulateCc = (int)number(v, 10, 1000);
-    else if ((v = value("--flash-reg"))) s.flashReg = (int)number(v, 0, 1);
-    else if (!strcmp(a, "--big")) s.big = true;
-    else if (!strcmp(a, "--no-fold-fits")) { only({"af3"}); s.noFoldFits = true; }
-    else if ((v = value("--slow-upload-ms"))) s.slowUploadMs = (int)number(v, 0, 3600000);
-    else if (!strcmp(a, "--mg-simulate")) { only({"af3", "ef2"}); s.mgSimulate = true; }
-    else if ((v = value("--gpu-map"))) {
-      only({"af3", "ef2"});
-      s.gpuMap.clear();
-      for (std::string rest = v;;) {
-        const size_t comma = rest.find(',');
-        s.gpuMap.push_back((int)number(rest.substr(0, comma).c_str(), 0, 1023));
-        if (comma == std::string::npos) break;
-        rest = rest.substr(comma + 1);
-      }
-    }
-    else if (!strcmp(a, "--deterministic")) { only({"ef2"}); s.deterministic = true; }
-    else if (!strcmp(a, "--mem")) s.mem = true;
-    else if ((v = value("--profile-gaps"))) { only({"af3", "af2", "ef2"}); s.profileGaps = (int)number(v, 0, 1000000); }
-    else if (!strcmp(a, "--mg-times")) { only({"af3", "ef2"}); s.mgTimes = true; }
-    else if (!strcmp(a, "--unread")) { only({"af3"}); s.unread = true; }
-    else if ((v = value("--save-seams"))) { only({"af3"}); if (!*v) { fprintf(stderr, "--save-seams=<dir>\n"); exit(1); } s.saveSeams = v; }
-    else if (!strcmp(a, "--oracle-tx-input")) { only({"af3"}); s.oracleTxInput = true; }
+    if (!strcmp(argv[i], "--no-fp8")) s.noFp8 = true;
+    else if (!strcmp(argv[i], "--mem")) s.mem = true;
     else argv[kept++] = argv[i];
   }
   argc = kept;
@@ -809,7 +732,6 @@ inline size_t residentScaleBytes(const BRec& b) {
 struct Model {
   std::map<std::string, Entry> index;
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
-  mutable std::set<std::string> touched;  // every entry whose values were read (see unreadWeights)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
   void load(const std::string& dir) {
     std::ifstream idx(dir + "/model.idx");
@@ -1144,9 +1066,6 @@ struct Model {
     BDecode* sdt[2] = {nullptr, nullptr};
     for (int k = 0; k < 2 && !s.srcRecs.empty(); ++k) if (devMalloc(&sdt[k], std::max<size_t>(maxSrcRecs, 1) * sizeof(BDecode)) != cudaSuccess) return false;
     for (size_t fi = 0; fi < s.files.size(); ++fi) {
-      // --slow-upload-ms: every shard's upload delayed, the slow disk a cold page cache is, on demand - the warm-up
-      // then runs on weights still arriving, which is what forgetDerivedWeights() must undo (tools/check-standalone.py)
-      if (proc().slowUploadMs) usleep((useconds_t)proc().slowUploadMs * 1000);
       int k = (int)(fi & 1);
       if (fi >= 2 && cudaEventSynchronize(done[k]) != cudaSuccess) return false;     // buffer k free again
       int fd = open(shardPath(s, s.files[fi]).c_str(), O_RDONLY);
@@ -1318,7 +1237,7 @@ struct Model {
   std::vector<std::string> unload(int seg) {
     std::vector<std::string> names;
     for (auto it = index.begin(); it != index.end();) {
-      if (it->second.seg == seg) { names.push_back(it->first); touched.erase(it->first); it = index.erase(it); }
+      if (it->second.seg == seg) { names.push_back(it->first); it = index.erase(it); }
       else ++it;
     }
     Segment& s = segs[seg];
@@ -1331,7 +1250,7 @@ struct Model {
   }
   // the whole directory's device copy now (af3 --wait-input does this while the input is exported)
   void upload(int seg) {
-    for (auto& [name, e] : index) if (e.seg == seg && e.kind == 't') { dev(name); touched.erase(name); return; }
+    for (auto& [name, e] : index) if (e.seg == seg && e.kind == 't') { dev(name); return; }
   }
   // ...or in the background: the device copy is allocated at once and filled by a thread, so kernels
   // can be launched against it meanwhile - a warm-up, whose answers are garbage until waitUploads()
@@ -1438,7 +1357,6 @@ struct Model {
           return false;
       }
       if (cudaEventRecord(ev[b], st) != cudaSuccess) return false;
-      if (proc().slowUploadMs) usleep((useconds_t)proc().slowUploadMs * 1000);   // (as in bundleUp)
     }
     bool ok = cudaStreamSynchronize(st) == cudaSuccess;
     for (int b = 0; b < NB; ++b) { lfFreeHost(stage[b]); cudaEventDestroy(ev[b]); }
@@ -1448,7 +1366,6 @@ struct Model {
   // the device copy of an entry: one allocation and one copy per file
   const float* dev(const std::string& k) {
     const Entry& e = at(k);
-    { std::lock_guard<std::mutex> g(hostMu); touched.insert(k); }
     Segment& s = segs[e.seg];
     if (!s.device) {
       if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
@@ -1498,7 +1415,6 @@ struct Model {
   ResidentInt8 residentInt8(const std::string& k) {
     const Entry& e = at(k);
     if (e.kind != 'q') { fprintf(stderr, "%s is not resident int8\n", k.c_str()); exit(1); }
-    { std::lock_guard<std::mutex> g(hostMu); touched.insert(k); }
     Segment& s = segs[e.seg];
     if (!s.device && (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s))) {
       fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1);
@@ -1519,11 +1435,11 @@ struct Model {
   double meta(const std::string& k, double fallback) const { return has(k) ? at(k).value : fallback; }
   bool flag(const std::string& k) const { return has(k) && at(k).value != 0; }
   // (host reads may come from the fold's output thread too - af3.cu writes each sample's files beside the next
-  // sample's confidence - so what they mutate, `touched`, the host copies and a file's mapping, is guarded)
+  // sample's confidence - so what they mutate, the host copies and a file's mapping, is guarded)
   mutable std::mutex hostMu;
   const float* f(const std::string& k) const {
     std::lock_guard<std::mutex> g(hostMu);
-    const Entry& e = at(k); touched.insert(k);
+    const Entry& e = at(k);
     if (segs[e.seg].bundle) return hostTensor(segs[e.seg], e.rec);
     return mapped(const_cast<Segment&>(segs[e.seg])) + e.offset;
   }
@@ -1531,26 +1447,6 @@ struct Model {
   size_t len(const std::string& k) const { return at(k).length; }
 };
 inline LF_TLS Model M;
-
-// The weight tensors a fold never read, digits collapsed: a convention the checkpoint carries and
-// this port does not apply shows up here instead of as a quietly wrong structure (rf3's atom q/k
-// norms were found this way, after the fact).
-inline void unreadWeights() {
-  std::map<std::string, int> families;
-  for (auto& [name, e] : M.index) {
-    if (e.kind == 'm' || M.touched.count(name)) continue;
-    if (name.rfind("trunk.", 0) && name.rfind("diffusion.", 0) && name.rfind("confidence.", 0) &&
-        name.rfind("targetFeat.", 0) && name.rfind("atomReference.", 0) && name.rfind("expander.", 0) &&
-        name.rfind("refiner.", 0) && name.rfind("ddeConfidence.", 0)) continue;
-    std::string f; bool digit = false;
-    for (char c : name) { if (isdigit((unsigned char)c)) { if (!digit) f += 'N'; digit = true; } else { f += c; digit = false; } }
-    ++families[f];
-  }
-  if (families.empty()) return;
-  printf("weights never read (%zu families):", families.size());
-  for (auto& [f, k] : families) printf(" %s(%d)", f.c_str(), k);
-  printf("\n");
-}
 
 // ---------------------------------------------------------------- device memory
 inline void scratchReportOOM(const char* what, size_t bytes);
@@ -1588,9 +1484,7 @@ inline void releaseScratch() {
 // was only where the pair was over 128 MB - 512 tokens at 128 channels - so a 512-token fold held its trunk's scratch
 // through the diffusion and peaked 2 GB above a 768-token one; given back always, warm folds at 68, 256 and 512 tokens
 // are the same time within 0.3%: the scratch pool hands it out again.)
-// --big (proc().big): every big-input path at any size (shortPair true, roomFor false) - how they are checked against
-// the ordinary ones on an input small enough to fold both ways
-// ...and short of room. AF3 (SHORT_PAIR_TIMES, set by af3.cu): when SHORT_PAIR_TIMES times the f32 pair does not
+// The big-input paths are taken short of room. AF3 (SHORT_PAIR_TIMES, set by af3.cu): when SHORT_PAIR_TIMES times the f32 pair does not
 // fit the room this process had at its first ask - free memory, held scratch counted, a 20th of the card spare,
 // fixed then so a warm fold decides as a cold one does (and a second process holding memory moves it, which a card
 // fraction did not). The ordinary paths peak at 16-18x the f32 pair, weights included (AF3 32.7 GB at 2000 tokens,
@@ -1617,43 +1511,14 @@ inline size_t shortPairRoomHere() {
 }
 // (the memory levers' record: see lever, below)
 struct LeverAsk {
-  std::string phase; size_t most = 0; int yes = 0, no = 0;
+  std::string phase;      // the phase that first asked
   // the fold's decision (lever): taken for up to `reserved` bytes, held under these scratch names
   bool decided = false, taken = false; size_t reserved = 0; std::vector<std::string> held;
 };
 inline LF_TLS std::map<std::string, LeverAsk> LEVERS;
-inline LF_TLS std::map<std::string, bool> LEVER_FORCED;
 inline LF_TLS const char* MEM_PHASE = "setup";
-inline bool leverForced(const char* name, bool& yes) {
-  auto f = LEVER_FORCED.find(name);
-  if (f == LEVER_FORCED.end()) return false;
-  yes = f->second; return true;
-}
-inline void leverNote(const char* name, size_t bytes, bool yes) {
-  LeverAsk& l = LEVERS[name];
-  if (l.phase.empty()) l.phase = MEM_PHASE;
-  l.most = std::max(l.most, bytes); (yes ? l.yes : l.no)++;
-}
-inline bool shortPairRule(size_t pairs, int C);
-// the ordinary paths (a lever: --lever=ordinary=0 takes every short-of-room path, as --big does without
-// declining the whole forms the room allows)
+// the ordinary paths, or every short-of-room one (every site asks the one rule, so the sites that must agree do)
 inline bool shortPair(size_t pairs, int C) {
-  bool ordinary;
-  if (!leverForced("ordinary", ordinary)) ordinary = !shortPairRule(pairs, C);
-  leverNote("ordinary", (size_t)((double)pairs * C * 4 * SHORT_PAIR_TIMES), ordinary);
-  return !ordinary;
-}
-// ...and one of its groups by name (AF3: lean.release, lean.msa, lean.triangle, ... - the sites that must agree share
-// one), the ordinary path a lever of its own: --lever=lean.<group>=1 keeps that group's ordinary form, =0 its short-of-
-// room one, whatever the rest takes
-inline bool shortPair(const char* group, size_t pairs, int C) {
-  bool ordinary;
-  if (!leverForced(group, ordinary) && !leverForced("ordinary", ordinary)) ordinary = !shortPairRule(pairs, C);
-  leverNote(group, (size_t)((double)pairs * C * 4 * SHORT_PAIR_TIMES), ordinary);
-  return !ordinary;
-}
-inline bool shortPairRule(size_t pairs, int C) {
-  if (proc().big) return true;
   if (SHORT_PAIR_TIMES > 0) {
     static LF_TLS size_t own = 0;
     if (!SHORT_PAIR_ROOM && !own) {
@@ -1708,7 +1573,6 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
 // under any of `held` already counts toward it, since the whole form would reuse it.
 inline LF_TLS std::map<std::pair<size_t, std::string>, bool> ROOM_ANSWERED;     // (a request -> the eager answer)
 inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) {
-  if (proc().big) return false;
   std::pair<size_t, std::string> asked{bytes, held.size() ? *held.begin() : ""};
   const void* seen[16]; int nSeen = 0;
   for (const char* p : held) {
@@ -1740,9 +1604,8 @@ inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) 
 }
 // ---------------------------------------------------------------- the fold's memory levers
 // Every memory-for-speed choice a fold makes, by name: a whole form or its chunks (lever: roomFor's answer), a block or
-// chunk sized by what is free (leverRows), the pair parked in host memory. Each records the phase that asked, the most
-// it asked for and how it answered - `--plan` prints the table at the fold's end - and `--lever=<name>=0|1` forces one,
-// which is how a lever's worth is measured (the time it saves against the memory it holds)
+// chunk sized by what is free (leverRows), the pair parked in host memory. A lever taken records the phase that asked
+// and what it reserved, which every later ask in that phase counts (othersReserved)
 // the whole form (true) or its chunks: `bytes` more on the card, what `held` already holds counted
 // 🔴 ONE DECISION A FOLD, AGAINST WHAT THE PHASE'S OTHER WHOLE FORMS WILL HOLD. A whole form taken is the phase's
 // until it ends: the bytes it reserved count against every later ask in the phase while its buffers are given back
@@ -1767,37 +1630,23 @@ inline size_t othersReserved(const std::string& name) {
 inline bool lever(const char* name, size_t bytes, std::initializer_list<const char*> held = {}) {
   bool yes;
   LeverAsk& l = LEVERS[name];
-  if (leverForced(name, yes)) {}
-  else if (l.decided && (!l.taken || bytes <= l.reserved)) yes = l.taken;
+  if (l.decided && (!l.taken || bytes <= l.reserved)) yes = l.taken;
   else yes = roomFor(bytes + othersReserved(name), held);
   if (!l.decided || yes) {
     l.decided = true; l.taken = yes;
     if (yes) { l.reserved = std::max(l.reserved, bytes); for (const char* h : held) l.held.push_back(h); }
   }
-  leverNote(name, bytes, yes);
+  if (l.phase.empty()) l.phase = MEM_PHASE;
   return yes;
 }
-// how many rows of `perRow` bytes (up to `most`) what is free allows, `keep` of the card left spare - forced on, `most`;
-// off, none (the caller's own floor)
+// how many rows of `perRow` bytes (up to `most`) what is free allows, `keep` of the card left spare
 inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep) {
-  bool yes; size_t rows;
-  if (leverForced(name, yes)) rows = yes ? most : 0;
-  else {
-    size_t f, t; deviceMemInfo(&f, &t);
-    const size_t taken = keep + othersReserved(name);
-    const size_t spare = f > taken ? f - taken : 0;
-    rows = std::min(spare / std::max<size_t>(perRow, 1), most);
-  }
-  leverNote(name, rows * perRow, rows >= most);
-  return rows;
+  size_t f, t; deviceMemInfo(&f, &t);
+  const size_t taken = keep + othersReserved(name);
+  const size_t spare = f > taken ? f - taken : 0;
+  return std::min(spare / std::max<size_t>(perRow, 1), most);
 }
 inline size_t cardBytes() { size_t f, t; deviceMemInfo(&f, &t); return t; }
-inline void leverPlanReport() {
-  fprintf(stderr, "memory levers (phase, name, most asked, whole/chunked):\n");
-  for (auto& [name, l] : LEVERS)
-    fprintf(stderr, "  %-12s %-24s %9.3f GB  %4d / %-4d%s\n", l.phase.c_str(), name.c_str(), l.most / 1e9, l.yes, l.no,
-            LEVER_FORCED.count(name) ? (LEVER_FORCED[name] ? "  forced on" : "  forced off") : "");
-}
 // what holds the device when an allocation is refused: the largest scratch buffers, and the free memory
 inline void scratchReportOOM(const char* what, size_t bytes) {
   cudaGetLastError();
@@ -1837,12 +1686,9 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
   CK(cudaMemcpyAsync(dev, PARK_HOST, bytes, cudaMemcpyHostToDevice, STREAM));
 }
 #include <cuda_fp8.h>
-// The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads -
-// --emulate-cc=<cc> answers as an older card, to rehearse its paths on this one (=70: a V100's, with the binary built
-// for compute_70 so the driver runs the sm_70 device code here; pair it with --smem-limit)
+// The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads
 inline int ccOf() {
   static const int cc = [] {
-    if (proc().emulateCc) return proc().emulateCc;
     int d, ma, mi; CK(cudaGetDevice(&d));
     CK(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d)); CK(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d));
     return ma * 10 + mi;
@@ -2072,19 +1918,16 @@ inline void memReport(const char* at) {
   for (size_t i = 0; i < big.size() && i < 6; ++i) printf(" %s %.2f", big[i].second.c_str(), big[i].first / 1e9);
   printf("\n");
 }
-// Shared memory a block may take: the device's opt-in limit (227 KB on an A100, 64 KB on a T4),
-// lowered by --smem-limit to rehearse a smaller device here. A fused path that would need more
-// asks fitsSmem() and takes its unfused path; smemAttr() refuses, naming the kernel, rather than
+// Shared memory a block may take: the device's opt-in limit (227 KB on an A100, 64 KB on a T4).
+// A fused path that would need more asks fitsSmem() and takes its unfused path; smemAttr() refuses, naming the kernel, rather than
 // letting a launch fail with "invalid argument".
-inline LF_TLS size_t SMEM_LIMIT = 0;
 inline size_t smemLimit() {
-  if (!SMEM_LIMIT) {
+  static LF_TLS size_t limit = [] {
     int dev = 0, v = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-    SMEM_LIMIT = (size_t)v;
-    if (proc().smemLimit) SMEM_LIMIT = std::min(SMEM_LIMIT, proc().smemLimit);
-  }
-  return SMEM_LIMIT;
+    return (size_t)v;
+  }();
+  return limit;
 }
 inline bool fitsSmem(size_t bytes) { return bytes <= smemLimit(); }
 template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) {
@@ -2530,7 +2373,6 @@ inline void warmSegmentHalf(int seg) {
   for (auto& [name, e] : M.index)
     if (e.seg == seg && e.kind == 't' && halfGroup(name).empty()) {
       segmentHalf(name);
-      M.touched.erase(name);
       return;
     }
 }
@@ -2884,7 +2726,6 @@ inline void check(const char* label, const float* d, size_t n, const std::string
 }
 inline LF_TLS bool STAGES = false;
 inline LF_TLS std::map<std::string, double> STAGE_MS;
-inline void (*STAGE_HOOK)(const char*) = nullptr;   // (DIAG: multigpu.cuh's fence waits by stage)
 inline void stage(const char* name) {
   static LF_TLS auto last = std::chrono::steady_clock::now();
   // a launch that never ran (too much shared memory, a bad grid) reports nothing by itself: ask at
@@ -2896,7 +2737,6 @@ inline void stage(const char* name) {
   CK(cudaStreamSynchronize(STREAM));
   auto now = std::chrono::steady_clock::now();
   if (name) STAGE_MS[name] += std::chrono::duration<double, std::milli>(now - last).count();
-  if (name && STAGE_HOOK) STAGE_HOOK(name);
   last = now;
 }
 #include "elementwise.cuh"    // the element-wise kernels every port shares

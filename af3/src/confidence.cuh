@@ -395,7 +395,7 @@ inline void boltz2Reembed(float* pair, float* single, const float* trunkPair, co
     W(R + "tokenBondsProject"), W(R + "tokenBondsTypeEmbed"), W(R + "contactEncodingUnspecified"), n, C));
   {   // a job's pocket and contact constraints (constraints.cuh), less the unspecified constant just added
     ConstraintTable ct = boltz2ConstraintTable(R, C);
-    WITH_PT(p16, addConstraintTable<PT>(pair, ct, 0, pairs, C, "conf_contact"));
+    WITH_PT(p16, addConstraintTable<PT>(pair, ct, 0, pairs, C));
   }
   // the outer product of the two s_inputs projections through sToZProdOut, in row chunks
   int rowsPer = std::max<int>(1, (int)(CHUNK / ((size_t)n * C)));
@@ -684,7 +684,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
   // apart rather than together
-  if (shortPair("lean.release", pairs, C)) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
+  if (shortPair(pairs, C)) releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
   memReport("confidence: blocks done");
   // the error bins: 64 of them up to 31 A, the last one step past the second-to-last
   const int NB = 64; double step = 31.0 / (NB - 2);
@@ -709,7 +709,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     ct = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf");
   }
   // on a card short of room the heads' LayerNorm (and the symmetrised pair it reads) run in row chunks
-  bool chunked = shortPair("lean.confidence", pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
+  bool chunked = shortPair(pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
   size_t rowsPer = chunked ? std::max<size_t>(1, std::min(pairs, CHUNK / C)) : pairs;
   float* ln = scratch<float>("conf.ln", rowsPer * C);
   // chunked, each chunk's logits are taken down to their expectations at once, so they are a chunk's and not the
@@ -840,7 +840,6 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   const size_t slab = (size_t)sh::maxStored(n) * n * C * 2;
   mg::Shared& cz = consume ? const_cast<mg::Shared&>(trunkZ) : mg::shared("sh.cz", slab);
   mg::Shared* czTp = nullptr;                // (made where a form wants it: sh::pairUpdates, the PDE's rows)
-  mg::tick("conf: slabs shared");
   float* pair = (float*)cz.local;
   float* base = (float*)((__nv_bfloat16*)cz.local - hf * C);
   float* single = scratch<float>("conf.single", (size_t)n * Cs);
@@ -865,7 +864,7 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   if (hp) confidencePairInitK<__nv_bfloat16><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, left, right, binOf, sqOf, pairMask,
     W(P + ".distogramFeatProject"), n, C, Wopt(P + ".distanceFeatProject"), caDgram, false, hf * C, (hf + hp) * C);
   // (every pair's bin and distance, read by that init alone: 2.4 GB of whole-pair tables a rank at 17,290 tokens on 8)
-  if (shortPair("lean.release", pairs, C)) releaseScratch({ "conf.bin", "conf.sq" });
+  if (shortPair(pairs, C)) releaseScratch({ "conf.bin", "conf.sq" });
   if (hasW(P + ".inputSingleNormScale")) {
     clampK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, 512.f, (size_t)n * Cs);
     float* sn = scratch<float>("conf.singleNorm", (size_t)n * Cs);
@@ -874,7 +873,6 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   }
   }
   foldDualOutputs();
-  mg::tick("conf: pair initialised");
   int nb = 0; while (M.has(P + ".blocks." + std::to_string(nb) + ".singleChannels")) ++nb;
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
   const bool was16 = PAIR16;
@@ -882,9 +880,7 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   for (int k = 0; k < nb; ++k) {
     const std::string B = P + ".blocks." + std::to_string(k);
     sh::pairUpdates<half>(cz, czTp, "sh.czT", pairMask, n, C, B, swap, divide, 4);
-    mg::tick("conf: block pair");
     singleTrack<half>(single, pair, seqMask, n, C, Cs, B, nullptr, lo);
-    mg::tick("conf: block single");
   }
   if (!czTp) {        // (a card short of room, the blocks' exchange buffers given back first: the triangle's product share
                       //  idle beside a new z^T share was 9 GB too many a rank at 11,856 tokens on 4)
@@ -894,7 +890,6 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   }
   const mg::Shared& czT = *czTp;
   sh::transpose(cz, czT, n, C);              // (the PDE's transposed rows)
-  mg::tick("conf: transposed");
   PAIR16 = was16;
   releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st." });
   const int NB = 64; double step = 31.0 / (NB - 2);
@@ -967,7 +962,6 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
     expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + hf + r0, cnt, NB, dCentres, 0, 1.f, tm + r0, dPerBin);
     tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmc + r0, cnt, hf + r0, n, NB, ct.chainOf, ct.nc, ct.tables);
   }
-  mg::tick("conf: heads");
   ConfidenceOut out;
   mg::fence(); mg::hostFence();
   if (mg::RANK == 0) {
@@ -986,8 +980,6 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
     CK(cudaStreamSynchronize(STREAM));
     finishConfidencePlddt(out, n, (int)M.meta("batch.dense"));
   }
-  mg::tick("conf: gathered, pTM, pLDDT");
   mg::release({ "sh.cz", "sh.c." });       // (collective: the next sample's head makes its own)
-  mg::tick("conf: released");
   return out;
 }

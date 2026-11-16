@@ -348,7 +348,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   // writing them): a 256-channel f32 pair fewer, 4.1 GB at 2000 tokens
   // (tight only where the device lacks the room for the two pair-sized tensors the roomy form holds: parking
   // the residual on the host was 1.17 s of a 1,044-token fold on a 40 GB A100 - a 1.1 GB pinned allocation
-  // and a copy each way - with 30 GB free; --big still takes the parked form)
+  // and a copy each way - with 30 GB free)
   bool tight = shortPair(P, C) && !roomFor(2 * P * C * 4), inPlace = consume;
   float* r = scratch<float>("cf.r", (size_t)T * C); float* c = scratch<float>("cf.c", (size_t)T * C);
   float* l = scratch<float>("cf.l", (size_t)T * C); float* rr = scratch<float>("cf.rr", (size_t)T * C);

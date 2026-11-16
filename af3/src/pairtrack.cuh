@@ -608,8 +608,7 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
 }
 
 inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trunk short of room (triangle, templateEmbedding)
-inline LF_TLS bool TRI_BF16 = true;
-inline LF_TLS size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
+constexpr size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
 #include "fusedtriangle.cuh"
 #include "fused256.cuh"
 template <class T, class PT = float>
@@ -696,7 +695,6 @@ inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, 
 // a whole output tile or weight on the chip, which at 256 is past the registers and shared memory a block
 // gets; these stream their weights in narrower steps, two blocks an SM. Below ~80 tokens their tiles leave
 // the device idle (ESMFold2's measurement), and a T4's 64 KB fits none of them.
-inline LF_TLS bool FUSED_WIDE = true;
 constexpr int FUSED_WIDE_MIN_TOKENS = 80;
 // ...and at OpenDDE's 384 and IntelliFold-2's 512 too, now. They fit one block an SM there and once lost to the unfused
 // path (262 tokens: trunk 2160 against 1925 ms, 3360 against 2821); re-measured 2026-10-07 on the kernels as they stand,
@@ -906,9 +904,9 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
 // the whole plane for b alone, then over each block's rectangle for a and its gating rows (RectMap); the contraction
 // into a bf16 product; the output kernel (centre norm, output projection, gate, residual) over the rectangle - where
 // the blocks ran an LN, a GEMM and a transposing gate pass a chunk, and the centre norm, two GEMMs, a second LN and a
-// gated add on the way out. a, b and the product bf16 as the whole form's (TRI_BF16)
+// gated add on the way out. a, b and the product bf16 as the whole form's
 inline bool blockedFused(int n, int C) {
-  return FUSED_WIDE && TRI_BF16 && bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
+  return bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
          (C == 128 || C == 256 || C == 384 || C == 512) && fitsSmem(wideTriFitsSmem(C));
 }
 // ...and FP8 where the card has FP8 tensor instructions (fp8Tensor): b and each block's a e4m3, both directions in the
@@ -1115,7 +1113,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   // product and gate, five planes, would not fit with room to spare)
   // (whichever form runs gives back the other's buffers first: scratch outlives the call, so a whole form
   // taken while there was room would otherwise sit beside the blocks of the next call, which had none)
-  if (shortPair("lean.triangle", pairs, C) || TIGHT_STACK || mg::splitting(pair)) {
+  if (shortPair(pairs, C) || TIGHT_STACK || mg::splitting(pair)) {
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
@@ -1159,17 +1157,17 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       return perSm >= 96 * 1024 && bf16Tensor();
     }();
-    bool narrowFused = C == 128 && !wide128 && (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>());
+    bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
     bool wide = (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
-    if (FUSED_WIDE && n >= FUSED_WIDE_MIN_TOKENS && wide) {
+    if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
       // FP8 operands where the card has FP8 tensor instructions (fp8Tensor, at 128 and 256 channels): both directions in
       // the outgoing layout - the incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3
       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
-      const bool f8 = TRI_BF16 && bf16Tensor() && fp8Tensor();
+      const bool f8 = bf16Tensor() && fp8Tensor();
       const int np8 = (n + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
       half* t2 = scratch<half>("tri.t2whole", (f8 ? cs8 : cs) * C);
       if (f8) {
@@ -1217,7 +1215,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
         });
         return;
       }
-      if (TRI_BF16 && bf16Tensor()) {
+      if (bf16Tensor()) {
         // as the 128-channel path: a, b and the product in bf16, the product half the bytes both ways
         __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
         __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
@@ -1262,23 +1260,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       });
       return;
     }
-    if (C == 128 && (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>())) {   // see fusedtriangle.cuh
+    if (C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
-      if (TRI_BF16) {
-        // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
-        // range is what overflowed), AF3's own activation precision
-        __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
-        __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
-        __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
-        triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
-        triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
-        triOut128(pb, pre, t2, into(pair), n, np, cs);
-        return;
-      }
-      a = scratch<T>("tri.a", cs * C); b = scratch<T>("tri.b", cs * C); prod = scratch<float>("tri.prod", cs * C);
-      triIn128(pair, mask, pre, pg, a, b, t2, n, np, cs);   // writes the padding itself
-      contract();
-      triOut128(prod, pre, t2, into(pair), n, np, cs);
+      // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
+      // range is what overflowed), AF3's own activation precision
+      __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
+      __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
+      __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
+      triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
+      triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
+      triOut128(pb, pre, t2, into(pair), n, np, cs);
       return;
     }
   }
@@ -1338,7 +1329,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
-    if (!xnGiven && FUSED_WIDE && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C)) {
+    if (!xnGiven && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C)) {
       const half* w1t = transitionW1Tiles<false>(Wh(pre + ".transition1"), C, I, 32);
       wideWidth(C, [&](auto width) {
         constexpr int CC = decltype(width)::value;
@@ -1358,7 +1349,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
                            : (CC <= 256 && WU == 8 && XR == 1) ? 2 : 1;      // (transitionUpK's own default)
           constexpr size_t smem = transitionUpSmem<CC, WU, NC, XR>();
           const size_t full = std::min<size_t>(rows * I, (size_t)1 << 29);
-          const size_t budget = (!shortPair("lean.transition", rows, C) && lever("tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
+          const size_t budget = (!shortPair(rows, C) && lever("tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
           size_t rowsPer = transitionUpChunkRows<CC, WU, NC, XR>(smem, std::max<size_t>(R, budget / I));
           if (PAIR16) {
             // a bf16 pair: the gated rows in bf16 and the second GEMM bf16 throughout, accumulating straight into the
@@ -1813,7 +1804,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       // was its own branch and lever (grid.whole): 1.6-2.0% of a fold at 256-1,536 tokens, and at 3,072 and 4,096 on a
       // GH200 1.3% and 1.0% for 11 and 15 GB (and on a 40 GB A100 at 3,072 the 24 GB that crowded the card: 168 s
       // against 117)
-      const bool lean = shortPair("lean.grid", pairs, C) || mg::splitting(pair);
+      const bool lean = shortPair(pairs, C) || mg::splitting(pair);
       if (lean) {
         // on a card short of room the 16-column projection in chunks of pairs, each laid into the bias
         size_t per = std::max<size_t>(1, std::min(pairs, CHUNK / 16));
@@ -1829,12 +1820,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       size_t R = std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * 4 * Wd)));
       // as many rows a chunk (up to 256) as what is free allows, where 64M elements is ~18 rows at 6,916 tokens: 43,120
       // flash launches a trunk pass become 3,136, the grid attention 166.2 -> 163.2 s and gridInK 7.2 -> 6.3 of a 6,916-
-      // token pass (--big keeps the 64M-element chunks, so a small input still crosses chunk boundaries)
-      if (!proc().big) {
-        const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
-        size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
-        R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
-      }
+      // token pass
+      const size_t perRow = (size_t)n * (5 * Wd * 2 + f8Row);
+      size_t maxR = lean ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+      R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
@@ -1864,7 +1853,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // each chunk's q/k/v/gate take it again from the pair (a column chunk gathered transposed first). In
   // place that is safe: a row chunk writes only its own rows, a column chunk only its own columns, and the
   // bias is all taken before any is written.
-  const bool streamNorm = shortPair("lean.grid", pairs, C);
+  const bool streamNorm = shortPair(pairs, C);
   T* norm = streamNorm ? nullptr : scratch<T>("grid.norm", pairs * C);
   float* raw = scratch<float>("grid.rawbias", pairs * heads);
   bool headMajor = false, normTransposed = false;
@@ -1904,12 +1893,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   // as many rows a chunk (up to max(256, 512K / n)) as what is free allows, as the fused form's: 64M elements is 31 rows
   // at 8,300 tokens, the template stack's attention 1,072 launches a pass, and capping at 256 split n = 261 (5CAJ, Wd 256)
   // into 256 + 5 rows and OpenDDE's n = 522 structural subtokens into 256 + 256 + 10 rows (protenix2 trunk 747.8 -> 704.3 ms,
-  // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms; --big keeps the 64M-element chunks)
-  if (!proc().big) {
-    const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
-    size_t maxR = shortPair("lean.grid", pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
-    R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
-  }
+  // opendde trunk 1288.2 -> 1228.1 ms, intellifold2 trunk 1937.3 -> 1891.9 ms)
+  const size_t perRow = (size_t)n * (5 * Wd * sizeof(T) + C * (sizeof(T) + 8));
+  size_t maxR = shortPair(pairs, C) ? 256 : std::max<size_t>(256, ((size_t)1 << 19) / std::max(n, 1));
+  R = std::max<size_t>(R, std::min<size_t>(n, leverRows("grid.rows", perRow, maxR, spareKept(cardBytes(), 16))));
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
   for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
@@ -2012,8 +1999,8 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   // trunk 5654/6045/6589 -> 5725/6102/6602 ms, OpenDDE's 14811/14693 -> 14603/14694 - where the 128-channel track's
   // was 2.7% faster)
   if (C != 128) return (C == 256 || C == 384 || C == 512) && bf16Tensor();
-  bool narrow = (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>());
-  bool wide = FUSED_WIDE && n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(128));
+  bool narrow = triFusedFits<__nv_bfloat16>();
+  bool wide = n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(128));
   std::string A = B0 + ".pairAttention1";
   // (a grid attention with biases - rf3's gating query and output projection - runs the unfused kernels, which take a
   // bf16 pair as the wide tracks' do: the output bias is added in f32 and the sum laid into the pair by addGridK<PT>)

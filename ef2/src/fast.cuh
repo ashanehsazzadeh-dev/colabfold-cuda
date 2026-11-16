@@ -69,11 +69,10 @@ inline void layerNormH(const float* x, half* y, size_t rows, int C, const float*
 }
 // (Fh is defined in ops.cuh)
 
-inline bool FUSED = true;     // af3's fused triangle input (--no-fused: the unfused f16 path)
-// ...from 80 tokens only: below, its few row tiles each stream the whole 256 x 1280 weight and leave the
-// card idle - the trunk of 4 passes at 68 tokens is 42.7 ms fused against 38.9 unfused. (From 80 tokens
-// the 256-channel kernels of fused256.cuh take the block, so this one serves --no-fused256.)
-inline int FUSED_MIN_TOKENS = 80;
+// af3's fused triangle input from 80 tokens only: below, its few row tiles each stream the whole 256 x 1280 weight
+// and leave the card idle - the trunk of 4 passes at 68 tokens is 42.7 ms fused against 38.9 unfused. (From 80
+// tokens the 256-channel kernels of fused256.cuh take the block where they fit.)
+constexpr int FUSED_MIN_TOKENS = 80;
 // ---------------------------------------------------------------- the triangle, f16
 // pg [P, 5C] = [projection 2C | gate 2C | gatingLinear C] (f16); a, b channel-major planes [C][Lp][Lp]
 // (the pad zero), interleaved: a = proj[2c] * mask * sigmoid(gate[2c]), b likewise at 2c + 1. A 32-pair x
@@ -116,7 +115,7 @@ inline void triangleFusedIn(float* pair, const float* mask, int L, int C, const 
 inline void triangleFast(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing) {
   size_t P = (size_t)L * L;
   // (its 4-warp form takes 64 rows and two weight stages - over a T4's 64 KB a block: the plain path there)
-  if (FUSED && C == 256 && L >= FUSED_MIN_TOKENS && fitsSmem((size_t)64 * (256 + 8) * 2 + 2 * tiStage(256))) {
+  if (C == 256 && L >= FUSED_MIN_TOKENS && fitsSmem((size_t)64 * (256 + 8) * 2 + 2 * tiStage(256))) {
     triangleFusedIn(pair, mask, L, C, Tn, outgoing); return;
   }
   half* xn = scratch<half>("ftri.xn", P * C);

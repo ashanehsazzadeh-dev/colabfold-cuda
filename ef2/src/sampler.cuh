@@ -52,7 +52,6 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
 
 #include "../../cpp/af3/src/rigid.cuh"   // rigidAlign, shared with boltz2's sampler
 
-inline bool SAMPLER_GRAPH = true;    // --no-sampler-graph: every step launched as it is
 // the whole sampler; returns the final coordinates [A, 3] on the host
 // what a sampler step's prediction is handed to (ef2.cu's --frames): the denoised positions on the device
 inline std::function<void(const float*, int, int)> FRAME_HOOK;
@@ -98,8 +97,8 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     CK(cudaMemcpyAsync(dx, x.data(), (size_t)A * 12, cudaMemcpyHostToDevice, STREAM));
     setLevel(d, (float)t);
     // the first step runs as it is (every scratch buffer and cuBLAS plan made), the second is captured
-    // and every later one replays it: ~350 launches a step become one
-    if (i == 0 || !SAMPLER_GRAPH) denoiseAtLevel(d, dx, dd);
+    // and every later one replays it: ~350 launches a step become one (one GPU: on several a fence cannot be in a graph)
+    if (i == 0 || mg::WORLD > 1) denoiseAtLevel(d, dx, dd);
     else {
       if (!graph) {
         cudaGraph_t g;

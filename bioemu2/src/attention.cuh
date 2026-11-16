@@ -660,17 +660,6 @@ inline const float* lwOpt(const CondLayer& L, const std::string& n) {
   return L.l < 0 ? Popt(L.p + n) : PLopt(L.p + n, L.l);
 }
 // a layer's conditioning, [Rc, 6D]
-template <class TH>
-inline float* layerCondPre(const CondLayer& L, const TH* cn, int Rc, int Cc, int D, const char* name) {
-  float* cond = scratch<float>(name, (size_t)Rc * 6 * D);
-  if constexpr (std::is_same_v<TH, half>) {
-    linearPre<half>(cn, halfMirror<half>(lw(L, "cond_2/weight"), (size_t)6 * D * Cc), cond, Rc, Cc, 6 * D);
-  } else {
-    linear(cn, lw(L, "cond_2/weight"), cond, Rc, Cc, 6 * D);
-  }
-  if (const float* b = lwOpt(L, "cond_2/bias")) addBiasRows(cond, b, Rc, 6 * D);
-  return cond;
-}
 inline float* layerCond(const CondLayer& L, const float* c, int Rc, int Cc, int D, const char* name) {
   float* cond = scratch<float>(name, (size_t)Rc * 6 * D);
   if (GEMM_HALF && Cc >= 16 && 6 * D >= 16) {

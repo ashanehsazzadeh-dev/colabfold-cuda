@@ -5,8 +5,7 @@
 #include "../../af3/src/fused256.cuh"
 
 // ---------------------------------------------------------------- launchers
-inline bool FUSED256 = true;      // --no-fused256: the cuBLASLt path these replace
-inline int FUSED256_MIN_TOKENS = 80;
+constexpr int FUSED256_MIN_TOKENS = 80;
 // their shared memory: 66-80 KB a block, beyond a T4's 64 KB - which takes the T4 forms below instead
 constexpr size_t TRI_IN256_SMEM = (size_t)128 * (256 + 8) * 2, TRI_OUT256_SMEM = (size_t)256 * 65 * 4 + 2 * 64 * 4,
                  TRANS_UP256_SMEM = transitionUpSmem<256, 8>();

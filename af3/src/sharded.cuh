@@ -83,7 +83,6 @@ inline void transpose(const mg::Shared& z, const mg::Shared& zT, int n, int C) {
   // memory through a PCIe host bridge ran at a thirtieth of a write)
   mg::fence();                                    // (every rank's z written; its z^T free)
   if (cols) pushTransposeK<<<blocks((size_t)n * cols * vecs), 256, 0, STREAM>>>(peerSlabs(zT, n), (const uint4*)z.local, n, lo, cols, vecs);
-  mg::sent("transposes", (size_t)n * cols * pb * (mg::WORLD - 1) / mg::WORLD, false);
   mg::fence();                                    // (every rank's columns here)
 }
 
@@ -109,7 +108,6 @@ inline void ringOver(const mg::Shared& bmine, int n, int np, int c0, int cw, T* 
     CK(cudaStreamWaitEvent(cs, used[slot], 0));
     CK(cudaMemcpyAsync(stages[slot], (const T*)bmine.peer[r] + (size_t)c0 * (b - a) * np, (size_t)(b - a) * np * cw * sizeof(T),
                        cudaMemcpyDefault, cs));
-    mg::sent("triangle ring", (size_t)(b - a) * np * cw * sizeof(T), true);
     CK(cudaEventRecord(ready[slot], cs));
   };
   issue(0);
@@ -248,14 +246,11 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   static LF_TLS std::map<std::pair<int, int>, bool> roundsOf;
   bool rounds = false;
   if (!F8) {
-    if (proc().big) rounds = true;
-    else {
-      auto it = roundsOf.find({ n, C });
-      if (it == roundsOf.end()) {
-        it = roundsOf.emplace(std::make_pair(n, C), !mg::everyRankHas(wholeFormBytes(n, C, sizeof(TQ)))).first;
-      }
-      rounds = it->second;
+    auto it = roundsOf.find({ n, C });
+    if (it == roundsOf.end()) {
+      it = roundsOf.emplace(std::make_pair(n, C), !mg::everyRankHas(wholeFormBytes(n, C, sizeof(TQ)))).first;
     }
+    rounds = it->second;
   }
   // (a 256-channel pair - ESMFold2's - in windows of C / 16: the windows, their slots and the gate's chunk at C / 8 left a
   // simulated rank of 8 0.6 GB short at 14,820 tokens beside its two 14 GB shares)
@@ -367,14 +362,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           kern<<<grid, 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
             base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win);
         };
-        // (--mg-times: the phases' GPU time on rank 0's stream, printed every 96 triangles)
-        const bool tt = proc().mgTimes;
-        static LF_TLS double acc[4] = {}; static LF_TLS int calls = 0;
-        std::vector<cudaEvent_t> te;
-        auto mark = [&]() { if (!tt) return; cudaEvent_t e; CK(cudaEventCreate(&e)); CK(cudaEventRecord(e, STREAM)); te.push_back(e); };
-        mark();
         if (!rounds) produce(0, C, t2);
-        mark();
         // step q's slots filled: this rank's rows of every rank's channels for the step, into that rank's slot (on `st`)
         auto fill = [&](int q, cudaStream_t st) {
           const int sl = q % 2, k0 = rounds ? q * K : 0;
@@ -384,7 +372,6 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
             ps.a[r] = (uint4*)slotA[sl]->peer[r]; ps.b[r] = (uint4*)slotB[sl]->peer[r]; ps.ch[r] = f - k0; ps.cnt[r] = t - f;
           }
           if (rows > 0) copyPlanes(ps, aL, bL, rows, lo, np, vecsW, g, st);
-          if (rows > 0) mg::sent("triangle operands", (size_t)2 * (mg::WORLD - 1) * g * rows * vecsW * 16, st != STREAM);
         };
         // OVERLAPPED (not in rounds): step q + 1's slots pushed on a side stream while step q's GEMM runs - its slots were
         // last read by step q - 1's GEMM, which every rank finished before passing step q's fence. Through a PCIe host
@@ -406,7 +393,6 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
             CK(cudaEventRecord(gemmed[sp], STREAM));
             CK(cudaStreamWaitEvent(pushS, gemmed[sp], 0));
             copyRows(pPlanes, pAll[sp], m0, gc, np, vecsP, pushS);
-            mg::sent("triangle products", (size_t)(mg::WORLD - 1) * gc * pPlanes.maxRows * vecsP * 16, true);
             CK(cudaEventRecord(pushed[sp], pushS));
             used[sp] = true;
           }
@@ -415,10 +401,8 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           else CK(cudaStreamWaitEvent(STREAM, filled, 0));
           mg::fence();                                // (every rank's rows in this rank's next slot)
         }
-        mark();
         for (int k = 0; k < 2; ++k) if (used[k]) CK(cudaStreamWaitEvent(STREAM, pushed[k], 0));
         mg::fence();                                  // (every rank's product rows here)
-        mark();
         if (rows > 0 && !rounds)
           triangleOutRun<CC, WO, B16>((const B16*)pS.local, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
                                       Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, mineRm);
@@ -432,15 +416,6 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           rm.stride = mineRm.size;
           triangleOutRun<CC, WO, B16>((const B16*)pS.local + (size_t)r0 * np, W(WNAME(pre, "centerNormScale")), W(WNAME(pre, "centerNormOffset")),
                                       Wh(WNAME(pre, "outputProjection")), t2, into(base), n, np, nullptr, rm);
-        }
-        if (tt) {
-          mark(); CK(cudaEventSynchronize(te.back()));
-          auto el = [&](size_t a, size_t b) { float m = 0; CK(cudaEventElapsedTime(&m, te[a], te[b])); return (double)m; };
-          acc[0] += el(0, 1); acc[1] += el(1, 2); acc[2] += el(2, 3); acc[3] += el(3, 4);
-          for (auto e : te) CK(cudaEventDestroy(e));
-          if (++calls % 96 == 0 && mg::RANK == 0)
-            fprintf(stderr, "  tri %d calls: input pass %.1f, exchange + GEMMs %.1f, product tail + fence %.1f, output %.1f ms\n", calls,
-                    acc[0], acc[1], acc[2], acc[3]);
         }
       );
     });
@@ -509,7 +484,6 @@ inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, i
     if (rowsHere) pushTransposeChunkK<<<st != STREAM ? sideBlocks((size_t)mg::WORLD * Pmax * rowsHere * vecs)
                                                      : blocks((size_t)mg::WORLD * Pmax * rowsHere * vecs), 256, 0, st>>>(
       peerSlabs(z, n), (const uint4*)from->local, n, lo, rowsHere, vecs, k, XC, Pmax, mg::RANK);
-    if (rowsHere) mg::sent("transposes", (size_t)(mg::WORLD - 1) * Pmax * rowsHere * vecs * 16, st != STREAM);
   };
   if (from) mg::fence();                          // (every rank's z written; its z^T free)
   if (from && !folded)       // (the same fences as the folded form: a rank's choice is its own)
@@ -542,7 +516,6 @@ inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, i
   mg::fence();                                    // (every rank's own written and zeroed)
   const PeerPlanes bp = peerPlanes(biasS, nullptr, n);
   const size_t bw = (size_t)heads * std::max((size_t)bp.maxRows * (stride / 8), (size_t)n * (bp.maxRows / 8 + 2));   // (one destination's)
-  if (mg::WORLD > 1) mg::sent("attention bias", bw * (mg::WORLD - 1) * 16, false);
   if (mg::WORLD > 1) copyBias(bp, bias, heads, n, stride, swap, STREAM);
   mg::fence();
   // this rank's rows, in chunks
@@ -570,7 +543,6 @@ inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, i
       CK(cudaEventRecord(e, STREAM)); CK(cudaStreamWaitEvent(pushS, e, 0));
       pushTransposeK<<<sideBlocks((size_t)n * rows * vecs), 256, 0, pushS>>>(back, (const uint4*)z.local + (r0 - lo) * n * vecs, n,
                                                                        (int)r0, (int)rows, vecs);
-      mg::sent("transposes", (size_t)n * rows * vecs * 16 * (mg::WORLD - 1) / mg::WORLD, true);
     }
   }
   if (folded) {
@@ -580,7 +552,6 @@ inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, i
     if (rowsHere) {
       transition<half>((float*)z.local, (size_t)rowsHere * n, C, transitionFactor, transitionPre);
       pushTransposeK<<<blocks((size_t)n * rowsHere * vecs), 256, 0, STREAM>>>(peerSlabs(*from, n), (const uint4*)z.local, n, lo, rowsHere, vecs);
-      mg::sent("transposes", (size_t)n * rowsHere * vecs * 16 * (mg::WORLD - 1) / mg::WORLD, false);
     }
     mg::fence();
   }
@@ -620,7 +591,6 @@ inline void columnAttentionRing(const mg::Shared& z, const float* mask, int n, i
   mg::fence();                                    // (every rank's own written and zeroed)
   const PeerPlanes bp = peerPlanes(biasS, nullptr, n);
   const size_t bw = (size_t)heads * std::max((size_t)bp.maxRows * (stride / 8), (size_t)n * (bp.maxRows / 8 + 2));
-  if (mg::WORLD > 1) mg::sent("attention bias", bw * (mg::WORLD - 1) * 16, false);
   if (mg::WORLD > 1) copyBias(bp, bias, heads, n, stride, !swap, STREAM);
   const int vecs = (int)((size_t)C * elem() / 16);
   const int XC = 8, Pmax = (maxStored(n) + XC - 1) / XC, P = (rowsHere + XC - 1) / XC;
@@ -633,7 +603,6 @@ inline void columnAttentionRing(const mg::Shared& z, const float* mask, int n, i
     mg::fence();     // (k = 0: every rank's bias pushed; then every rank done with this slot's last chunk, k - 2)
     if (rowsHere) pushTransposeChunkK<<<blocks((size_t)mg::WORLD * Pmax * rowsHere * vecs), 256, 0, STREAM>>>(
       peerSlabs(sl, n), (const uint4*)z.local, n, lo, rowsHere, vecs, k, XC, Pmax, mg::RANK, true);
-    if (rowsHere) mg::sent("transposes", (size_t)(mg::WORLD - 1) * Pmax * rowsHere * vecs * 16, false);
     mg::fence();                                  // (every rank's columns of chunk k in this rank's slot)
     const int j0 = k * P, cols = std::min(P, rowsHere - j0);
     float* sbase = baseOf(sl.local, lo + j0, n, C);  // (indexed by the global pair, z^T's rows)
@@ -649,7 +618,6 @@ inline void columnAttentionRing(const mg::Shared& z, const float* mask, int n, i
       transition<half>(pairRow((float*)sl.local, (size_t)c0 * n, C), prs, C, transitionFactor, transitionPre);
       pushTransposeK<<<blocks((size_t)n * rows * vecs), 256, 0, STREAM>>>(back, (const uint4*)sl.local + (size_t)c0 * n * vecs, n,
                                                                         (int)r0, (int)rows, vecs);
-      mg::sent("transposes", (size_t)n * rows * vecs * 16 * (mg::WORLD - 1) / mg::WORLD, false);
     }
   }
   mg::fence();                                    // (every rank's columns home)
@@ -766,7 +734,6 @@ inline void rowAttentionGeneric(const mg::Shared& z, const float* mask, int n, i
     if (rhi <= rlo) continue;
     for (int h = 0; h < heads; ++h) {
       const size_t plane = (size_t)h * n * stride * e;
-      mg::sent("attention bias", (size_t)(rhi - rlo) * stride * e, false);
       if (!swap) CK(cudaMemcpyAsync((char*)bias + plane + (size_t)rlo * stride * e, (const char*)biasS.peer[r] + plane +
                                     (size_t)rlo * stride * e, (size_t)(rhi - rlo) * stride * e, cudaMemcpyDefault, STREAM));
       else CK(cudaMemcpy2DAsync((char*)bias + plane + (size_t)rlo * e, (size_t)stride * e, (const char*)biasS.peer[r] + plane +

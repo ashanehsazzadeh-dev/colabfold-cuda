@@ -99,7 +99,7 @@ static int mainTrans(int argc, char** argv) {
   // the old kernel on a copy, scored against the same reference
   __nv_bfloat16* x0; CK(cudaMalloc(&x0, rows * C * 2)); CK(cudaMemcpy(x0, x, rows * C * 2, cudaMemcpyDeviceToDevice));
   CK(cudaDeviceSynchronize());
-  ptc::PAIR_TC = false; fusedTransitionRaw((float*)x0, rows, C, I, sc, of, d1, d2); ptc::PAIR_TC = true;
+  fusedTransitionRaw((float*)x0, rows, C, I, sc, of, d1, d2);
   if (!ptc::transTcRun(true, (float*)x, rows, C, I, sc, of, d1, d2)) { fprintf(stderr, "not taken\n"); return 1; }
   CK(cudaDeviceSynchronize());
   std::vector<__nv_bfloat16> hy((rows + 256) * C), h0(rows * C); CK(cudaMemcpy(hy.data(), x, hy.size() * 2, cudaMemcpyDeviceToHost));
@@ -132,7 +132,6 @@ static int mainTrans(int argc, char** argv) {
   std::vector<float> t1, t2;
   for (int r = 0; r < reps; ++r)
     for (int arm = 0; arm < 2; ++arm) {
-      ptc::PAIR_TC = arm;
       CK(cudaEventRecord(e0, STREAM));
       if (arm) ptc::transTcRun(true, (float*)x, rows, C, I, sc, of, d1, d2);
       else fusedTransitionRaw((float*)x, rows, C, I, sc, of, d1, d2);
@@ -163,8 +162,8 @@ static int mainOut(int argc, char** argv) {
   for (int tr = 0; tr < 2; ++tr) {
     CK(cudaMemcpy(p1, hp.data(), pairs * C * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(p2, hp.data(), pairs * C * 2, cudaMemcpyHostToDevice));
     CK(cudaDeviceSynchronize());
-    ptc::PAIR_TC = false; gridOutRaw<128>(g, w, ob, (float*)p1, n, 0, pairs, tr);
-    ptc::PAIR_TC = true; if (!ptc::gridOutTcRun(true, g, w, ob, (float*)p2, n, 0, pairs, tr)) { fprintf(stderr, "not taken\n"); return 1; }
+    gridOutRaw<128>(g, w, ob, (float*)p1, n, 0, pairs, tr, false);
+    if (!ptc::gridOutTcRun(true, g, w, ob, (float*)p2, n, 0, pairs, tr)) { fprintf(stderr, "not taken\n"); return 1; }
     CK(cudaDeviceSynchronize());
     std::vector<__nv_bfloat16> y1(pairs * C), y2(pairs * C);
     CK(cudaMemcpy(y1.data(), p1, y1.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(y2.data(), p2, y2.size() * 2, cudaMemcpyDeviceToHost));
@@ -184,8 +183,7 @@ static int mainOut(int argc, char** argv) {
   std::vector<float> t1, t2;
   for (int r = 0; r < reps; ++r)
     for (int arm = 0; arm < 2; ++arm) {
-      ptc::PAIR_TC = arm;
-      CK(cudaEventRecord(e0, STREAM)); gridOutRaw<128>(g, w, ob, (float*)(arm ? p2 : p1), n, 0, pairs, true);
+      CK(cudaEventRecord(e0, STREAM)); gridOutRaw<128>(g, w, ob, (float*)(arm ? p2 : p1), n, 0, pairs, true, arm);
       CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1)); float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (arm ? t2 : t1).push_back(ms);
     }
   std::sort(t1.begin(), t1.end()); std::sort(t2.begin(), t2.end());
@@ -209,8 +207,8 @@ static int mainTout(int argc, char** argv) {
   CK(cudaMemcpy(w, hw.data(), C * C * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(sc, hs.data(), C * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(of, ho.data(), C * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(p1, hp.data(), P * C * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(p2, hp.data(), P * C * 2, cudaMemcpyHostToDevice));
   CK(cudaDeviceSynchronize());
-  ptc::PAIR_TC = false; triangleOutRun<128, 4, __nv_bfloat16>(prod, sc, of, w, t2, (float*)p1, L, Lp);
-  ptc::PAIR_TC = true; triangleOutRun<128, 4, __nv_bfloat16>(prod, sc, of, w, t2, (float*)p2, L, Lp);
+  triangleOutRun<128, 4, __nv_bfloat16>(prod, sc, of, w, t2, (float*)p1, L, Lp, nullptr, {}, nullptr, false);
+  triangleOutRun<128, 4, __nv_bfloat16>(prod, sc, of, w, t2, (float*)p2, L, Lp);
   CK(cudaDeviceSynchronize());
   std::vector<__nv_bfloat16> y1(P * C), y2(P * C); CK(cudaMemcpy(y1.data(), p1, y1.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(y2.data(), p2, y2.size() * 2, cudaMemcpyDeviceToHost));
   double n1 = 0, n2 = 0, den = 0;
@@ -232,8 +230,7 @@ static int mainTout(int argc, char** argv) {
   std::vector<float> t1, tt2;
   for (int r = 0; r < reps; ++r)
     for (int arm = 0; arm < 2; ++arm) {
-      ptc::PAIR_TC = arm;
-      CK(cudaEventRecord(e0, STREAM)); triangleOutRun<128, 4, __nv_bfloat16>(prod, sc, of, w, t2, (float*)(arm ? p2 : p1), L, Lp);
+      CK(cudaEventRecord(e0, STREAM)); triangleOutRun<128, 4, __nv_bfloat16>(prod, sc, of, w, t2, (float*)(arm ? p2 : p1), L, Lp, nullptr, {}, nullptr, arm);
       CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1)); float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (arm ? tt2 : t1).push_back(ms);
     }
   std::sort(t1.begin(), t1.end()); std::sort(tt2.begin(), tt2.end());
@@ -273,10 +270,8 @@ int main(int argc, char** argv) {
         for (auto k : {k1, k2}) CK(cudaMemset(k, 0, pairs * 2 * C));
         for (auto b : {b1, b2}) CK(cudaMemset(b, 0, (size_t)heads * n * stride * 2));
         CK(cudaDeviceSynchronize());   // (the memsets ran on the per-thread default stream, which does not order with STREAM)
-        ptc::PAIR_TC = false;
-        gridInRaw<128>((const float*)pair, sc, of, w, qb - 3 * C, o1, n, 0, pairs, tr, withBias ? wb : nullptr, withBias ? b1 : nullptr, heads, stride, tr, k1, false, nullptr, wlo, whi);
+        gridInRaw<128>((const float*)pair, sc, of, w, qb - 3 * C, o1, n, 0, pairs, tr, withBias ? wb : nullptr, withBias ? b1 : nullptr, heads, stride, tr, k1, false, nullptr, wlo, whi, false);
         CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
-        ptc::PAIR_TC = true;
         gridInRaw<128>((const float*)pair, sc, of, w, qb - 3 * C, o2, n, 0, pairs, tr, withBias ? wb : nullptr, withBias ? b2 : nullptr, heads, stride, tr, k2, false, nullptr, wlo, whi);
         CK(cudaDeviceSynchronize());
         auto cmpH = [&](const half* a, const half* b, size_t cnt, const char* nm) {
@@ -355,9 +350,9 @@ int main(int argc, char** argv) {
   std::vector<float> t1, t2;
   for (int r = 0; r < reps; ++r)
     for (int arm = 0; arm < 2; ++arm) {
-      ptc::PAIR_TC = arm == 1;
       CK(cudaEventRecord(e0, STREAM));
-      gridInRaw<128>((const float*)pair, sc, of, w, qb - 3 * C, arm ? o2 : o1, n, 0, pairs, false, wb, arm ? b2 : b1, heads, stride, false, arm ? k2 : k1);
+      gridInRaw<128>((const float*)pair, sc, of, w, qb - 3 * C, arm ? o2 : o1, n, 0, pairs, false, wb, arm ? b2 : b1, heads, stride, false, arm ? k2 : k1,
+                     false, nullptr, 0, SIZE_MAX, arm == 1);
       CK(cudaEventRecord(e1, STREAM)); CK(cudaEventSynchronize(e1));
       float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); (arm ? t2 : t1).push_back(ms);
     }

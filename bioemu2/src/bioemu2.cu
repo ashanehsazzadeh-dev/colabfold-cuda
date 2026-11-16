@@ -484,7 +484,7 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
   Opts o; o.dir = argv[1];
-  std::string weights, serveDir, compareWith;
+  std::string weights, serveDir;
   bool fast = false, waitInput = false, waitForever = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
@@ -498,7 +498,6 @@ static int foldMain(int argc, char** argv) {
     else if (a == "--wait-input=0") waitInput = waitForever = true;   // ...with no timeout (the standalone mode)
     else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
     else if (a == "--fast" || a == "--exact") {}   // (above)
-    else if (!a.compare(0, 18, "--compare-weights=")) compareWith = a.substr(18);
     else if (!a.compare(0, 8, "--serve=")) serveDir = a.substr(8);
     else if (!flagInto(a, o)) { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
   }
@@ -516,23 +515,6 @@ static int foldMain(int argc, char** argv) {
   FAST_PATH = fast;
   if (fast) { FAST = true; TRIMUL = trimulFast; PAIR_TRANSITION = pairTransitionFast; }   // (ef2's FAST: its fused forms)
   printf("weights up in %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
-  if (!compareWith.empty()) {
-    // every tensor of these weights against another blob's (the int8 decode against float32): relRMS per tensor
-    M.loadBundle(compareWith, "f");
-    double worstR = 0; std::string worstName; size_t n = 0;
-    for (auto& [k, e] : M.index) {
-      if (e.kind == 'm' || k.compare(0, 2, "w/")) continue;
-      std::string f = "f/" + k.substr(2);
-      if (!M.has(f)) continue;
-      auto a = download(W(k), M.len(k)); auto b = download(W(f), M.len(f));
-      double r = relRms(a.data(), b.data(), a.size());
-      printf("  %-110s %.3e\n", k.c_str() + SCOPE.size(), r);
-      if (r > worstR) { worstR = r; worstName = k; }
-      ++n;
-    }
-    printf("%zu tensors, worst %.3e (%s)\n", n, worstR, worstName.c_str());
-    finish(0);
-  }
   const int weightSegs = (int)M.segs.size();
   if (!serveDir.empty()) {
     serveJobs(serveDir, "bioemu2", [&](const std::string& input, const std::vector<std::string>& flags) {
@@ -562,7 +544,7 @@ static int foldMain(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
-  processSettings(argc, argv, "bioemu2");  // (the process's own flags, out of argv: af3/src/common.cuh)
+  processSettings(argc, argv);  // (the process's own flags, out of argv: af3/src/common.cuh)
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("bioemu2", argc, argv, foldMain);
   return foldMain(argc, argv);
 }

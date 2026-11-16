@@ -195,9 +195,8 @@ struct Esmc { int rows, model, heads, ffn, layers, pair; float residualScale = 1
 
 // --fast: the tower's four matrices a block run on their f16 mirror, and their f32 copy is dropped from
 // the device (compactTowerWeights): 2.2 GB of the 2.9 GB of weights, never read again in f32
-inline bool TOWER16 = true;      // --no-tower16: the tower's f32 copies kept, TF32 GEMMs
 inline bool towerHalf(const std::string& name) {
-  if (!TOWER16 || name.rfind("c/blocks/", 0)) return false;
+  if (name.rfind("c/blocks/", 0)) return false;
   for (const char* m : {"/qkv/weights", "/attn_out/weights", "/fc1/weights", "/fc2/weights"})
     if (name.size() > strlen(m) && !name.compare(name.size() - strlen(m), strlen(m), m)) return true;
   return false;
@@ -357,7 +356,7 @@ inline void towerGemm(const float* X, const std::string& w, float* Y, size_t row
     return;
   }
   // (alpha: the residual scale, on every path - it was the resident one's alone, and 300M's 0.9129 then exited here)
-  if (FAST && TOWER16) gemmH(X, Wh(towerKey(w)), Y, rows, in, out, beta, alpha);
+  if (FAST) gemmH(X, Wh(towerKey(w)), Y, rows, in, out, beta, alpha);
   else gemm(X, Cw(w), Y, rows, in, out, beta, 0, 0, alpha);
 }
 
@@ -383,7 +382,7 @@ inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const 
                       bool preAttnNorm = false) {
   std::string B = "blocks/" + std::to_string(layer) + "/";
   size_t R = e.rows; int C = e.model;
-  bool useHalf = (FAST && TOWER16) || towerResident(B + "qkv/weights");
+  bool useHalf = FAST || towerResident(B + "qkv/weights");
   float* qkv = scratch<float>("esmc.qkv", R * 3 * C);
   if (useHalf) {
     half* xnh = scratch<half>("esmc.xnh", R * C);
@@ -480,7 +479,7 @@ inline void esmcTower(const Esmc& e, const int* ids, const int* seq, const std::
   }
   float* x = scratch<float>("esmc.x", R * C);
   embedK<<<blocks((C & 3) == 0 ? R * (size_t)(C >> 2) : R * C), 256, 0, STREAM>>>(ids, W(towerKey("embed/weights")), x, (int)R, C);
-  bool useHalf = (FAST && TOWER16) || towerResident("blocks/0/qkv/weights");
+  bool useHalf = FAST || towerResident("blocks/0/qkv/weights");
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esmc.rope", R * 64));
   esmcRopeTableK<<<blocks(R * 32), 256, 0, STREAM>>>(cosSin, (int)R);
   float* last = scratch<float>("esmc.last", R * C);

@@ -25,18 +25,10 @@ __global__ void addConstraintTableK(float* pair, const float* __restrict__ index
   size_t at = p * C + c;
   pairSt<PT>(pair, at, pairLd<PT>(pair, at) + __ldg(table + (size_t)__ldg(index + p) * C + c));
 }
-// --save-seams=<dir>: a float buffer as <dir>/<name>.npy (a site's rows before and after its term: the term)
-inline void constraintSeam(const std::string& name, const float* d, size_t n) {
-  if (!proc().saveSeams.empty()) writeNpy(proc().saveSeams + "/" + name + ".npy", download(d, n), { n });
-}
 template <class PT = float>
-inline void addConstraintTable(float* pair, const ConstraintTable& t, size_t first, size_t end, int C,
-                               const char* seam = nullptr) {
+inline void addConstraintTable(float* pair, const ConstraintTable& t, size_t first, size_t end, int C) {
   if (t.table == nullptr || end <= first) return;
-  const bool save = seam != nullptr && std::is_same_v<PT, float> && first == 0;
-  if (save) constraintSeam(std::string(seam) + "_before", pair, end * C);
   addConstraintTableK<PT><<<blocks((end - first) * C), 256, 0, STREAM>>>(pair, t.index, t.table, first, end, C);
-  if (save) constraintSeam(std::string(seam) + "_after", pair, end * C);
 }
 // ...into rows of a wider buffer: out[row][offset + c] += table[index[p0 + row]][c] (chai-1's structure pair rows)
 __global__ void addConstraintRowsK(float* out, const float* __restrict__ index, const float* __restrict__ table,

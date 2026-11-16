@@ -24,8 +24,8 @@
 
 namespace be2 {
 
-// at most this many particles a denoiser call (bioemu2.cu sets it from the room)
-inline int BATCH_SAMPLES = 64;
+// at most this many particles a denoiser call
+constexpr int BATCH_SAMPLES = 64;
 struct SamplerSettings { int steps = 200; double sMax = 160, sMin = 4e-4, rho = 7, gamma0 = 0.8, gammaMin = 1.0,
                          noiseScale = 1.0, stepScale = 1.5; };
 struct StepHook {

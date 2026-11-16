@@ -11,7 +11,7 @@
 
 namespace grad {
 
-inline size_t ATTN_CHUNK_BYTES = (size_t)256 << 20;
+constexpr size_t ATTN_CHUNK_BYTES = (size_t)256 << 20;
 #ifndef FLASH_DEFAULT
 #define FLASH_DEFAULT true
 #endif

@@ -621,8 +621,7 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
   }
 }
 
-inline bool TOKEN_FLASH = true;   // --no-token-flash: the token blocks' attention through the [H, T, T] scores
-inline bool SAMPLER16 = true;     // --fast: the denoiser's GEMMs on f16 tensor cores (--no-sampler16: TF32)
+// (--fast: the denoiser's GEMMs on f16 tensor cores, GEMM16 below, and the token blocks' attention flash)
 inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sInputs, bool check) {
   Denoiser d{};
   d.T = T; d.A = A; d.Cz = (int)M.meta("meta/pairChannels"); d.Ct = (int)M.meta("meta/tokenChannels2");
@@ -635,7 +634,7 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   float* joined = scratch<float>("dc.joined", chunk * 2 * Cz);
   d.biasHalf = FAST;
   int D = d.Ct / d.heads;
-  d.flashBias = FAST && TOKEN_FLASH && (D == 16 || D == 32 || D == 48 || D == 64);
+  d.flashBias = FAST && (D == 16 || D == 32 || D == 48 || D == 64);
   d.stride = (T + 7) / 8 * 8;
   // 🔴 STREAMED where the conditioning pair does not fit: every step below is row-wise - [z | rel_pos], its norm, the
   // projection, the two transitions, each block's norm and bias projection - so each chunk of rows goes through all of
@@ -648,7 +647,7 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   const bool shardedQ = EF2_QROWS > 0;
   if (shardedQ && !d.flashBias) { fprintf(stderr, "several GPUs: the token attention wants the flash form (--fast)\n"); exit(1); }
   const int biasRows = shardedQ ? EF2_QROWS : T;
-  if (shardedQ || proc().big || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes)) {
+  if (shardedQ || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes)) {
     if (check) { fprintf(stderr, "the oracle check wants the whole conditioning pair\n"); exit(1); }
     for (int b = 0; b < d.tokenBlocks; ++b) {
       if (d.flashBias) {
@@ -722,7 +721,7 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   int Ct = d.Ct, nb = d.tokenBlocks, Ca = d.atoms.ctx.C, ab = d.atomBlocks;
   {
     struct Restore { bool was = GEMM16; ~Restore() { GEMM16 = was; } } restore;
-    GEMM16 = FAST && SAMPLER16;
+    GEMM16 = FAST;
     d.sBase = dalloc((size_t)T * d.Ct);
     size_t acVec = (Ca & 3) == 0 ? (size_t)A * (Ca >> 2) : (size_t)A * Ca;
     size_t modStride = (size_t)A * 6 * Ca;
@@ -787,7 +786,7 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   for (int e = 0; e < d.entries; ++e) y[e] = d.G + (size_t)e * Ct;
   std::vector<const void*> all(w); all.insert(all.end(), x.begin(), x.end()); all.insert(all.end(), y.begin(), y.end());
   d.ptrs = (const void**)upload((const uintptr_t*)all.data(), all.size());
-  if (FAST && SAMPLER16 && Ct == 768) {
+  if (FAST && Ct == 768) {
     static half *cachedWAda = nullptr, *cachedWOut = nullptr;
     static const bool hook = (FORGET_HOOKS.push_back([] { cachedWAda = cachedWOut = nullptr; }), true);
     (void)hook;
@@ -1034,7 +1033,7 @@ inline void tokenBlock(const Denoiser& d, float* a, int b) {
 // reads the host, so the sampler captures it once and replays it at every level
 inline void denoiseAtLevel(const Denoiser& d, const float* xNoisy, float* xDenoised, bool check = false) {
   struct Restore { bool was = GEMM16; ~Restore() { GEMM16 = was; } } restore;
-  GEMM16 = FAST && SAMPLER16;
+  GEMM16 = FAST;
   int T = d.T, A = d.A, Ct = d.Ct; const AtomCtx& ac = d.atoms.ctx; int Ca = ac.C;
   float* single = d.single;
   conditioningSingle(d, single);

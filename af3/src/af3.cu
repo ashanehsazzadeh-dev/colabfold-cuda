@@ -28,15 +28,15 @@
 // confidence head - so the f32 pair is never made. Not for OpenDDE (its expander reads f32). foldFits sizes a
 // fold by it.
 // keep16: kept bf16 for speed wherever the model allows it, short of room or not (--fast where the tcgen05 pair kernels
-// run, --widen-pair the old arm): the trunk's last pair is bf16 values already, so widening it bought only the confidence
+// run; widening it there was an arm, removed in PURGED-IN): the trunk's last pair is bf16 values already, so widening it bought only the confidence
 // head's f32 kernels (2048 tokens 13.00 -> 12.84 s a fold, pTM / pLDDT the same to 1e-3)
 inline bool pairStays16(int n, int C, bool fast, bool keep16) {
   size_t pairs = (size_t)n * n;
   Trunk probe{}; probe.n = n; probe.C = C;
   return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) && !M.flag("trunk.dialect.structuralTokens") &&
          hasW("diffusion.encoder.embedTrunkPairCond") && (int)M.meta("confidence.pairChannels") == C &&
-         (keep16 || (shortPair("lean.pair16", pairs, C) &&
-                     shortPair("lean.pair16", pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
+         (keep16 || (shortPair(pairs, C) &&
+                     shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
 }
 
 // several GPUs on a sharded pair, at the trunk's or the sampler's end: every rank's rows onto rank 0 into a whole bf16
@@ -75,7 +75,7 @@ static int foldMain(int argc, char** argv) {
   SHARED_NESTED = { { "tmpl.", "tri." }, { "tmpl.", "grid." }, { "tmpl.", "tr." }, { "tmpl.", "p16." }, { "emb.", "p16." },
                     { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." } };
   bool noGraphs = false;     // (--no-graphs: GRAPHS stays off where several GPUs turn it back on)
-  bool fast = false, doFold = false, profile = false, widenPair = false; int repeat = 1, msaCap = 1024, steps = 200, recycles = 3, folds = 1, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
+  bool fast = false, doFold = false, profile = false; int repeat = 1, msaCap = 1024, steps = 200, recycles = 3, folds = 1, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
@@ -85,7 +85,7 @@ static int foldMain(int argc, char** argv) {
   bool waitForever = false; // ...for as long as it takes: --wait-input=0, which the standalone mode passes - its featuriser
                             // is a thread of this process that always ends in model.idx or model.failed, and an MMseqs2
                             // queue can outlast any timeout
-  bool planReport = false; double memoryGB = 0;
+  double memoryGB = 0;
   std::string serveDir;     // --serve=DIR: stay up, the weights resident, folding each job dropped in DIR
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
@@ -94,9 +94,6 @@ static int foldMain(int argc, char** argv) {
     if (!ex) fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = true; }
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
-    else if (!strcmp(argv[i], "--no-tf32")) F32_TF32 = false;
-    else if (!strcmp(argv[i], "--no-tri-bf16")) TRI_BF16 = false;
-    else if (!strcmp(argv[i], "--no-tri-lt")) TRI_LT_TILE = false;
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
     else if (!strncmp(argv[i], "--repeat=", 9)) repeat = atoi(argv[i] + 9);
     else if (!strncmp(argv[i], "--msa=", 6)) {          // the trunk's MSA rows at most (the query among them)
@@ -115,20 +112,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-graphs")) { GRAPHS = false; noGraphs = true; }
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
-    else if (!strcmp(argv[i], "--no-flash-split")) FLASH_SPLIT = false;
-    else if (!strcmp(argv[i], "--no-tc-attn")) tc5a::TC_ATTN = false;   // flash8 (mma.sync) where tcgen05 would run
-    else if (!strcmp(argv[i], "--widen-pair")) widenPair = true;        // the pair widened to f32 past the trunk on a B200 too (the old arm)
-    else if (!strcmp(argv[i], "--no-tc-pair")) ptc::PAIR_TC = false;    // the mma.sync pair-track kernels where tcgen05 would run
     else if (!strncmp(argv[i], "--folds=", 8)) folds = atoi(argv[i] + 8);
     else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
-    else if (!strcmp(argv[i], "--plan")) planReport = true;
-    else if (!strncmp(argv[i], "--memory=", 9)) memoryGB = atof(argv[i] + 9);   // GB this process may hold (common.cuh, MEM_BUDGET)      // the memory levers each fold took (common.cuh, lever)
-    else if (!strncmp(argv[i], "--lever=", 8)) {                 // --lever=<name>=0|1: one forced (to measure its worth)
-      const char* eq = strrchr(argv[i] + 8, '=');
-      if (!eq || (eq[1] != '0' && eq[1] != '1') || eq[2]) { fprintf(stderr, "%s: --lever=<name>=0|1\n", argv[i]); return 1; }
-      LEVER_FORCED[std::string(argv[i] + 8, (size_t)(eq - (argv[i] + 8)))] = eq[1] == '1';
-    }
+    else if (!strncmp(argv[i], "--memory=", 9)) memoryGB = atof(argv[i] + 9);   // GB this process may hold (common.cuh, MEM_BUDGET)
     else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) recycleTolerance = atof(argv[i] + 20);   // angstroms; 0 off
     else if (!strncmp(argv[i], "--samples=", 10)) samples = atoi(argv[i] + 10);
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
@@ -149,7 +136,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;
     else if (!strcmp(argv[i], "--wait-input=0")) { waitInput = true; waitForever = true; }   // (standalone: its own featuriser)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
-    else if (!strcmp(argv[i], "--detach-output") || !strcmp(argv[i], "--oracle-target-feat") ||
+    else if (!strcmp(argv[i], "--detach-output") ||
              !strncmp(argv[i], "--bench-", 8)) {}                                 // (read by their own loops below)
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
@@ -197,7 +184,7 @@ static int foldMain(int argc, char** argv) {
   const bool haveWeights = !weightsDir.empty() || !bundleDir.empty();
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
-  const bool keep16 = fast && !widenPair && ptc::PAIR_TC && ptc::ready();   // (pairStays16)
+  const bool keep16 = fast && ptc::ready();   // (pairStays16)
   if (af3Defaults) {
     bool setR = false, setS = false;
     for (int i = 2; i < argc; ++i) {
@@ -386,8 +373,6 @@ static int foldMain(int argc, char** argv) {
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
   F32_TF32 = tf32;
   check("target_feat", tfDev, (size_t)tokens * tfWidth, "oracle.trunk.stages.target_feat");
-  bool oracleTargetFeat = false;
-  for (int i = 2; i < argc; ++i) if (!strcmp(argv[i], "--oracle-target-feat")) oracleTargetFeat = true;
   if (mg::WORLD > 1) {    // (one room for every rank's short-of-room choices: common.cuh)
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
     if (proc().mem && mg::RANK == 0)
@@ -417,7 +402,7 @@ static int foldMain(int argc, char** argv) {
   // structural pair) beside the trunk's f32 pair and its recycled bf16 one (6 a residue pair). Measured on a 40 GB A100:
   // 1,836 residues (3,510 structural tokens) passed the trunk's own check and ran out in the refiner's triangle with
   // 29.6 GB held outside the scratch - the structural pair 18.9, the trunk's two 7.8
-  if (doFold && M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens") && !proc().noFoldFits) {
+  if (doFold && M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens")) {
     const int ns = (int)M.meta("sbatch.tokens");
     const double C = M.meta("trunk.embedder.pairChannels");
     size_t f, t; deviceMemInfo(&f, &t);
@@ -456,7 +441,7 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
   if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
-  t = makeTrunk(nullptr, msaCap, doFold && fast, oracleTargetFeat ? Fdev("oracle.trunk.stages.target_feat") : tfDev);
+  t = makeTrunk(nullptr, msaCap, doFold && fast, tfDev);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
   t.drawSeed = seedList[0];
   // (its atom encoder's scratch given back at once where the pair is large - nothing reads it once target_feat is
@@ -536,12 +521,7 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
       t.pass = 0;
     }
-    // --save-seams=<dir> in a fold too: each seam the trunk reports as <dir>/<name>.npy, its last pass's
-    // (the f32 path, --recycles=0: a pass replayed as a CUDA graph reports none, and the f16 path's pair is bf16)
-    std::function<void(const char*, const float*, size_t)> none = [&](const char* name, const float* d, size_t n) {
-      if (!proc().saveSeams.empty() && !t.p16)
-        writeNpy(proc().saveSeams + "/" + name + ".npy", download(d, n), { n });
-    };
+    std::function<void(const char*, const float*, size_t)> none = [](const char*, const float*, size_t) {};
     auto clock = [] { return std::chrono::steady_clock::now(); };
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     size_t pairs = (size_t)t.n * t.n;
@@ -596,7 +576,7 @@ static int foldMain(int argc, char** argv) {
       return true;
     };
     LEVERS.clear(); MEM_PHASE = "trunk";
-    SCRATCH_DIRECT = shortPairRule((size_t)t.n * t.n, t.C);
+    SCRATCH_DIRECT = shortPair((size_t)t.n * t.n, t.C);
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
     for (int pass = 0; pass <= lastPass; ++pass) {
@@ -612,9 +592,9 @@ static int foldMain(int argc, char** argv) {
       // cannot do
       // (several GPUs on a sharded pair: the pass captured too - its fences count their generations on the device - where
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
-      const bool shardGraph = sharded(t) && !noGraphs && !mg::SHARED_DEVICE;
+      const bool shardGraph = sharded(t) && !noGraphs;
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
-      if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair("lean.graph", (size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
+      if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
         SCRATCH_ASKED.clear();
         recyclePass(); recycledEagerly = true; afterPass(pass); if (converged(pass)) break; continue;
@@ -649,7 +629,6 @@ static int foldMain(int argc, char** argv) {
       mg::release({ "sh.zT", "sh.tz", "sh.bmine", "sh.bg", "sh.bias", "sh.st.o", "trunk.msa",
                     "sh.ta", "sh.tb", "sh.tp" });     // (the channel-split triangle's: 9.9 GB a rank at 10,127 tokens on 8)
       t.zTS = nullptr; t.msa = nullptr;
-      mg::tick("trunk");
     }
     // ...and where the whole fold fits one GPU, every rank gathers the whole pair and runs the diffusion alone - the same
     // fold on each, nothing exchanged, its steps' graphs on - then frees it and takes its rows of the confidence head
@@ -673,7 +652,6 @@ static int foldMain(int argc, char** argv) {
       keptLo = t.shardLo; keptRows = t.shardRows;
       t.pair = whole; t.shardLo = -1; t.shardRows = 0;        // (the whole pair's view; the slab stays in t.zS)
       GRAPHS = !noGraphs;
-      mg::tick("whole pair gathered");
     }
     TRUNK_PAIR16 = t.p16 && !saveEmbeddings && (pairStays16(t.n, t.C, fast, keep16) || sharded(t));
     if (sharded(t) && (saveEmbeddings || saveDistogram)) { fprintf(stderr, "a sharded pair: no --save-embeddings or --save-distogram yet\n"); return 1; }
@@ -748,7 +726,7 @@ static int foldMain(int argc, char** argv) {
     // parked and the biases held, where the pair kept had left the biases a super block at a time)
     const size_t pairB = pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), prepB = diffusionPrepBytes(pairs), biasB = diffusionBiasBytes(nD);
     const bool biasesIfParked = roomFor(othersReserved("diff.pairOnCard") + prepB + (biasB > pairB ? biasB - pairB : 0));
-    if (!structural && !sharded(t) && keptLo < 0 && DIFF_HALF && hasW("diffusion.encoder.embedTrunkPairCond") && shortPair("lean.diffusion", pairs, t.C) &&
+    if (!structural && !sharded(t) && keptLo < 0 && DIFF_HALF && hasW("diffusion.encoder.embedTrunkPairCond") && shortPair(pairs, t.C) &&
         parkWorthIt("diff.pairOnCard", pairB + prepB + (biasesIfParked ? biasB : 0))) {
       // (the room asked for is the pair's AND what the preparation will hold beside it - asked for the pair alone, a
       // 6,916-token fold kept its 12.2 GB bf16 pair on the device and ran out in the preparation)
@@ -757,18 +735,16 @@ static int foldMain(int argc, char** argv) {
     if (sharded(t)) {                    // the diffusion's conditioning and token attention on this rank's rows
       if (structural) { fprintf(stderr, "a sharded pair: not OpenDDE\n"); return 1; }
       sh::DLO = t.shardLo; sh::DROWS = t.shardRows; dP = pairBase(t);
-      GRAPHS = !noGraphs && !mg::SHARED_DEVICE;   // (the steps' graphs: their fences count generations on the device)
+      GRAPHS = !noGraphs;   // (the steps' graphs: their fences count generations on the device)
       if (DIFF_HALF && oneSample && !M.flag("diffusion.transformer.noResidual")) diffusionSharedBuffers(nD);
       // ...and short of room, this rank's share of the trunk pair waits in host memory from here: the streamed
       // preparation reads it a chunk of rows at a time from there and the sampler not at all (the one-GPU park's twin;
       // 9 GB a rank at 11,856 tokens on 4) - back for the contacts and the confidence head
-      if (keptLo < 0 && shortPair("lean.diffusion", pairs, t.C)) {
+      if (keptLo < 0 && shortPair(pairs, t.C)) {
         parkShare(t); dP = nullptr;
       }
     }
-    mg::tick("to the diffusion");
     DiffusionFold df = prepareDiffusion(dS, dP, dTf, dSeq, nD);
-    mg::tick("diffusion prepared");
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
@@ -784,7 +760,7 @@ static int foldMain(int argc, char** argv) {
     // ...and on a card short of room the conditioning pair itself: the steps read the precomputed
     // single conditioning, the prepared encoder and the cached logits, never the pair (DCACHE stays
     // ready - its single base is what a later batch's precompute reads)
-    if (shortPair("lean.diffusion", (size_t)nD * nD, (int)M.meta("diffusion.conditioning.pairChannels"))) {
+    if (shortPair((size_t)nD * nD, (int)M.meta("diffusion.conditioning.pairChannels"))) {
       releaseScratch({ "dc.pair" }); DCACHE.pair = nullptr;
       // ...the preparation's chunk buffers (a fixed cost that matters only here), and the trunk's pair: the
       // sampler never reads it, so on a card short of room it waits in host memory for the confidence head
@@ -872,7 +848,6 @@ static int foldMain(int argc, char** argv) {
       mg::hostFence();           // (no rank writes its slots again before every rank has read them)
       NS = (int)cn;
     }
-    mg::tick("sampler");
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
     // nothing after the sampler - the next batch makes its own - and held to the end it left the confidence
     // head short of room (freed here, before the sharded head too, not after it)
@@ -930,7 +905,6 @@ static int foldMain(int argc, char** argv) {
     if (keptLo >= 0) {                 // (the diffusion ran whole on every rank: its pair given back, the slab's view again)
       t.pair = (float*)t.zS->local; t.shardLo = keptLo; t.shardRows = keptRows; t.p16 = true;
       GRAPHS = false;
-      mg::tick("whole pair freed");
     }
     // (a confidence head with no sharded form: the pair onto rank 0, which runs the one-GPU head - where it fits)
     if (sharded(t) && confOnRank0) {
@@ -954,12 +928,10 @@ static int foldMain(int argc, char** argv) {
       if (mg::RANK != 0) mg::leave();
       mg::finish();
       mg::WORLD = 1;
-      mg::tick("the other ranks exited");
     }
     if (sharded(t)) {
       GRAPHS = false;
       releaseScratch();                // (the sampler's: the heads allocate theirs beside the slab)
-      mg::tick("scratch released");
       df.trunkPair = nullptr;
       std::vector<int> pbI(M.i("batch.tokenAtomsToPseudoBeta.indices"), M.i("batch.tokenAtomsToPseudoBeta.indices") + nD);
       std::vector<float> pbM(M.f("batch.tokenAtomsToPseudoBeta.mask"), M.f("batch.tokenAtomsToPseudoBeta.mask") + nD);
@@ -968,7 +940,6 @@ static int foldMain(int argc, char** argv) {
       // head does in the trunk's pair - a slab a rank, 4.7 GB at 12,103 tokens on 8)
       if (contact.empty()) contact = contactProbabilitiesSharded(t);
       releaseScratch({ "contact.", "disto." });    // (its whole-pair bin table and logits: 1.2 GB and more at 17,290 on 8)
-      mg::tick("contacts");
       // DEALT (the diffusion whole on every rank and several samples): sample k's confidence head on rank k % N - the
       // one-GPU head on the whole pair, gathered again - its results to rank 0 through host memory; the sharded head
       // met at every block of every sample (on 4 x A6000 a 2,964-token sample's head was 2.2 s split, 1.7 on one GPU)
@@ -978,7 +949,7 @@ static int foldMain(int argc, char** argv) {
         const size_t pc = (size_t)t.n * t.n * t.C, nn = (size_t)t.n * t.n;
         const int W = mg::WORLD;
         SHORT_PAIR_SHARE = 1;                 // (the one-GPU head, the whole pair: bf16 only where it is short of room)
-        const bool p16 = shortPair("lean.pair16", nn, t.C);
+        const bool p16 = shortPair(nn, t.C);
         float* head = whole;
         if (!p16) { head = dalloc(pc); fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(whole), head, pc); }
         const bool was16 = TRUNK_PAIR16; TRUNK_PAIR16 = p16;
@@ -999,11 +970,9 @@ static int foldMain(int argc, char** argv) {
       }
       confMs += ms(sc0, clock()); s0 += clock() - sc0;   // (the confidence head's time its own, not the sampler's)
       mg::release({ "" }, mg::FINAL);   // (the others leave: nothing closed, rank 0's own freed)
-      mg::tick("shared buffers released");
       if (mg::RANK != 0) mg::leave();
       mg::finish();
       mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
-      mg::tick("the other ranks exited");
       t.pair = nullptr; t.shardLo = -1; t.shardRows = 0; t.zS = t.zTS = nullptr; t.msa = nullptr;
       sh::DLO = -1; sh::DROWS = 0;
     }
@@ -1088,7 +1057,7 @@ static int foldMain(int argc, char** argv) {
         // the last confidence call of a fold short of room works in the trunk's pair (nothing reads it after)
         bool last = c0 + k + 1 == runs.size();
         ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n,
-                            last && shortPair("lean.confidence", (size_t)t.n * t.n, t.C));
+                            last && shortPair((size_t)t.n * t.n, t.C));
         releaseConcatCopies(); memReport("confidence");
         }
       }
@@ -1118,8 +1087,7 @@ static int foldMain(int argc, char** argv) {
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
         ranking.push_back(row);
       }
-      // (a simulated rank's fold is wrong by design - --mg-simulate - and its scores may be too: it is timed, not scored)
-      if (!std::isfinite(dp->score) && !mg::SIM) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); exit(1); }
+      if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); exit(1); }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
         bestContact = contact;           // (its own trunk's: one a seed)
@@ -1155,9 +1123,7 @@ static int foldMain(int argc, char** argv) {
     printf("fold %d: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
            fi + 1, trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
-    if (planReport) { fflush(stdout); leverPlanReport(); }
     if (profiling) prof::stop(40);
-    if (fi == 0 && which == 0 && serveDir.empty() && proc().unread) unreadWeights();
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
     df.preSingle = df.preSnProj = nullptr;
@@ -1171,8 +1137,6 @@ static int foldMain(int argc, char** argv) {
     std::string tap = std::string("oracle.trunk.stages.tap.") + name;
     std::string plain = std::string("oracle.trunk.stages.") + name;
     check(name, d, n, M.has(tap) ? tap : plain);
-    // --save-seams=<dir>: each seam as <dir>/<name>.npy too, for an oracle too large to load here
-    if (!proc().saveSeams.empty()) writeNpy(proc().saveSeams + "/" + name + ".npy", download(d, n), { n });
   };
   std::function<void(const char*, const float*, size_t)> quiet = [](const char*, const float*, size_t) {};
   for (int it = 0; it < repeat; ++it) {
@@ -1248,7 +1212,7 @@ static int foldMain(int argc, char** argv) {
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
 int main(int argc, char** argv) {
-  processSettings(argc, argv, "af3");      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
     if (world > 1)

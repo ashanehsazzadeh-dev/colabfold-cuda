@@ -845,7 +845,7 @@ adaLnS2QK(const float* __restrict__ a, float* __restrict__ q,
                   (xv[k].w - mean) * inv * (1.f + av.w) + bv.w);
   }
 }
-// Fused a += gateT * tTok (in place) + [centreAtoms(q + gateA * tAtom) | a] (128 + 768 = 896) + adaLN directly into y (f32 or f16)
+// Fused a += gateT * tTok (in place) + [(q + gateA * tAtom) at each token's centre atom | a] (128 + 768 = 896) + adaLN directly into y (f32 or f16)
 template <class TY>
 __global__ void __launch_bounds__(128, 4)
 adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
@@ -1019,16 +1019,6 @@ inline void tokensToAtoms(const float* tok, float* out, size_t N, int C, int ldo
               ? (size_t)samples * N * (C >> 2) : (size_t)samples * N * C;
   tokensToAtomsK<<<blocks(nt), 256, 0, STREAM>>>(tok, Idev("token_idx_at_atom"),
       Idev("atom_pad_mask"), out, N, T, C, l, beta, samples);
-}
-__global__ void centreAtomsK(const float* atom, const int* centre, float* out, int T, int N, int C, int ldo, int samples) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= (size_t)samples * T * C) return;
-  size_t i = t / C, s = i / T, il = i % T; int c = (int)(t % C);
-  out[i * ldo + c] = atom[(s * N + centre[il]) * C + c];   // (every token here is real: no token padding)
-}
-inline void centreAtoms(const float* atom, float* out, int T, int C, int ldo = 0, int samples = 1, int N = 0) {
-  centreAtomsK<<<blocks((size_t)samples * T * C), 256, 0, STREAM>>>(atom, Idev("token_center_atom_index"), out, T, N, C,
-                                                                    ldo ? ldo : C, samples);
 }
 
 // ---------------------------------------------------------------- the SwiGLU transition

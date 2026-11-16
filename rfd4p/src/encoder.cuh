@@ -23,7 +23,6 @@ struct EncDims {
   int n = 0, D = 0, C = 0, H = 0, nlayers = 0;
   int latent = 32, fdim = 0, ttDim = 32, chargeDim = 16;
   int dimHead() const { return D / H; }
-  int elChargeSlot() const { return 8 + chargeDim; }
 };
 
 /**

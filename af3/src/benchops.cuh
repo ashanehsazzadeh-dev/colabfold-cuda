@@ -96,7 +96,7 @@ inline void benchGrid(int n) {
     for (auto& v : hm) { s = s * 6364136223846793005ull + 1442695040888963407ull; v = (s >> 40) % 10 ? 1.f : 0.f; }
     CK(cudaMemcpy(mask, hm.data(), hm.size() * 4, cudaMemcpyHostToDevice)); }
   half* out2 = dallocT<half>(rows * n * Wd);
-  // a card without cp.async (before Ampere: a T4 - or --flash-reg=1 rehearsing one) runs the register-staged forms
+  // a card without cp.async (before Ampere: a T4) runs the register-staged forms
   // alone: the cross-checks and every other arm are cp.async's
   const bool regOnly = flashRegStaged();
   if (!regOnly) {
@@ -150,7 +150,7 @@ inline void benchGrid(int n) {
     if (fp8Attn()) {
       uint8_t* kv8 = dallocT<uint8_t>(rows * n * 2 * Wd);
       benchKv8K<<<blocks(rows * n * 2 * Wd), 256, 0, STREAM>>>(qkvg, kv8, rows * n, Wd);
-      rel("fp8", [&] { bool was = tc5a::TC_ATTN; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out2, n, heads, rows, 0.17f, nullptr); tc5a::TC_ATTN = was; });
+      rel("fp8", [&] { flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out2, n, heads, rows, 0.17f, nullptr, -1, false, false); });
       if (tc5a::ready()) rel("fp8 tcgen05", [&] { flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out2, n, heads, rows, 0.17f, nullptr); });
       CK(cudaFree(kv8));
     }
@@ -178,8 +178,8 @@ inline void benchGrid(int n) {
     {"2R w4 bk48 rr2", [&] { flashGrid2RRun<32, 4, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w4 bk48 rr3", [&] { flashGrid2RRun<32, 4, 48, 2, 3>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"fp8 tcgen05", [&] { if (kv8 && tc5a::ready()) flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
-    {"fp8 (when the card has it)", [&] { if (kv8) { bool was = tc5a::TC_ATTN; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr, 0); tc5a::TC_ATTN = was; } }},
-    {"fp8 spec", [&] { if (kv8) { bool was = tc5a::TC_ATTN; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr, 1); tc5a::TC_ATTN = was; } }},
+    {"fp8 (when the card has it)", [&] { if (kv8) flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr, 0, false, false); }},
+    {"fp8 spec", [&] { if (kv8) flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr, 1, false, false); }},
     {"2R w4 bk32 rr2", [&] { flashGrid2RRun<32, 4, 32, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w4 bk64 rr2", [&] { flashGrid2RRun<32, 4, 64, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w2 bk48 rr2", [&] { flashGrid2RRun<32, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},

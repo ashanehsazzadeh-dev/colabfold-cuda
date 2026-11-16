@@ -861,7 +861,6 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
-    else if (!strcmp(argv[i], "--no-tc-attn")) tc5a::TC_ATTN = false;   // flash8 (mma.sync) where tcgen05 would run (a B200; af3's flag)
     else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
@@ -986,7 +985,7 @@ static int multiMain(int argc, char** argv) {
   finish(0);
 }
 int main(int argc, char** argv) {
-  processSettings(argc, argv, "af2");      // (the process's own flags, out of argv: common.cuh)
+  processSettings(argc, argv);      // (the process's own flags, out of argv: common.cuh)
   if (argc > 1 && !strcmp(argv[1], "--multi")) return multiMain(argc, argv);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af2", argc, argv, foldMain);
   return foldMain(argc, argv);

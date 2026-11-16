@@ -5,7 +5,7 @@
 //      foldingTrunk, the distogram against both; the inputs embedder's s_inputs against both. Then a whole backward,
 //      timed;
 //   2. float32, --parcae=<bundle> (ESMFold2-Fast's, ESMFold2's): the parcae recycle - lmEncoder, the decay, the
-//      readout and the coda - against foldingTrunk under --deterministic on a random z_init and language-model
+//      readout and the coda - against foldingTrunk, deterministic (its parameter), on a random z_init and language-model
 //      pair;
 //   3. -DGRAD_F64: the backward against central differences end to end (37 states -> shim -> z_init -> trunk ->
 //      distogram), on a small random input with truncated stacks; --parcae=<bundle> the parcae form with its
@@ -14,7 +14,7 @@
 //      head (Synthyra's) on 6MRR's vendor inputs.
 //   --confidence in float32: the head against the vendor's PAE logits and per-atom pLDDT (from its final trunk pair
 //      and coordinates) and against ef2's confidenceHead.
-//   --msa in float32: the full ESMFold2's MSA encoder against ef2's msaEncode (--deterministic: the first
+//   --msa in float32: the full ESMFold2's MSA encoder against ef2's msaEncode (deterministic: the first
 //      1,024 rows, no column mask).
 //
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2trunk grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
@@ -193,7 +193,6 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--parcae=", 9)) parcae = argv[i] + 9;
   }
-  processSettingsToSet().deterministic = true;     // (ef2's --deterministic: no dropout, a zero initial state)
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
   g::init();
@@ -252,7 +251,7 @@ int main(int argc, char** argv) {
     g::ARENA.reset();
     g::ef2::msaEncForward(ma.e, ma.b, run, sIn, z);
     float* zp = devF(ziH);
-    msaEncode(zp, devF(sH), T, C, ma.Si, 0);
+    msaEncode(zp, devF(sH), T, C, ma.Si, 0, true);       // (deterministic: no subsample, no column mask)
     CK(cudaStreamSynchronize(STREAM));
     expect("the encoder's pair against ef2's msaEncode", g::relRms(hostD(z, P), hostD(zp, P)), 1e-5);
     printf("%s\n", failed ? "FAIL" : "PASS");
@@ -269,7 +268,7 @@ int main(int argc, char** argv) {
     g::ARENA.reset();
     g::ef2::trunkForward(t, r, zi, lm, nullptr, n, loops, 0, 0, out);
     float* z = dalloc(P);
-    foldingTrunk(n, C, devF(ziH), z, loops, false, devF(lmH), 0);
+    foldingTrunk(n, C, devF(ziH), z, loops, false, devF(lmH), 0, nullptr, true);   // (deterministic: no dropout, a zero start)
     CK(cudaStreamSynchronize(STREAM));
     // the port's own float32 sensitivity: its inputs nudged by 1e-7 (random inputs drive the 30 blocks harder than
     // a fold's z_init does)
@@ -277,7 +276,7 @@ int main(int argc, char** argv) {
     auto nz = gauss(P, 11, 1e-7), nl = gauss(P, 12, 1e-7);
     for (size_t i = 0; i < P; ++i) { ziN[i] += nz[i]; lmN[i] += nl[i]; }
     float* zs = dalloc(P);
-    foldingTrunk(n, C, devF(ziN), zs, loops, false, devF(lmN), 0);
+    foldingTrunk(n, C, devF(ziN), zs, loops, false, devF(lmN), 0, nullptr, true);
     CK(cudaStreamSynchronize(STREAM));
     const double sens = g::relRms(hostD(zs, P), hostD(z, P));
     printf("  (the port against itself, its inputs nudged by 1e-7: %.3e)\n", sens);
@@ -371,7 +370,7 @@ int main(int argc, char** argv) {
   }
   {
     float* zp = dalloc(P);
-    foldingTrunk(T, C, devF(hostD(ziO, P)), zp, loops, false);
+    foldingTrunk(T, C, devF(hostD(ziO, P)), zp, loops, false, nullptr, 0, nullptr, true);
     CK(cudaStreamSynchronize(STREAM));
     expect("the trunk's pair against ef2's foldingTrunk", g::relRms(hostD(zt, P), hostD(zp, P)), 1e-4);
     g::real* lg = g::ARENA.get(PT * B);

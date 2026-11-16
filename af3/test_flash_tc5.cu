@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
   CK(cudaMemcpy(qkvg, hq.data(), nq * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(bias, hb.data(), nb * 2, cudaMemcpyHostToDevice));
   CK(cudaMemset(o1, 0, rows * n * W * 2)); CK(cudaMemset(o2, 0, rows * n * W * 2));
   kv8K<<<(unsigned)((rows * n * 2 * W + 255) / 256), 256, 0, STREAM>>>(qkvg, kv8, rows * n, W);
-  auto f8 = [&] { tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * W, bias, stride, o1, n, heads, rows, scale, nullptr); };
+  auto f8 = [&] { flash8Run(qkvg, kv8, kv8 + rows * n * W, bias, stride, o1, n, heads, rows, scale, nullptr, -1, false, false); };
   // (fp8VtK as flash8Run runs it, then the tcgen05 kernel)
   uint8_t* vt8; const int NK = (n + 63) / 64 * 64; CK(cudaMalloc(&vt8, rows * (size_t)W * NK));
   CK(cudaFuncSetAttribute(fp8VtK, cudaFuncAttributeMaxDynamicSharedMemorySize, 65 * W));
