@@ -146,7 +146,7 @@ Write each result into the report section at the bottom.
 
 ### 2026-11-14, Colab: RTX PRO 6000 Blackwell (sm_120) and L4 (sm_89), driver 580.82.07, CUDA 13.0
 
-Run from the A100 box through the Colab CLI, with the speed pass of the same day (README, "The second round") under
+Run from the A100 box through the Colab CLI, with the speed pass of the same day (dev/rfd4p.md, "The second round") under
 both arms. The L4 session was reclaimed after its timing rounds, so the L4 has timings only.
 
 - **B1 (library semantics), L4:** `store4 bytes decode: 1 2 3 4`; relRMS against `scale*relu(aAB+b)` 0.0263 at both

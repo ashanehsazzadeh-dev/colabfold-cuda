@@ -24,9 +24,11 @@ notebook fold through them. This repository also stands alone.
 | `grad/train-protenix` | Protenix's own training recipe (its losses held to Protenix's, its crop) for protenix2 | [`grad/`](grad/README.md) |
 | | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library) | [`plm/`](plm/README.md) |
 | | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
+| | The development notes of each port: what was measured, tried and not taken, and what is open | [`dev/`](dev/README.md) |
 
 The commands are built into the top of the checkout. Each folder holds a port's source, its gate (`gate.py`) and
-its README, which is the full reference: every option, what each model takes, and how it was checked.
+its README, which is the user reference: every option, what each model takes, its outputs, and how it was checked.
+The development notes - what was measured, tried and not taken - are in `dev/<port>.md`.
 
 ## What you need
 
@@ -88,7 +90,7 @@ research:
 
 ## Is it right? The gates
 
-Every port is held to its reference, stage by stage, as its README records. Each port also has a regression gate:
+Every port is held to its reference, stage by stage, as its README and its development notes in `dev/` record. Each port also has a regression gate:
 it folds a fixed set of cases, scores them against the deposited crystal structures in `fixtures/`, and holds each
 to a recorded baseline.
 

@@ -2,7 +2,7 @@
 # Timing of one FP8 switch, on against off, interleaved (on off on off) at each length: an unconditioned monomer,
 # 60 steps, --fast, two designs a run (the second is the warm one; the last "sampling" line is reported).
 #   bash rfd4p/bench/ab.sh [--int8=<bundle>] [the off arm's flag, default --no-fp8] [lengths, default "128 256 512"]
-# --int8=<bundle> names the bundle (default ~/.cache/localfold/model-rfd4p-int8). See rfd4p/FP8-HANDOFF.md.
+# --int8=<bundle> names the bundle (default ~/.cache/localfold/model-rfd4p-int8). See dev/rfd4p-fp8-handoff.md.
 set -u
 here="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$here"
 int8="$HOME/.cache/localfold/model-rfd4p-int8"; words=()

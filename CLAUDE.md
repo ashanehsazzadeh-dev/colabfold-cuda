@@ -1,12 +1,14 @@
 # Working on colabfold-cuda
 
-The native CUDA ports, split out of LocalFold (2026-11-10) with their history. Each port's README is its reference;
-this file is how to work here and the traps that cost time more than once.
+The native CUDA ports, split out of LocalFold (2026-11-10) with their history. Each port's README is its user
+reference and `dev/<port>.md` its development notes (what was measured, tried and not taken); this file is how to
+work here and the traps that cost time more than once.
 
 ## The rules of this repository
 
 - **One binary a model, at the top:** `bash build.sh` writes `./cf-af3`, `./cf-af2`, `./cf-ef2`, `./cf-bioemu2`,
-  `./cf-rfd4p`, `./cf-msap`. A folder holds a port's source, its `gate.py` and its README.
+  `./cf-rfd4p`, `./cf-msap`. A folder holds a port's source, its `gate.py` and its README; its development notes
+  are `dev/<port>.md`.
 - **No JavaScript; Python only for gates and tools.** The JavaScript a port is compared against is LocalFold's
   (`tools/native-ref/`, `npm run test:featurise` there, and RFD4-Proteina's byte-for-byte gate on its
   `opus-55-opt`); `rfd4p/gate.py` here folds RFD4-Proteina natively.
@@ -48,8 +50,8 @@ will run on, and keep the library where it wins (dev/af2.md, "What hand-written 
 
 🔴 **AND COLAB COMPILES THE NATIVE PORTS WITH CUDA 13; THIS BOX HAS 12.2.** A construct one accepts the other can
 misread without a word: an `else` followed directly by `#pragma unroll` compiled cleanly here and, built on a Colab
-T4, made an ablation arm read 6.8x faster than the kernel - past the T4's peak - until it was braced (af3's
-README, the T4 research). Brace every `if constexpr`/`else` body that a pragma opens, compile for sm_75 here before
+T4, made an ablation arm read 6.8x faster than the kernel - past the T4's peak - until it was braced (dev/af3.md,
+the T4 research). Brace every `if constexpr`/`else` body that a pragma opens, compile for sm_75 here before
 a T4 round, and treat a number past the hardware's peak as a broken measurement, never a discovery. 🔴 **AND IT
 BREAKS THE OTHER WAY TOO**: a braceless `if constexpr (WQ == 1)` over a `for` in `gridOutK` was compiled by THIS box's
 12.2 as though the NEXT loop were inside it as well, so the T4 path rehearsed here (`--emulate-cc=75`, since removed) never
