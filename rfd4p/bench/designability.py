@@ -10,7 +10,7 @@ The arms: --arm-flag= names the flag the "off" arm adds (default --no-fp8, every
 whatever else the card takes in FP8). Bundles, each a flag: --int8= (~/.cache/localfold/model-rfd4p-int8),
 --ef2-trunk= (~/.cache/localfold/af3am-esmfold2_fast), --ef2-tower= (~/.cache/localfold/af3am-esmc) - af3-any-model's
 blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
-Written on the DGX Spark (2026-11-13); see rfd4p/FP8-HANDOFF.md.
+Written on the DGX Spark (2026-11-13); see dev/rfd4p-fp8-handoff.md.
 """
 import argparse, glob, os, re, subprocess, sys, time
 import numpy as np

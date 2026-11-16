@@ -18,25 +18,31 @@ Every module but the outer product, the input embeddings and the heads is one ES
 - the triangle projections interleaved;
 - the incoming triangle's a and b swapped, because its contraction is Σₖ a[k,i] b[k,j] where ESMFold2's is Σₖ a[k,j] b[k,i].
 
+The development notes - the cheaper Jacobians measured and not taken, and what the fast path does - are in
+[`dev/msap.md`](../dev/msap.md).
+
 ## Use
 
 ```
 bash build.sh msap                                  # ./cf-msap
-~/venv_msap/bin/python tools/export_msap.py              # msap/weights (needs torch; the checkpoint is fetched
-                                                         #   by MSAPairformer.from_pretrained(weights_dir=~/msap/weights))
-./cf-msap --a3m=x.a3m --out=x/            # x/cb_contacts.npy, confind_contacts.npy [L][L],
-                                                         #   logits.npy [L][26], subsample.a3m
+./cf-msap --a3m=x.a3m --out=x/                      # x/cb_contacts.npy, confind_contacts.npy [L][L],
+                                                    #   logits.npy [L][26], subsample.a3m
 ```
+
+The weights are not fetched: export them from the authors' release with LocalFold's `tools/export_msap.py` (it needs
+torch; the checkpoint is fetched by `MSAPairformer.from_pretrained`), and name the directory with `--weights=<dir>`
+(by default `weights/` beside the binary). `./cf-msap` with no arguments prints every option.
 
 Options:
 - `--chain-breaks=i,j` gives the residue each chain after the first starts at. A ColabFold `#len1,len2` header gives them too. The token index is shifted by 100 from each break on, as the reference does.
 - `--embeddings` adds `query.npy` [L][464] (the final MSA's query row) and `pair.npy` [L][L][256].
-- `--contacts-only` stops after layer 18: the same contacts, about 15% faster.
+- `--contacts-only` stops after layer 18: the same contacts, about 15% faster (no logits, no embeddings).
 - `--depth=N` sets the subsample's depth (default 512, the reference's).
 - `--cov=70 --qid=15` set the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P.
 - `--no-query-bias` uses uniform sequence weights in the outer product (the reference's `turn_off_query_biasing`).
 - `seq_weights.npy` [layers][S] holds the outer product's sequence weights, rows in `subsample.a3m`'s order.
-- `--exact` runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - called `--fast` below, and `--fast` is accepted as every port accepts it. (`--repeat=N`, a timing loop, was removed in 4224eb4; `--f32`, `--exact`'s older name, and `--pair-f32`, the pair alone in f32, were removed in 6809482.)
+- `--exact` runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - called `--fast` below, and `--fast` is accepted as every port accepts it.
+- `--no-fp8` keeps the fast path off FP8 on a card with FP8 tensor instructions (compute capability 8.9 on); `--mem` prints the device memory in use at each phase and `--stages` each stage's time.
 
 ## Conservation and the categorical Jacobian
 
@@ -64,12 +70,6 @@ Against `tools/oracle/dump_msap_variants.py` (the reference on the same `subsamp
 At 261 residues (5CAJ) one pass fills the card, so batching buys nothing: 180 ms a variant at 1, 4 or 16, against the reference's 480 ms. Conservation takes 47 s; conservation plus the CERN Jacobian (1,306 variants) takes 3.9 minutes.
 On 5CAJ against the float32 reference (conservation and the CERN Jacobian), with the pair bf16 at this length: conservation 2.4e-4 (the same argmax at 260 of 261 positions), the Jacobian's contacts 1.3e-2, top-L long-range precision 0.590 both sides.
 
-No cheaper way to the categorical Jacobian survived measurement (5K9P, against all 20 amino acids at depth 512: correlation of the contact maps, and top-L long-range precision, 0.600 for the full Jacobian):
-- **The exact one cannot be shortcut.** One pass already gives a whole slice J[n, a, :, :], so 20·L passes is the floor. A changed query token alters the layer-0 outer product only in pair row and column n, but the triangle multiplications spread it to every pair entry within the same layer, and the nonlinearities admit no superposition. A gradient Jacobian is not the categorical one, and costs as many passes either way.
-- **Pruning rows by their fixed sequence weights does not work.** A row whose weights are negligible in every layer could be dropped exactly up to that mass, but the query-biased weights are diffuse: the 128 heaviest of 512 rows leave 65-75% of the mass behind.
-- **A shallower MSA for the variants hurts.** 256 rows: correlation 0.80, precision 0.507. 128: 0.70, 0.387. 64: 0.52, 0.307.
-- **Masking instead of mutating** (L passes, not 20·L) is poor: 0.47 and 0.240; a gap, 0.24 and 0.107.
-- **Fewer amino acids** is the lever that works. `CERN` (the notebook's): 0.854 and 0.507. `AILKEDRS`: 0.945 and 0.587. `CEKLDRSA`: 0.935 and 0.560. `WGPY`: 0.736 and 0.360. One target, so the choice of eight wants more than one before it is a default.
 
 ## The subsample
 
@@ -106,7 +106,7 @@ The greedy stage does the selecting. A redundancy cut before it is quadratic in 
 | ConFind contacts | 5.7e-7 | 7.7e-4 |
 | logits | 2.1e-7 | 1.4e-4 |
 
-For comparison, the reference's own bfloat16 is 5.3e-3 from its float32 on contacts (1B70).
+For comparison, the reference's own bfloat16 is 5.3e-3 from its float32 on contacts (1B70). With the pair in bf16, as the fast path keeps it, contacts on 5CAJ are 3.2e-3 from the float32 reference.
 
 1BRS A:D, which has two chains with a break, matches as closely: pair init exact, contacts 4.9e-7.
 
@@ -132,19 +132,6 @@ The reference is run in bf16 with cuEquivariance, its README's settings. The tim
 | 512 × 5,115 | 36.0 s, 38.1 GB | out of memory | |
 
 With all but 15 GiB of the card held by another process (a T4's room, though a T4 itself keeps the pair f32), 512 × 3,069 runs in 16.1 s.
-
-What the `--fast` path does (each step's numbers are in its commit message):
-- **The pair is bf16** from its first value to the last layer, as ef2 keeps ESMFold2's (`--pair-f32` kept it f32, until 6809482). Contacts on 5CAJ move 7.8e-4 -> 3.2e-3 from the float32 reference, still inside the reference's own bf16 (5.3e-3).
-- **The MSA transition's SwiGLU is fused into its up-projection** (`swiglu.cuh`). It is a GEMM shaped as cuBLAS's own kernel for this product, the gate applied in registers; the 3,712-wide intermediate never reaches memory. 133,632 rows: 2.61 ms against cuBLASLt plus the SwiGLU pass's 3.61.
-- **The pair-weighted averaging's per-head sum is one GEMM a head** (`pwaHeadK`). It reads the values in place and gates them on the way out, at 149 TFLOPS where cuBLAS's per-(sequence, head) form ran 35. Values and gates come from one GEMM.
-- **The query-biased outer product:**
-  - k, left and right come from one f16 GEMM;
-  - the scores LayerNorm k's halves on the fly;
-  - the contraction reads both operands as they lie, a block of rows i at a time;
-  - its projection, SwiGLU and residual are one kernel reading the product in place (`opmProjectK`).
-- **Weights:** the MSA side's f32 weights are dropped after their f16 copies are made (338 MB).
-- **Scratch:** the MSA side's scratch is given back before a short card's pair block, whose blocked triangle wants a whole operand plane (13.4 GB at 5,115).
-- **Tried and not taken:** the transition in chunks small enough to stay in L2 (the GEMMs lose more than the cache gains).
 
 The pair block (two triangle multiplications and a transition) is ef2's, unchanged. It is 21% of a 261-residue pass and 44% at 1,023.
 

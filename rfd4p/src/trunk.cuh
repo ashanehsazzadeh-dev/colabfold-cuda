@@ -351,7 +351,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // the fused projection 213 us where it is ~55 - so a 127-token generation was 1.85 s on an A100 beside 128
   // tokens' 1.38 (now 1.34 and 1.27). The norms that feed those GEMMs are allocated 16 rows long, the gating and
   // the contraction follow the stride, and what lands in the pad rows is never read. (cuBLASLt's FP8 GEMMs refuse
-  // such a row count outright - "no algorithm" - which is how this was found: FP8-HANDOFF.md.) An odd token count
+  // such a row count outright - "no algorithm" - which is how this was found: dev/rfd4p-fp8-handoff.md.) An odd token count
   // still pays ~4% in the contraction, whose n x n planes have an odd leading dimension.
   size_t ps = rows;
   if constexpr (FOLD) { if (cZ == 384 || cZ == 256) ps = (rows + 15) / 16 * 16; }

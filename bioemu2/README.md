@@ -21,6 +21,9 @@ It runs:
 There is **no confidence head** in this checkpoint: the PDB's B-factors are zero and the confidence files carry
 `null` pLDDT, PAE and pTM (and say why) beside the contact probabilities.
 
+The development notes - how it is made fast, the int8 blob's check, what is not done - are in
+[`dev/bioemu2.md`](../dev/bioemu2.md).
+
 ## Use
 
 ```
@@ -29,13 +32,15 @@ bash build.sh bioemu2                     # the binary for this GPU
 ./cf-bioemu2 --out=out.pdb --sequence=GWSTELEKHREEL... --samples=8 --steps=200 --seed=3
 ```
 
-It featurises into a scratch directory and folds (on the fast path unless `--exact`); the int8 weights (490 MB) are fetched once into
-`~/.cache/localfold/af3am-bioemu2` (`cpp/featurise/fetch-weights bioemu2`, pinned in fetch.h) unless `--weights=<dir>`
-names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle).
+It featurises in the same process and folds (on the fast path unless `--exact`); the int8 weights (490 MB) are
+fetched once into `~/.cache/localfold/af3am-bioemu2` (`cpp/featurise/fetch-weights bioemu2`, pinned in fetch.h), or
+under `--weights-dir=<dir>`. `./cf-bioemu2 --help` lists every flag.
 
 | input flag (the native featuriser's) | |
 |---|---|
 | `--job=<json>` / `--sequence=A:B` | an AlphaFold 3 job (protein, RNA, DNA, CCD and SMILES ligands, modified residues, declared bonds, inline MSAs) |
+| `--a3m=<a.a3m>[,<b.a3m>]`, `--paired-a3m=<...>` | an alignment, merged over the protein chains or one a chain, and the paired rows of a complex |
+| `--ccd=<components.cif>`, `--ccd-dir=<dir>` | read CCD components from a local dictionary; where components fetched from the RCSB are cached |
 | `--mode=equilibrium` | sample the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
 | `--contacts=<json>` | contact conditioning, BioEmu2's `Contact` form (`[{"token1": {"asym_id", "res_id"[, "atom_name"]}, "token2": ..., "max_distance"}]`; a named atom must be a token's centre) |
 | `--propagate-from=<pdb\|cif> --lag-ns=1 --propagation-steps=N` | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |
@@ -46,11 +51,21 @@ names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle)
 | `--steps=N` | 200 | sampler steps (at least 2) |
 | `--seed=N` | 0 | this port's own draws (a seeded mt19937 per sample): a different sample from the reference's |
 | `--step-scale=S` | the mode's | |
+| `--passes=N` | 4 | trunk passes |
 | `--exact` | off | float32 throughout - the oracle's arm; the default is the fast path (f16/bf16 tensor cores; `--fast` is still accepted) |
-| `--serve=<dir>` | | stay resident (common.cuh's serveJobs), each `<id>.job` an input dir and flags |
-| `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers; the steered three read the input's steering tables (featurised with `--steering`) |
+| `--no-fp8` | off | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
+| `--mem` | off | device memory in use at each phase, and the largest scratch buffers |
+| `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers; the steered three read the input's steering tables, which the featuriser writes when one is chosen (not with a propagation) |
 | `--potentials=<yaml>` | the vendor's | steering potentials, as the vendor's flag |
-| `--oracle=<dir>` | | `oracle_input.py`'s conversion of a reference dump: every stage's relRMS |
+| `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
+
+The binary also folds an already featurised directory, `./cf-bioemu2 <input dir> --weights=<dir>`, where `--weights=`
+names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle) and:
+
+| | |
+|---|---|
+| `--serve=<dir>` | stay resident (common.cuh's serveJobs), each `<id>.job` an input dir and flags |
+| `--oracle=<dir>` | `oracle_input.py`'s conversion of a reference dump: every stage's relRMS |
 
 Outputs for `--out=fold.pdb`: `fold.pdb` (sample 0), `fold_sample-<k>.pdb`, `fold_confidences.json` (contact
 probabilities, token chain/residue ids, null confidences), `fold_summary_confidences.json`.
@@ -71,31 +86,8 @@ reference's own. Worst stage relRMS on the float32 blob:
 | 6MRR equilibrium, two contacts | 2.1e-6 | 3.2e-3 |
 | heteromer (156 tokens, 41 paired MSA rows; one pass) | 1.6e-6 | 1.7e-3 |
 
-The int8 blob decodes to af3-any-model's own dequantised values (`--compare-weights=<float32 dir>`, removed in 6809482: the worst
-tensor's relRMS against float32 is 9.544e-3 on both sides, to four digits), so the int8 fold's residual - trunk
-5e-3 to 7e-3, distogram 2.7e-2, denoiser 2.4e-2 at sigma 160 - is the quantisation, not this port. 🔴 A denoiser
-output is compared over the REAL atoms: a padding atom's coordinates are undefined on both sides (under f16 its
-state saturates where the reference's grows).
-
-## How it is made fast
-
-Two of these run in both paths, because they leave the arithmetic unchanged - the batching of samples and the
-four-lane window attention; the other two are what `--fast` adds (f16/bf16 tensor cores and ef2's fused trunk kernels).
-
-- **The samples go through each denoiser call together (both paths)**, and everything that depends on sigma alone - the single
-  conditioning and every layer's conditioning projections, the atom side's too - is computed once a call on the T
-  token rows: the atom stream is conditioned on its token's row broadcast to atoms, so its `cond_2` is the same for
-  every atom of a token and every sample (an atom row reads it through a map; a padding atom reads a zero row, as the
-  reference conditions it). Exact: the float32 oracle is unchanged by it.
-- **The trunk's pair track is ef2's** (`--fast`) fused 256-channel kernels (`triangle256` / `transition256`, the
-  ESMFold2 trunk's), each block's weights re-laid once into ef2's layout (`fasttrunk.cuh`; 🔴 the incoming
-  triangle's a and b swap, because ef2's incoming contraction is `sum_k a[k][j] b[k][i]` and Boltz's
-  `sum_k a[k][i] b[k][j]`): 494 tokens 7.4 -> 1.6 s for four passes.
-- **The denoiser's GEMMs are f16** (`--fast`) on the tensor cores, their inputs written in f16 by the norm or gate before them,
-  fc1 | fc2 one GEMM - except 🔴 **fc3, whose input is a SwiGLU product reaching 1.3e5** (f16 stops at 65,504: the
-  first fold came back NaN), which takes bf16. fc1 | fc2's own outputs peak at 1,059 over a whole fold.
-- The windowed atom attention splits each query's 128 keys over four lanes, merged by shuffles (both paths: the
-  float32 kernel is the same four-lane form).
+The int8 blob decodes to af3-any-model's own dequantised values, so the int8 fold's residual - trunk 5e-3 to 7e-3,
+distogram 2.7e-2, denoiser 2.4e-2 at sigma 160 - is the quantisation, not this port.
 
 ## Timings
 
@@ -107,17 +99,7 @@ The A100 (40 GB SXM4), int8 weights, `--fast`, 5 samples, 200 steps, a process's
 | 255 (2,058), 5CAJ | 40 ms | 569 ms | 49 ms | 6.43 s | 32 ms |
 | 494 (3,740), 1TIM A:B | 41 ms | 1,612 ms | 71 ms | 11.54 s | 58 ms |
 
-The first fold of a process also derives the re-laid trunk weights and the f16 mirrors; a resident `--serve`
-process pays that once (6MRR's trunk 226 -> 100 ms warm, the warm fold byte-identical to the cold one). Without
-`--fast` (float32 everywhere) 494 tokens is trunk 7.4 s and 81 ms a step. At 71 tokens the denoiser keeps the GPU
-~90% busy at ~12 us a kernel - short kernels, not launch gaps - so a CUDA graph would win at most ~10% there.
-
 Fold accuracy, 6MRR from its sequence alone (its crystal, CA RMSD, 5 samples): this port 2.78-3.04 A (mean 2.875,
 int8; 2.80-3.04 / 2.88 on the float32 blob), af3-any-model's own `run_alphafold.py --model bioemu2` 2.88-3.20 A
 (mean 3.06). Bond geometry against the CCD's ideals on the same targets as colab's own samples: ligand + SEP 0.084
 against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 0.052 on both.
-
-## Not done
-
-- The token attention is cuBLAS (per sample, a softmax kernel between): ~10 ms of a 58 ms step at 494 tokens.
-  BioEmu2's token heads are 48 wide, which none of af3's flash kernels take.
