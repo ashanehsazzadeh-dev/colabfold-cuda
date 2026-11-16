@@ -9,7 +9,7 @@ tests on Colab.**
 | | where | state |
 |---|---|---|
 | FP8 pair transition | `main`, `53e1958` | validated on GB10: gate, timing, designability |
-| FP8 triangle projections | branch `rfd4p-fp8-tri-wip`, `df06747` (on top of `53e1958`) | **builds; not validated at all** |
+| FP8 triangle projections | tag `archive/rfd4p-fp8-tri`, `df06747` (on top of `53e1958`) | **builds; not validated at all** |
 | `bench/designability.py` | `rfd4p/bench/` | design → refold with cf-ef2 → scRMSD, switch on against off |
 | `bench/ab.sh` | `rfd4p/bench/` | sampling time, switch on against off, interleaved |
 | `bench/fp8check.cu` | `rfd4p/bench/` | standalone check of the cuBLASLt FP8 epilogue semantics the code relies on |
@@ -59,7 +59,7 @@ Write each result into the report section at the bottom.
 
 ### A. On a card WITHOUT FP8 (A100 or T4): the change must be invisible
 
-1. **Builds everywhere.** Build both `main` and `rfd4p-fp8-tri-wip` for the card, and also with
+1. **Builds everywhere.** Build both `main` and `archive/rfd4p-fp8-tri` for the card, and also with
    `LOCALFOLD_CUDA_ARCHS="75 80 89 90 120" bash build.sh rfd4p`. This compiles the FP8 code for targets the card cannot
    run. Colab's nvcc is CUDA 13, and `fp8.cuh` uses `cuda_fp8.h` and the `__nv_fp8x2_e4m3` packing in `ops.cuh`'s
    `store4`. A build failure on any architecture blocks the change.
@@ -111,7 +111,7 @@ Write each result into the report section at the bottom.
    - **Pass:** the designable count and median scRMSD of "on" are within noise of "off". At n=24, a gap of 2-3 designs
      is noise; a gap of 6 or more is not.
    - If it is borderline, run a second seed (third positional argument) and pool the two runs.
-6. **The WIP triangle, the main open item.** Run `git checkout rfd4p-fp8-tri-wip && bash build.sh rfd4p`, then:
+6. **The WIP triangle, the main open item.** Run `git checkout archive/rfd4p-fp8-tri && bash build.sh rfd4p`, then:
    - **(a)** Run B2's gate with the triangle on (the default) and with `LOCALFOLD_RFD4_TRI_FP8=0`. Same pass rule:
      structural checks only.
      - The triangle has two forms: the long form at 200 tokens and up (rows ≥ 40000), the short form below. Make
@@ -133,7 +133,7 @@ Write each result into the report section at the bottom.
 
 ### Rules
 
-- **Do not merge `rfd4p-fp8-tri-wip` into `main`.** Report, and the user decides.
+- **Do not merge `archive/rfd4p-fp8-tri` into `main`.** Report, and the user decides.
 - Do not `--write` any gate baseline from an FP8 arm.
 - Commit fixes and results to the WIP branch, or to a new branch off `main` for a fix to the shipped transition.
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.

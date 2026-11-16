@@ -224,7 +224,7 @@ Against the CPU reference's stages the `--fast` arm is 1.07e-03 at its worst (it
 costs accuracy; the gate's signatures moved by a few atoms a design, as any reordered sum moves a chaotic sampler,
 and the baseline was re-recorded on this A100.
 
-🔴 **NOT TAKEN: THE FP8 TRIANGLE (branch `rfd4p-fp8-tri-wip`).** Fast on its own (256 tokens 2.28 -> 2.00 s on the
+🔴 **NOT TAKEN: THE FP8 TRIANGLE (tag `archive/rfd4p-fp8-tri`).** Fast on its own (256 tokens 2.28 -> 2.00 s on the
 RTX PRO 6000), but it refused every token count that is not a multiple of four, its designability was never ahead
 of f16's (one seed: 14/24 against 15/24 at 256 tokens, 12/16 against 13/16 at 128), and the third round below beats
 it in f16. `rfd4p/FP8-HANDOFF.md` has the report.
@@ -261,7 +261,7 @@ RTX PRO 6000 (16.35 -> 12.16 and 10.80 -> 8.34 at 512).
   shared family's fused input ran at ~171 TFLOP/s all-in (ESMFold2) where this port's three passes made ~142.
 
 🔴 **AND IT RETIRES THE FP8 TRIANGLE BEFORE IT LANDED.** On the RTX PRO 6000 the f16 fused input beats the e4m3
-projections (branch `rfd4p-fp8-tri-wip`, repaired onto padded planes for the comparison) at every length - 0.74
+projections (tag `archive/rfd4p-fp8-tri`, repaired onto padded planes for the comparison) at every length - 0.74
 against 0.75 s at 128 tokens, 1.97 against 2.00 at 256, 3.04 against 3.33 at 301, **8.34 against 9.49 at 512** -
 with no approximation to answer for. The FP8 pair transition stays (2.19 -> 1.97 at 256 on that card).
 

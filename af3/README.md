@@ -371,7 +371,7 @@ seeds share a stream), so its structure is the same: 5CAJ with its template, sam
 a one-sample run with `--seed=4294967338` are 0.002 A apart, 0.201 A from the crystal each. Five samples' diffusion: **1.33 s against 0.54 s** for
 one,
 `--fast` (f16 trunk and denoiser transformer), `--stages` (per-stage profile),
-`--no-graphs`. `pairformer.cu` is the earlier one-file pairformer prototype and benchmark.
+`--no-graphs`.
 
 ## Accuracy against AF3 (6MRR, f32 bundle)
 
