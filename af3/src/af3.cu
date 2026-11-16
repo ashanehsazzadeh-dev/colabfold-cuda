@@ -1207,6 +1207,8 @@ static int foldMain(int argc, char** argv) {
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
 int main(int argc, char** argv) {
   processSettings(argc, argv);      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
+  // --score-pdb=FILE scores a structure and folds nothing: straight to it, past the job front end (which would ask for a job)
+  for (int i = 1; i < argc; ++i) if (!strncmp(argv[i], "--score-pdb=", 12)) return scorePdbMain(argv[i] + 12);
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
     if (world > 1)

@@ -22,8 +22,8 @@ static std::function<Args(const std::string&)> withAll(const std::vector<std::st
   };
 }
 
-// what each port takes: the short form with no arguments, the whole reference with --help (cuda/<port>/README.md,
-// "Guide", says the same at more length)
+// what each port takes: the short form with no arguments, the whole reference with --help (<port>/README.md says the
+// same at more length)
 static const char* AF3_HELP = R"({cmd} - AlphaFold 3 and the seven models of its lineage, natively: a job in, a structure out.
 
 usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
@@ -37,7 +37,7 @@ fold writes the structure and its confidences.
 MODELS (--model=)
   af3            AlphaFold 3 (default) - Google DeepMind's parameters, academic non-commercial use only: the
                  first download asks you to accept the terms, or pass --accept-model-terms=alphafold3
-  boltz2  chai1  protenix2  intellifold2  rosettafold3  opendde  openbind0
+  boltz2  chai1  protenix2  intellifold2  rosettafold3  opendde  openbind0  mol1
                  (chai1 also downloads ESM2 3B, 2.5 GB)
 
 INPUT
@@ -196,7 +196,8 @@ DIAGNOSTICS
 
 PRECISION
   --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
-                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
+                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32 but for the
+                           attention and transition kernels' (f16)
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
 
@@ -221,7 +222,7 @@ MODELS (--model=)
   ef2-fast-600m        the website's ESMFold2 (default): ESM-C 600M, 129 MB + 224 MB
   ef2-fast-300m        its 300M sibling, 129 MB + 130 MB
   ef2-fast, ef2
-                       the released checkpoints on ESM-C 6B, from local exports only (ef2/README.md)
+                       the released checkpoints on ESM-C 6B, downloaded the first time (ef2/README.md)
 
 INPUT
   --job=<job.json>         an AlphaFold 3 job file: proteins, DNA, RNA, ligands (CCD or SMILES), ions, modified
@@ -318,6 +319,7 @@ FOLD
 OUTPUT (for --out=fold.pdb)
   fold.pdb, fold_sample-<k>.pdb   the samples
   fold_confidences.json           the contact probabilities (AlphaFold 3's layout); pLDDT and PAE null
+  fold_summary_confidences.json   the summary's fields, null: BioEmu2 has no confidence head
 
 DIAGNOSTICS
   --mem                    device memory in use at each phase, and the largest scratch buffers

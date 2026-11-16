@@ -382,7 +382,7 @@ static int foldInput(const Opts& o, bool warm) {
   if (mg::WORLD > 1) mg::release({ "ef2.tok.oh" }, mg::FREE);
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
-    fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see ef2/README.md)\n");
+    fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
     return 1;
   }
   if (check && M.has("o/conf/plddt_per_atom")) {        // the head on the reference's own coordinates
