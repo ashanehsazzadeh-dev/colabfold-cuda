@@ -25,6 +25,15 @@ __global__ void interleaveHalfK(const float* __restrict__ src, half* __restrict_
   int side = swap ? 1 - s : s;
   dst[t] = __float2half(src[((size_t)side * C + ch) * C + k]);
 }
+// ...and in f32, for triangleBlockedEf2 (the blocked form where the fused blocks are not taken), which derives its
+// operands from ef2's f32 "projection" and "gate"
+__global__ void interleaveFloatK(const float* __restrict__ src, float* __restrict__ dst, int C, bool swap) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)C * 2 * C) return;
+  int k = (int)(t / (2 * C)), o = (int)(t % (2 * C)), ch = o >> 1, s = o & 1;
+  int side = swap ? 1 - s : s;
+  dst[t] = src[((size_t)side * C + ch) * C + k];
+}
 // dst[k][o] (in, out) = __float2half(src[o][k]) (out, in), into a column slice [col0, col0 + out) of a row `ld` wide
 __global__ void transposeColsHalfK(const float* __restrict__ src, half* __restrict__ dst, int out, int in, int ld, int col0) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -120,6 +129,16 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
       if (FUSED256 && T >= FUSED256_MIN_TOKENS && fused256Fits() && bf16Mma()) {
         triangleBlockedFusedEf2(z, nullptr, T, C, Tn, outgoing);
       } else {
+        // (the plain blocked form - fewer than FUSED256_MIN_TOKENS tokens, or no bf16 tensor instructions - reads the
+        // f32 interleaved projection and gate, which ef2Triangle derives only in f16: without them W() refused the
+        // fold at "model has no f/be2/.../gate", a 6MRR under --big)
+        const char* names[2][2] = {{"projection", "p_in/weight"}, {"gate", "g_in/weight"}};
+        for (auto& [name, src] : names) {
+          if (WF.count("f/" + Tn + name)) continue;
+          float* d = wpool<float>((size_t)C * 2 * C);
+          interleaveFloatK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(PL(p + src, l), d, C, !outgoing);
+          deviceWeight("f/" + Tn + name, d, (size_t)C * 2 * C);
+        }
         triangleBlockedEf2(z, nullptr, T, C, Tn, outgoing);
       }
       return;
