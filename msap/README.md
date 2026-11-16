@@ -36,7 +36,7 @@ Options:
 - `--cov=70 --qid=15` set the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P.
 - `--no-query-bias` uses uniform sequence weights in the outer product (the reference's `turn_off_query_biasing`).
 - `seq_weights.npy` [layers][S] holds the outer product's sequence weights, rows in `subsample.a3m`'s order.
-- `--exact` runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - called `--fast` below. (`--f32`, `--exact`'s older name, and `--pair-f32`, the pair alone in f32, were removed in 6809482.)
+- `--exact` runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - called `--fast` below, and `--fast` is accepted as every port accepts it. (`--repeat=N`, a timing loop, was removed in PURGED-R4; `--f32`, `--exact`'s older name, and `--pair-f32`, the pair alone in f32, were removed in 6809482.)
 
 ## Conservation and the categorical Jacobian
 

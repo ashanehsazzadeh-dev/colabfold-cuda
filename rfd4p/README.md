@@ -121,6 +121,9 @@ columns that move and the 30 distance bins, which is what `webgpu/rfd4p/generate
 
 ### A trunk pass, by itself
 
+(The per-pass numbers here and in "How it scales" were taken with the binary's `--repeat=N` timing loop and
+`--recycles=N` override, both removed in PURGED-R4 with `--no-insertion`; they stay as measured.)
+
 A trunk pass at 100 tokens and 6 recycles, on this A100, against PyTorch on the same card and the
 **same captured batch** — hooked out of a real `rfd4-generate` run, so it is their own featurised
 input and their own 6 cycles, not something built here:

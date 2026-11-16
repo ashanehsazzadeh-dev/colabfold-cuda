@@ -125,13 +125,17 @@ is the model's own.
   complex. **It sends your sequences to api.colabfold.com**, which is why it is a flag. The alignment is kept
   beside the structure as `<out>.a3m`, so a second fold can reuse it with `--a3m=`.
 - `--a3m=<a.a3m>[,<b.a3m>]` - one per protein chain; `--paired-a3m=` for a complex's paired rows.
-- `--max-msa=1024` - rows kept.
+- `--max-msa=1024` - the rows a trunk pass reads, drawn afresh each pass from the whole alignment; at most 1024
+  (AlphaFold 3's `num_msa`, which every model of its lineage keeps), and a larger value is refused rather than capped.
 
 **Templates** (up to four slots):
 - `--template=<file>:<chain>[@<query chain>]` - a PDB or mmCIF structure aligned to a query chain (0-based, 0 when
   absent); `+` joins parts into one slot spanning several chains, `,` separates slots. Example:
   `--template=1brs.pdb:A@0+1brs.pdb:D@1` gives one slot over both chains of a complex.
 - `--search-templates` - each protein chain's best four hits from the same MMseqs2 search, fetched and aligned.
+- `--template-search-chains=0,1` - with `--search`: each listed chain's best hit, every chain's in one slot.
+- `--no-span-chains` - a `+`-joined slot's chains masked from each other (by default it speaks across them: one
+  structure's interface).
 
 ### Fold options
 
@@ -148,6 +152,11 @@ is the model's own.
 | `--af3-defaults` | | AlphaFold 3's own run settings: 10 recycles, 5 samples |
 | `--frames=<dir>` | | every intermediate result as it lands (below) |
 | `--save-embeddings`, `--save-distogram` | | what AlphaFold 3's flags of the same names write |
+| `--motif=<file>`, `--motif-until=<A>` | | motif inpainting on the answer: each diffusion step's denoised estimate has the listed atoms put at their target coordinates, the target first fitted rigidly onto the estimate's own atoms (so the motif keeps its shape and the fold chooses where it sits); lines `<token> <atom> <x> <y> <z>`, a token 0-based or `-<asym id>` for a whole chain (a ligand's atoms by name), three at least. `--motif-until` stops it below that noise level, so the last steps are the model's own |
+| `--chai-second-order` | | chai-1's two denoiser calls a step (chai-lab's own sampler) |
+| `--gpus=N\|all` | 1 | one fold across several GPUs ("Several GPUs on one fold" below) - one job at a time |
+| `--memory=<GB>` | the card | the device memory the fold may hold: the big-input paths take over sooner |
+| `--mem`, `--stages`, `--profile` | | device memory at each phase; each stage's time; the GPU's busiest kernels (CUPTI) |
 | `--no-fp8` | | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 
 ### Output
@@ -222,16 +231,16 @@ does (5CAJ: its own chain B found, 1.864 A with the alignment - a crystal templa
 alignment moves this target little: chain A by hand gives 1.836, and 0.289 without the alignment).
 Both send the sequences to api.colabfold.com, so they are flags, never defaults.
 
-`fold` builds `cf-af3` if it is missing, reads the model's weights as published - **af3-any-model's
+`./cf-af3` (`bash build.sh af3` builds it) reads the model's weights as published - **af3-any-model's
 own int8 blob** for all eight (`af3am-<model>/`, fetched once by `cpp/featurise/fetch-weights
 <model>` from huggingface.co/sokrypton/af3-any-model, the files its JAX backend reads), with
 its codes decoded on the device and a weight walk naming each tensor's slice of it (below).
 **AlphaFold 3's are Google DeepMind's parameters, hosted for academic, non-commercial use under its
 [AF3 terms](https://github.com/google-deepmind/alphafold3/blob/main/WEIGHTS_TERMS_OF_USE.md)**: the
 first fetch asks you to accept them, or `LOCALFOLD_ACCEPT_MODEL_TERMS=alphafold3` says you have (the
-CUDA worker sets it, the page having asked). Then `fold` featurises the input with the **native featuriser**
-(`cpp/featurise/af3-featurise`, below) into a temporary directory (10-200 ms, while `af3` starts) and folds it
-(`--fold`, on the fast path); everything after `--` goes to `af3`. **No JavaScript runs anywhere on that path.** An alignment keeps a seeded 1024 of its rows, AF3's own `num_msa`
+CUDA worker sets it, the page having asked). Then it featurises the input with the **native featuriser**
+(`cpp/featurise/af3-featurise`'s code, linked in, below) into a temporary directory, on a thread while CUDA starts
+(10-200 ms), and folds it on the fast path (`--exact` for float32). **No JavaScript runs anywhere on that path.** An alignment keeps a seeded 1024 of its rows, AF3's own `num_msa`
 (`--max-msa=N` to change it: 512 is 3.6% less trunk on 5CAJ's 7907-row search, pLDDT 95.08
 against 95.20). A job JSON to a PDB is 1.5 s of wall clock (KRAS with sotorasib), 6MRR from
 its sequence 1.0 s, 5CAJ with its alignment 1.7 s. By hand:
@@ -243,8 +252,10 @@ cpp/featurise/af3-featurise in --no-weights --family=af3 --job=<job.json>   # or
 python3 af3/score.py fold.pdb fixtures/5caj-crystal.pdb A
 ```
 
-The float32 path's stage-by-stage oracles (`--oracle=`) want the reference's dumps and float32 weights, which are
-LocalFold's tooling (its `cuda/af3/export-model.mjs`) and not published.
+The float32 path's stage-by-stage oracles are entries of the input directory itself (`oracle.*`), which `cf-af3`
+checks every seam of as it folds - the trunk's on its first pass, the denoiser, the confidence head, OpenDDE's
+structural stage. Writing them wants the reference's dumps and float32 weights, which are LocalFold's tooling (its
+`cuda/af3/export-model.mjs --oracle`) and not published.
 
 🔴 **NO MAP FILE: THE WEIGHTS ARE WALKED FROM THE BUNDLE** (cpp/featurise/af3_weights.h, the port of
 shared/af3/weights/weights.js and diffusion-weights.js, with the dialect table generated from
@@ -348,7 +359,7 @@ do, as NumPy files beside the structure: `<stem>_single_embeddings.npy` (tokens 
 `run_alphafold.py` does - where the command sets neither; the plain defaults are the page's (3
 recycles, 1 sample). Warm, with them: 6MRR 0.73 s (trunk 197 ms, five samples' diffusion 489),
 261 tokens 2.69 s (1.20 + 1.20).
-`--fold` options: `--steps=200 --recycles=3 --seed=42 --folds=N` (N warm repeats), `--seeds=a,b,c`
+`--fold` options (`--fold` itself is accepted and changes nothing: every run folds): `--steps=200 --recycles=3 --seed=42`, `--seeds=a,b,c`
 (every seed, as AF3 runs a job's modelSeeds - a job's list is used when no seed is given; one trunk
 serves them all, its features not depending on the seed, and every (seed, sample) goes through the
 denoiser in one batch of up to ten: three seeds of two samples 1.69 -> 1.02 s of diffusion on
@@ -375,8 +386,13 @@ one-sample run seeded s + k 2^32 draws (sample 0 is the seed's own run; no two s
 seeds share a stream), so its structure is the same: 5CAJ with its template, sample 1 of seed 42 and
 a one-sample run with `--seed=4294967338` are 0.002 A apart, 0.201 A from the crystal each. Five samples' diffusion: **1.33 s against 0.54 s** for
 one,
-`--fast` (f16 trunk and denoiser transformer), `--stages` (per-stage profile),
-`--no-graphs`.
+`--exact` (float32 throughout; `--fast`, the default, is accepted), `--stages` (per-stage profile).
+
+Removed in PURGED-R4, with everything only they reached: the benchmarks `--bench-ops`, `--bench-grid`,
+`--bench-grid16`, `--bench-tri` and `--bench-trans` (af3/src/benchops.cuh), `--repeat=N` and the trunk-only mode a
+run without `--fold` was, `--folds=N`, and the control arms `--msa-draw=`, `--msa=N` (the featuriser's `--max-msa` is
+the knob), `--no-graphs` and `--weights=` (a float32 export nothing here writes). Every number below measured with one
+of them stays as it was measured; to repeat one, check out a commit before PURGED-R4.
 
 ## Accuracy against AF3 (6MRR, f32 bundle)
 
@@ -635,7 +651,9 @@ a command, of which the fold is
 `./cf-af3 --serve=<dir> [--model=<model>]` stays up with that model's weights on the device and every kernel and
 cuBLAS plan warm (it writes `<dir>/model` and `<dir>/pid`; stop it with Ctrl-C or a signal). Each
 `./cf-af3 --server=<dir> --job=... --out=...` then featurises its input for the server's model and hands it over as a
-job (per-job `--samples`, `--steps`, `--recycles`, `--seed`; `--out` and `--frames` made absolute), waits, prints the
+job (per-job `--samples`, `--steps`, `--recycles`, `--seed(s)`, the sampler's, `--af3-defaults`, `--recycle-tolerance`,
+`--save-*`, `--chai-second-order`, `--motif`; `--out`, `--frames` and `--motif` made absolute; any other flag, and a
+precision that is not the server's, refused by name), waits, prints the
 server's output and exits with its status - 6MRR 0.46-0.52 s a command, against ~1.5 s starting both each time. The
 outputs are byte-identical either way; it refuses a server that has stopped, nothing serving, or another model.
 
@@ -1764,11 +1782,11 @@ On the box, after the run below: the 2,964-token fold with `LOCALFOLD_MG_FOLD_TR
 
 On the box: `sudo nvidia-smi -pm 1` first (persistence mode - run5's
 start-up, outside the fold's own clock, grew 6.0 -> 10.0 s from one GPU to eight, the likeliest cause each GPU's cold
-initialisation), then `python3 tools/check-multigpu.py --sizes=4,12,24 --big=41 --sim --times` (correctness on 1 vs 8, scaling
-over 1/2/4/8, the 10,127-token fold; `--sim` adds each size as one simulated rank of N on one of the box's GPUs - through
-the binary's `--mg-simulate`, removed in 6809482 - so the
-measured fold minus it IS the interconnect's cost, size by size; `--times` the phases past the trunk), and `--full` for
-the default 3 recycles and 200 steps. (Ranks SHARING one GPU - `--gpu-map=0,0`, how this box checked correctness until 6809482 removed it - fenced on the
+initialisation), then LocalFold's `python3 tools/check-multigpu.py --sizes=4,12,24 --big=41 --sim --times` (correctness on 1 vs 8,
+scaling over 1/2/4/8, the 10,127-token fold; `--sim` added each size as one simulated rank of N on one of the box's
+GPUs, so the measured fold minus it WAS the interconnect's cost, size by size; `--times` the phases past the trunk),
+and `--full` for the default 3 recycles and 200 steps. That was the recipe on 2026-10-10 and is history: the tool is
+not in this repository, and the binary's `--mg-simulate` and `--mg-times` it drove were removed in 6809482. (Ranks SHARING one GPU - `--gpu-map=0,0`, how this box checked correctness until 6809482 removed it - fenced on the
 host: a fence waiting in a kernel would hold the card while the peer it waits for needs it, and two contexts on one
 card take turns by time slice - a 3-rank trunk was 14.4 s against 0.4. `LOCALFOLD_MG_DEVICE_FENCES=1` kept them on
 the device there, to check them - arm removed in 40aeaf6.) `--mg-times` printed

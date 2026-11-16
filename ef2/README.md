@@ -154,7 +154,7 @@ The input options are af3's exporter's, resolved the same way:
 All nine of AlphaFold 3's loadable example jobs fold. On the covalent KRAS/sotorasib job, Cys12 SG to
 the ligand's C25 is 1.73 Å: bonded, through the declared bond.
 
-`fold` builds `cf-ef2` if it is missing and reads the page's own published bundles as they are - the int5
+`./cf-ef2` (`bash build.sh ef2` builds it) reads the page's own published bundles as they are - the int5
 trunk and the int3 ESM-C, fetched once by `cpp/featurise/fetch-weights` from their Hugging Face remotes, 0.35 GB:
 their codes go to the device and are decoded there (af3's `Model::loadBundle`; bit-identical to
 decoding them on the host, and the load is 127 against 241 ms for the float32 file).
@@ -162,9 +162,10 @@ decoding them on the host, and the load is 127 against 241 ms for the float32 fi
 The quantisation costs accuracy, measured on the gate's cases: 6MRR 0.84 -> 1.42 A (pLDDT 78.3 -> 77.2),
 1BRS 0.53 -> 0.92 A, ligand bonds 0.047 -> 0.115 A rms, nucleic 0.036 -> 0.063, KRAS pLDDT 88.1 -> 83.7
 with the covalent SG-C25 still bonded (1.79 A). The float32 export (`export_weights.mjs`, 2.9 GB, from
-the unpublished float32 bundles) is what the oracle checks below use, through `cf-ef2 --weights=`. It then starts `cf-ef2` while the input is exported. `esmfold2`
-uploads the weights and, during the upload, warms up on a synthetic input of up to 96 tokens. It folds
-with `--fast`; flags after `--` go to `cf-ef2` (`--seed=`, `--steps=`, `--inputs-window=`).
+the unpublished float32 bundles) is what the oracle checks below use, through `cf-ef2 --weights=`. `./cf-ef2
+--sequence=...` (or `--job=`) featurises in its own process on a thread while CUDA starts, uploads the weights and,
+during the upload, warms up on a synthetic input of up to 96 tokens; it folds on the fast path (`--exact` for float32)
+and takes the fold's flags beside the input's (`--seed=`, `--steps=`, `--inputs-window=`).
 
 The weights come from two float32 bundles: `model-esmc-600m-f32`, and `model-esmfold2-conf-f32`.
 The second is biohub's trunk plus Synthyra's head:

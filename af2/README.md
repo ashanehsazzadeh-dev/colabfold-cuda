@@ -156,7 +156,7 @@ api.colabfold.com, so it is a flag, never a default.
 
 `--model` is `model_1_ptm` (default) or `model_1_multimer_v3`, the two the page publishes whole
 (models 2-5 are published as int3 deltas on them: `af2 --bundle=../../model --delta=../../model-mono-3-delta
-` reads one as the page does, bit-exact against shared/bundles/delta-tensor-store.js), and `fold` folds with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
+` reads one as the page does, bit-exact against shared/bundles/delta-tensor-store.js), and `./cf-af2` folds with the page's own weights: the int5 bundle (`model/`, `model-multimer/`, fetched
 once by `cpp/featurise/fetch-weights`), read as it is - its codes decoded on the device - through a
 WEIGHT WALK (cpp/featurise/af2_weights.h): the bundle's manifest names every tensor by its AlphaFold
 parameter path, and the walk derives from those names and shapes which strided parts of which bundle
@@ -176,8 +176,8 @@ added by `tools/append_template_single.py` without touching a published shard - 
 section scopes had missed them): 5CAJ with its own crystal is 0.217 A / pLDDT 97.22 against
 DeepMind float32's 0.205 / 97.4, and 2.531 / 74.5 without them. The int5
 cost elsewhere is small - 6MRR 1.900 A / 84.58 against 1.882 / 85.17. Input flags (`--recycles`,
-default 3, `--max-msa` 512, `--max-extra` 1024, `--seed`) go to the exporter. Flags after `--` go
-to `af2`, which `fold` runs with `--fast`.
+default 3, `--max-msa` 512, `--max-extra` 1024, `--seed`) go to the featuriser and the rest to the fold, which
+runs on the fast path unless `--exact` is given.
 
 ## What it computes
 
@@ -606,7 +606,8 @@ a pass at any length. The old rule (8 passes) captured at pass 1, on the critica
 instantiate) now runs right after pass 0 is launched, while the GPU runs it; a shape the process has not folded runs
 pass 0 slowly on the host (its scratch grows), so it captures during pass 1 instead, one replay fewer. The warm-up fold
 captures and drops one graph. A100, resident server, 4 passes at 508:1024, two interleaved rounds (new = the process's
-first fold at that shape, repeat = the median of the next three), PDBs byte-identical to `--no-graphs`:
+first fold at that shape, repeat = the median of the next three), PDBs byte-identical to `--no-graphs` (every pass
+launched; the arm was removed in PURGED-R4):
 
 | | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
 |---|---:|---:|---:|---:|
