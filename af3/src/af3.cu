@@ -105,8 +105,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) recycleTolerance = atof(argv[i] + 20);   // angstroms; 0 off
     else if (!strncmp(argv[i], "--samples=", 10)) samples = atoi(argv[i] + 10);
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
-    else if (!strcmp(argv[i], "--flow")) { fprintf(stderr, "--flow: Flow was removed - every fold samples with diffusion (docs/AF3.md, \"Flow removed\")\n"); return 1; }
-    else if (diffusionFlag(argv[i], diffusion)) {}                 // --schedule=, --update=, --no-churn (sampler.cuh)
+    else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
     else if (!strcmp(argv[i], "--save-embeddings")) saveEmbeddings = true;
@@ -1147,8 +1146,7 @@ static int foldMain(int argc, char** argv) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { samples = atoi(f.c_str() + 10); setS = true; }
         else if (!f.compare(0, 8, "--steps=")) steps = atoi(f.c_str() + 8);
-        else if (f == "--flow") { fprintf(stderr, "--flow: Flow was removed (docs/AF3.md, \"Flow removed\")\n"); return 1; }
-        else if (diffusionFlag(f.c_str(), diffusion)) {}
+        else if (int r = diffusionFlag(f.c_str(), diffusion)) { if (r < 0) return 1; }
         else if (!f.compare(0, 12, "--sigma-max=")) SAMPLER_SIGMA_MAX = atof(f.c_str() + 12);
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
         else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }

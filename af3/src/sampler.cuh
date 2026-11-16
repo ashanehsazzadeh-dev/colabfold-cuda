@@ -333,34 +333,36 @@ struct DiffusionOptions {
   std::string motifFile; double motifUntil = 0;
   std::vector<int> motifSlots; std::vector<float> motifXyz;
 };
-// a DiffusionOptions flag, read into `o`; false for any other flag (an unknown value is refused by name)
-inline bool diffusionFlag(const char* f, DiffusionOptions& o) {
+// a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
+// caller fails the fold, or on a server the job, never the process
+inline int diffusionFlag(const char* f, DiffusionOptions& o) {
+  bool bad = false;
   auto value = [&](const char* name, const char* a, const char* b, bool& set) {
     const size_t n = strlen(name);
     if (strncmp(f, name, n)) return false;
     if (!strcmp(f + n, a)) set = false; else if (!strcmp(f + n, b)) set = true;
-    else { fprintf(stderr, "%s takes %s or %s, not %s\n", name, a, b, f + n); exit(1); }
+    else { fprintf(stderr, "%s takes %s or %s, not %s\n", name, a, b, f + n); bad = true; }
     return true;
   };
-  if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return true; }
-  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.multistep = false; o.scheduleGiven = o.given = true; return true; }
-  if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return true; }
-  if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return true; }
+  if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
+  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.multistep = false; o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
+  if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
+  if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
     o.stepScale = atof(f + 13);
-    if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); exit(1); }
-    o.given = true; return true;
+    if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); return -1; }
+    o.given = true; return 1;
   }
-  if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return true; }
-  if (!strncmp(f, "--motif-until=", 14)) { o.motifUntil = atof(f + 14); return true; }
-  if (!strncmp(f, "--multistep-below=", 18)) { o.multistepBelow = atof(f + 18); o.given = true; return true; }
+  if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return 1; }
+  if (!strncmp(f, "--motif-until=", 14)) { o.motifUntil = atof(f + 14); return 1; }
+  if (!strncmp(f, "--multistep-below=", 18)) { o.multistepBelow = atof(f + 18); o.given = true; return 1; }
   if (!strncmp(f, "--schedule-split=", 17)) {
     if (sscanf(f + 17, "%lf:%d", &o.splitAt, &o.splitAbove) != 2 || o.splitAt <= 0 || o.splitAbove < 1) {
-      fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); exit(1);
+      fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); return -1;
     }
-    o.geometric = true; o.given = true; return true;
+    o.geometric = true; o.given = true; return 1;
   }
-  return false;
+  return 0;
 }
 // The denoised estimate with the motif's atoms replaced (DiffusionOptions::motifFile): per sample, the target fitted
 // onto the estimate's own motif atoms (Kabsch, rigid.cuh) and written over them. A copy - `d` is the denoiser's.

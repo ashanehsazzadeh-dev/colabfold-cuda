@@ -460,7 +460,7 @@ static int foldMain(int argc, char** argv) {
       passes = atoi(argv[i] + 9);
       if (passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
     }
-    else if (samplerFlag(argv[i], sampler)) {}                         // --schedule=, --update=, --no-churn (sampler.cuh)
+    else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else if (inputsWindowFlag(argv[i])) {}                             // --inputs-window=128: biohub's (the default); 0: dense
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
@@ -568,7 +568,7 @@ static int foldMain(int argc, char** argv) {
           j.passes = atoi(f.c_str() + 9);
           if (j.passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
         }
-        else if (samplerFlag(f.c_str(), j.sampler)) {}
+        else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (inputsWindowFlag(f.c_str())) {}
         else if (f == "--profile") j.profile = true;

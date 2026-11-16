@@ -19,19 +19,20 @@
 struct SamplerSettings { int steps = 15; double sMax = 160, sMin = 4e-4, p = 8, maxSigma = 256, gamma0 = 0.605,
                          gammaMin = 1.107, noiseScale = 0.901, stepScale = 1.638;
                          bool geometric = false, exponential = false, churn = true; };
-// a discretisation flag read into s (--schedule=karras|geometric, --update=euler|exponential, --no-churn); false
-// for any other flag, and an unknown value refused by name
-inline bool samplerFlag(const char* f, SamplerSettings& s) {
+// a discretisation flag read into s (--schedule=karras|geometric, --update=euler|exponential, --no-churn): 1 taken, 0
+// not one of these, -1 refused (its value named on stderr) - the caller fails the fold, or on a server the job
+inline int samplerFlag(const char* f, SamplerSettings& s) {
+  bool bad = false;
   auto value = [&](const char* name, const char* a, const char* b, bool& set) {
     const size_t n = strlen(name);
     if (strncmp(f, name, n)) return false;
     if (!strcmp(f + n, a)) set = false; else if (!strcmp(f + n, b)) set = true;
-    else { fprintf(stderr, "%s takes %s or %s, not %s\n", name, a, b, f + n); exit(1); }
+    else { fprintf(stderr, "%s takes %s or %s, not %s\n", name, a, b, f + n); bad = true; }
     return true;
   };
-  if (value("--schedule=", "karras", "geometric", s.geometric) || value("--update=", "euler", "exponential", s.exponential)) return true;
-  if (!strcmp(f, "--no-churn")) { s.churn = false; return true; }
-  return false;
+  if (value("--schedule=", "karras", "geometric", s.geometric) || value("--update=", "euler", "exponential", s.exponential)) return bad ? -1 : 1;
+  if (!strcmp(f, "--no-churn")) { s.churn = false; return 1; }
+  return 0;
 }
 
 inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaData) {

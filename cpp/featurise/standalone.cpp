@@ -630,14 +630,6 @@ static const std::set<std::string>& readsInput(const std::string& port) {
   return port == "af3" ? AF3 : port == "af2" ? AF2 : port == "bioemu2" ? BIOEMU2 : EF2;
 }
 
-// the process's settings (standalone.h applyProcessFlags) a port has a use for: the MMseqs2 server where it searches,
-// the CCD cache where it reads components, AlphaFold 3's terms where its weights are fetched - the others refused by name
-static bool takesProcessFlag(const std::string& port, const std::string& n) {
-  if (n == "msa-server") return port == "af3" || port == "af2";
-  if (n == "ccd-dir") return port != "af2";
-  return port == "af3";     // (--accept-model-terms)
-}
-
 int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
   std::string name = port;
   try {
@@ -649,7 +641,6 @@ int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
     for (auto& a : run.list) {
       std::string n = flagName(a);
       if (inputFlags().count(n) && !readsInput(name).count(n)) throw std::runtime_error(name + " takes no --" + n);
-      if (processFlags().count(n) && !takesProcessFlag(name, n)) throw std::runtime_error(name + " takes no --" + n);
     }
     if (name == "af3") return af3(run, fold, argv[0]);
     if (name == "af2") return af2(run, fold, argv[0]);
