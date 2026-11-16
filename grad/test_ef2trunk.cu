@@ -17,9 +17,9 @@
 //   --msa in float32: the full ESMFold2's MSA encoder against ef2's msaEncode (deterministic: the first
 //      1,024 rows, no column mask).
 //
-//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2trunk grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2trunk grad/test_ef2trunk.cu ef2/src/fp8tri.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-ef2trunk [--weights=ef2/weights] [--input=ef2/data-6mrr] [--parcae=model-esmfold2-fast-f32]
-//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-ef2trunk-f64 grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
+//   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-ef2trunk-f64 grad/test_ef2trunk.cu ef2/src/fp8tri.cu -lcublas -lcublasLt -ldl -lcurand
 #include <chrono>
 #include "../ef2/src/shim.cuh"
 #include "../ef2/src/atoms.cuh"

@@ -61,21 +61,23 @@ build grad/test-af3 -O1 --default-stream per-thread grad/test_af3.cu
 build grad/test-af3-f64 -O2 -DGRAD_F64 grad/test_af3.cu
 build grad/test-af3diff -O1 --default-stream per-thread grad/test_af3diff.cu
 build grad/test-af3diff-f64 -O2 -DGRAD_F64 grad/test_af3diff.cu
-build grad/test-ef2 -O1 grad/test_ef2.cu
+# (ESMFold2's trunk calls its e4m3 triangle kernels, a translation unit of their own - fp8tri.cu - linked in as
+# build.sh links it into ef2, msap and bioemu2)
+build grad/test-ef2 -O1 grad/test_ef2.cu ef2/src/fp8tri.cu
 build grad/test-ef2atom -O1 grad/test_ef2atom.cu
 build grad/test-ef2atom-f64 -O2 -DGRAD_F64 grad/test_ef2atom.cu
-build grad/test-ef2diff -O1 grad/test_ef2diff.cu
-build grad/test-ef2diff-f64 -O2 -DGRAD_F64 grad/test_ef2diff.cu
-build grad/test-ef2trunk -O1 grad/test_ef2trunk.cu
-build grad/test-ef2trunk-f64 -O2 -DGRAD_F64 grad/test_ef2trunk.cu
-build grad/test-msap -O1 grad/test_msap.cu
-build grad/test-msap-f64 -O2 -DGRAD_F64 grad/test_msap.cu
-build grad/test-msapmodel -O1 grad/test_msapmodel.cu
-build grad/test-msapmodel-f64 -O2 -DGRAD_F64 grad/test_msapmodel.cu
+build grad/test-ef2diff -O1 grad/test_ef2diff.cu ef2/src/fp8tri.cu
+build grad/test-ef2diff-f64 -O2 -DGRAD_F64 grad/test_ef2diff.cu ef2/src/fp8tri.cu
+build grad/test-ef2trunk -O1 grad/test_ef2trunk.cu ef2/src/fp8tri.cu
+build grad/test-ef2trunk-f64 -O2 -DGRAD_F64 grad/test_ef2trunk.cu ef2/src/fp8tri.cu
+build grad/test-msap -O1 grad/test_msap.cu ef2/src/fp8tri.cu
+build grad/test-msap-f64 -O2 -DGRAD_F64 grad/test_msap.cu ef2/src/fp8tri.cu
+build grad/test-msapmodel -O1 grad/test_msapmodel.cu ef2/src/fp8tri.cu
+build grad/test-msapmodel-f64 -O2 -DGRAD_F64 grad/test_msapmodel.cu ef2/src/fp8tri.cu
 build grad/test-bioemu2 -O1 grad/test_bioemu2.cu
 build grad/test-bioemu2-f64 -O2 -DGRAD_F64 grad/test_bioemu2.cu
-build grad/test-bioemu2den -O1 grad/test_bioemu2den.cu
-build grad/test-bioemu2den-f64 -O2 -DGRAD_F64 grad/test_bioemu2den.cu
+build grad/test-bioemu2den -O1 grad/test_bioemu2den.cu ef2/src/fp8tri.cu
+build grad/test-bioemu2den-f64 -O2 -DGRAD_F64 grad/test_bioemu2den.cu ef2/src/fp8tri.cu
 build grad/test-bioemu2trunk -O1 grad/test_bioemu2trunk.cu
 build grad/test-bioemu2trunk-f64 -O2 -DGRAD_F64 grad/test_bioemu2trunk.cu
 build grad/test-atom -O1 --default-stream per-thread grad/test_atom.cu
