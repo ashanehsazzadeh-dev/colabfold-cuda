@@ -598,3 +598,15 @@ rounds and the whole form alike). The confidence head pins nothing of its own: i
 blocks take, kept on the device where the trunk's share stayed through the sampler (every rank with 5 shares and an
 eighth of the card spare), else in the share's pinned host buffer - the head 3.3 -> 0.9 s at 4,940 tokens, 14.4 ->
 5.6 at 9,880, 52.7 -> 26 at 16,549, and 35 GB less pinned host memory a rank there.
+
+## The README's earlier speed table (replaced 2026-11-16 by the head-to-head against each model's own code)
+
+On an A100, warm, `ef2-fast-600m`:
+
+| | 6MRR (68 tokens) | 5CAJ (261) |
+|---|---:|---:|
+| language model | 10 ms | 15 ms |
+| trunk, 4 passes | 43 ms | 320 ms |
+| sampler, 11 steps | 28 ms | 48 ms |
+| confidence | 4 ms | 18 ms |
+| sequence to PDB, cold process | 0.64 s | 0.99 s |

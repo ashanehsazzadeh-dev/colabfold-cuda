@@ -43,3 +43,18 @@ process pays that once (6MRR's trunk 226 -> 100 ms warm, the warm fold byte-iden
 
 - The token attention is cuBLAS (per sample, a softmax kernel between): ~10 ms of a 58 ms step at 494 tokens.
   BioEmu2's token heads are 48 wide, which none of af3's flash kernels take.
+
+## The README's earlier speed table (replaced 2026-11-16 by the head-to-head against each model's own code)
+
+The A100 (40 GB SXM4), int8 weights, `--fast`, 5 samples, 200 steps, a process's first fold:
+
+| tokens (atoms) | inputs | trunk (4 passes) | static context | sampler | a step (5 samples) |
+|---|---:|---:|---:|---:|---:|
+| 71 (599), 6MRR | 43 ms | 226 ms | 47 ms | 3.04 s | 15 ms |
+| 255 (2,058), 5CAJ | 40 ms | 569 ms | 49 ms | 6.43 s | 32 ms |
+| 494 (3,740), 1TIM A:B | 41 ms | 1,612 ms | 71 ms | 11.54 s | 58 ms |
+
+Fold accuracy, 6MRR from its sequence alone (its crystal, CA RMSD, 5 samples): this port 2.78-3.04 A (mean 2.875,
+int8; 2.80-3.04 / 2.88 on the float32 blob), af3-any-model's own `run_alphafold.py --model bioemu2` 2.88-3.20 A
+(mean 3.06). Bond geometry against the CCD's ideals on the same targets as colab's own samples: ligand + SEP 0.084
+against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 0.052 on both.

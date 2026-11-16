@@ -160,15 +160,12 @@ against 1.86.
 
 ## Speed
 
-On an A100, warm, `ef2-fast-600m`:
+Against biohub's `esm` package (3.4.1, its fastest kernel backend) on an A100-SXM4-40GB: `ef2-fast-600m`, warm, one
+sample, the checkpoint's own step count, the same targets on both sides. Seconds, `cf-ef2` / `esm`:
 
-| | 6MRR (68 tokens) | 5CAJ (261) |
-|---|---:|---:|
-| language model | 10 ms | 15 ms |
-| trunk, 4 passes | 43 ms | 320 ms |
-| sampler, 11 steps | 28 ms | 48 ms |
-| confidence | 4 ms | 18 ms |
-| sequence to PDB, cold process | 0.64 s | 0.99 s |
+| | 6MRR (68 residues) | 5CAJ (261) | 1TIM (494) | 1TIM x 4 (1,976) |
+|---|---:|---:|---:|---:|
+| fold | 0.049 / 0.486 · 9.9x | 0.220 / 0.644 · 2.9x | 0.644 / 1.418 · 2.2x | 2.61 / 4.98 · 1.9x |
 
 ## On Colab and the website
 

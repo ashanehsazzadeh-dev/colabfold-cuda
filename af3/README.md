@@ -266,18 +266,30 @@ sequence); 5CAJ with its alignment folds to 1.93 A, pLDDT 95.1.
 
 ## Speed
 
-On an A100-SXM4-40GB, 200 diffusion steps, one sample, against AlphaFold 3 itself (af3-any-model's JAX with DeepMind's
-weights) at matched settings, steady-state:
+Against each model's own code on an A100-SXM4-40GB: warm (weights resident), single sequence, 4 trunk passes (3
+recycles), 200 diffusion steps, one sample. Seconds, `cf-af3` / the reference, and the speed-up. Each reference is timed
+over its own forward pass, with featurisation (and Chai-1's ESM2 embedding) outside the timing on both sides. AlphaFold 3
+and Chai-1 pad their input up to a size bucket, so their cells are only at lengths that are already a bucket.
 
-| target | JAX AF3 | `cf-af3` | |
-|---|---|---|---|
-| 6MRR, 68 tokens, 1 pass | 1.67 s | **0.34 s** | 4.9x |
-| 5CAJ, 261 tokens, 512 rows, 1 pass | 2.76 s | **0.61 s** | 4.5x |
-| 5CAJ, 4 passes (3 recycles) | 3.47 s | **0.93 s** | 3.7x |
-| 5CAJ, 1 pass, 5 samples | 5.00 s | **1.40 s** | 3.6x |
-| 5CAJ x 4, 1044 tokens, no MSA, 1 pass | 11.1 s | **3.42 s** | 3.2x |
+| model | 68 | 256 | 384 | 512 |
+|---|---|---|---|---|
+| AlphaFold 3 | | 0.68 / 3.04 · 4.5x | 1.10 / 4.61 · 4.2x | 1.67 / 6.85 · 4.1x |
+| Boltz-2 (with cuEquivariance) | 0.38 / 9.16 · 24x | 0.81 / 9.57 · 12x | 1.31 / 10.71 · 8.2x | 2.08 / 14.97 · 7.2x |
+| Protenix-v2 | 0.40 / 9.92 · 25x | 1.10 / 10.49 · 9.6x | 1.99 / 12.14 · 6.1x | 3.26 / 15.52 · 4.8x |
+| IntelliFold-2 | 0.47 / 42.9 · 91x | 2.19 / 50.1 · 23x | 4.55 / 109.2 · 24x | 8.00 / 113.1 · 14x |
+| RoseTTAFold3 | 0.35 / 14.07 · 41x | 0.70 / 16.85 · 24x | 1.15 / 22.59 · 20x | 1.75 / 31.15 · 18x |
+| Chai-1 | | 0.74 / 17.41 · 23x | 1.37 / 30.94 · 23x | 2.27 / 50.42 · 22x |
+| OpenDDE | 0.53 / 9.24 · 17x | 1.97 / 11.56 · 5.9x | 3.88 / 16.88 · 4.4x | 6.64 / 27.40 · 4.1x |
+| Mol-1 | 0.45 / 8.51 · 19x | 1.79 / 10.46 · 5.8x | 3.57 / 13.35 · 3.7x | 6.11 / 19.31 · 3.2x |
 
-JAX's first call carries ~60 s of compilation, where a first native fold is within 15% of a warm one.
+With an alignment (5CAJ, 261 residues, 7,907 rows): Boltz-2 0.92 / 10.60 (12x), Protenix-v2 1.40 / 10.98 (7.8x),
+IntelliFold-2 2.46 / 105.9 (43x), RoseTTAFold3 0.82 / 17.40 (21x), OpenDDE 2.10 / 12.12 (5.8x), Mol-1 2.39 / 10.81
+(4.5x); AlphaFold 3 and Chai-1 pad 261 to 384.
+
+The references: AlphaFold 3 through af3-any-model's JAX with DeepMind's weights, Boltz 2.2.1, Protenix-v2, IntelliFold-2
+(v2), RoseTTAFold3 (foundry), Chai-1 0.6.1 with ESM2 3B, OpenDDE 1.1.0 and Mol-1, each in bf16 where it offers it. A
+first fold in a fresh process is within about 10% of a warm one; JAX AlphaFold 3's first call adds a minute or more of
+compilation.
 
 ## The gate
 

@@ -1928,3 +1928,18 @@ and buys folds that take hours of a model trained on a few hundred tokens. It li
 blocks of alignment rows, the blocked triangle's blocks as wide as what is free allows (each reads the whole
 fixed operand), and the sampler's per-step conditioning and the encoder's pair projection given back when
 their last reader is done.
+
+## The README's earlier speed table (replaced 2026-11-16 by the head-to-head against each model's own code)
+
+On an A100-SXM4-40GB, 200 diffusion steps, one sample, against AlphaFold 3 itself (af3-any-model's JAX with DeepMind's
+weights) at matched settings, steady-state:
+
+| target | JAX AF3 | `cf-af3` | |
+|---|---|---|---|
+| 6MRR, 68 tokens, 1 pass | 1.67 s | **0.34 s** | 4.9x |
+| 5CAJ, 261 tokens, 512 rows, 1 pass | 2.76 s | **0.61 s** | 4.5x |
+| 5CAJ, 4 passes (3 recycles) | 3.47 s | **0.93 s** | 3.7x |
+| 5CAJ, 1 pass, 5 samples | 5.00 s | **1.40 s** | 3.6x |
+| 5CAJ x 4, 1044 tokens, no MSA, 1 pass | 11.1 s | **3.42 s** | 3.2x |
+
+JAX's first call carries ~60 s of compilation, where a first native fold is within 15% of a warm one.

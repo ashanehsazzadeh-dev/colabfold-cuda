@@ -91,15 +91,15 @@ distogram 2.7e-2, denoiser 2.4e-2 at sigma 160 - is the quantisation, not this p
 
 ## Timings
 
-The A100 (40 GB SXM4), int8 weights, `--fast`, 5 samples, 200 steps, a process's first fold:
+Against BioEmu2's own code on an A100-SXM4-40GB: warm, 5 samples, 200 steps, the trunk and the sampler timed on both
+sides. Seconds, `cf-bioemu2` / the reference:
 
-| tokens (atoms) | inputs | trunk (4 passes) | static context | sampler | a step (5 samples) |
+| | 68 residues | 256 | 384 | 512 | 5CAJ (261) with its alignment |
 |---|---:|---:|---:|---:|---:|
-| 71 (599), 6MRR | 43 ms | 226 ms | 47 ms | 3.04 s | 15 ms |
-| 255 (2,058), 5CAJ | 40 ms | 569 ms | 49 ms | 6.43 s | 32 ms |
-| 494 (3,740), 1TIM A:B | 41 ms | 1,612 ms | 71 ms | 11.54 s | 58 ms |
+| 5 samples | 1.30 / 11.71 · 9.0x | 3.93 / 17.89 · 4.6x | 5.89 / 27.12 · 4.6x | 8.11 / 37.80 · 4.7x | 4.68 / 20.26 · 4.3x |
 
 Fold accuracy, 6MRR from its sequence alone (its crystal, CA RMSD, 5 samples): this port 2.78-3.04 A (mean 2.875,
 int8; 2.80-3.04 / 2.88 on the float32 blob), af3-any-model's own `run_alphafold.py --model bioemu2` 2.88-3.20 A
 (mean 3.06). Bond geometry against the CCD's ideals on the same targets as colab's own samples: ligand + SEP 0.084
 against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 0.052 on both.
+

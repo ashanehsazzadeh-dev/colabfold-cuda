@@ -148,16 +148,13 @@ within 0.02 A of each other against the crystal.
 
 ## Speed
 
-On an A100 (40 GB), model_1_ptm, 4 passes with early stop off, 512:1024 alignment budget, warm:
+Against ColabFold 1.6.3 on an A100-SXM4-40GB: warm, `model_1_ptm`, 4 passes (3 recycles, early stop off), the same
+inputs and settings on both sides. Seconds, `cf-af2` / ColabFold, and the speed-up:
 
-| | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
-|---|---:|---:|---:|---:|
-| `cf-af2` | **0.086 s** | **0.39 s** | **1.37 s** | **1.46 s** |
-| ColabFold 1.6.3, fast kernels | 0.2 s | 1.2 s | 4.6 s | 3.2 s |
-| peak GPU memory, `cf-af2` | 1.2 GB | 1.6 GB | 2.8 GB | 3.2 GB |
-
-Longer chains keep the lead: 2,610 residues in 61.0 s against ColabFold's 178.1 s. Sequence to PDB in a cold process
-is 0.59 s for 6MRR and 2.47 s for 5CAJ with its 7907-row alignment.
+| | 68 residues | 261 | 522 | 1,044 | 261 + 7,907-row alignment |
+|---|---:|---:|---:|---:|---:|
+| ColabFold with its fast kernels (colabfold-kernels 0.9.0) | 0.06 / 0.10 · 1.75x | 0.29 / 0.37 · 1.28x | 1.06 / 1.30 · 1.23x | 5.19 / 6.11 · 1.18x | 1.07 / 1.42 · 1.33x |
+| ColabFold, plain JAX | 0.06 / 0.60 · 10x | 0.29 / 3.42 · 12x | 1.06 / 10.1 · 10x | 5.19 / 40.1 · 7.7x | 1.07 / 8.93 · 8.3x |
 
 ## On Colab and the website
 

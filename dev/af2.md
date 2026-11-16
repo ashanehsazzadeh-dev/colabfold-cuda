@@ -749,3 +749,16 @@ a second process holding all but 14.6 GiB) folds **3,500 residues** in 4.8 minut
 where ~1,300 was its limit; on the A100 3,144 residues peak at 34.9 GB on the whole forms (there is room
 for them). At 2,096 residues the big paths against the ordinary ones: pLDDT 20.18 / 20.17, 0.39 A apart
 on a fold of pLDDT 20.
+
+## The README's earlier speed table (replaced 2026-11-16 by the head-to-head against each model's own code)
+
+On an A100 (40 GB), model_1_ptm, 4 passes with early stop off, 512:1024 alignment budget, warm:
+
+| | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
+|---|---:|---:|---:|---:|
+| `cf-af2` | **0.086 s** | **0.39 s** | **1.37 s** | **1.46 s** |
+| ColabFold 1.6.3, fast kernels | 0.2 s | 1.2 s | 4.6 s | 3.2 s |
+| peak GPU memory, `cf-af2` | 1.2 GB | 1.6 GB | 2.8 GB | 3.2 GB |
+
+Longer chains keep the lead: 2,610 residues in 61.0 s against ColabFold's 178.1 s. Sequence to PDB in a cold process
+is 0.59 s for 6MRR and 2.47 s for 5CAJ with its 7907-row alignment.
