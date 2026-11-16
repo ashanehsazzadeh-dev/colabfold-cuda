@@ -281,14 +281,16 @@ and Chai-1 pad their input up to a size bucket, so their cells are only at lengt
 | Chai-1 | | 0.74 / 17.41 · 23x | 1.37 / 30.94 · 23x | 2.27 / 50.42 · 22x |
 | OpenDDE | 0.53 / 9.24 · 17x | 1.97 / 11.56 · 5.9x | 3.88 / 16.88 · 4.4x | 6.64 / 27.40 · 4.1x |
 | Mol-1 | 0.45 / 8.51 · 19x | 1.79 / 10.46 · 5.8x | 3.57 / 13.35 · 3.7x | 6.11 / 19.31 · 3.2x |
+| OpenBind-0 | 0.36 / 13.22 · 37x | 0.72 / 12.80 · 18x | 1.15 / 14.24 · 12x | 1.74 / 18.79 · 11x |
 
 With an alignment (5CAJ, 261 residues, 7,907 rows): Boltz-2 0.92 / 10.60 (12x), Protenix-v2 1.40 / 10.98 (7.8x),
 IntelliFold-2 2.46 / 105.9 (43x), RoseTTAFold3 0.82 / 17.40 (21x), OpenDDE 2.10 / 12.12 (5.8x), Mol-1 2.39 / 10.81
-(4.5x); AlphaFold 3 and Chai-1 pad 261 to 384.
+(4.5x), OpenBind-0 0.81 / 12.82 (16x); AlphaFold 3 and Chai-1 pad 261 to 384.
 
 The references: AlphaFold 3 through af3-any-model's JAX with DeepMind's weights, Boltz 2.2.1, Protenix-v2, IntelliFold-2
-(v2), RoseTTAFold3 (foundry), Chai-1 0.6.1 with ESM2 3B, OpenDDE 1.1.0 and Mol-1, each in bf16 where it offers it. A
-first fold in a fresh process is within about 10% of a warm one; JAX AlphaFold 3's first call adds a minute or more of
+(v2), RoseTTAFold3 (foundry), Chai-1 0.6.1 with ESM2 3B, OpenDDE 1.1.0, Mol-1, and OpenBind-0 through OpenFold3 0.5.0
+with its `of3-ob` checkpoint, each in bf16 where it offers it. A first fold in a fresh process is within about 10% of a
+warm one; JAX AlphaFold 3's first call adds a minute or more of compilation, and OpenFold3's first adds 4-10 s of Triton
 compilation.
 
 ## The gate
