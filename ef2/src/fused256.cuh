@@ -66,23 +66,20 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
 // triIn256K 742 -> 714 ms of a 988-token fold, 185.7 -> 178.0 at 494, 61.3 -> 59.8 at 261, flat at 195;
 // byte-identical (each output's k order unchanged). 8 warps of two tiles - one block an SM - lost (786): nothing
 // then overlaps a block's LN prologue. A part holding one block (an L4, an RTX card: ~100 KB an SM) would lose
-// half its warps, unmeasured, so it keeps the one-tile form. LOCALFOLD_TRIIN_FORM=1/2 forces it.
+// half its warps, unmeasured, so it keeps the one-tile form.
 template <class T> struct NoDeduce { using type = T; };     // (t2 typed by the caller, never deduced: a null t2 is f16)
 template <class TA, class T2 = half>
 void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a, TA* b, typename NoDeduce<T2>::type* t2, int n, int np, size_t cs,
               RectMap rm = {}) {
   static const bool twoTiles = [] {
-    if (const char* e = getenv("LOCALFOLD_TRIIN_FORM")) return atoi(e) == 2;
     int dev, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
     return (size_t)perSm >= 2 * (TRI_IN256_SMEM + 1024);          // (1 KB a block the driver reserves)
   }();
   // ...and where an SM holds ONE 8-warp block (~100 KB: an RTX PRO 6000, an L4), the T4's 16-warp form, its rows normed
   // in rounds, which fits two: measured on Colab's RTX PRO 6000 - 457 -> 428 ms of ESMFold2's 988-token fold, 4490 ->
-  // 3882 at 2,964 tokens (the 8-warp form at one block an SM, Nsight Compute: the tensor pipe at 60%); byte-identical.
-  // LOCALFOLD_TRIIN_FORM=1 forces the 8-warp form, 2 the two-tile one
-  static const bool form1 = getenv("LOCALFOLD_TRIIN_FORM") && atoi(getenv("LOCALFOLD_TRIIN_FORM")) == 1;
+  // 3882 at 2,964 tokens (the 8-warp form at one block an SM, Nsight Compute: the tensor pipe at 60%); byte-identical
+  // (the 8-warp form's arm removed in b843351)
   if (fused256Big() && twoTiles) triIn256Form<4, TA, 1, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
-  else if (fused256Big() && form1) triIn256Form<8, TA, 1, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
   else triIn256Form<16, TA, 8, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
 }

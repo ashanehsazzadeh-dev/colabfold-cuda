@@ -787,7 +787,7 @@ inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
   return tiles[{Wout, NC}] = out;
 }
 
-// the triangle's output side, launched: the bf16 tile at 16-column stages (LOCALFOLD_TRIOUT_F32=1: the float tile)
+// the triangle's output side, launched: the bf16 tile at 16-column stages (the float tile's arm removed in b843351)
 // NCO: the output columns a weight stage holds on the bf16 tile's unbiased form (the last block): 16, or 32 (half the
 // stage barriers for twice the stage bytes - a card's choice, ef2/src/trunk.cuh)
 template <int C, int WARPS, class TP = float, class T2 = half, int NCO = 16>
@@ -796,24 +796,11 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)     // (a B200: pair_tc5.cuh)
     if (!rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
-    if (getenv("LOCALFOLD_TRIOUT_F32") || sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); exit(1); }
-  static const bool f32 = getenv("LOCALFOLD_TRIOUT_F32") != nullptr;
-  if (rm.J && (sizeof(TP) != 2 || f32)) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); exit(1); }
+    if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); exit(1); }
+  if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); exit(1); }
   constexpr int R = 16 * WARPS;
   size_t P = (size_t)L * L;
-  const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, f32 || (ob && sizeof(TP) == 4) ? 32 : 16);
-  if constexpr (std::is_same_v<T2, half>) {
-  if constexpr (C <= 256) {
-    if (f32 && !ob) {
-      constexpr size_t smem = triangleOutSmem<C, WARPS, float, 32>();
-      WITH_PAIR_T(
-        static LF_TLS bool attr = false;
-        if (!attr) { smemAttr((triangleOutK<C, WARPS, float, 32, TP, false, PT>), (int)smem); attr = true; }
-        triangleOutK<C, WARPS, float, 32, TP, false, PT><<<(unsigned)((P + R - 1) / R), 32 * WARPS, smem, STREAM>>>(prod, sc, of, wt, t2, pair, L, Lp));
-      return;
-    }
-  }
-  }
+  const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16);
   if constexpr (C <= 128) {
     if (ob) {
       // AF2's output bias - and its f32 product kept f32 in the tile, as AF2's own kernels keep it (the bf16 tile

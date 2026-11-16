@@ -61,9 +61,8 @@ static void pairOntoRank0(Trunk& t) {
 }
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> [--fast] [--stages] [--repeat=N]\n"); return 1; }
-  // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair);
-  // LOCALFOLD_SHORT_PAIR_TIMES=0 is the old 64th-of-the-card rule
-  SHORT_PAIR_TIMES = getenv("LOCALFOLD_SHORT_PAIR_TIMES") ? atof(getenv("LOCALFOLD_SHORT_PAIR_TIMES")) : 18;
+  // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
+  SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
   MEM_RESERVE = (size_t)1 << 30;
   // the trunk's modules' large scratch shared between them (common.cuh, SHARED SCRATCH): every family below proved by a
@@ -75,14 +74,6 @@ static int foldMain(int argc, char** argv) {
   // attention's input and the fold's pLDDT fell 95.25 -> 84.69 with its coordinates nearly unmoved)
   SHARED_NESTED = { { "tmpl.", "tri." }, { "tmpl.", "grid." }, { "tmpl.", "tr." }, { "tmpl.", "p16." }, { "emb.", "p16." },
                     { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." } };
-  // LOCALFOLD_UNFUSED=grid,triangle,transition: those pair-track families through their unfused kernels (to
-  // measure the two on a device - the fused ones are each a block's worth of shared memory)
-  if (const char* u = getenv("LOCALFOLD_UNFUSED")) {
-    std::string un = std::string(",") + u + ",";
-    if (un.find(",grid,") != std::string::npos) FUSED_GRID = false;
-    if (un.find(",triangle,") != std::string::npos) FUSED_TRIANGLE = false;
-    if (un.find(",transition,") != std::string::npos) FUSED_TRANSITION = false;
-  }
   bool noGraphs = false;     // (--no-graphs: GRAPHS stays off where several GPUs turn it back on)
   bool fast = false, doFold = false, profile = false, widenPair = false; int repeat = 1, msaCap = 1024, steps = 200, recycles = 3, folds = 1, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
@@ -223,8 +214,6 @@ static int foldMain(int argc, char** argv) {
   uint64_t seedNow = seedArg;
   const std::string seedsArg0 = seedsArg;
   std::vector<uint64_t> seedList;
-  if (getenv("LOCALFOLD_GRID_STRIDED")) GRID_STRIDED = atoi(getenv("LOCALFOLD_GRID_STRIDED"));
-  if (getenv("LOCALFOLD_LN_NORM_HEADS")) LN_NORM_HEADS = atoi(getenv("LOCALFOLD_LN_NORM_HEADS"));
   if (profile) prof::init();
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
@@ -399,7 +388,7 @@ static int foldMain(int argc, char** argv) {
   check("target_feat", tfDev, (size_t)tokens * tfWidth, "oracle.trunk.stages.target_feat");
   bool oracleTargetFeat = false;
   for (int i = 2; i < argc; ++i) if (!strcmp(argv[i], "--oracle-target-feat")) oracleTargetFeat = true;
-  if (mg::WORLD > 1 && SHORT_PAIR_TIMES > 0) {    // (one room for every rank's short-of-room choices: common.cuh)
+  if (mg::WORLD > 1) {    // (one room for every rank's short-of-room choices: common.cuh)
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
     if (getenv("LOCALFOLD_MEM") && mg::RANK == 0)
       fprintf(stderr, "  memory room for the ordinary paths %.2f GB, every rank's least\n", SHORT_PAIR_ROOM / 1e9);
@@ -409,14 +398,11 @@ static int foldMain(int argc, char** argv) {
   // on a slow link, where the split trunk's exchanges cost more than they save: on 4 x A6000 (PCIe, pushes ~17 GB/s)
   // 988 tokens x 5 samples took 13.7 s so against 17.1 sharded (18.8 on one GPU), 2,964 took 186.8 against 139.7 - the
   // crossover not measured, ~1,700 (their geometric middle); over NVLink (~60 GB/s) the split trunk wins at 988 already.
-  // LOCALFOLD_MG_REPLICATE=1/0 forces either
-  const char* replEnv = getenv("LOCALFOLD_MG_REPLICATE");
   const size_t nRuns = seedList.size() * samples;
   bool repl = false;
   if (mg::WORLD > 1 && nRuns > 1 && nRuns <= std::max<size_t>(samples, 10)) {
     const int Cp = (int)M.meta("trunk.embedder.pairChannels");
-    if (replEnv) repl = atoi(replEnv);
-    else if (tokens < 1700 && mg::minOverRanks(foldFits(tokens, Cp, doFold && pairStays16(tokens, Cp, fast, keep16), true))) {
+    if (tokens < 1700 && mg::minOverRanks(foldFits(tokens, Cp, doFold && pairStays16(tokens, Cp, fast, keep16), true))) {
       const double rate = mg::pushRate();
       repl = rate < 30e9;
       if (mg::RANK == 0) printf("several GPUs: pushes at %.1f GB/s a GPU - %s\n", rate / 1e9,
@@ -449,8 +435,7 @@ static int foldMain(int argc, char** argv) {
   // samples; else sharded - its tokens split over the ranks with one sample (diffusionTransformer), which on fences
   // that stay on the device costs a block one exchange of k and v: a simulated rank of 8 runs 2,964 tokens' 25 steps
   // in 207 ms against 525 whole, and 988 tokens' 200 steps in 555 against 1,116 (on a box the fences add a few us
-  // each, 24 a step - hence not below 512). (LOCALFOLD_MG_SHARD_DIFFUSION=1 or 0 forces either.)
-  const char* shardDiff = getenv("LOCALFOLD_MG_SHARD_DIFFUSION");
+  // each, 24 a step - hence not below 512).
   const bool oneSample = seedList.size() * samples == 1;
   // ...and the diffusion's own floor with the pair whole beside it - the bf16 pair, its f16 LayerNorm'd copy, the
   // encoder's projection and a super block's biases: 1.5x the f32 pair, measured. foldFits's trunk floor (1.15x) said a
@@ -459,9 +444,9 @@ static int foldMain(int argc, char** argv) {
     size_t f, t; deviceMemInfo(&f, &t);
     return (double)n * n * C * 4 * 1.5 + (double)spareKept(t, 20) <= (double)f;
   };
-  const bool oneCardPast = mg::WORLD > 1 && sh::ON && (shardDiff ? !atoi(shardDiff) : tokens < 512 || !oneSample) &&
+  const bool oneCardPast = mg::WORLD > 1 && sh::ON && (tokens < 512 || !oneSample) &&
     foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), doFold && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
-    (shardDiff || wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels")));
+    wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels"));
   // (a confidence head with no sharded form - boltz2's, rf3's - runs on rank 0 with the pair gathered: refused up front
   // where that pair would not fit one GPU)
   const bool confOnRank0 = mg::WORLD > 1 && sh::ON && doFold && !confidenceShardable();
@@ -510,7 +495,7 @@ static int foldMain(int argc, char** argv) {
   // (protenix's MC dropout on the recycled pair: decided once a seed - mcDropoutApplies - so its trunk is the seed's own)
   const double mcOdds = M.meta("trunk.dialect.recycleMcDropoutOdds", 0);
   const bool mcPossible = t.mcThreshold > 0 && mcOdds > 0;
-  // the fold's pair in bf16 where every stack takes it (pair16Eligible; LOCALFOLD_PAIR_F32=1 keeps f32)
+  // the fold's pair in bf16 where every stack takes it (pair16Eligible)
   const bool want16 = doFold && fast && pair16Eligible(t);
   if (doFold && want16) printf("trunk: the pair in bf16\n");
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED. AlphaFold 3 runs its whole model once a seed, so every

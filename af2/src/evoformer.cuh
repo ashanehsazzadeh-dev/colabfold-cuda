@@ -64,7 +64,6 @@ inline LF_TLS size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked
 // to the end of the Evoformer: the stacks' pair kernels take it through af3's PAIR16 (set around them in
 // evoformerBlock), the embedder and the templates add into it here, and after the stacks it is converted once into
 // the recycled pair (f32), which the structure module, the heads and the next pass's embedder read.
-// LOCALFOLD_PAIR_F32=1 keeps the f32 pair.
 inline LF_TLS bool AF2_P16 = false;
 template <class PT, class TX>
 __global__ void addIntoPairK(float* __restrict__ pair, const TX* __restrict__ x, size_t n, const float* __restrict__ bias128 = nullptr, float biasScale = 1.f) {
@@ -1463,7 +1462,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     if (!roomFor(5 * plane * C * 2, TRI_FAST_HELD)) {
       releaseScratch({ "ftri." });
       needF32Pair("af2 blocked triangle");
-      if (FUSED_TRIANGLE && C == 128 && af2Wide128() && L >= 80 &&
+      if (C == 128 && af2Wide128() && L >= 80 &&
           fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8)))
         triangleBlockedFused2(pair, pairOnes ? nullptr : pairMask, L, C, T, blk, outgoing);
       else triangleBlocked2(pair, pairMask, L, C, T, blk, outgoing);
@@ -1477,7 +1476,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   // 🔴 ON AN SM WITH AN A100's SHARED MEMORY, af3's streaming kernels as AF3 runs them at 128 channels: the input
   // kernel at two row tiles a warp (biased), a bf16 contraction, and the output kernel streaming its weight 16 columns
   // a stage with the bias in its epilogue - where the narrow output kernel holds the whole weight at one block an SM.
-  if (FAST && FUSED_TRIANGLE && C == 128 && af2Wide128() && L >= 80 && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+  if (FAST && C == 128 && af2Wide128() && L >= 80 && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     const half* wt = w.wt;
@@ -1524,7 +1523,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
                                           PH(T + "/output_projection/weights", blk), t2, pair, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
   }
-  if (FAST && FUSED_TRIANGLE && C == 64 && fitsSmem(std::max(triIn256Smem<half>(64, 8), triangleOutSmem<64, 4, float, 32, float>()))) {
+  if (FAST && C == 64 && fitsSmem(std::max(triIn256Smem<half>(64, 8), triangleOutSmem<64, 4, float, 32, float>()))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     half* a = scratch<half>("ftri.a", plane * C); half* b = scratch<half>("ftri.b", plane * C);
@@ -1547,7 +1546,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
                                  PH(T + "/output_projection/weights", blk), t2, pair, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
   }
-  if (FAST && FUSED_TRIANGLE && C == 128 && triFusedFits<__nv_bfloat16>()) {
+  if (FAST && C == 128 && triFusedFits<__nv_bfloat16>()) {
     // af3's fused kernels (fast.cuh, triFusedWeights): LN, the gated projections and the gating
     // linear in one kernel, AF2's contraction, then the centre norm, the output projection and the gate
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
@@ -1567,7 +1566,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   // af3's streaming triangle kernels at 128 channels, biased, the weight 16 columns a stage, MT=2 (two 16-row
   // tiles a warp, 128 rows a block; XROUNDS=2 -> 25.0 KB, 2 blocks/SM in 64 KB), and the contraction f16
   // into f32 (no bf16 MMA there) cleanly into triangleOutRun (32.0 KB, 2 blocks/SM in 64 KB)
-  if (FAST && FUSED_TRIANGLE && C == 128 && L >= 80 &&
+  if (FAST && C == 128 && L >= 80 &&
       fitsSmem(std::max(triIn256Smem<half>(128, 4, 2, 2), triangleOutSmem<128, 4, float, 32, float>()))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
@@ -1959,7 +1958,7 @@ inline bool af2Pair16Ok(int L) {
   // (Ampere on: a T4 has no f32 -> bf16 conversion instruction, and there the bf16 pair was 1-3% SLOWER - its
   // biased float-tile triangle output 1237 -> 1520 ms a 494-residue fold, gridOutK in both directions 563 -> 780)
   static const int major = ccMajor();
-  if (major < 8 || !FAST || getenv("LOCALFOLD_PAIR_F32") || shortPair((size_t)L * L, 128) || !FUSED_TRIANGLE) return false;
+  if (major < 8 || !FAST || shortPair((size_t)L * L, 128)) return false;
   bool tri = triFusedFits<__nv_bfloat16>() ||
              (L >= 80 && fitsSmem(std::max(triIn256Smem<half>(128, 8), triangleOutSmem<128, 4, float, 32, float>())));
   if (!tri || !gridFusedFits()) return false;

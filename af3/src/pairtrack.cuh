@@ -131,12 +131,6 @@ void layerNormDual2(const TI* in, TO* out0, TO* out1, size_t rows, int C,
 }
 // gated = swish(a) * b (* u with `up`: boltz2's conditioned transition up-gate), a row of wide
 // being [a | b] or [a | b | u], each I wide
-// (an experiment's arm: LOCALFOLD_SKIP_FUSED=transition|grid|triangle skips that fused 128-channel kernel at its call
-// site, keeping the bf16 pair - LOCALFOLD_UNFUSED also takes the pair back to f32)
-inline bool skipFused(const char* what) {
-  static const std::string v = getenv("LOCALFOLD_SKIP_FUSED") ? getenv("LOCALFOLD_SKIP_FUSED") : "";
-  return !v.empty() && v.find(what) != std::string::npos;
-}
 template <class T, bool UP = false, int I_CONST = 0>
 __global__ void __launch_bounds__(I_CONST == 512 ? 64 : (I_CONST == 256 || I_CONST == 1024) ? 128 : I_CONST == 1536 ? 192 : I_CONST == 3072 ? 384 : 256,
                                   (I_CONST == 256 || I_CONST == 512 || I_CONST == 1024) ? 16 : I_CONST == 1536 ? 10 : I_CONST == 3072 ? 5 : 8)
@@ -614,7 +608,6 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
 }
 
 inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trunk short of room (triangle, templateEmbedding)
-inline LF_TLS bool FUSED_GRID = true;
 inline LF_TLS bool TRI_BF16 = true;
 inline LF_TLS size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
 #include "fusedtriangle.cuh"
@@ -705,16 +698,15 @@ inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, 
 // the device idle (ESMFold2's measurement), and a T4's 64 KB fits none of them.
 inline LF_TLS bool FUSED_WIDE = true;
 constexpr int FUSED_WIDE_MIN_TOKENS = 80;
-// ...and at OpenDDE's 384 and IntelliFold-2's 512 too, now (LOCALFOLD_NO_WIDER=1: the unfused paths there). They fit
-// one block an SM there and once lost to the unfused path (262 tokens: trunk 2160 against 1925 ms, 3360 against 2821);
-// re-measured 2026-10-07 on the kernels as they stand, each wins on its own - see README, "The wider pair tracks"
-inline const bool FUSED_WIDER = !getenv("LOCALFOLD_NO_WIDER");
+// ...and at OpenDDE's 384 and IntelliFold-2's 512 too, now. They fit one block an SM there and once lost to the unfused
+// path (262 tokens: trunk 2160 against 1925 ms, 3360 against 2821); re-measured 2026-10-07 on the kernels as they stand,
+// each wins on its own - see README, "The wider pair tracks" (the unfused arm removed in b843351)
 constexpr size_t wideUpFitsSmem(int C) {
   return C == 384 ? transitionUpSmem<384, 8, 16, 4>()
        : C == 512 ? transitionUpSmem<512, 8, 16, 8>() : transitionUpSmem<256, 8>();
 }
 inline bool wideFits(int C) {
-  return (C == 256 || (FUSED_WIDER && (C == 384 || C == 512))) && fitsSmem(wideUpFitsSmem(C));
+  return (C == 256 || C == 384 || C == 512) && fitsSmem(wideUpFitsSmem(C));
 }
 // ...and the TRIANGLE's two at 128 channels, where the 128-channel fused kernels do not fit (a T4's 64 KB: the
 // output kernel holds the whole 128 x 128 weight, 71 KB, where these stream it 16 columns a stage, ~35 KB)
@@ -916,9 +908,8 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
 // the blocks ran an LN, a GEMM and a transposing gate pass a chunk, and the centre norm, two GEMMs, a second LN and a
 // gated add on the way out. a, b and the product bf16 as the whole form's (TRI_BF16)
 inline bool blockedFused(int n, int C) {
-  return FUSED_WIDE && FUSED_TRIANGLE && TRI_BF16 && bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
-         (C == 128 || C == 256 || (FUSED_WIDER && (C == 384 || C == 512))) && fitsSmem(wideTriFitsSmem(C)) &&
-         !(C == 128 && skipFused("triangle"));
+  return FUSED_WIDE && TRI_BF16 && bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
+         (C == 128 || C == 256 || C == 384 || C == 512) && fitsSmem(wideTriFitsSmem(C));
 }
 // ...and FP8 where the card has FP8 tensor instructions (fp8Tensor): b and each block's a e4m3, both directions in the
 // outgoing GEMM's layout (TN) - the incoming one's operands read transposed (RectMap::T: b' whole, a' a block of
@@ -1170,9 +1161,9 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     }();
     bool narrowFused = C == 128 && !wide128 && (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>());
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
-    // the centre norm, two GEMMs and a gated add; LOCALFOLD_NO_WIDER=1 keeps it)
-    bool wide = (C == 256 || (FUSED_WIDER && (C == 384 || C == 512)) || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
-    if (FUSED_WIDE && FUSED_TRIANGLE && n >= FUSED_WIDE_MIN_TOKENS && wide && !(C == 128 && skipFused("triangle"))) {
+    // the centre norm, two GEMMs and a gated add)
+    bool wide = (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
+    if (FUSED_WIDE && n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
       // FP8 operands where the card has FP8 tensor instructions (fp8Tensor, at 128 and 256 channels): both directions in
@@ -1271,7 +1262,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       });
       return;
     }
-    if (FUSED_TRIANGLE && C == 128 && !skipFused("triangle") && (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>())) {   // see fusedtriangle.cuh
+    if (C == 128 && (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>())) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       if (TRI_BF16) {
         // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
@@ -1342,12 +1333,12 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   int I = (int)(w1 / (2 * (size_t)C));
   // (the fused 128-channel kernel adds in place, so not under a redirected residual - nothing parallel is 128 wide)
   // (an FP8 card at 128 channels: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form, else the f16 fused kernel)
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && !skipFused("transition") && f8a::transition8(x, rows, C, I, pre)) return;
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && !skipFused("transition") && fusedTransition(x, rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
-    if (!xnGiven && FUSED_WIDE && FUSED_TRANSITION && !skipFused("transition") && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C)) {
+    if (!xnGiven && FUSED_WIDE && rows >= (size_t)FUSED_WIDE_MIN_TOKENS * FUSED_WIDE_MIN_TOKENS && wideFits(C)) {
       const half* w1t = transitionW1Tiles<false>(Wh(pre + ".transition1"), C, I, 32);
       wideWidth(C, [&](auto width) {
         constexpr int CC = decltype(width)::value;
@@ -1760,10 +1751,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
 template <int C> constexpr size_t lnNormHeadsSmem(int warps) { return (size_t)16 * warps * C * 2 + (size_t)C * 16 * 2; }
 // norm + head-major raw bias for C 64/256/384/512 (false: not this width, or the device's shared memory); ntr > 0: the
 // norm written transposed over an ntr x ntr grid (the column direction's rows, which a gather pass otherwise makes)
-inline LF_TLS bool LN_NORM_HEADS = true;
 inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, int C, int heads,
                         const std::string& scaleName, const std::string& offsetName, const std::string& projName, int ntr = 0) {
-  if (!LN_NORM_HEADS || heads > 16) return false;
+  if (heads > 16) return false;
   auto runW = [&](auto width, auto warpsTag) -> bool {
     constexpr int CC = decltype(width)::value, WARPS = decltype(warpsTag)::value, R = 16 * WARPS;   // (8 warps: no faster; 2 warps: 48 KB at C 512 on T4)
     constexpr size_t smem = lnNormHeadsSmem<CC>(WARPS);
@@ -1794,8 +1784,6 @@ inline bool lnNormHeads(const float* pair, half* norm, float* raw, size_t rows, 
   return lnNormHeads(pair, norm, raw, rows, C, heads, pre + ".actNormScale", pre + ".actNormOffset", pre + ".pairBiasProjection", ntr);
 }
 // the pair's row `row` (of C channels) as a float* base in whichever storage PAIR16 says it has
-// the unfused column direction's two GEMMs strided in place (LOCALFOLD_GRID_STRIDED=0: gathered and scattered)
-inline LF_TLS bool GRID_STRIDED = true;
 // Grid attention over the pair, rows (tr = false) or columns (tr = true), residual added.
 template <class T>
 void gridAttention(float* pair, const float* mask, int n, int C, int heads, int D,
@@ -1806,7 +1794,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     // chunk LN + q/k/v/gate (reading the column direction's rows transposed in place, with gatingQueryBias
     // on the gate quarter), the flash kernel, and the output projection (with outputProjectionBias) added into
     // the pair (RoseTTAFold3 on 5CAJ: trunk 385.5 -> 295.2 ms warm / 428.4 -> 344.3 ms cold, -90.3 ms / -23.4%)
-    if (FUSED_GRID && C == 128 && !skipFused("grid") && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
+    if (C == 128 && Wd == 128 && heads <= 16 && gridFusedFits() && !RESIDUAL_UNTRANSPOSED) {
       int stride = (n + 7) / 8 * 8;
       half* bias = scratch<half>("grid.bias", (size_t)heads * n * stride);
       std::string qkvg = qkvgWeight(pre, C, Wd, true);
@@ -1880,10 +1868,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   T* norm = streamNorm ? nullptr : scratch<T>("grid.norm", pairs * C);
   float* raw = scratch<float>("grid.rawbias", pairs * heads);
   bool headMajor = false, normTransposed = false;
-  static const bool noNormT = getenv("LOCALFOLD_GRID_NORM_T") && !atoi(getenv("LOCALFOLD_GRID_NORM_T"));
   if (!streamNorm) {
     if constexpr (std::is_same_v<T, half>) {
-      normTransposed = tr && !noNormT;
+      normTransposed = tr;
       headMajor = lnNormHeads(pair, norm, raw, pairs, C, heads, pre, normTransposed ? n : 0);
       normTransposed = normTransposed && headMajor;
     }
@@ -1988,8 +1975,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       continue;
     }
     if constexpr (std::is_same_v<T, half>) {
-      if (GRID_STRIDED && tr && !outBias && !PAIR16) {
-        // the output projection added into the pair where it belongs, (j, r), by the GEMM itself
+      if (tr && !outBias && !PAIR16) {
+        // the output projection added into the pair where it belongs, (j, r), by the GEMM itself (the unfused column
+        // direction's two GEMMs strided in place; the gathered-and-scattered arm removed in b843351)
         linearStrided<T, float>(gathered, Wd, (size_t)n * Wd, into(pair) + r0 * C, (size_t)n * C, C, n, (int)rows, Wd, C,
                                 pre + ".outputProjection", 1.f);
         continue;
@@ -2013,11 +2001,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 
 // Whether a pairformer stack can hold its pair in bf16 (PAIR16): every update it would run has a bf16 form - the
 // 128-channel fused triangle (or, where that does not fit, the streaming one from FUSED_WIDE_MIN_TOKENS), the fused
-// grid attention and the fused transition - and nothing takes the big-input or parallel paths. LOCALFOLD_PAIR_F32=1
-// keeps it f32 (the comparison arm)
+// grid attention and the fused transition - and nothing takes the big-input or parallel paths (the f32 pair's arm on
+// the fast path removed in b843351: --exact is the f32 path)
 inline bool pairBf16Ok(int n, int C, const std::string& B0) {
-  static const bool off = getenv("LOCALFOLD_PAIR_F32") != nullptr;
-  if (off) return false;
   // the wider tracks (256, 384, 512): their streaming triangle, the unfused one, the 256-channel and unfused
   // transitions and the unfused grid attention all take a bf16 pair - their big-input forms too (the blocked
   // triangle, the grid attention's streamed norm, the single track's chunked pair logits), which held a wide
@@ -2026,16 +2012,16 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   // trunk 5654/6045/6589 -> 5725/6102/6602 ms, OpenDDE's 14811/14693 -> 14603/14694 - where the 128-channel track's
   // was 2.7% faster)
   if (C != 128) return (C == 256 || C == 384 || C == 512) && bf16Tensor();
-  bool narrow = FUSED_TRIANGLE && (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>());
-  bool wide = FUSED_WIDE && FUSED_TRIANGLE && n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(128));
+  bool narrow = (TRI_BF16 ? triFusedFits<__nv_bfloat16>() : triFusedFits<float>());
+  bool wide = FUSED_WIDE && n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(128));
   std::string A = B0 + ".pairAttention1";
   // (a grid attention with biases - rf3's gating query and output projection - runs the unfused kernels, which take a
   // bf16 pair as the wide tracks' do: the output bias is added in f32 and the sum laid into the pair by addGridK<PT>)
   const bool biased = hasW(A + ".gatingQueryBias") || hasW(A + ".outputProjectionBias");
-  bool grid = biased || (FUSED_GRID && gridFusedFits() &&
+  bool grid = biased || (gridFusedFits() &&
               (int)M.meta(A + ".heads") * (int)M.meta(A + ".dimension") == 128 && (int)M.meta(A + ".heads") <= 16);
   int I = (int)(lenW(B0 + ".pairTransition.transition1") / (2 * (size_t)C));
-  bool tr = FUSED_TRANSITION && fitsSmem((size_t)16 * 4 * 2 * (128 + 8) * 2 + 2 * ftStage<128, 16>()) && I % 16 == 0;
+  bool tr = fitsSmem((size_t)16 * 4 * 2 * (128 + 8) * 2 + 2 * ftStage<128, 16>()) && I % 16 == 0;
   return (narrow || wide) && grid && tr;
 }
 // The five pair updates of a pairformer/MSA/template block, in AF3's order.

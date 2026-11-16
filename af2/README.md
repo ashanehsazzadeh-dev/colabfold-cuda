@@ -323,7 +323,7 @@ fold moves 0.016-0.027 A (5CAJ, 1TIM) where the f16 product reproduces the shipp
 1,000-residue fold on the G4) and its transition's first layer (~388 ms) could take e4m3 operands (the LayerNorm
 writing e4m3, the weights at a power-of-two scale, the output f16/bf16). Emulated on the A100 by rounding exactly those
 operands through e4m3: 5CAJ and 1TIM with their alignments move 0.025 / 0.015 A, but from a single sequence 6MRR moves
-0.044 A and 1QYS 0.039 against 0.014 for TF32 off (`AF2_NO_TF32`), and 5CAJ (pLDDT 31, undetermined) 2.44 A against
+0.044 A and 1QYS 0.039 against 0.014 for TF32 off (`AF2_NO_TF32`, an arm removed in b843351: `--exact` is the float32 path), and 5CAJ (pLDDT 31, undetermined) 2.44 A against
 0.36. Each half alone is already past TF32: the transition 0.021-0.026 A, the projections 0.020-0.036 A. The OPM's FP8
 never reaches a single-sequence fold (one row takes the shallow form); these GEMMs would.
 
@@ -792,7 +792,7 @@ single sequence 1363 -> 1343 (-1.5%); the gate's AF2 rows move in the third deci
 s, 9.23 -> 9.50): Turing has no f32 -> bf16 conversion instruction, and its biased float-tile triangle output
 went 1237 -> 1520 ms of a 494-residue fold - so it is off below sm_80. Tried and not taken: the outer product
 mean's product in f16 to halve its add (14 ms faster at 494 residues, and 6MRR from a single sequence 1.898 ->
-2.001 A, pLDDT 84.6 -> 81.1). `LOCALFOLD_PAIR_F32=1` keeps the f32 pair. Nor af3's cached cuBLASLt plan for the bf16
+2.001 A, pLDDT 84.6 -> 81.1). (`LOCALFOLD_PAIR_F32=1` kept the f32 pair; arm removed in b843351, `--exact` is the f32 path.) Nor af3's cached cuBLASLt plan for the bf16
 contraction (`triContractBf16`, the 128x128 tile from np 200 to 352): 5CAJ 1658 -> 1653 ms, a 494-residue fold
 1342 -> 1360 (outside the window the plan's cuBLASLt pick, with no workspace, is slower than cuBLAS's own).
 
