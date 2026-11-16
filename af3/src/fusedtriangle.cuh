@@ -669,7 +669,7 @@ inline LF_TLS bool FUSED_TRIANGLE = true;
 constexpr int TI_WARPS = 8, TO_WARPS = 8;    // triInK: 8 warps fit two blocks an SM (1044 tokens: 828 -> 748 ms against 16)
 // rows a block, by size: a small input in the large tiles left most of the device idle (68 tokens:
 // 36 blocks of 256 rows on 108 SMs); the warps are the largest that still give two blocks an SM
-inline LF_TLS size_t MIN_BLOCKS = 54;      // swept: 68 tokens 89.3 -> 75.8 ms of trunk at 54, 150 tokens flat (108 and 216 slower there)
+constexpr size_t MIN_BLOCKS = 54;      // swept: 68 tokens 89.3 -> 75.8 ms of trunk at 54, 150 tokens flat (108 and 216 slower there)
 inline int warpsFor(size_t rows, std::initializer_list<int> options) {
   int last = 0;
   for (int w : options) { last = w; if ((rows + 16 * w - 1) / (16 * w) >= MIN_BLOCKS) return w; }
@@ -710,7 +710,6 @@ void triIn128(const float* pair, const float* mask, const std::string& pre, cons
   triInRaw<TA>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pg), Wh(pre + ".gatingLinear"),
                nullptr, a, b, t2, n, np, cs);
 }
-inline LF_TLS bool TRI_OUT_PERSISTENT = true;
 template <class TP> constexpr size_t triOutPSmem(int warps = TO_WARPS) {
   return (size_t)128 * 136 * 2 + (size_t)16 * warps * 136 * 2 + (size_t)2 * 128 * (16 * warps + 16 / sizeof(TP)) * sizeof(TP)
          + 2 * 128 * sizeof(float);
@@ -728,7 +727,7 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
                   const half* t2, float* pair, int n, int np, size_t cs) {
   constexpr int C = 128, R = 16 * WARPS;
   size_t pp = (size_t)np * np;
-  if (TRI_OUT_PERSISTENT && fitsSmem(triOutPSmem<TP>(WARPS))) {
+  if (fitsSmem(triOutPSmem<TP>(WARPS))) {
     size_t smem = triOutPSmem<TP>(WARPS);
     size_t tiles = (pp + R - 1) / R;
     WITH_PAIR_T(

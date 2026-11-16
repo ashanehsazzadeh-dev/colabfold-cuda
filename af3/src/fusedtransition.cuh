@@ -443,8 +443,6 @@ inline LF_TLS bool FUSED_TRANSITION = true;
 #ifndef FT_ONE_STAGE
 #define FT_ONE_STAGE 1
 #endif
-inline LF_TLS int FT_WARPS = 8;
-inline LF_TLS bool FT_TWO_TILES = !getenv("LOCALFOLD_FT_ONE_TILE");
 // x += transition(x) for C = 128, f16 weights, on raw pointers (AlphaFold 2 calls it with RELU and its
 // biases); false if the shape is not this kernel's or the device cannot hold its blocks
 // whether fusedTransitionRaw has a form for this shape on this device (the two-tile form, else the one-tile at 4 warps)
@@ -452,7 +450,7 @@ inline bool fusedTransitionFits(size_t rows, int C, int I) {
   if (!FUSED_TRANSITION) return false;
   if (C == 64) return (I % 16 == 0) && fitsSmem((size_t)16 * 4 * (64 + 8) * 2 + 2 * ftStage<64, 16, true>());
   if (C != 128 || I % FT_NC) return false;
-  if (FT_TWO_TILES && (rows + 127) / 128 >= MIN_BLOCKS && fitsSmem((size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16>())) return true;
+  if ((rows + 127) / 128 >= MIN_BLOCKS && fitsSmem((size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16>())) return true;
   return fitsSmem((size_t)16 * 4 * (128 + 8) * 2 + 2 * ftStage<128>());
 }
 template <bool RELU = false>
@@ -480,7 +478,7 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
     fusedTransitionAt<4, RELU, 1, 16, 1>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
     return true;
   }
-  if (FT_TWO_TILES && (rows + 127) / 128 >= MIN_BLOCKS && fitsSmem((size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16, RELU>())) {
+  if ((rows + 127) / 128 >= MIN_BLOCKS && fitsSmem((size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16, RELU>())) {
     static const bool oneTile = [] {
       if (const char* e = getenv("LOCALFOLD_FT_FORM")) return atoi(e) == 1;
       int dev, perSm = 0; CK(cudaGetDevice(&dev));
@@ -495,7 +493,7 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
     else fusedTransitionAt<4, RELU, 2, 16>(x, rows, I, lnScale, lnOffset, W1, W2, b1, b2);
     return true;
   }
-  int warps = FT_WARPS == 8 && (rows + 127) / 128 < MIN_BLOCKS ? 4 : FT_WARPS;   // a small input: more, smaller blocks
+  int warps = (rows + 127) / 128 < MIN_BLOCKS ? 4 : 8;   // a small input: more, smaller blocks
   // no more than the device's shared memory (a T4's 64 KB takes the 4-warp form, or the unfused one)
   auto smemFor = [](int w) { return (size_t)16 * w * (128 + 8) * 2 + 2 * ftStage<128>(); };
   while (warps > 4 && !fitsSmem(smemFor(warps))) warps /= 2;

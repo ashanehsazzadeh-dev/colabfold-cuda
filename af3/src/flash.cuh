@@ -76,7 +76,7 @@ __device__ __forceinline__ void mma16816_lsum(float& d0, float& d2, const uint32
   d0 = d[0]; d2 = d[2];
 #endif
 }
-// the same with an f16 accumulator (two half2 registers: row g, row g + 8) - F16S's scores
+// the same with an f16 accumulator (two half2 registers: row g, row g + 8) - flashGrid2R's scores
 __device__ __forceinline__ void mma16816h(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
@@ -257,14 +257,8 @@ constexpr uint32_t ONES_H2 = 0x3C003C00u;      // half2(1, 1)
 // (an MSA's columns, the triangle's ending node) read where the tensor lies rather than from a transposed
 // copy; af2 runs it. Without it the addressing is the dense [rows][positions][4W] layout's, in the
 // same 32-bit arithmetic as always (the strides would cost registers the dense form has none to spare).
-// F16S (unmasked only): the scores accumulated in f16 - the bias tile IS the MMA's accumulator input, the row max
-// and the subtraction packed half2 ops, the subtraction's result already the exponent's packed input - where
-// the f32 scores spent ~140 scalar instructions a tile against 27 MMAs (bias conversions and adds, 24 subtracts,
-// 12 pack conversions, the max): the kernel is issue-bound on them. 11 mantissa bits for a logit, where
-// AlphaFold 3's own JAX runs these in bf16's 8; the running max is rounded to an f16 value so the exponents and
-// the rescale agree.
 template <int D, int WARPS, bool MASKED = true, int BK = FA_BK, bool REG = false,
-          int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1, bool STRIDED = false, bool F16S = false>
+          int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1, bool STRIDED = false>
 __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __restrict__ qkvg, const half* __restrict__ bias,
     int biasStride, const float* __restrict__ mask, half* __restrict__ out, int n, int heads, size_t r0, bool tr, float scale,
     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0, size_t outPosStride = 0,
@@ -453,209 +447,117 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     if (warpLive) {
       const half *K = Kst(st), *V = Vst(st), *B = Bst(st); const float* Ms = Mst(st);
       const half* rowp = B + (warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * LDB + (lane >> 4) * 8;
-      if constexpr (F16S && !MASKED) {
-        uint32_t sh[BK / 8][2];
+      // S starts from the bias (and the key mask), and the tensor cores accumulate Q.K onto it
+      float sv[BK / 8][4];
 #pragma unroll
-        for (int nt = 0; nt < BK / 8; nt += 2) {
-          uint32_t r4[4];
-          ldsm4(r4, rowp + nt * 8);
-          if constexpr (D == 48) {
-            uint32_t kb0[4], kb1[4], kb2[4];
-            ldsm4(kb0, K + (nt * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
-            ldsm4(kb1, K + ((nt + 1) * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
-            ldsm4(kb2, K + ((nt + (lane >> 4)) * 8 + (lane & 7)) * LDK + 32 + ((lane >> 3) & 1) * 8);
-            sh[nt][0] = r4[0]; sh[nt][1] = r4[1]; sh[nt + 1][0] = r4[2]; sh[nt + 1][1] = r4[3];
+      for (int nt = 0; nt < BK / 8; nt += 2) {
+        uint32_t r4[4];
+        ldsm4(r4, rowp + nt * 8);
+        if constexpr (D == 48) {
+          uint32_t kb0[4], kb1[4], kb2[4];
+          ldsm4(kb0, K + (nt * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
+          ldsm4(kb1, K + ((nt + 1) * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
+          ldsm4(kb2, K + ((nt + (lane >> 4)) * 8 + (lane & 7)) * LDK + 32 + ((lane >> 3) & 1) * 8);
 #pragma unroll
-            for (int s = 0; s < 2; ++s) {
-              if (tile == tiles - 1) {
-                int jg = tile * BK + (nt + s) * 8 + tig * 2;
-                if (jg >= n) { sh[nt + s][0] = (sh[nt + s][0] & 0xFFFF0000u) | 0xFC00u; sh[nt + s][1] = (sh[nt + s][1] & 0xFFFF0000u) | 0xFC00u; }
-                if (jg + 1 >= n) { sh[nt + s][0] = (sh[nt + s][0] & 0xFFFFu) | 0xFC000000u; sh[nt + s][1] = (sh[nt + s][1] & 0xFFFFu) | 0xFC000000u; }
-              }
+          for (int s = 0; s < 2; ++s) {
+            int jj = (nt + s) * 8 + tig * 2;
+            float2 u = __half22float2(asH2(r4[2 * s])), v = __half22float2(asH2(r4[2 * s + 1]));
+            if (MASKED) {
+              float ma = Ms[jj], mb = Ms[jj + 1];
+              u.x += ma; u.y += mb; v.x += ma; v.y += mb;
+            } else if (tile == tiles - 1) {
+              int jg = tile * BK + jj;
+              if (jg >= n) { u.x = v.x = -INFINITY; }
+              if (jg + 1 >= n) { u.y = v.y = -INFINITY; }
             }
-            mma16816h(sh[nt], qa[0], kb0[0], kb0[1]);
-            mma16816h(sh[nt], qa[1], kb0[2], kb0[3]);
-            mma16816h(sh[nt + 1], qa[0], kb1[0], kb1[1]);
-            mma16816h(sh[nt + 1], qa[1], kb1[2], kb1[3]);
-            mma16816h(sh[nt], qa[2], kb2[0], kb2[1]);
-            mma16816h(sh[nt + 1], qa[2], kb2[2], kb2[3]);
-          } else {
-            sh[nt][0] = r4[0]; sh[nt][1] = r4[1]; sh[nt + 1][0] = r4[2]; sh[nt + 1][1] = r4[3];
-#pragma unroll
-            for (int s = 0; s < 2; ++s) {
-              int jj = (nt + s) * 8 + tig * 2;
-              if (tile == tiles - 1) {                       // keys past n: -inf (f16 0xFC00), both rows
-                int jg = tile * BK + jj;
-                if (jg >= n) { sh[nt + s][0] = (sh[nt + s][0] & 0xFFFF0000u) | 0xFC00u; sh[nt + s][1] = (sh[nt + s][1] & 0xFFFF0000u) | 0xFC00u; }
-                if (jg + 1 >= n) { sh[nt + s][0] = (sh[nt + s][0] & 0xFFFFu) | 0xFC000000u; sh[nt + s][1] = (sh[nt + s][1] & 0xFFFFu) | 0xFC000000u; }
-              }
-#pragma unroll
-              for (int k2 = 0; k2 < D / 32 + (D % 32 ? 1 : 0); ++k2) {
-                if constexpr (D % 32 != 0) {
-                  if (k2 * 2 + 1 >= D / 16) {
-                    uint32_t kb[2];
-                    ldsm2(kb, K + fa2Kv<D>((nt + s) * 8 + (lane & 7), k2 * 32 + ((lane >> 3) & 1) * 8));
-                    mma16816h(sh[nt + s], qa[k2 * 2], kb[0], kb[1]);
-                    continue;
-                  }
-                }
-                uint32_t kb[4];
-                ldsm4(kb, K + fa2Kv<D>((nt + s) * 8 + (lane & 7), k2 * 32 + (lane >> 3) * 8));
-                mma16816h(sh[nt + s], qa[k2 * 2], kb[0], kb[1]);
-                if (k2 * 2 + 1 < D / 16) mma16816h(sh[nt + s], qa[k2 * 2 + 1], kb[2], kb[3]);
-              }
-            }
+            sv[nt + s][0] = u.x; sv[nt + s][1] = u.y; sv[nt + s][2] = v.x; sv[nt + s][3] = v.y;
           }
-        }
-        __half2 x0 = asH2(sh[0][0]), x1 = asH2(sh[0][1]);
-#pragma unroll
-        for (int nt = 1; nt < BK / 8; ++nt) { x0 = __hmax2(x0, asH2(sh[nt][0])); x1 = __hmax2(x1, asH2(sh[nt][1])); }
-        float t0 = fmaxf(__low2float(x0), __high2float(x0)), t1 = fmaxf(__low2float(x1), __high2float(x1));
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
-        // (the new maxima rounded to f16 values: the exponents subtract exactly these, and the rescale uses them)
-        uint32_t vb[2][4];
-        ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
-        float n0, n1;
-        if (tile == 0) {
-          n0 = __half2float(__float2half(t0)); n1 = __half2float(__float2half(t1));
-          m0 = n0; m1 = n1;
+          mma16816(sv[nt], qa[0], kb0[0], kb0[1]);
+          mma16816(sv[nt], qa[1], kb0[2], kb0[3]);
+          mma16816(sv[nt + 1], qa[0], kb1[0], kb1[1]);
+          mma16816(sv[nt + 1], qa[1], kb1[2], kb1[3]);
+          mma16816(sv[nt], qa[2], kb2[0], kb2[1]);
+          mma16816(sv[nt + 1], qa[2], kb2[2], kb2[3]);
         } else {
-          n0 = __half2float(__float2half(fmaxf(m0, t0))); n1 = __half2float(__float2half(fmaxf(m1, t1)));
-          float c0 = exp2f(m0 - n0), c1 = exp2f(m1 - n1);
-          m0 = n0; m1 = n1;
 #pragma unroll
-          for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
-          lsum0 *= c0; lsum2 *= c1;
-        }
-        __half2 h0 = __float2half2_rn(n0), h1 = __float2half2_rn(n1);
+          for (int s = 0; s < 2; ++s) {
+            int jj = (nt + s) * 8 + tig * 2;
+            float2 u = __half22float2(asH2(r4[2 * s])), v = __half22float2(asH2(r4[2 * s + 1]));
+            if (MASKED) {
+              float ma = Ms[jj], mb = Ms[jj + 1];
+              u.x += ma; u.y += mb; v.x += ma; v.y += mb;
+            } else if (tile == tiles - 1) {
+              int jg = tile * BK + jj;
+              if (jg >= n) { u.x = v.x = -INFINITY; }
+              if (jg + 1 >= n) { u.y = v.y = -INFINITY; }
+            }
+            sv[nt + s][0] = u.x; sv[nt + s][1] = u.y; sv[nt + s][2] = v.x; sv[nt + s][3] = v.y;
+          }
 #pragma unroll
-        for (int t = 0; t < BK / 16; ++t) {
-          uint32_t pa[4] = { ex2h2(asU32(__hsub2(asH2(sh[2 * t][0]), h0))), ex2h2(asU32(__hsub2(asH2(sh[2 * t][1]), h1))),
-                             ex2h2(asU32(__hsub2(asH2(sh[2 * t + 1][0]), h0))), ex2h2(asU32(__hsub2(asH2(sh[2 * t + 1][1]), h1))) };
-          mma16816_lsum(lsum0, lsum2, pa, ONES_H2, ONES_H2);
+          for (int s = 0; s < 2; ++s) {
 #pragma unroll
-          for (int et = 0; et < D / 8; et += 2) {
-            const int cur = (t * (D / 16) + (et >> 1)) & 1;
-            if (et + 2 < D / 8) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>(t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (et + 2 + (lane >> 4)) * 8));
-            else if (t + 1 < BK / 16) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
-            mma16816(o[et], pa, vb[cur][0], vb[cur][1]);
-            mma16816(o[et + 1], pa, vb[cur][2], vb[cur][3]);
+            for (int k2 = 0; k2 < D / 32 + (D % 32 ? 1 : 0); ++k2) {
+              if constexpr (D % 32 != 0) {
+                if (k2 * 2 + 1 >= D / 16) {
+                  uint32_t kb[2];
+                  ldsm2(kb, K + fa2Kv<D>((nt + s) * 8 + (lane & 7), k2 * 32 + ((lane >> 3) & 1) * 8));
+                  mma16816(sv[nt + s], qa[k2 * 2], kb[0], kb[1]);
+                  continue;
+                }
+              }
+              uint32_t kb[4];
+              ldsm4(kb, K + fa2Kv<D>((nt + s) * 8 + (lane & 7), k2 * 32 + (lane >> 3) * 8));
+              mma16816(sv[nt + s], qa[k2 * 2], kb[0], kb[1]);
+              if (k2 * 2 + 1 < D / 16) mma16816(sv[nt + s], qa[k2 * 2 + 1], kb[2], kb[3]);
+            }
           }
         }
+      }
+      // the row maxima as a tree, not a 16-deep chain of dependent max instructions
+      float r0m[BK / 8], r1m[BK / 8];
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; ++nt) { r0m[nt] = fmaxf(sv[nt][0], sv[nt][1]); r1m[nt] = fmaxf(sv[nt][2], sv[nt][3]); }
+      // (folding the ends together, so a tile of 6 n8 columns reduces as well as one of 8)
+#pragma unroll
+      for (int cnt = BK / 8; cnt > 1; cnt = (cnt + 1) / 2) {
+#pragma unroll
+        for (int nt = 0; nt < cnt / 2; ++nt) { r0m[nt] = fmaxf(r0m[nt], r0m[cnt - 1 - nt]); r1m[nt] = fmaxf(r1m[nt], r1m[cnt - 1 - nt]); }
+      }
+      float t0 = r0m[0], t1 = r1m[0];
+      t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
+      t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
+      uint32_t vb[2][4];
+      ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+      float n0, n1;
+      if (tile == 0) {
+        n0 = t0; n1 = t1;
+        m0 = n0; m1 = n1;
       } else {
-        // S starts from the bias (and the key mask), and the tensor cores accumulate Q.K onto it
-        float sv[BK / 8][4];
+        n0 = fmaxf(m0, t0); n1 = fmaxf(m1, t1);
+        float c0 = exp2f(m0 - n0), c1 = exp2f(m1 - n1);
+        m0 = n0; m1 = n1;
 #pragma unroll
-        for (int nt = 0; nt < BK / 8; nt += 2) {
-          uint32_t r4[4];
-          ldsm4(r4, rowp + nt * 8);
-          if constexpr (D == 48) {
-            uint32_t kb0[4], kb1[4], kb2[4];
-            ldsm4(kb0, K + (nt * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
-            ldsm4(kb1, K + ((nt + 1) * 8 + (lane & 7)) * LDK + (lane >> 3) * 8);
-            ldsm4(kb2, K + ((nt + (lane >> 4)) * 8 + (lane & 7)) * LDK + 32 + ((lane >> 3) & 1) * 8);
+        for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
+        lsum0 *= c0; lsum2 *= c1;
+      }
+      // P = 2^(S - max), two at a time in f16 (ex2.approx.f16x2: the result is already the packed A
+      // fragment the PV product reads, so no pack - but NOT half the SFU work, as this said: on sm_80 it
+      // is two scalar MUFU.EX2.F16 in the SASS, 48 a warp's 48-key tile beside its 54 HMMA, each ~8 pipe
+      // cycles, so the SFU is as busy as the tensor pipe, ~40% each; af2/README.md, the SASS
+      // experiment); its row sums on the tensor cores (P . ones), accumulated in f32 like O
 #pragma unroll
-            for (int s = 0; s < 2; ++s) {
-              int jj = (nt + s) * 8 + tig * 2;
-              float2 u = __half22float2(asH2(r4[2 * s])), v = __half22float2(asH2(r4[2 * s + 1]));
-              if (MASKED) {
-                float ma = Ms[jj], mb = Ms[jj + 1];
-                u.x += ma; u.y += mb; v.x += ma; v.y += mb;
-              } else if (tile == tiles - 1) {
-                int jg = tile * BK + jj;
-                if (jg >= n) { u.x = v.x = -INFINITY; }
-                if (jg + 1 >= n) { u.y = v.y = -INFINITY; }
-              }
-              sv[nt + s][0] = u.x; sv[nt + s][1] = u.y; sv[nt + s][2] = v.x; sv[nt + s][3] = v.y;
-            }
-            mma16816(sv[nt], qa[0], kb0[0], kb0[1]);
-            mma16816(sv[nt], qa[1], kb0[2], kb0[3]);
-            mma16816(sv[nt + 1], qa[0], kb1[0], kb1[1]);
-            mma16816(sv[nt + 1], qa[1], kb1[2], kb1[3]);
-            mma16816(sv[nt], qa[2], kb2[0], kb2[1]);
-            mma16816(sv[nt + 1], qa[2], kb2[2], kb2[3]);
-          } else {
+      for (int t = 0; t < BK / 16; ++t) {
+        uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
+                           ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
+                           ex2h2(pack2(sv[2 * t + 1][2] - n1, sv[2 * t + 1][3] - n1)) };
+        mma16816_lsum(lsum0, lsum2, pa, ONES_H2, ONES_H2);
 #pragma unroll
-            for (int s = 0; s < 2; ++s) {
-              int jj = (nt + s) * 8 + tig * 2;
-              float2 u = __half22float2(asH2(r4[2 * s])), v = __half22float2(asH2(r4[2 * s + 1]));
-              if (MASKED) {
-                float ma = Ms[jj], mb = Ms[jj + 1];
-                u.x += ma; u.y += mb; v.x += ma; v.y += mb;
-              } else if (tile == tiles - 1) {
-                int jg = tile * BK + jj;
-                if (jg >= n) { u.x = v.x = -INFINITY; }
-                if (jg + 1 >= n) { u.y = v.y = -INFINITY; }
-              }
-              sv[nt + s][0] = u.x; sv[nt + s][1] = u.y; sv[nt + s][2] = v.x; sv[nt + s][3] = v.y;
-            }
-#pragma unroll
-            for (int s = 0; s < 2; ++s) {
-#pragma unroll
-              for (int k2 = 0; k2 < D / 32 + (D % 32 ? 1 : 0); ++k2) {
-                if constexpr (D % 32 != 0) {
-                  if (k2 * 2 + 1 >= D / 16) {
-                    uint32_t kb[2];
-                    ldsm2(kb, K + fa2Kv<D>((nt + s) * 8 + (lane & 7), k2 * 32 + ((lane >> 3) & 1) * 8));
-                    mma16816(sv[nt + s], qa[k2 * 2], kb[0], kb[1]);
-                    continue;
-                  }
-                }
-                uint32_t kb[4];
-                ldsm4(kb, K + fa2Kv<D>((nt + s) * 8 + (lane & 7), k2 * 32 + (lane >> 3) * 8));
-                mma16816(sv[nt + s], qa[k2 * 2], kb[0], kb[1]);
-                if (k2 * 2 + 1 < D / 16) mma16816(sv[nt + s], qa[k2 * 2 + 1], kb[2], kb[3]);
-              }
-            }
-          }
-        }
-        // the row maxima as a tree, not a 16-deep chain of dependent max instructions
-        float r0m[BK / 8], r1m[BK / 8];
-#pragma unroll
-        for (int nt = 0; nt < BK / 8; ++nt) { r0m[nt] = fmaxf(sv[nt][0], sv[nt][1]); r1m[nt] = fmaxf(sv[nt][2], sv[nt][3]); }
-        // (folding the ends together, so a tile of 6 n8 columns reduces as well as one of 8)
-#pragma unroll
-        for (int cnt = BK / 8; cnt > 1; cnt = (cnt + 1) / 2) {
-#pragma unroll
-          for (int nt = 0; nt < cnt / 2; ++nt) { r0m[nt] = fmaxf(r0m[nt], r0m[cnt - 1 - nt]); r1m[nt] = fmaxf(r1m[nt], r1m[cnt - 1 - nt]); }
-        }
-        float t0 = r0m[0], t1 = r1m[0];
-        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
-        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
-        uint32_t vb[2][4];
-        ldsm4t(vb[0], V + fa2Kv<D>(((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
-        float n0, n1;
-        if (tile == 0) {
-          n0 = t0; n1 = t1;
-          m0 = n0; m1 = n1;
-        } else {
-          n0 = fmaxf(m0, t0); n1 = fmaxf(m1, t1);
-          float c0 = exp2f(m0 - n0), c1 = exp2f(m1 - n1);
-          m0 = n0; m1 = n1;
-#pragma unroll
-          for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
-          lsum0 *= c0; lsum2 *= c1;
-        }
-        // P = 2^(S - max), two at a time in f16 (ex2.approx.f16x2: the result is already the packed A
-        // fragment the PV product reads, so no pack - but NOT half the SFU work, as this said: on sm_80 it
-        // is two scalar MUFU.EX2.F16 in the SASS, 48 a warp's 48-key tile beside its 54 HMMA, each ~8 pipe
-        // cycles, so the SFU is as busy as the tensor pipe, ~40% each; af2/README.md, the SASS
-        // experiment); its row sums on the tensor cores (P . ones), accumulated in f32 like O
-#pragma unroll
-        for (int t = 0; t < BK / 16; ++t) {
-          uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
-                             ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
-                             ex2h2(pack2(sv[2 * t + 1][2] - n1, sv[2 * t + 1][3] - n1)) };
-          mma16816_lsum(lsum0, lsum2, pa, ONES_H2, ONES_H2);
-#pragma unroll
-          for (int et = 0; et < D / 8; et += 2) {
-            const int cur = (t * (D / 16) + (et >> 1)) & 1;
-            if (et + 2 < D / 8) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>(t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (et + 2 + (lane >> 4)) * 8));
-            else if (t + 1 < BK / 16) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
-            mma16816(o[et], pa, vb[cur][0], vb[cur][1]);
-            mma16816(o[et + 1], pa, vb[cur][2], vb[cur][3]);
-          }
+        for (int et = 0; et < D / 8; et += 2) {
+          const int cur = (t * (D / 16) + (et >> 1)) & 1;
+          if (et + 2 < D / 8) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>(t * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (et + 2 + (lane >> 4)) * 8));
+          else if (t + 1 < BK / 16) ldsm4t(vb[cur ^ 1], V + fa2Kv<D>((t + 1) * 16 + ((lane >> 3) & 1) * 8 + (lane & 7), (lane >> 4) * 8));
+          mma16816(o[et], pa, vb[cur][0], vb[cur][1]);
+          mma16816(o[et + 1], pa, vb[cur][2], vb[cur][3]);
         }
       }
     }
@@ -1591,7 +1493,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
 // the unmasked, dense 32-wide grid attention through flashGrid2R (4 warps, 48-key tiles): --bench-grid on the
 // A100 0.884 -> 0.753 ms at 500 tokens, 6.34 -> 5.02 at 1000 (80.7 -> 102 TFLOP/s), output relRMS 3.9e-4 from
 // the f32-score kernel's. Three or four tiles a warp spill (0.95-1.0 ms at 500); eight warps of one tile with
-// f16 scores reach 0.764. LOCALFOLD_FLASH_2R=0 keeps the one-tile kernel.
+// f16 scores reach 0.764.
 // It runs as 2 warps x 2 grid rows a block (RR 2): 64-query tiles pad a row less than 128-query ones (1,044
 // queries are 1,088 against 1,152) while the two rows share the bias tile, so K/V and bias traffic stay the
 // 4-warp form's - 6.27 -> 5.87 ms at 1,044 tokens, 0.251 -> 0.215 at 300, level at 500 (512 either way);
@@ -1600,14 +1502,14 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
 // tokens with 32-key tiles (the occupancy the 48-key form keeps with two stages), and 5.77 -> 7.58 at 48
 // keys where the third stage costs a block an SM - three warps a scheduler already overlap one warp's
 // softmax with another's MMAs.
-inline LF_TLS bool FLASH_2R = !getenv("LOCALFOLD_FLASH_2R") || atoi(getenv("LOCALFOLD_FLASH_2R"));
+// (af2's evoformer.cuh and flash2.cuh still test FLASH_2R and FLASH_SPEC, which are always on)
+inline constexpr bool FLASH_2R = true;
 // the blocks' order (flashGrid2R's sw): four row groups a query tile once a head's bias (n^2 halves) is past ~24 MB of
 // L2 - --bench-grid at 256 rows 75.6 -> 72.3 ms at 8,000 tokens, 42.5 -> 40.3 at 6,000, level at 3,000 and ~1% behind
-// at 1,000; byte-identical (the same blocks, another order). LOCALFOLD_GRID_SWIZZLE=<sw> forces one, 0 off
+// at 1,000; byte-identical (the same blocks, another order)
 // (three warps a block - 96 queries, K and V a third less L2 traffic a score, still 12 warps an SM - measured level at
 // 6,000 tokens and 12% behind at 1,000: past the L2 (66% busy in Nsight Compute) the kernel is latency-bound at 168
 // registers a thread, three blocks an SM; key tiles of 32, 64 or 80 are 2-5% behind 48 at 6,000 too)
-inline LF_TLS int GRID_SWIZZLE = getenv("LOCALFOLD_GRID_SWIZZLE") ? atoi(getenv("LOCALFOLD_GRID_SWIZZLE")) : -1;
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
@@ -1622,23 +1524,21 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC>), bytes); attr = true; }
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, bias, stride, out, n, heads, scale, qBias, rows,
-                                                                              rowStride, posStride, outRowStride, outPosStride, GRID_SWIZZLE >= 0 ? GRID_SWIZZLE : n >= 3500 ? 4 : 0);
+                                                                              rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : 0);
 }
 // 64-key tiles for the dense 32-wide grid attention where an SM holds two of its blocks (an A100, a Hopper part): on
 // the A100 4-7% faster than 48 at every length measured - 256 to 8,192 tokens, 0.145 against 0.156 ms at 256, 4.59 against
 // 4.93 at 1,024, 69.7 against 73.4 at 8,192 (256 rows, --bench-grid) - where the note above had 48 ahead at 6,000 for an
 // older kernel; a 100 KB-an-SM part (an A6000, an L4, an RTX PRO 6000) would hold one 64-key block where it holds two
 // of 48. (BioIR's sm_80 triangle attention takes 64-key tiles; theirs against ours is af3/README.md's, 2026-10-12.)
-// LOCALFOLD_FLASH_2R_BK=48|64 forces either
 // ...and its speculative softmax (flashGrid2R's SPEC; BioIR's ClaudeKit kernel's idea): --bench-grid 9.72 -> 9.36 ms at
 // 3,072 tokens, 38.5 -> 37.0 at 6,144 (256 rows); a whole trunk pass at 2,964 tokens its two grid stages 6.85 -> 6.69 s
 // each; 5CAJ self-templated 0.005 A from the plain softmax. The 48-key form too (a 100 KB-an-SM card's - an A6000, or an
 // L4 with FP8 off): on a Colab L4 17.4-17.9 against 19.1-19.3 ms at 2,048 tokens, level at 512 (three alternations each;
-// 256 rows); on the A100 9.65 against 10.19 at 3,072. LOCALFOLD_FLASH_SPEC=0 turns it off
-inline LF_TLS bool FLASH_SPEC = !getenv("LOCALFOLD_FLASH_SPEC") || atoi(getenv("LOCALFOLD_FLASH_SPEC"));
+// 256 rows); on the A100 9.65 against 10.19 at 3,072
+inline constexpr bool FLASH_SPEC = true;
 inline bool flash2RWideKeys() {
   static const bool v = [] {
-    if (const char* e = getenv("LOCALFOLD_FLASH_2R_BK")) return atoi(e) == 64;
     int dev, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
     const size_t block = std::max(2 * fa2Stage<32, 2, 64, 2, 2>(), (size_t)2 * 2 * 16 * 2 * (32 + 8) * 2);
@@ -1653,7 +1553,6 @@ inline bool flash2RWideKeys() {
 // at 700 (64 there)
 inline bool flash2RWideKeysFor(int n) {
   if (!flash2RWideKeys()) return false;
-  if (getenv("LOCALFOLD_FLASH_2R_BK")) return true;
   const int p64 = (n + 63) / 64 * 64, p48 = (n + 47) / 48 * 48;
   return p64 <= 1.025 * p48;
 }
@@ -1688,10 +1587,10 @@ bool flash2R1Strided(const half* qkvg, const half* bias, int stride, half* out, 
   return true;
 }
 template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
-          int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1, bool F16S = false> void setFlashSmem() {
+          int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1> void setFlashSmem() {
   static LF_TLS bool done = false;
   if (!done) {
-    smemAttr((flashGridHalf<D, WARPS, MASKED, BK, REG, MINB, false, F16S>), (int)((REG ? 1 : 2) * faStage<D, WARPS, BK>()));
+    smemAttr((flashGridHalf<D, WARPS, MASKED, BK, REG, MINB>), (int)((REG ? 1 : 2) * faStage<D, WARPS, BK>()));
     done = true;
   }
 }
@@ -1708,7 +1607,7 @@ template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
 // s; 5CAJ self-templated 0.171 -> 0.170 A, 1BRS 0.485 both, 1TIM 1.007 -> 1.006 (chunked, LOCALFOLD_BIG=1, the same),
 // a single-sequence 68-mer 0.054 A from the f16 fold. 🔴 Its block asks for two an SM (__launch_bounds__ ..., 2): Q
 // rounded to e4m3 in the kernel took it to 97 registers, ONE 12-warp block an SM, and 30% slower than the same kernel
-// reading a pre-rounded Q at 80. LOCALFOLD_FP8_ATTN=0 keeps flashGrid2R. (CUDA 12.8 on: the f16-accumulating e4m3 MMA)
+// reading a pre-rounded Q at 80. (CUDA 12.8 on: the f16-accumulating e4m3 MMA)
 #ifndef LF_FP8_ATTN
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
 #define LF_FP8_ATTN 1
@@ -1962,17 +1861,19 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
 }
 #include "flash_tc5.cuh"
 // will flash8Run take this attention: an FP8 card, a binary whose flash8 was compiled for one (not an older
-// architecture's PTX run by the driver, where the kernel is empty), and LOCALFOLD_FP8_ATTN not 0
+// architecture's PTX run by the driver, where the kernel is empty)
 inline bool fp8Attn() {
   static const bool on = [] {
-    if (!LF_FP8_ATTN || !fp8Tensor()) return false;
-    if (getenv("LOCALFOLD_FP8_ATTN") && !atoi(getenv("LOCALFOLD_FP8_ATTN"))) return false;
+#if LF_FP8_ATTN
+    if (!fp8Tensor()) return false;
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, flash8<4, 64, 1, 3>));
     return a.ptxVersion >= 89;
+#else
+    return false;
+#endif
   }();
   return on;
 }
-inline LF_TLS int FP8_SWIZZLE = getenv("LOCALFOLD_FP8_SWIZZLE") ? atoi(getenv("LOCALFOLD_FP8_SWIZZLE")) : -1;
 // flash8's speculative softmax (flashGrid2R's SPEC) from 1,024 tokens: on a Colab L4 (--bench-grid, 256 rows) 20% slower
 // at 512 (3.47 against 2.88 ms), 2.6% faster at 1,024 (20.70 / 21.26) and 3.2% at 2,048 (126.2 / 130.5); 6MRR, 5CAJ
 // and 1TIM self-templated 0.014 A from the folds without it, every crystal RMSD within 0.006 A of its own.
@@ -1998,7 +1899,7 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   const int bytes = 2 * (RR * (BK * 32 + 32 * BK) + BQ * (BK + 8) * 2);
   static LF_TLS bool attr = false;
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
-  const int sw = FP8_SWIZZLE >= 0 ? FP8_SWIZZLE : n >= 3500 ? 4 : 0;
+  const int sw = n >= 3500 ? 4 : 0;      // (flashGrid2RRun's block order)
   if (spec > 0 || (spec < 0 && n >= 1024)) {
     static LF_TLS bool attrS = false;
     if (!attrS) { smemAttr((flash8<WARPS, BK, MT, RR, true>), bytes); attrS = true; }
@@ -2008,9 +1909,6 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if (!attr) { smemAttr((flash8<WARPS, BK, MT, RR>), bytes); attr = true; }
   flash8<WARPS, BK, MT, RR><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, K8, Vt8, bias, stride, out, n, NK, heads, rows, scale, qBias, sw);
 }
-inline LF_TLS int FLASH_WARPS_OVERRIDE = 0;
-// F16S (flashGridHalf): the unmasked kernel's scores in f16 - LOCALFOLD_FLASH_F16S=1 (being measured)
-inline LF_TLS bool FLASH_F16S = getenv("LOCALFOLD_FLASH_F16S") && atoi(getenv("LOCALFOLD_FLASH_F16S"));
 inline LF_TLS bool FLASH_SPLIT = true;
 // the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a
 // T4 - unless LOCALFOLD_FLASH_REG says otherwise (0 or 1: to measure either form on any device)
@@ -2030,7 +1928,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
   const int qn = FLASH_QHI ? FLASH_QHI - FLASH_QLO : n;
   dim3 grid((qn + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
-  if (FLASH_QHI && (mask || FLASH_2R && D == 32 && WARPS == 4 && BK == 48)) {
+  if (FLASH_QHI && (mask || (D == 32 && WARPS == 4 && BK == 48))) {
     fprintf(stderr, "flashGridHalfRun: a query range takes the unmasked 16/48/64-wide kernel only\n"); exit(1);
   }
   const int bytes = (REG ? 1 : 2) * faStage<D, WARPS, BK>();
@@ -2041,23 +1939,13 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
     return;
   }
   if constexpr (!REG && D == 32 && WARPS == 4 && BK == 48) {   // (the unmasked kernel reads no r0)
-    if (FLASH_2R) {
-      if (flash2RWideKeysFor(n) && FLASH_SPEC) flashGrid2RRun<D, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-      else if (flash2RWideKeysFor(n)) flashGrid2RRun<D, 2, 64, 2, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-      else if (FLASH_SPEC) flashGrid2RRun<D, 2, BK, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-      else flashGrid2RRun<D, 2, BK, 2, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-      return;
-    }
+    if (flash2RWideKeysFor(n)) flashGrid2RRun<D, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    else flashGrid2RRun<D, 2, BK, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+    return;
   }
-  if (FLASH_F16S) {
-    setFlashSmem<D, WARPS, false, BK, REG, MINB, true>();
-    flashGridHalf<D, WARPS, false, BK, REG, MINB, false, true><<<grid, 32 * WARPS, bytes, STREAM>>>(
-      qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
-  } else {
-    setFlashSmem<D, WARPS, false, BK, REG, MINB>();
-    flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
-      qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
-  }
+  setFlashSmem<D, WARPS, false, BK, REG, MINB>();
+  flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
+    qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
 }
 template <int D, int WARPS, int BK = FA_BK>
 void flashGridHalfAt(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
@@ -2071,12 +1959,10 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   // 4 warps (64 queries) a block across both the token transformer and the pair track's grid attention:
   // at D = 48, BK = 48 with __launch_bounds__(128, 4), 4 warps beat 8 warps at every size measured
   // (256 tokens: 10.6 vs 13.5 us; 384: 13.4 vs 16.9 us; 256x5: 19.5 vs 26.6 us; 1024: 55.4 vs 78.4 us).
+  // ...and a query range (several GPUs, the diffusion's tokens split: a rank's few hundred queries over every key) too:
+  // a simulated rank of 8's 25 steps 89.6 -> 84.1 ms at 988 tokens, 161 -> 149 at 2,964 (2 warps 82.8 / 161, 1 warp
+  // 85.9 / 175: narrower blocks each walk every key again)
   int warps = 4;
-  if (FLASH_WARPS_OVERRIDE) warps = FLASH_WARPS_OVERRIDE;
-  // a query range (several GPUs, the diffusion's tokens split: a rank's few hundred queries over every key) in blocks of
-  // 4 warps at most - a simulated rank of 8's 25 steps 89.6 -> 84.1 ms at 988 tokens, 161 -> 149 at 2,964 (2 warps
-  // 82.8 / 161, 1 warp 85.9 / 175: narrower blocks each walk every key again)
-  if (FLASH_QHI && !FLASH_WARPS_OVERRIDE) warps = std::min(warps, 4);
   // too few blocks to fill the device: split each 16 queries' keys over four warps instead.
   // Measured at 16 heads, D 48: 9.3 against 14.7 us at 68 tokens, 13.4/19.5 at 192, and worse
   // from 256 (22.8/21.5), where the merge outweighs the parallelism.
@@ -2086,7 +1972,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   if (FLASH_QHI && D == 32 && flashRegStaged()) {        // (flash2R1Strided below computes every query)
     fprintf(stderr, "flashGridHalfLaunch: a query range does not take the register-staged 32-wide form\n"); exit(1);
   }
-  if (!FLASH_WARPS_OVERRIDE && FLASH_SPLIT && !FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
+  if (FLASH_SPLIT && !FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
     flashSplitHalfAt<D, 4>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     return;
@@ -2098,23 +1984,16 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   // against 120.7 us; 1800: 162.3 against 154.0; 2088: 194 against 180)
   constexpr int BK = D == 48 ? 48 : FA_BK;
   // no more warps than the device's shared memory allows (a T4's 64 KB)
-  if (warps == 8 && !fitsSmem(2 * faStage<D, 8, BK>())) warps = 4;
-  if (warps == 4 && !fitsSmem(2 * faStage<D, 4, BK>())) warps = 2;
+  if (!fitsSmem(2 * faStage<D, 4, BK>())) warps = 2;
   // (64-key tiles: their own shared memory checked - 66 KB double-buffered at 4 warps, past a 64 KB device)
   const int stages = flashRegStaged() ? 1 : 2;
   if constexpr (D == 48) {
-    if (n >= 1700 && (warps == 4 || warps == 8) &&
-        fitsSmem(stages * (warps == 8 ? faStage<D, 8, FA_BK>() : faStage<D, 4, FA_BK>()))) {
-      if (warps == 8) flashGridHalfAt<D, 8, FA_BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
-      else flashGridHalfAt<D, 4, FA_BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
+    if (n >= 1700 && warps == 4 && fitsSmem(stages * faStage<D, 4, FA_BK>())) {
+      flashGridHalfAt<D, 4, FA_BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       return;
     }
   }
   switch (warps) {
-    case 8:
-      if constexpr (D == 48)
-        flashGridHalfAt<D, 8, BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
-      break;
     case 4:
       // the pair track's 32-wide heads in 48-key tiles where cp.async double-buffers them: smaller stages, more
       // blocks an SM - --bench-grid on an A100 1.036 against 1.211 ms at 524 tokens, 7.23 against 7.80 at 1044,
@@ -2134,7 +2013,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
         if (!mask && flash2R1Strided(qkvg, bias, stride, out, n, heads, rows, scale, qBias)) break;
       }
       if constexpr (D == 64) {
-        if (!flashRegStaged() && !mask && !FLASH_QHI && FLASH_2R && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
+        if (!flashRegStaged() && !mask && !FLASH_QHI && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
           flashGrid2RRun<64, 4, 48, 1, 1>(qkvg, bias, stride, out, n, heads, rows, scale, qBias); break;
         }
       }
@@ -2142,10 +2021,6 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
     case 2:
       if constexpr (D == 48)
         flashGridHalfAt<D, 2, BK>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
-      break;
-    default:
-      if constexpr (D == 48)
-        flashGridHalfAt<D, 1, 32>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
       break;
   }
 }
@@ -2161,7 +2036,7 @@ template <class OT>
 inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, const float* mask, OT* out,
                               int n, int heads, int D, size_t rows, float scale, bool trOut = false,
                               const float* qBias = nullptr) {
-  if (mask || flashRegStaged() || FLASH_QHI || !FLASH_2R || FLASH_WARPS_OVERRIDE) return false;
+  if (mask || flashRegStaged() || FLASH_QHI) return false;
   if (rows == 1 && FLASH_SPLIT && n <= 192 && heads * ((n + 63) / 64) < 4 * 108) return false;
   const size_t W = (size_t)heads * D;
   const size_t rs = (size_t)n * 4 * W, ps = 4 * W;
@@ -2171,14 +2046,10 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
     return true;
   }
   if (D == 32 && fitsSmem(2 * fa2Stage<32, 2, 48, 2, 2>())) {
-    if (flash2RWideKeysFor(n) && FLASH_SPEC)
+    if (flash2RWideKeysFor(n))
       flashGrid2RRun<32, 2, 64, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
-    else if (flash2RWideKeysFor(n))
-      flashGrid2RRun<32, 2, 64, 2, 2, false, false, OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
-    else if (FLASH_SPEC)
-      flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     else
-      flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, false>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
+      flashGrid2RRun<32, 2, 48, 2, 2, false, false, OT, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops);
     return true;
   }
   if (D == 64 && rows >= 16 && fitsSmem(2 * fa2Stage<64, 4, 48, 1, 1>())) {
@@ -2202,8 +2073,7 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
     else if (D == 8 && flashNarrow(mask)) {
       // (the 32-wide form's geometry and its speculative softmax: at 1,000 residues and 5,120 rows 704 ms padded to 16,
       // 577 unpadded, 532 with SPEC; 32- 96- and 128-key tiles, four warps a block or four rows were level or slower)
-      if (FLASH_SPEC) flashGrid2RRun<8, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
-      else flashGrid2RRun<8, 2, 64, 2, 2>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
+      flashGrid2RRun<8, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     }
     else if (D == 64) flashGridHalfLaunch<64>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
     else { fprintf(stderr, "flashGrid: no f16 kernel for head width %d\n", D); exit(1); }

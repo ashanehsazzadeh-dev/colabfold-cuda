@@ -48,12 +48,7 @@ inline void benchOps(int nTok, int S = 1) {
   time("adaLN (strided)", [&] { adaLnStridedTK<half><<<(unsigned)((n + 7) / 8), 256, 0, STREAM>>>(act, g, g + C, 4 * C, x, n, C); });
   time("qkvg GEMM 768->3072", [&] { linear<half, half>(x, qkvg, n, C, 4 * Wd, qw); });
   time("q bias", [&] { addQBiasTK<half><<<blocks((size_t)n * Wd), 256, 0, STREAM>>>(qkvg, W(B + ".qBias"), n, Wd); });
-  for (int wv : {0, 1, 2, 4, 8}) {
-    FLASH_WARPS_OVERRIDE = wv;
-    std::string label = "flash attention w" + std::to_string(wv);
-    time(label.c_str(), [&] { flashGrid<half>(qkvg, bias, (nTok + 7) / 8 * 8, mask, o, nTok, heads, D, 0, S, false, 0.1f); });
-  }
-  FLASH_WARPS_OVERRIDE = 0;
+  time("flash attention", [&] { flashGrid<half>(qkvg, bias, (nTok + 7) / 8 * 8, mask, o, nTok, heads, D, 0, S, false, 0.1f); });
   int st8 = (nTok + 7) / 8 * 8;
   time("flash w4 bk48 nomask", [&] { flashGridHalfAt<48, 4, 48>(qkvg, bias, st8, nullptr, o, nTok, heads, 0, S, false, 0.1f, nullptr); });
   time("flash w4 bk32 nomask", [&] { flashGridHalfAt<48, 4, 32>(qkvg, bias, st8, nullptr, o, nTok, heads, 0, S, false, 0.1f, nullptr); });
@@ -87,7 +82,7 @@ __global__ void benchKv8K(const half* qkvg, uint8_t* kv8, size_t prs, int W) {
 }
 inline void benchGrid(int n) {
   const int heads = 4, D = 32, Wd = heads * D, stride = (n + 7) / 8 * 8;
-  size_t rows = getenv("LOCALFOLD_BENCH_ROWS") ? atoi(getenv("LOCALFOLD_BENCH_ROWS")) : n;   // fewer grid rows: a long n
+  const size_t rows = n;
   half* qkvg = dallocT<half>(rows * n * 4 * Wd); half* out = dallocT<half>(rows * n * Wd);
   half* bias = dallocT<half>((size_t)heads * n * stride);
   { std::vector<half> h(std::max(rows * n * 4 * Wd, (size_t)heads * n * stride));
@@ -154,28 +149,9 @@ inline void benchGrid(int n) {
       benchKv8K<<<blocks(rows * n * 2 * Wd), 256, 0, STREAM>>>(qkvg, kv8, rows * n, Wd);
       rel("fp8", [&] { bool was = tc5a::TC_ATTN; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out2, n, heads, rows, 0.17f, nullptr); tc5a::TC_ATTN = was; });
       if (tc5a::ready()) rel("fp8 tcgen05", [&] { flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out2, n, heads, rows, 0.17f, nullptr); });
-      {   // the block order: the same blocks in another order, so the same bytes
-        int was = FP8_SWIZZLE; bool tc = tc5a::TC_ATTN; FP8_SWIZZLE = 4; tc5a::TC_ATTN = false;
-        flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr);
-        FP8_SWIZZLE = was; tc5a::TC_ATTN = tc;
-        std::vector<half> a(rows * n * Wd), b2(rows * n * Wd);
-        CK(cudaMemcpy(a.data(), out, a.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b2.data(), out2, b2.size() * 2, cudaMemcpyDeviceToHost));
-        size_t differ = 0; for (size_t i = 0; i < a.size(); ++i) differ += memcmp(&a[i], &b2[i], 2) != 0;
-        printf("  fp8 swizzled against in order: %zu of %zu outputs differ\n", differ, a.size());
-      }
       CK(cudaFree(kv8));
     }
     CK(cudaFree(outF));
-  }
-  {   // the block order (GRID_SWIZZLE): the same blocks in another order, so the same bytes
-    int was = GRID_SWIZZLE;
-    GRID_SWIZZLE = 0; flashGrid2RRun<32, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr);
-    GRID_SWIZZLE = 4; flashGrid2RRun<32, 2, 48, 2, 2>(qkvg, bias, stride, out2, n, heads, rows, 0.17f, nullptr);
-    GRID_SWIZZLE = was;
-    std::vector<half> a(rows * n * Wd), b2(rows * n * Wd);
-    CK(cudaMemcpy(a.data(), out, a.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(b2.data(), out2, b2.size() * 2, cudaMemcpyDeviceToHost));
-    size_t differ = 0; for (size_t i = 0; i < a.size(); ++i) differ += memcmp(&a[i], &b2[i], 2) != 0;
-    printf("  2R swizzled against in order: %zu of %zu outputs differ\n", differ, a.size());
   }
   for (int rr : {2, 3}) {   // RR rows a block share one bias tile: the same arithmetic, so the same bytes
     flashGrid2RRun<32, 4, 48, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr);
@@ -201,11 +177,6 @@ inline void benchGrid(int n) {
     {"fp8 tcgen05", [&] { if (kv8 && tc5a::ready()) flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"fp8 (when the card has it)", [&] { if (kv8) { bool was = tc5a::TC_ATTN; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr, 0); tc5a::TC_ATTN = was; } }},
     {"fp8 spec", [&] { if (kv8) { bool was = tc5a::TC_ATTN; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr, 1); tc5a::TC_ATTN = was; } }},
-    {"fp8 sw0", [&] { if (kv8) { int was = FP8_SWIZZLE; bool tc = tc5a::TC_ATTN; FP8_SWIZZLE = 0; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr); FP8_SWIZZLE = was; tc5a::TC_ATTN = tc; } }},
-    {"fp8 sw2", [&] { if (kv8) { int was = FP8_SWIZZLE; bool tc = tc5a::TC_ATTN; FP8_SWIZZLE = 2; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr); FP8_SWIZZLE = was; tc5a::TC_ATTN = tc; } }},
-    {"fp8 sw4", [&] { if (kv8) { int was = FP8_SWIZZLE; bool tc = tc5a::TC_ATTN; FP8_SWIZZLE = 4; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr); FP8_SWIZZLE = was; tc5a::TC_ATTN = tc; } }},
-    {"fp8 sw8", [&] { if (kv8) { int was = FP8_SWIZZLE; bool tc = tc5a::TC_ATTN; FP8_SWIZZLE = 8; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr); FP8_SWIZZLE = was; tc5a::TC_ATTN = tc; } }},
-    {"fp8 sw16", [&] { if (kv8) { int was = FP8_SWIZZLE; bool tc = tc5a::TC_ATTN; FP8_SWIZZLE = 16; tc5a::TC_ATTN = false; flash8Run(qkvg, kv8, kv8 + rows * n * Wd, bias, stride, out, n, heads, rows, 0.17f, nullptr); FP8_SWIZZLE = was; tc5a::TC_ATTN = tc; } }},
     {"2R w4 bk32 rr2", [&] { flashGrid2RRun<32, 4, 32, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w4 bk64 rr2", [&] { flashGrid2RRun<32, 4, 64, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w2 bk48 rr2", [&] { flashGrid2RRun<32, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
@@ -217,9 +188,6 @@ inline void benchGrid(int n) {
     {"2R w2 bk48 rr2 spec", [&] { flashGrid2RRun<32, 2, 48, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w2 bk32 rr2 spec", [&] { flashGrid2RRun<32, 2, 32, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w2 bk80 rr2 spec", [&] { flashGrid2RRun<32, 2, 80, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
-    {"2R w2 bk48 rr2 sw4", [&] { int was = GRID_SWIZZLE; GRID_SWIZZLE = 4; flashGrid2RRun<32, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); GRID_SWIZZLE = was; }},
-    {"2R w2 bk48 rr2 sw2", [&] { int was = GRID_SWIZZLE; GRID_SWIZZLE = 2; flashGrid2RRun<32, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); GRID_SWIZZLE = was; }},
-    {"2R w2 bk48 rr2 sw3", [&] { int was = GRID_SWIZZLE; GRID_SWIZZLE = 3; flashGrid2RRun<32, 2, 48, 2, 2>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); GRID_SWIZZLE = was; }},
     {"2R w2 bk48 rr3", [&] { flashGrid2RRun<32, 2, 48, 2, 3>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"2R w8 bk48 mt1", [&] { flashGrid2RRun<32, 8, 48, 1>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     // the register-staged (ONE) forms - what a T4 runs, which has no cp.async
@@ -233,8 +201,6 @@ inline void benchGrid(int n) {
     {"ONE w4 bk32 mt1 rr2", [&] { flashGrid2RRun<32, 4, 32, 1, 2, false, true>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"ONE w2 bk64 mt1 rr2", [&] { flashGrid2RRun<32, 2, 64, 1, 2, false, true>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
   };
-  if (const char* only = getenv("LOCALFOLD_BENCH_ARMS"))   // arms whose name holds this
-    arms.erase(std::remove_if(arms.begin(), arms.end(), [&](auto& a) { return a.first.find(only) == std::string::npos; }), arms.end());
   if (getenv("LOCALFOLD_BENCH_ONE"))           // (a T4: only the register-staged forms, the rest wanting cp.async's room)
     arms.erase(std::remove_if(arms.begin(), arms.end(), [](auto& a) { return a.first.rfind("ONE", 0) != 0; }), arms.end());
   std::vector<std::vector<float>> t(arms.size());
@@ -257,7 +223,7 @@ inline void benchGrid(int n) {
 // flashGrid2R's forms at D 16, each output's relRMS from the shipped one's, then the arms timed interleaved
 inline void benchGrid16(int n) {
   const int heads = 4, D = 16, Wd = heads * D, stride = (n + 7) / 8 * 8;
-  size_t rows = getenv("LOCALFOLD_BENCH_ROWS") ? atoi(getenv("LOCALFOLD_BENCH_ROWS")) : n;
+  const size_t rows = n;
   half* qkvg = dallocT<half>(rows * n * 4 * Wd); half* out = dallocT<half>(rows * n * Wd); half* out2 = dallocT<half>(rows * n * Wd);
   half* bias = dallocT<half>((size_t)heads * n * stride);
   { std::vector<half> h(std::max(rows * n * 4 * Wd, (size_t)heads * n * stride));

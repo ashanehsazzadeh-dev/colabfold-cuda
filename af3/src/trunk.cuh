@@ -1105,8 +1105,6 @@ void templateEmbedding(Trunk& t, float* out) {
   float* oh = scratch<float>("tmpl.onehot", (size_t)n * 31);
   float* rc = scratch<float>("tmpl.rc", 2 * (size_t)n * Ct); float* row = rc, *col = rc + (size_t)n * Ct;
   int nb = 0; while (M.has(P + "blocks." + std::to_string(nb) + ".pairTransition.transition1")) ++nb;
-  // LOCALFOLD_TEMPLATE_BLOCKS=<n>: the stack truncated, to bisect against dump_af3_trunk_taps.py TEMPLATE_BLOCKS= / TEMPLATE_IDENTITY=1
-  if (const char* cap = getenv("LOCALFOLD_TEMPLATE_BLOCKS")) nb = std::min(nb, atoi(cap));
   for (int k = 0; k < passes; ++k) {
     std::string S = "template." + std::to_string(k) + ".";
     float repeat = (float)M.meta(S + "repeat");
@@ -1205,7 +1203,7 @@ __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O) {
   int s = (int)(t % S); size_t r = t / S; int c = (int)(r % O); int i = (int)(r / O);
   out[t] = lt[((size_t)s * L + i) * O + c];
 }
-inline const int OPM_SHALLOW = getenv("LOCALFOLD_OPM_SHALLOW") ? atoi(getenv("LOCALFOLD_OPM_SHALLOW")) : 128;
+constexpr int OPM_SHALLOW = 128;
 // T: the projections and the contraction's inputs (f16 on the fast path, tensor cores, f32
 // accumulation); the contraction's output, the mask normaliser and the residual stay f32.
 template <class T>

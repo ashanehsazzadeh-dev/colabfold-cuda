@@ -616,7 +616,6 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
 inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trunk short of room (triangle, templateEmbedding)
 inline LF_TLS bool FUSED_GRID = true;
 inline LF_TLS bool TRI_BF16 = true;
-inline LF_TLS int TRI_PAD = 8;           // the triangle's padded size is a multiple of this (0: none)
 inline LF_TLS size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
 #include "fusedtriangle.cuh"
 #include "fused256.cuh"
@@ -705,7 +704,7 @@ inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, 
 // gets; these stream their weights in narrower steps, two blocks an SM. Below ~80 tokens their tiles leave
 // the device idle (ESMFold2's measurement), and a T4's 64 KB fits none of them.
 inline LF_TLS bool FUSED_WIDE = true;
-inline LF_TLS int FUSED_WIDE_MIN_TOKENS = getenv("LOCALFOLD_WIDE_MIN") ? atoi(getenv("LOCALFOLD_WIDE_MIN")) : 80;
+constexpr int FUSED_WIDE_MIN_TOKENS = 80;
 // ...and at OpenDDE's 384 and IntelliFold-2's 512 too, now (LOCALFOLD_NO_WIDER=1: the unfused paths there). They fit
 // one block an SM there and once lost to the unfused path (262 tokens: trunk 2160 against 1925 ms, 3360 against 2821);
 // re-measured 2026-10-07 on the kernels as they stand, each wins on its own - see README, "The wider pair tracks"
@@ -733,8 +732,6 @@ constexpr size_t wideTriInSmemW(int C, int warps) {
        : warps == TRIIN_TWO_TILES ? triIn256Smem<__nv_bfloat16>(C, 8) : triIn256Smem<__nv_bfloat16>(C, warps);
 }
 inline int wideTriInWarps(int C) {
-  static const int forced = getenv("LOCALFOLD_TRIIN_WARPS") ? atoi(getenv("LOCALFOLD_TRIIN_WARPS")) : 0;
-  if (forced) return forced;
   // (measured on a Colab T4: at 256 channels the rounded form is 1768 -> 1477 ms of protenix2's input kernel
   // against the 4-warp one; at 128, where 8 warps fit, 428 -> 420 against them - so only where 8 do not fit,
   // and an L4, unmeasured, keeps its 8)
@@ -919,20 +916,17 @@ inline std::string operandWeight(const std::string& pre, int C, int side) {
 // the blocks ran an LN, a GEMM and a transposing gate pass a chunk, and the centre norm, two GEMMs, a second LN and a
 // gated add on the way out. a, b and the product bf16 as the whole form's (TRI_BF16)
 inline bool blockedFused(int n, int C) {
-  static const bool off = getenv("LOCALFOLD_TRIB_FUSED") && !atoi(getenv("LOCALFOLD_TRIB_FUSED"));
-  return !off && FUSED_WIDE && FUSED_TRIANGLE && TRI_BF16 && bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
+  return FUSED_WIDE && FUSED_TRIANGLE && TRI_BF16 && bf16Tensor() && n >= FUSED_WIDE_MIN_TOKENS &&
          (C == 128 || C == 256 || (FUSED_WIDER && (C == 384 || C == 512))) && fitsSmem(wideTriFitsSmem(C)) &&
          !(C == 128 && skipFused("triangle"));
 }
 // ...and FP8 where the card has FP8 tensor instructions (fp8Tensor): b and each block's a e4m3, both directions in the
 // outgoing GEMM's layout (TN) - the incoming one's operands read transposed (RectMap::T: b' whole, a' a block of
 // z^T's rows, which are z's columns), its t2 rows landing at their own pair's place in the block - on a plane and blocks
-// padded to 16 (an FP8 GEMM's leading dimensions). LOCALFOLD_TRI_TN=1 runs the same layouts in bf16 (bf16Gemms)
-template <class TQ>
+// padded to 16 (an FP8 GEMM's leading dimensions)
 inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
                               bool divideByLength) {
-  using B16 = __nv_bfloat16;
-  constexpr bool F8 = sizeof(TQ) == 1;
+  using B16 = __nv_bfloat16; using TQ = __nv_fp8_e4m3;
   const int np = (n + 15) / 16 * 16; const size_t cs = (size_t)np * np;
   const float alpha = divideByLength ? 1.f / n : 1.f;
   const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -947,8 +941,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
   half* t2 = scratch<half>("trib.t2", (size_t)width * np * C);
   const float* lnS = W(pre + ".leftNormInputScale"); const float* lnO = W(pre + ".leftNormInputOffset");
   auto gemm = [&](int m, int nn, const TQ* A, int lda, long long sA, const TQ* B, long long sB, int ldc, long long sC) {
-    if constexpr (F8) fp8GemmTN(m, nn, np, alpha, A, lda, sA, B, np, sB, prod, ldc, sC, C);
-    else bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, m, nn, np, alpha, A, lda, sA, B, np, sB, prod, ldc, sC, C);
+    fp8GemmTN(m, nn, np, alpha, A, lda, sA, B, np, sB, prod, ldc, sC, C);
   };
   wideWidth(C, [&](auto cw) {
     constexpr int CC = decltype(cw)::value, WO = 4;
@@ -992,9 +985,7 @@ inline void triangleBlockedTN(float* pair, const float* mask, int n, int C, cons
 }
 inline void triangleBlockedFused(float* pair, const float* mask, int n, int C, const std::string& pre, bool outgoing,
                                  bool divideByLength, int np) {
-  static const bool tnBf16 = getenv("LOCALFOLD_TRI_TN") && atoi(getenv("LOCALFOLD_TRI_TN"));
-  if (fp8Tensor()) { triangleBlockedTN<__nv_fp8_e4m3>(pair, mask, n, C, pre, outgoing, divideByLength); return; }
-  if (tnBf16) { triangleBlockedTN<__nv_bfloat16>(pair, mask, n, C, pre, outgoing, divideByLength); return; }
+  if (fp8Tensor()) { triangleBlockedTN(pair, mask, n, C, pre, outgoing, divideByLength); return; }
   using B16 = __nv_bfloat16;
   const size_t cs = (size_t)np * np;
   const float alpha = divideByLength ? 1.f / n : 1.f;
@@ -1125,7 +1116,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for
   // the GEMM, and 32 padded the fused kernels' rows too (68 tokens: 96^2 against 72^2): trunk
   // 76.6 -> 72.3 ms at 68 tokens, 442 -> 438 at 261, 1617 -> 1606 at 522, flat at 150 and 1044
-  int np = TRI_PAD ? (n + TRI_PAD - 1) / TRI_PAD * TRI_PAD : n;
+  int np = (n + 7) / 8 * 8;
   size_t cs = (size_t)np * np;
   // on a card short of room, in blocks of the output (triangleBlocked): no whole a, product or
   // LayerNorm'd plane - whichever kernels the device would otherwise run
@@ -1171,9 +1162,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // 1.970 -> 1.967 A, self-templated 0.206 -> 0.207, boltz2/rf3/openbind0 within rounding. ...and on a part with
     // ~100 KB an SM too, measured on Colab's RTX PRO 6000 (sm_120): the triangle's two kernels 742 -> 615 ms of a
     // 988-token fold, the trunk 3185 -> 3063 ms, and -1% of a 2,964-token pass. A T4 (64 KB) keeps the narrow ones; an
-    // L4 (100 KB) takes the streaming ones, unmeasured. LOCALFOLD_TRI128=narrow|wide forces either
+    // L4 (100 KB) takes the streaming ones, unmeasured
     static const bool wide128 = [] {
-      if (const char* e = getenv("LOCALFOLD_TRI128")) return std::string(e) == "wide";
       int dev, perSm = 0; CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       return perSm >= 96 * 1024 && bf16Tensor();
@@ -1188,21 +1178,18 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       // FP8 operands where the card has FP8 tensor instructions (fp8Tensor, at 128 and 256 channels): both directions in
       // the outgoing layout - the incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3
       // GEMM into the bf16 product, on a plane padded to 16 (an FP8 GEMM's leading dimensions)
-      // (LOCALFOLD_TRI_TN=1: the same layouts in bf16 - the check of the transposed form on a card without FP8)
-      static const bool tnBf16 = getenv("LOCALFOLD_TRI_TN") && atoi(getenv("LOCALFOLD_TRI_TN"));
-      const bool f8 = TRI_BF16 && bf16Tensor() && fp8Tensor(), tn = f8 || (TRI_BF16 && bf16Tensor() && tnBf16);
+      const bool f8 = TRI_BF16 && bf16Tensor() && fp8Tensor();
       const int np8 = (n + 15) / 16 * 16; const size_t cs8 = (size_t)np8 * np8;
-      half* t2 = scratch<half>("tri.t2whole", (tn ? cs8 : cs) * C);
-      if (tn) {
-        auto run = [&](auto tag) {
-        using F8 = decltype(tag);
+      half* t2 = scratch<half>("tri.t2whole", (f8 ? cs8 : cs) * C);
+      if (f8) {
+        using F8 = __nv_fp8_e4m3;
         F8* a8 = scratch<F8>("tri.a8", cs8 * C); F8* b8 = scratch<F8>("tri.b8", cs8 * C);
         __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs8 * C);
         RectMap rm; rm.T = !outgoing;
         wideWidth(C, [&](auto width) {
           constexpr int CC = decltype(width)::value, WO = 4;
           // (a B200: pair_tc5.cuh's triInTc where it takes this form)
-          const bool tcIn = std::is_same_v<F8, __nv_fp8_e4m3> && CC == 128 &&
+          const bool tcIn = CC == 128 &&
             ptc::triInTcRun(PAIR16, pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), Wh(pre + ".projection"),
                             Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), (uint8_t*)a8, (uint8_t*)b8, t2, n, np8, cs8, !outgoing);
           // (an FP8 card: the input kernel itself on e4m3 MMAs, fp8host.cuh - triIn256K's form at 128 channels, half its
@@ -1211,7 +1198,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           // triangleOutK 81 -> 66 ms at 522 residues on the same card)
           // (in t2's own buffer, which is twice the bytes an e4m3 gate wants: no second allocation, and the next call's
           // f16 path finds it at its own size)
-          const bool t28 = !tcIn && std::is_same_v<F8, __nv_fp8_e4m3> && CC == 128 && f8a::triIn8Applies(C);
+          const bool t28 = !tcIn && CC == 128 && f8a::triIn8Applies(C);
           __nv_fp8_e4m3* t2q = t28 ? reinterpret_cast<__nv_fp8_e4m3*>(t2) : nullptr;
           const bool in8 = t28 &&
             f8a::triIn8(pre, triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), pair, mask,
@@ -1237,8 +1224,6 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           else triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                      Wh(pre + ".outputProjection"), t2, into(pair), n, np8);
         });
-        };
-        if (f8) run(__nv_fp8_e4m3{}); else run(__nv_bfloat16{});
         return;
       }
       if (TRI_BF16 && bf16Tensor()) {
@@ -1412,20 +1397,14 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
         using I0 = std::integral_constant<int, 0>;
         // A ~100 KB-an-SM card (a GB10: 102,400 bytes) holds ONE block of the 8-warp 32-column form at 256 channels
         // (67.6 KB), which fitsSmem alone still picks: there the 16-column 4-round form held to 128 registers (MINB 2,
-        // 33 KB) runs two. Byte-identical (the same k order). LOCALFOLD_TRANS_UP_FORM=842 forces it, 1 the 8-warp form.
-        static const int form = getenv("LOCALFOLD_TRANS_UP_FORM") ? atoi(getenv("LOCALFOLD_TRANS_UP_FORM")) : [] {
+        // 33 KB) runs two. Byte-identical (the same k order).
+        static const bool oneBlock = [] {
           int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
           CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-          return (size_t)perSm < 2 * (transitionUpSmem<256, 8, 32, 1>() + 1024) ? 842 : 0;
+          return (size_t)perSm < 2 * (transitionUpSmem<256, 8, 32, 1>() + 1024);
         }();
-        if (form == 842 && CC == 256 && fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
+        if (oneBlock && CC == 256 && fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
           runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
-        else if (form == 4 && fitsSmem(transitionUpSmem<CC, 4, 16, 1>()))
-          runUp(std::integral_constant<int, 4>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{}, I0{});
-        else if (form == 84 && fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{}, I0{});
-        else if (form == 88 && fitsSmem(transitionUpSmem<CC, 8, 16, 8>()))
-          runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{}, I0{});
         else if (fitsSmem(transitionUpSmem<CC, 8, 32, 1>()))
           runUp(std::integral_constant<int, 8>{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{}, I0{});
         else if (fitsSmem(transitionUpSmem<CC, 8, 16, 4>()))
@@ -1978,10 +1957,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
     linear<T, T>(act, qkvgOut, prs, C, 4 * Wd, qkvg);
     if (gateBias) addGateBiasK<T><<<blocks(prs * Wd), 256, 0, STREAM>>>(qkvgOut, gateBias, prs, Wd);
     if constexpr (std::is_same_v<T, half>) {
-      static const bool direct2R = !getenv("LOCALFOLD_GRID_2R_DIRECT") || atoi(getenv("LOCALFOLD_GRID_2R_DIRECT"));
       const float* m = MASK_ALL_ONES ? nullptr : mask;
       const bool trOut = tr && !RESIDUAL_UNTRANSPOSED && r0 == 0 && rows == (size_t)n;
-      if (direct2R && PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
+      if (PAIR16 && !outBias && (!tr || RESIDUAL_UNTRANSPOSED || trOut)) {
         using B16 = __nv_bfloat16;
         B16* g16 = scratch<B16>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<B16>(qkvgOut, bias, stride, m, g16, n, heads, D, rows, scale, trOut)) {
@@ -1989,7 +1967,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           continue;
         }
       }
-      if (direct2R && !PAIR16 && !outBias && trOut) {
+      if (!PAIR16 && !outBias && trOut) {
         half* gh = scratch<half>("grid.gathered", prs * Wd);
         if (flashGrid2RDirect<half>(qkvgOut, bias, stride, m, gh, n, heads, D, rows, scale, true)) {
           linear<half, float>(gh, into(pair), prs, Wd, C, pre + ".outputProjection", false, 1.f);

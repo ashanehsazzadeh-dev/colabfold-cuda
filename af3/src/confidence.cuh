@@ -461,8 +461,8 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
   }
 }
 // tmTerm: AlphaFold 3's INTERFACE TM term (tmChainK) - what the chain-level scores are reduced from (writeConfidences);
-// ptm and iptm are reduced, in the head, from the global one (tmGlobal: kept only for AF3_PAE_OUT's dump)
-struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm, tmGlobal; double meanPlddt, ptm, iptm; };
+// ptm and iptm are reduced, in the head, from the global one
+struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt, ptm, iptm; };
 
 // tmChainK's inputs for tokens of chain `chainOfToken` (any id; < 0 or masked: none): the dense chain index of every
 // token and, a chain pair, the bins' weights at d0 of the pair's tokens - the chain's own on the diagonal, the two
@@ -553,7 +553,6 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
   };
   out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0, scores.cuh)
   out.tmTerm = std::move(chain);
-  if (getenv("AF3_PAE_OUT")) out.tmGlobal = term;
 }
 // pLDDT off the head's single (and its mean over real atoms); headNorm the head's LayerNorm-or-none
 template <class HN>

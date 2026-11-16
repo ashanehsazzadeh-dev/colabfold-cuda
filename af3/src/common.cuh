@@ -213,11 +213,9 @@ inline size_t spareKept(size_t total, int fraction) { return MEM_RESERVE ? MEM_R
 // available, ~70 GB of it the cache of weight files read earlier. Every short-of-room rule then took its big-input path
 // with the memory there: ESMFold2 at 1024 tokens folded its trunk in the blocked forms, without the FP8 kernels, 86.9 s
 // where the whole forms are 38.5 (2026-11-15) - and by how much depended on what the cache happened to hold. There,
-// free is MemAvailable (/proc/meminfo); 0 off such a device or where it cannot be read. LOCALFOLD_UNIFIED_AVAILABLE=0:
-// the driver's figure, as before
+// free is MemAvailable (/proc/meminfo); 0 off such a device or where it cannot be read
 inline size_t unifiedAvailable() {
   static const bool unified = [] {
-    if (getenv("LOCALFOLD_UNIFIED_AVAILABLE") && atoi(getenv("LOCALFOLD_UNIFIED_AVAILABLE")) == 0) return false;
     int d = 0, v = 0;
     return cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, d) == cudaSuccess && v != 0;
   }();
@@ -1968,7 +1966,7 @@ inline void memReport(const char* at) {
   for (auto& [k, v] : SCRATCH) { held += v.second; if (v.second) big.push_back({v.second, k}); }
   std::sort(big.rbegin(), big.rend());
   printf("  memory %-22s %6.2f GB in use, scratch %.2f:", at, (tot - fr) / 1e9, held / 1e9);
-  for (size_t i = 0; i < big.size() && i < (getenv("LOCALFOLD_MEM_ALL") ? big.size() : 6); ++i) printf(" %s %.2f", big[i].second.c_str(), big[i].first / 1e9);
+  for (size_t i = 0; i < big.size() && i < 6; ++i) printf(" %s %.2f", big[i].second.c_str(), big[i].first / 1e9);
   printf("\n");
 }
 // Shared memory a block may take: the device's opt-in limit (227 KB on an A100, 64 KB on a T4),
@@ -2596,43 +2594,10 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); exit(1);
   }
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
-  // LOCALFOLD_GEMM_TIMES: every call timed by events, summed by weight and shape, printed at exit (an
-  // analysis aid; not under graph capture)
-  static LF_TLS bool timing = getenv("LOCALFOLD_GEMM_TIMES") != nullptr;
-  struct Timed { std::string key; double flop; cudaEvent_t a, b; };
-  static LF_TLS std::vector<Timed>* timed = nullptr;
-  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (timing) cudaStreamIsCapturing(STREAM, &cap);
-  bool timeThis = timing && cap == cudaStreamCaptureStatusNone;
-  cudaEvent_t ea = nullptr, eb = nullptr;
-  if (timeThis) {
-    if (!timed) {
-      timed = new std::vector<Timed>;
-      atexit([] {
-        std::map<std::string, std::tuple<double, double, int>> sum;
-        for (auto& t : *timed) { float ms; cudaEventElapsedTime(&ms, t.a, t.b); auto& v = sum[t.key]; std::get<0>(v) += ms; std::get<1>(v) += t.flop; std::get<2>(v)++; }
-        std::vector<std::pair<double, std::string>> order;
-        for (auto& [k, v] : sum) order.push_back({std::get<0>(v), k});
-        std::sort(order.rbegin(), order.rend());
-        for (size_t i = 0; i < order.size() && i < 30; ++i) {
-          auto& v = sum[order[i].second];
-          printf("  %9.2f ms %6d x  %-60s %6.1f TFLOP/s\n", std::get<0>(v), std::get<2>(v), order[i].second.c_str(),
-                 std::get<1>(v) / (std::get<0>(v) * 1e-3) / 1e12);
-        }
-      });
-    }
-    cudaEventCreate(&ea); cudaEventCreate(&eb); cudaEventRecord(ea, STREAM);
-  }
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
                   Wp, cudaType<T>(), transposed ? in : out, X, cudaType<T>(), in, &beta,
                   Y, cudaType<TY>(), out, tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F,
                   std::is_same_v<T, float> && !tf32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-  if (timeThis) {
-    cudaEventRecord(eb, STREAM);
-    std::string k = w; for (char& ch : k) if (isdigit((unsigned char)ch)) ch = 'N';
-    char shape[80]; snprintf(shape, sizeof shape, " %zux%dx%d%s", rows, in, out, std::is_same_v<TY, float> ? " f32out" : "");
-    timed->push_back({k + shape, 2.0 * rows * in * out, ea, eb});
-  }
 }
 
 // linear() over `batch` blocks of `rows` rows, X and Y each at their own row stride and block stride (in

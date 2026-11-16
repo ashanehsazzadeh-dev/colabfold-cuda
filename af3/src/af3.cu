@@ -27,13 +27,10 @@
 // every reader after the trunk takes bf16 rows - the distogram's contacts, the streamed diffusion preparation and the
 // confidence head - so the f32 pair is never made. Not for OpenDDE (its expander reads f32). foldFits sizes a
 // fold by it.
-// LOCALFOLD_WIDEN_PAIR=1: widened as before (the control arm: the structure must not move - tools/check-standalone.py)
 // keep16: kept bf16 for speed wherever the model allows it, short of room or not (--fast where the tcgen05 pair kernels
 // run, --widen-pair the old arm): the trunk's last pair is bf16 values already, so widening it bought only the confidence
 // head's f32 kernels (2048 tokens 13.00 -> 12.84 s a fold, pTM / pLDDT the same to 1e-3)
 inline bool pairStays16(int n, int C, bool fast, bool keep16) {
-  static const bool widen = getenv("LOCALFOLD_WIDEN_PAIR") != nullptr;
-  if (widen) return false;
   size_t pairs = (size_t)n * n;
   Trunk probe{}; probe.n = n; probe.C = C;
   return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) && !M.flag("trunk.dialect.structuralTokens") &&
@@ -226,11 +223,6 @@ static int foldMain(int argc, char** argv) {
   uint64_t seedNow = seedArg;
   const std::string seedsArg0 = seedsArg;
   std::vector<uint64_t> seedList;
-  if (getenv("FLASH_WARPS")) FLASH_WARPS_OVERRIDE = atoi(getenv("FLASH_WARPS"));   // experiments
-  if (getenv("FT_WARPS")) FT_WARPS = atoi(getenv("FT_WARPS"));
-  if (getenv("TRI_PAD")) TRI_PAD = atoi(getenv("TRI_PAD"));
-  if (getenv("MIN_BLOCKS")) MIN_BLOCKS = strtoull(getenv("MIN_BLOCKS"), nullptr, 10);
-  if (getenv("TRI_OUT_PERSISTENT")) TRI_OUT_PERSISTENT = atoi(getenv("TRI_OUT_PERSISTENT"));
   if (getenv("LOCALFOLD_GRID_STRIDED")) GRID_STRIDED = atoi(getenv("LOCALFOLD_GRID_STRIDED"));
   if (getenv("LOCALFOLD_LN_NORM_HEADS")) LN_NORM_HEADS = atoi(getenv("LOCALFOLD_LN_NORM_HEADS"));
   if (profile) prof::init();
@@ -336,8 +328,7 @@ static int foldMain(int argc, char** argv) {
   }
 
   // The confidence head on AF3's own inputs, against AF3's own outputs.
-  if (M.has("oracle.confidence.stages.out.full_pae") && M.flag("trunk.dialect.structuralTokens")
-      && !getenv("SKIP_CONFIDENCE_ORACLE")) {
+  if (M.has("oracle.confidence.stages.out.full_pae") && M.flag("trunk.dialect.structuralTokens")) {
     // OpenDDE's own head, on the dump's own (synthesised) inputs - token-agnostic, no extra bias
     const std::string I = "oracle.confidence.stages.in.";
     int n = (int)M.meta("oracle.confidence.tokens"), dense = (int)M.meta("oracle.confidence.slots");
@@ -357,7 +348,7 @@ static int foldMain(int argc, char** argv) {
     cmp("confidence pLDDT", c.plddt, "oracle.confidence.stages.out.predicted_lddt");
     cmp("confidence PAE", c.pae, "oracle.confidence.stages.out.full_pae");
     cmp("confidence PDE", c.pde, "oracle.confidence.stages.out.full_pde");
-  } else if (M.has("oracle.confidence.stages.out.full_pae") && !getenv("SKIP_CONFIDENCE_ORACLE")) {
+  } else if (M.has("oracle.confidence.stages.out.full_pae")) {
     int n = (int)M.meta("batch.tokens");
     const std::string I = "oracle.confidence.stages.in.";
     float* pair = upload(M.f(I + "pair"), M.len(I + "pair"));
@@ -1100,7 +1091,6 @@ static int foldMain(int argc, char** argv) {
           return any ? bestTm : NAN;
         };
         ck.ptm = reduce(false); ck.iptm = familyIptm(reduce(true));
-        if (getenv("AF3_PAE_OUT")) ck.tmGlobal = term;
         ck.tmTerm = std::move(chainTerm);   // (the chain-level scores' term: ConfidenceOut's)
         const float* am = M.f("batch.predDenseAtomMask");
         double sum = 0, count = 0;
@@ -1172,15 +1162,6 @@ static int foldMain(int argc, char** argv) {
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
-    if (const char* pp = getenv("AF3_PAE_OUT")) {   // the raw PAE/PDE/pLDDT, for comparing two arms; then the TM terms
-      FILE* pf = fopen(pp, "wb");                    // (interface, global) and the frames' mask, for check_chain_ptm.py
-      fwrite(conf.pae.data(), 4, conf.pae.size(), pf); fwrite(conf.pde.data(), 4, conf.pde.size(), pf);
-      fwrite(conf.plddt.data(), 4, conf.plddt.size(), pf);
-      fwrite(conf.tmTerm.data(), 4, conf.tmTerm.size(), pf); fwrite(conf.tmGlobal.data(), 4, conf.tmGlobal.size(), pf);
-      const std::vector<char> fm = tokenFrameMask(t.n);
-      for (char c : fm) { const float v = c ? 1.f : 0.f; fwrite(&v, 4, 1, pf); }
-      fclose(pf);
-    }
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
       for (auto& [k, v] : STAGE_MS) printf("  %-16s %9.1f ms  %4.1f%%\n", k.c_str(), v, 100 * v / total);

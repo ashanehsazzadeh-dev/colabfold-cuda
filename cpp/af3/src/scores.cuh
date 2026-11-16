@@ -280,13 +280,7 @@ inline double fractionDisordered(const std::vector<ScoreAtom>& atoms, const std:
     std::string seq; for (auto& r : c.residues) seq += r.aa;
     auto it = bySequence.find(seq);
     if (it == bySequence.end()) {
-      std::vector<int> acc = dsspAccessibility(atoms, c, x);
-      if (const char* d = getenv("AF3_ACC_OUT")) {      // the raw accessibilities, for scores_oracle.py --acc
-        FILE* f = fopen(d, "a"); fprintf(f, "%s", c.id.c_str());
-        for (int v : acc) fprintf(f, " %d", v);
-        fprintf(f, "\n"); fclose(f);
-      }
-      it = bySequence.emplace(seq, windowedRasa(acc, c)).first;
+      it = bySequence.emplace(seq, windowedRasa(dsspAccessibility(atoms, c, x), c)).first;
     }
     all.insert(all.end(), it->second.begin(), it->second.end());
   }
