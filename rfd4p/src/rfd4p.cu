@@ -917,15 +917,6 @@ int jobMain(int argc, char** argv) {
     else if (!f.compare(0, 7, "--int8=")) { int8 = f.substr(7); keep.push_back(f); }
     else if (!f.compare(0, 11, "--work-dir=")) outDir = f.substr(11);
     else if (!f.compare(0, 14, "--weights-dir=")) weightsDir = f.substr(14);
-    // 🔴 THE FEATURISER'S OTHER JOB NAMES ARE REFUSED, NOT DROPPED: --length=N (a bare segment) and --spec= name the
-    // design as --job= does, and --step=N picks the sampler step a single-forward export is taken at - with --job= they
-    // were stripped from the fold and never reached the featuriser, so `--job=x --length=100` designed x in silence
-    else if (!f.compare(0, 9, "--length=") || !f.compare(0, 7, "--spec="))
-      { fprintf(stderr, "%s: --job= names the design, so give one (rfd4p-featurise <dir> --length=N writes a bare segment's "
-                        "input)\n", f.c_str()); return 1; }
-    else if (!f.compare(0, 7, "--step="))
-      { fprintf(stderr, "%s: a --job= design runs every sampler step; --step= picks the one a single-forward export "
-                        "(rfd4p-featurise) is taken at\n", f.c_str()); return 1; }
     else if (!f.compare(0, 10, "--ccd-dir=")) {      // (where a structure's components fetched from the RCSB are cached)
       if (f.size() == 10) { fprintf(stderr, "--ccd-dir= names no directory\n"); return 1; }
       lf::setCcdCacheDir(f.substr(10));
