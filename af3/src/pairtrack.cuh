@@ -712,7 +712,7 @@ inline bool wideFits(int C) {
 // (TRIIN_ROUNDED: a T4 at 256 channels, where 8 warps' rows are 67.6 KB), else 4 warps. A row's
 // arithmetic does not depend on the form, so all three are byte-identical.
 // TRIIN_TWO_TILES (a form's tag, not a warp count): 4 warps of two 16-row tiles each - 8 warps' 128 rows, shared
-// memory and grid, each weight fragment feeding two MMAs (the kernel is shared-memory bound: ef2/README.md,
+// memory and grid, each weight fragment feeding two MMAs (the kernel is shared-memory bound: dev/ef2.md,
 // 742 -> 714 ms of ESMFold2's 988-token fold). Where an SM holds two of its blocks, at 256 channels
 constexpr int TRIIN_ROUNDED = 16, TRIIN_XROUNDS = 8, TRIIN_TWO_TILES = 2;
 constexpr int triInWarpsOf(int form) { return form == TRIIN_TWO_TILES ? 4 : form; }

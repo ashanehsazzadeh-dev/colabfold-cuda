@@ -5,7 +5,7 @@
 // power-of-two scale and K-contiguous ([n][k]: every fragment a plain ldmatrix over 16-byte pieces, there being no 8-bit
 // ldmatrix.trans), staged at half the f16 bytes; f32 accumulators scaled back before the biases. The epilogues are the
 // f16 kernels' own: the gate bias, the flash layout (k and v e4m3 for flash8, v transposed into its form), the pair bias
-// projection; the gated a/b planes and t2. Measured on a Colab RTX PRO 6000 (af2/README.md).
+// projection; the gated a/b planes and t2. Measured on a Colab RTX PRO 6000 (dev/af2.md).
 //
 // 🔴 THE KERNELS ARE COMPILED IN THEIR OWN TRANSLATION UNIT (fp8pair.cu, through fp8pair.h): with them in af2.cu, nvcc
 // compiled their NEIGHBOURS differently - transition8K at 146 registers and 10% more instructions where it had 184 and

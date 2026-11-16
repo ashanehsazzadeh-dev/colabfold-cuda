@@ -36,7 +36,7 @@ inline const W& tiles8(const std::string& Tn, int C) {
   r.wt = o;
   return cache[Tn] = r;
 }
-// the form: 4 warps of two row tiles, three 32 KB blocks an SM - the fastest of the three on a Colab RTX PRO 6000 (ef2/README.md:
+// the form: 4 warps of two row tiles, three 32 KB blocks an SM - the fastest of the three on a Colab RTX PRO 6000 (dev/ef2.md:
 // the 783-token trunk 649 ms against 663 at 8 warps whole and 697 at the f16 kernel's 16-warp rounds), every form the
 // same 32 KB; the others stay for the next card's measurement
 inline int form() { return (int)TILES4; }

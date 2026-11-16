@@ -543,7 +543,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       // P = 2^(S - max), two at a time in f16 (ex2.approx.f16x2: the result is already the packed A
       // fragment the PV product reads, so no pack - but NOT half the SFU work, as this said: on sm_80 it
       // is two scalar MUFU.EX2.F16 in the SASS, 48 a warp's 48-key tile beside its 54 HMMA, each ~8 pipe
-      // cycles, so the SFU is as busy as the tensor pipe, ~40% each; af2/README.md, the SASS
+      // cycles, so the SFU is as busy as the tensor pipe, ~40% each; dev/af2.md, the SASS
       // experiment); its row sums on the tensor cores (P . ones), accumulated in f32 like O
 #pragma unroll
       for (int t = 0; t < BK / 16; ++t) {

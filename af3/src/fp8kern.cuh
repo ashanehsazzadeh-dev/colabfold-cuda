@@ -1,11 +1,11 @@
 // The pair track's e4m3 kernels, shared by the ports that have one (af2/src/fp8pair.cu, af3/src/fp8pair.cu - each a
 // translation unit of its own with its launchers; a kernel's code depends on the size of the unit it is compiled in,
-// af2/README.md): gridInK's form (the grid attention's LN + q/k/v/gate and the pair bias, k and v e4m3 for flash8),
+// dev/af2.md): gridInK's form (the grid attention's LN + q/k/v/gate and the pair bias, k and v e4m3 for flash8),
 // triIn256K's at 128 channels (the triangle multiplication's LN + a/b projection and gate + the gating linear, with
 // AlphaFold 2's biases or without), and the pair transition (ReLU with biases, AlphaFold 2's; or SwiGLU, AF3's
 // lineage's). The LayerNorm'd rows e4m3 at XN_SCALE as A fragments of m16n8k32 e4m3 MMAs, the weights e4m3 at a
 // power-of-two scale and K-contiguous, f32 accumulators scaled back by alpha; the few device helpers copied in, nothing
-// of the ports' headers. Measured on a Colab RTX PRO 6000 (af2/README.md, dev/af3.md).
+// of the ports' headers. Measured on a Colab RTX PRO 6000 (dev/af2.md, dev/af3.md).
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
