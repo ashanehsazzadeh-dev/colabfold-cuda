@@ -388,11 +388,11 @@ a one-sample run with `--seed=4294967338` are 0.002 A apart, 0.201 A from the cr
 one,
 `--exact` (float32 throughout; `--fast`, the default, is accepted), `--stages` (per-stage profile).
 
-Removed in PURGED-R4, with everything only they reached: the benchmarks `--bench-ops`, `--bench-grid`,
+Removed in 4224eb4, with everything only they reached: the benchmarks `--bench-ops`, `--bench-grid`,
 `--bench-grid16`, `--bench-tri` and `--bench-trans` (af3/src/benchops.cuh), `--repeat=N` and the trunk-only mode a
 run without `--fold` was, `--folds=N`, and the control arms `--msa-draw=`, `--msa=N` (the featuriser's `--max-msa` is
 the knob), `--no-graphs` and `--weights=` (a float32 export nothing here writes). Every number below measured with one
-of them stays as it was measured; to repeat one, check out a commit before PURGED-R4.
+of them stays as it was measured; to repeat one, check out a commit before 4224eb4.
 
 ## Accuracy against AF3 (6MRR, f32 bundle)
 

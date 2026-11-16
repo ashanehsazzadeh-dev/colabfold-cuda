@@ -607,7 +607,7 @@ instantiate) now runs right after pass 0 is launched, while the GPU runs it; a s
 pass 0 slowly on the host (its scratch grows), so it captures during pass 1 instead, one replay fewer. The warm-up fold
 captures and drops one graph. A100, resident server, 4 passes at 508:1024, two interleaved rounds (new = the process's
 first fold at that shape, repeat = the median of the next three), PDBs byte-identical to `--no-graphs` (every pass
-launched; the arm was removed in PURGED-R4):
+launched; the arm was removed in 4224eb4):
 
 | | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
 |---|---:|---:|---:|---:|
