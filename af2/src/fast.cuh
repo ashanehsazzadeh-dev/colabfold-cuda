@@ -49,10 +49,6 @@ inline void ltGemm(const void* X, const void* Wt, void* Y, bool yHalf, size_t ro
   if (ldy == 0) ldy = out;
   if (!LT) CB(cublasLtCreate(&LT));
   const void* bias = bf16 ? biasForBf16(biasF, out) : biasFor(biasF, out, yHalf);
-  if (getenv("AF2_LT_SHAPES") && beta != 0.f && biasF) {
-    static LF_TLS std::map<std::tuple<size_t, int, int>, int> seen;
-    if (seen[std::make_tuple(rows, in, out)]++ == 0) fprintf(stderr, "beta+bias GEMM %zu x %d x %d\n", rows, in, out);
-  }
   static LF_TLS std::map<std::tuple<size_t, int, int, bool, int, bool, int, int, bool>, LtPlan> plans;
   int epi = bias ? (relu ? 2 : 1) : (relu ? 3 : 0);
   auto key = std::make_tuple(rows, in, out, yHalf, epi, beta != 0.f, ldx, ldy, bf16);
@@ -93,36 +89,12 @@ inline void ltGemm(const void* X, const void* Wt, void* Y, bool yHalf, size_t ro
   LtPlan& p = it->second;
   if (bias) CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
   const float one = 1.f;
-  // AF2_GEMM_TIMES: every call timed by events, summed by shape and printed at exit (an analysis aid:
-  // the events serialise nothing but cost a little)
-  struct Timed { std::tuple<size_t, int, int, bool, int> key; cudaEvent_t a, b; };
-  static LF_TLS std::vector<Timed>* timed = nullptr;
-  static LF_TLS bool timing = getenv("AF2_GEMM_TIMES") != nullptr;
-  cudaEvent_t ea = nullptr, eb = nullptr;
-  if (timing) {
-    if (!timed) {
-      timed = new std::vector<Timed>;
-      atexit([] {
-        std::map<std::tuple<size_t, int, int, bool, int>, std::pair<double, int>> sum;
-        for (auto& t : *timed) { float ms; cudaEventElapsedTime(&ms, t.a, t.b); auto& s = sum[t.key]; s.first += ms; s.second++; }
-        std::vector<std::pair<double, std::tuple<size_t, int, int, bool, int>>> order;
-        for (auto& [k, v] : sum) order.push_back({v.first, k});
-        std::sort(order.rbegin(), order.rend());
-        for (auto& [ms, k] : order) {
-          auto [r, i, o, h, e] = k; double tf = 2.0 * r * i * o * sum[k].second / (ms * 1e-3) / 1e12;
-          fprintf(stderr, "  %8.2f ms %5d x  %7zu x %5d x %5d  f16out %d epi %d  %6.1f TFLOP/s\n", ms, sum[k].second, r, i, o, h, e, tf);
-        }
-      });
-    }
-    cudaEventCreate(&ea); cudaEventCreate(&eb); cudaEventRecord(ea, STREAM);
-  }
   if (cublasStatus_t st = cublasLtMatmul(LT, p.op, &one, Wt, p.a, X, p.b, &beta, Y, p.c, Y, p.c, &p.algo, nullptr, 0, STREAM);
       st != CUBLAS_STATUS_SUCCESS) {      // (the shape named: a cuBLASLt pick that fails at run time is a property of its shape)
     fprintf(stderr, "cuBLASLt %d: %zu x %d x %d (ldx %d, ldy %d), %s out, epilogue %d, beta %g\n", (int)st, rows, in, out, ldx, ldy,
             bf16 ? "bf16" : yHalf ? "f16" : "f32", epi, beta);
     exit(1);
   }
-  if (timing) { cudaEventRecord(eb, STREAM); timed->push_back({std::make_tuple(rows, in, out, yHalf, epi), ea, eb}); }
 }
 // a weight slice's f16 copy: haiku name, stacked block (or -1)
 inline const half* PH(const std::string& name, int block = -1) {
@@ -522,15 +494,9 @@ inline TriFused triFusedWeights(const std::string& T, int blk, int C) {
   interleaveTriK<<<blocks((size_t)C * 4 * C), 256, 0, STREAM>>>(P(T + "/projection/weights", blk), P(T + "/gate/weights", blk),
     P(T + "/projection/bias", blk), P(T + "/gate/bias", blk), P(T + "/gating_linear/bias", blk), w, b, C);
   tileTriIn(w, PH(T + "/gating_linear/weights", blk), C, 16, wt);
-  int outNc = (C == 64 || ccMajor() < 8 || getenv("AF2_TRI_F32") || getenv("LOCALFOLD_TRIOUT_F32")) ? 32 : 16;
+  int outNc = (C == 64 || ccMajor() < 8 || getenv("LOCALFOLD_TRIOUT_F32")) ? 32 : 16;
   tileColumns(PH(T + "/output_projection/weights", blk), C, C, 0, C, outNc, wout);
   return cache[{T, blk}] = TriFused{w, b, wt, wout};
-}
-
-// ---------------------------------------------------------------- outer product mean, --fast
-__global__ void scaleRowsHK(half* x, const float* mask, size_t rows, int C) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < rows * C) x[t] = __float2half(__half2float(x[t]) * mask[t / C]);
 }
 
 // ---------------------------------------------------------------- a bias carried by the product

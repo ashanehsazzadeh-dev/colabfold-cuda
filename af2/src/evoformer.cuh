@@ -995,9 +995,9 @@ __global__ void opmPackTbfK(const half* __restrict__ T, const float* __restrict_
 // is n^2 S O 128 against the standard form's n^2 O^2 (S + 128): a single sequence is ~30x less, and the forms
 // cross in FLOPs near S = 43 - but measured on an A100 at 500 residues, whole fold, the shallow form is faster
 // to 128 rows (1991 -> 1657 ms at 4, 2071 -> 1784 at 32, 2443 -> 2317 at 128) and slower from 256 (2912 against
-// 3063): the standard form's permute and its O^2-wide product are memory, not arithmetic. LOCALFOLD_OPM_SHALLOW
-// sets the deepest alignment it takes (0: never).
-inline const int OPM_SHALLOW = getenv("LOCALFOLD_OPM_SHALLOW") ? atoi(getenv("LOCALFOLD_OPM_SHALLOW")) : 128;
+// 3063): the standard form's permute and its O^2-wide product are memory, not arithmetic. OPM_SHALLOW is the
+// deepest alignment it takes.
+inline constexpr int OPM_SHALLOW = 128;
 #include "../../af3/src/tricontract.cuh"   // (bf16Gemms: past 1e10 multiply-adds a channel, the one-channel pick; fp8GemmTN)
 // the deep contraction's operands transposed to [L*O][Sp], the rows contiguous (the one layout an FP8 GEMM takes), e4m3,
 // the rows past rowsN zero
@@ -1099,30 +1099,19 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
   }
   if (FAST) {
     half* lt = scratch<half>("fopm.left", rows * O); half* rt = scratch<half>("fopm.right", rows * O);
-    static const bool lnFused = !getenv("LOCALFOLD_LNGEMM") || atoi(getenv("LOCALFOLD_LNGEMM"));
     bool ones = isMsa ? t.msaOnes : t.extraOnes;
-    if ((lnFused || (MSA16 && msa == t.msa16)) && (C == 256 || C == 64)) {
-      // the LayerNorm and both projections in one pass over the MSA (lnGemm): the LN'd MSA never written, read twice -
-      // 5CAJ with its 7,907-row alignment 1382 -> 1354 ms of GPU a fold, 0.014 A. (The same kernel for the row
-      // attention's q/k/v/gate, 1024 columns, loses - 130 ms against the LN's 31 and cuBLAS's 80: its two-tile warps
-      // reach ~100 TFLOP/s where cuBLAS reaches 167, the transition's note below found the same)
-      auto ow = opmWeights(Op, blk, C, O);
-      const float *s0 = P(Op + "/layer_norm_input/scale", blk), *o0 = P(Op + "/layer_norm_input/offset", blk);
-      const float* msk = ones ? nullptr : msaMask;
-      if (MSA16 && msa == t.msa16)
-        withMsa16([&](auto tag) { lnGemm<256, decltype(tag)>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk); });
-      else if (C == 256) lnGemm<256>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
-      else lnGemm<64>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
-    } else {
-      half* xn = scratch<half>("fopm.xn", rows * C);
-      layerNormH(msa, xn, rows, C, Op + "/layer_norm_input", blk);
-      ltGemm(xn, PH(Op + "/left_projection/weights", blk), lt, true, rows, C, O, P(Op + "/left_projection/bias", blk), false, 0.f);
-      ltGemm(xn, PH(Op + "/right_projection/weights", blk), rt, true, rows, C, O, P(Op + "/right_projection/bias", blk), false, 0.f);
-      if (!ones) {
-        scaleRowsHK<<<blocks(rows * O), 256, 0, STREAM>>>(lt, msaMask, rows, O);
-        scaleRowsHK<<<blocks(rows * O), 256, 0, STREAM>>>(rt, msaMask, rows, O);
-      }
-    }
+    // the LayerNorm and both projections in one pass over the MSA (lnGemm): the LN'd MSA never written, read twice -
+    // 5CAJ with its 7,907-row alignment 1382 -> 1354 ms of GPU a fold, 0.014 A. (The same kernel for the row
+    // attention's q/k/v/gate, 1024 columns, loses - 130 ms against the LN's 31 and cuBLAS's 80: its two-tile warps
+    // reach ~100 TFLOP/s where cuBLAS reaches 167, the transition's note below found the same)
+    if (C != 256 && C != 64) { fprintf(stderr, "outer product mean: %d MSA channels (AlphaFold 2's are 256 and 64)\n", C); exit(1); }
+    auto ow = opmWeights(Op, blk, C, O);
+    const float *s0 = P(Op + "/layer_norm_input/scale", blk), *o0 = P(Op + "/layer_norm_input/offset", blk);
+    const float* msk = ones ? nullptr : msaMask;
+    if (MSA16 && msa == t.msa16)
+      withMsa16([&](auto tag) { lnGemm<256, decltype(tag)>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk); });
+    else if (C == 256) lnGemm<256>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
+    else lnGemm<64>(msa, rows, s0, o0, ow.first, ow.second, 2 * O, O, lt, rt, msk);
     const float one = 1.f, zero = 0.f;
     float* norm = nullptr;
     if (!ones) {
@@ -1415,7 +1404,6 @@ inline void triangleBlocked2(float* pair, const float* mask, int L, int C, const
 // 🔴 ON AN SM WITH AN A100's SHARED MEMORY, af3's streaming kernels as AF3 runs them at 128 channels (below)
 inline bool af2Wide128() {
   static const bool wide128 = [] {
-    if (const char* e = getenv("LOCALFOLD_TRI128")) return std::string(e) == "wide";
     int dev, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
     size_t lim = getenv("LOCALFOLD_SMEM_LIMIT") ? smemLimit() : (size_t)perSm;
@@ -1476,8 +1464,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     if (!roomFor(5 * plane * C * 2, TRI_FAST_HELD)) {
       releaseScratch({ "ftri." });
       needF32Pair("af2 blocked triangle");
-      static const bool fusedBlocks = !getenv("LOCALFOLD_TRIB_FUSED") || atoi(getenv("LOCALFOLD_TRIB_FUSED"));
-      if (fusedBlocks && FUSED_TRIANGLE && C == 128 && !getenv("AF2_TRI_F32") && af2Wide128() && L >= 80 &&
+      if (FUSED_TRIANGLE && C == 128 && af2Wide128() && L >= 80 &&
           fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8)))
         triangleBlockedFused2(pair, pairOnes ? nullptr : pairMask, L, C, T, blk, outgoing);
       else triangleBlocked2(pair, pairMask, L, C, T, blk, outgoing);
@@ -1486,14 +1473,12 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   }
   // a, b and the contraction's product in bf16 (f32's range at half the bytes - f16's range is what overflows),
   // as af3 has them and as AlphaFold 2's own trunk runs (global_config.bfloat16): the output kernel then
-  // stages half the product and takes its persistent form. AF2_TRI_F32=1 keeps the f32 product.
-  static const bool triBf16 = !getenv("AF2_TRI_F32");
+  // stages half the product and takes its persistent form.
   const float* maskIn = pairOnes ? nullptr : pairMask;
   // 🔴 ON AN SM WITH AN A100's SHARED MEMORY, af3's streaming kernels as AF3 runs them at 128 channels: the input
   // kernel at two row tiles a warp (biased), a bf16 contraction, and the output kernel streaming its weight 16 columns
   // a stage with the bias in its epilogue - where the narrow output kernel holds the whole weight at one block an SM.
-  // LOCALFOLD_TRI128=narrow|wide forces either (as af3's pairtrack.cuh)
-  if (FAST && FUSED_TRIANGLE && C == 128 && triBf16 && af2Wide128() && L >= 80 && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+  if (FAST && FUSED_TRIANGLE && C == 128 && af2Wide128() && L >= 80 && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     const half* wt = w.wt;
@@ -1563,7 +1548,9 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
                                  PH(T + "/output_projection/weights", blk), t2, pair, L, Lp, P(T + "/output_projection/bias", blk), {}, w.wout);
     return;
   }
-  if (FAST && FUSED_TRIANGLE && C == 128 && triBf16 && triFusedFits<__nv_bfloat16>()) {
+  if (FAST && FUSED_TRIANGLE && C == 128 && triFusedFits<__nv_bfloat16>()) {
+    // af3's fused kernels (fast.cuh, triFusedWeights): LN, the gated projections and the gating
+    // linear in one kernel, AF2's contraction, then the centre norm, the output projection and the gate
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
@@ -1575,27 +1562,6 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
                                    PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp,
                                    plane);
-    return;
-  }
-  if (FAST && FUSED_TRIANGLE && C == 128 && triFusedFits<float>()) {
-    // af3's fused kernels (fast.cuh, triFusedWeights): LN, the gated projections and the gating
-    // linear in one kernel, AF2's contraction, then the centre norm, the output projection and the gate
-    int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
-    TriFused w = triFusedWeights(T, blk, C);
-    half* a = scratch<half>("ftri.a", plane * C); half* b = scratch<half>("ftri.b", plane * C);
-    half* t2 = scratch<half>("ftri.t2", plane * C);
-    triInRaw<half, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wpg,
-                         PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);   // (writes the padding)
-    float* prod = scratch<float>("ftri.prod", plane * C);
-    const float one = 1.f, zero = 0.f;
-    if (outgoing)
-      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, Lp, Lp, Lp, &one, b, CUDA_R_16F, Lp, plane, a, CUDA_R_16F, Lp,
-                                    plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    else
-      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, CUDA_R_16F, Lp, plane, b, CUDA_R_16F, Lp,
-                                    plane, &zero, prod, CUDA_R_32F, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    triOutRaw<float, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                           PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp, plane);
     return;
   }
   // a T4, where neither fused form above fits (the output kernel holds the whole 128 x 128 weight, 71 KB):
@@ -1770,7 +1736,6 @@ inline void triangleAttentionChunked(float* pair, const float* pairMask, int L, 
     }
   }
 }
-inline LF_TLS bool FUSED_GRID_AF2 = !getenv("LOCALFOLD_AF2_UNFUSED_GRID");
 // The triangle attention on af3's fused grid kernels: LN + q/k/v/gate (+ the gate bias) + the pair
 // bias projection in one kernel reading the ending node's rows transposed where they lie, the flash
 // kernel, and the output projection (+ its bias) added into the pair - transposed in place for the ending
@@ -1856,11 +1821,11 @@ inline void triangleAttention(float* pair, const float* pairMask, int L, int C, 
   size_t pairs = (size_t)L * L;
   std::string A = S + (starting ? "triangle_attention_starting_node" : "triangle_attention_ending_node");
   int H = (int)dimW(A + "/attention/query_w", 2), D = (int)dimW(A + "/attention/query_w", 3);
-  if (FAST && FUSED_GRID_AF2 && C == 128 && H * (D < 16 ? 16 : D) == 128 && H <= 16 && gridFusedFits(128)) {
+  if (FAST && C == 128 && H * (D < 16 ? 16 : D) == 128 && H <= 16 && gridFusedFits(128)) {
     triangleAttentionGrid<128>(pair, pairMask, L, A, blk, starting, pairOnes);
     return;
   }
-  if (FAST && FUSED_GRID_AF2 && C == 64 && H * (D < 16 ? 16 : D) == 64 && H <= 16 && gridFusedFits(64)) {
+  if (FAST && C == 64 && H * (D < 16 ? 16 : D) == 64 && H <= 16 && gridFusedFits(64)) {
     triangleAttentionGrid<64>(pair, pairMask, L, A, blk, starting, pairOnes);
     return;
   }
@@ -1995,8 +1960,8 @@ inline bool af2Pair16Ok(int L) {
   // (Ampere on: a T4 has no f32 -> bf16 conversion instruction, and there the bf16 pair was 1-3% SLOWER - its
   // biased float-tile triangle output 1237 -> 1520 ms a 494-residue fold, gridOutK in both directions 563 -> 780)
   static const int major = ccMajor();
-  if (major < 8 || !FAST || getenv("LOCALFOLD_PAIR_F32") || shortPair((size_t)L * L, 128) || !FUSED_TRIANGLE || !FUSED_GRID_AF2) return false;
-  bool tri = triFusedFits<__nv_bfloat16>() || triFusedFits<float>() ||
+  if (major < 8 || !FAST || getenv("LOCALFOLD_PAIR_F32") || shortPair((size_t)L * L, 128) || !FUSED_TRIANGLE) return false;
+  bool tri = triFusedFits<__nv_bfloat16>() ||
              (L >= 80 && fitsSmem(std::max(triIn256Smem<half>(128, 8), triangleOutSmem<128, 4, float, 32, float>())));
   if (!tri || !gridFusedFits()) return false;
   for (const char* S : { "evoformer/extra_msa_stack/", "evoformer/evoformer_iteration/" }) {

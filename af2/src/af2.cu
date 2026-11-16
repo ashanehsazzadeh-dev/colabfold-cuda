@@ -461,22 +461,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // everything after the embedder: the same launches on the same buffers every pass, so from pass 1
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
   auto rest = [&](bool check, int pass) {
-    auto mark = [&](const char* what) {
-      if (!getenv("AF2_STAGE_TIMES")) return;
-      CK(cudaStreamSynchronize(STREAM)); CK(cudaGetLastError());
-      printf("    pass %d %-14s %.1f ms\n", pass, what, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count());
-    };
-    mark("embed"); memReport("embedded");
+    memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
     else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes);
     if (t.T > 0) {
       templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, const_cast<float*>(t.msaMask) + (size_t)t.N * L);
       if (check && !multimer) {
         checkOracle("template torsion features", scratch<float>("trow.feat", 1), (size_t)t.T * L * 57, "o/tmpl/feat");
-        if (getenv("AF2_DUMP_TFEAT")) {
-          auto h = download(scratch<float>("trow.feat", 1), (size_t)t.T * L * 57);
-          FILE* df = fopen(getenv("AF2_DUMP_TFEAT"), "wb"); fwrite(h.data(), 4, h.size(), df); fclose(df);
-        }
       }
     }
     if (check) {
@@ -486,11 +477,10 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
     for (int b = 0; b < extraBlocks; ++b) {
       evoformerBlock(t, true, b);
-      if (b == 0) mark("extra 0");
       if (check && b == 0) checkOracle("extra block 0 pair", t.pair, pairs * 128, "o/extra1/pair");
     }
     if (check) checkOracle("extra stack pair", t.pair, pairs * 128, "o/extra/pair");
-    mark("extra stack"); memReport("extra stack");
+    memReport("extra stack");
     // the main stack's MSA in bf16 through its blocks (MSA16, evoformer.cuh)
     {
       static const int major = ccMajor();
@@ -503,7 +493,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       MSA16_HALF = major < 8;
 #endif
       MSA16 = FAST && !check && (t.msaOnes || MSA16_HALF || (!AF2_TIGHT && fitsSmem(oln::SMEM))) &&
-              (MSA16_HALF || !flashRegStaged()) && !getenv("LOCALFOLD_MSA_F32") &&
+              (MSA16_HALF || !flashRegStaged()) &&
               dimW(q, 2) * dimW(q, 3) == 256 && dimW(q, 3) == 32 && dimW(qc, 3) == 32;
       if (MSA16) {
         size_t n16 = (size_t)(t.N + t.T) * L * 256;
@@ -513,8 +503,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       }
     }
     for (int b = 0; b < mainBlocks; ++b) {
-      if (b == 1) mark("evoformer 0");
-      if (b == 2) mark("evoformer 1");
       evoformerBlock(t, false, b);
       if (check && b == 0) {
         checkOracle("evoformer block 0 msa", t.msa, (size_t)t.N * L * 256, "o/evo1/msa");
@@ -536,7 +524,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("evoformer pair", t.pair, pairs * 128, "o/full/pair");
       checkOracle("single", single, (size_t)L * 384, "o/full/single");
     }
-    mark("evoformer"); memReport("evoformer"); so = structureModule(single, pairOut, L, positionScale);
+    memReport("evoformer"); so = structureModule(single, pairOut, L, positionScale);
     // (on a card short of room its pair-sized buffers given back - read by nothing past it, and the next pass's
     // triangle wants the room: 8.5 GB of point attention at 4,080 residues)
     if (AF2_TIGHT) releaseScratch({ "sm.attn", "sm.b2d", "sm.act2d", "sm.lnstats", "sm.lnc" });
@@ -554,7 +542,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         checkOracle("atom37 positions", so.pos37, (size_t)L * 37 * 3, o + "final_atom_positions");
       }
     }
-    mark("structure"); memReport("structure");
+    memReport("structure");
     // the recycled state: the evoformer's first MSA row and pair, the final atom37 positions
     CK(cudaMemcpyAsync(prevRow, t.msa, (size_t)L * 256 * 4, cudaMemcpyDeviceToDevice, STREAM));
     if (prevPair && !AF2_P16) CK(cudaMemcpyAsync(prevPair, t.pair, pairs * 128 * 4, cudaMemcpyDeviceToDevice, STREAM));
@@ -725,19 +713,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     if (!graphs || tight || pass <= capturePass) {
       rest(check, pass);
       if (graphs && !tight && pass == capturePass && pass + 1 < std::max(passes, 2) && !graph) capture();   // (while the GPU runs it)
-      if (getenv("AF2_PASS_TIMES")) {
-        CK(cudaStreamSynchronize(STREAM));
-        printf("  pass %d done at %.1f ms\n", pass, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count());
-      }
       tapPass(pass);
       if (settled(pass)) break;
       continue;
     }
     CK(cudaGraphLaunch(graph, STREAM));
-    if (getenv("AF2_PASS_TIMES")) {
-      CK(cudaStreamSynchronize(STREAM));
-      printf("  pass %d done at %.1f ms\n", pass, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count());
-    }
     tapPass(pass);
     if (settled(pass)) break;
   }
@@ -916,7 +896,6 @@ static int foldMain(int argc, char** argv) {
   // rows). A T4 keeps the 64th: its unfused kernels hold more, unmeasured under this rule
   if (ccMajor() >= 8) SHORT_PAIR_TIMES = 18;
   bool tf32 = FAST && !getenv("AF2_NO_TF32");
-  if (getenv("AF2_NO_FLASH")) FAST = false;
   // --fast (every fold the standalone and the worker run): the modules' large scratch shared between them (af3/src/
   // common.cuh, SHARED SCRATCH), proved by scribbled folds bit-identical to the unshared build - 2,000 residues, a
   // 1,000:1,000 multimer, a 1,462-residue monomer and a 1,762-residue multimer with templates, and the shorter arms.
@@ -936,11 +915,6 @@ static int foldMain(int argc, char** argv) {
   }
   CB(cublasSetMathMode(H, tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));   // float32 means float32 unless --fast
   M.upload(0);
-  if (const char* dump = getenv("AF2_DUMP_WEIGHT")) {      // name:path - one weight as the device holds it
-    std::string spec = dump, name = spec.substr(0, spec.find(':')), path = spec.substr(spec.find(':') + 1);
-    std::vector<float> h = download(W(name), M.len(name));
-    FILE* df = fopen(path.c_str(), "wb"); fwrite(h.data(), 4, h.size(), df); fclose(df);
-  }
   if (!warmShape.empty()) {
     int wl = 0, wn = 1, we = 1, wt = 0;
     if (sscanf(warmShape.c_str(), "%d,%d,%d,%d", &wl, &wn, &we, &wt) < 1 || wl < 1) { fprintf(stderr, "--warm=L,N,E,T\n"); return 1; }

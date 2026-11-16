@@ -3,7 +3,7 @@
 // LayerNorm'd rows e4m3 at XN_SCALE as A fragments of m16n8k32 e4m3 MMAs (4 registers a 32-wide k step where f16's took 4
 // a 16-wide one: half the fragments, half the stage bytes), the weights e4m3 at a power-of-two scale and K-contiguous
 // ([tile][16 n][C k]: every fragment a plain ldmatrix over 16-byte pieces), f32 accumulators scaled back by alpha; the
-// epilogues triIn256K's own (the gated a/b planes e4m3, t2 f16 or e4m3, a rectangle read transposed under rm.T). af2's
+// epilogues triIn256K's own (the gated a/b planes e4m3, t2 e4m3, a rectangle read transposed under rm.T). af2's
 // triIn8K (af2/src/fp8pair.cu) is the same kernel at 128 channels with AlphaFold 2's biases.
 //
 // 🔴 A TRANSLATION UNIT OF ITS OWN, with the few device helpers it uses copied in and nothing of the port's headers: with
@@ -59,9 +59,8 @@ __device__ __forceinline__ uint32_t h2e4(uint32_t h) {    // two f16 (a half2 wo
   __half2_raw r; r.x = (unsigned short)(h & 0xFFFF); r.y = (unsigned short)(h >> 16);
   return __nv_cvt_halfraw2_to_fp8x2(r, __NV_SATFINITE, __NV_E4M3);
 }
-template <class T2> __device__ __forceinline__ void t2St(T2* p, float x, float y) {
-  if constexpr (sizeof(T2) == 1) *reinterpret_cast<unsigned short*>(p) = __nv_cvt_float2_to_fp8x2(make_float2(x, y), __NV_SATFINITE, __NV_E4M3);
-  else *reinterpret_cast<half2*>(p) = __floats2half2_rn(x, y);
+__device__ __forceinline__ void t2St(F8* p, float x, float y) {
+  *reinterpret_cast<unsigned short*>(p) = __nv_cvt_float2_to_fp8x2(make_float2(x, y), __NV_SATFINITE, __NV_E4M3);
 }
 // a 256-byte e4m3 row's 16-byte chunks XOR-swizzled by the row (ldmatrix over 16 consecutive rows conflict-free)
 __device__ __forceinline__ int swx(int r, int c) { return r * C + ((((c >> 4) ^ r) & 15) << 4) + (c & 15); }
@@ -124,10 +123,10 @@ template <int WARPS, int MT, int XROUNDS> constexpr size_t smemOf() {
 // WARPS warps of MT 16-row tiles each; XROUNDS > 1: the rows normed R / XROUNDS at a time beside the stages (each
 // round's warps taking their fragments before the next), as triIn256K's rounds; XROUNDS 1: all the rows at once, the
 // stages and the a/b staging taking their memory afterwards
-template <int WARPS, int MT, int XROUNDS, int MINB, class PT, class T2>
+template <int WARPS, int MT, int XROUNDS, int MINB, class PT>
 __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
-    F8* __restrict__ a, F8* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs, Rect rm) {
+    F8* __restrict__ a, F8* __restrict__ b, F8* __restrict__ t2, int n, int np, size_t cs, Rect rm) {
 #if LF_T8_DEVICE
   static_assert(MT == 1 || XROUNDS == 1, "row tiles a warp, or rounds");
   constexpr int R = 16 * WARPS * MT, NTH = 32 * WARPS, LDT = R + 8, XR = R / XROUNDS;
@@ -247,9 +246,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) triIn8K256(const float* __re
             const unsigned qa = row0 + (warp * MT + mt) * 16 + r;
             if (qa < pp) {
               const uint4 h = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw);
-              if constexpr (sizeof(T2) == 1)
-                *reinterpret_cast<uint2*>(t2 + (size_t)qa * C + c0 + c) = make_uint2(h2e4(h.x) | h2e4(h.y) << 16, h2e4(h.z) | h2e4(h.w) << 16);
-              else *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = h;
+              *reinterpret_cast<uint2*>(t2 + (size_t)qa * C + c0 + c) = make_uint2(h2e4(h.x) | h2e4(h.y) << 16, h2e4(h.z) | h2e4(h.w) << 16);
             }
           }
           __syncwarp();
@@ -321,28 +318,28 @@ size_t triIn8Smem256(int form) {
 template <class K> static void smemOnce(K kernel, bool& done, size_t bytes) {
   if (!done) { cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes); done = true; }
 }
-void launchTriIn8_256(int form, bool pairBf16, bool t2e4m3, const float* pair, const float* mask, const float* lnScale,
-                      const float* lnOffset, const F8* Wt8, float alpha, F8* a, F8* b, void* t2, int n, int np, size_t cs, Rect rm,
+void launchTriIn8_256(int form, bool pairBf16, const float* pair, const float* mask, const float* lnScale,
+                      const float* lnOffset, const F8* Wt8, float alpha, F8* a, F8* b, F8* t2, int n, int np, size_t cs, Rect rm,
                       cudaStream_t stream) {
-  auto go = [&](auto wtag, auto mtag, auto xtag, auto btag, auto ptag, auto ttag) {
+  auto go = [&](auto wtag, auto mtag, auto xtag, auto btag, auto ptag) {
     constexpr int WARPS = decltype(wtag)::value, MT = decltype(mtag)::value, XROUNDS = decltype(xtag)::value, MINB = decltype(btag)::value;
-    using PT = typename decltype(ptag)::type; using T2 = typename decltype(ttag)::type;
+    using PT = typename decltype(ptag)::type;
     constexpr int R = 16 * WARPS * MT;
     const size_t smem = smemOf<WARPS, MT, XROUNDS>();
     static thread_local bool done = false;
-    smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT, T2>, done, smem);
-    triIn8K256<WARPS, MT, XROUNDS, MINB, PT, T2><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
-      pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, (T2*)t2, n, np, cs, rm);
+    smemOnce(triIn8K256<WARPS, MT, XROUNDS, MINB, PT>, done, smem);
+    triIn8K256<WARPS, MT, XROUNDS, MINB, PT><<<(unsigned)((cs + R - 1) / R), 32 * WARPS, smem, stream>>>(
+      pair, mask, lnScale, lnOffset, Wt8, alpha, a, b, t2, n, np, cs, rm);
   };
-  struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; }; struct TH { using type = half; }; struct T8 { using type = F8; };
+  struct BF { using type = __nv_bfloat16; }; struct FL { using type = float; };
   auto types = [&](auto f) {
-    if (pairBf16) { if (t2e4m3) f(BF{}, T8{}); else f(BF{}, TH{}); }
-    else { if (t2e4m3) f(FL{}, T8{}); else f(FL{}, TH{}); }
+    if (pairBf16) f(BF{});
+    else f(FL{});
   };
   using I = std::integral_constant<int, 1>; using I2 = std::integral_constant<int, 2>; using I4 = std::integral_constant<int, 4>;
   using I8 = std::integral_constant<int, 8>; using I16 = std::integral_constant<int, 16>; using I3 = std::integral_constant<int, 3>;
-  if (form == ROUNDS16) types([&](auto pt, auto tt) { go(I16{}, I{}, I8{}, I{}, pt, tt); });
-  else if (form == WHOLE8) types([&](auto pt, auto tt) { go(I8{}, I{}, I{}, I2{}, pt, tt); });
-  else types([&](auto pt, auto tt) { go(I4{}, I2{}, I{}, I3{}, pt, tt); });
+  if (form == ROUNDS16) types([&](auto pt) { go(I16{}, I{}, I8{}, I{}, pt); });
+  else if (form == WHOLE8) types([&](auto pt) { go(I8{}, I{}, I{}, I2{}, pt); });
+  else types([&](auto pt) { go(I4{}, I2{}, I{}, I3{}, pt); });
 }
 }  // namespace f8t

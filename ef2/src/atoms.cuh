@@ -620,14 +620,6 @@ struct AtomCtx { int A, C, heads, hidden; const float* mask; const int* rank; co
                  const int* tokenStart; const int* tokenAtoms;  // each token's valid atoms (CSR)
                };
 
-inline void dumpOnce(const char* name, const float* d, size_t n) {
-  static std::set<std::string> done;
-  const char* dir = getenv("EF2_DUMPDIR");
-  if (!dir || done.count(name)) return;
-  done.insert(name);
-  auto h = download(d, n); FILE* f = fopen((std::string(dir) + "/" + name + ".bin").c_str(), "wb");
-  fwrite(h.data(), 4, h.size(), f); fclose(f);
-}
 inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::string& B, int halfWindow,
                      const float* preMod = nullptr, const float* preSilu = nullptr,
                      const float* prevMod = nullptr, bool fuseOut = false, bool zeroCtx = true) {
@@ -635,7 +627,7 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
   size_t acVec = (C & 3) == 0 ? A * (size_t)(C >> 2) : A * C;
   const float* mod = preMod;
   float* att = scratch<float>("atom.att", A * C);
-  if (GEMM16 && !getenv("EF2_DUMPDIR")) {
+  if (GEMM16) {
     if (!mod) {
       half* sch = scratch<half>("atom.siluh", A * C);
       siluK<half><<<blocks(acVec), 256, 0, STREAM>>>(cond, sch, A * C);
@@ -701,17 +693,13 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
                                                                    prevMod ? att : nullptr, 5, prevMod);
   float* qkv = scratch<float>("atom.qkv", A * 3 * C);
   gemm(xm, F(B + "qkv"), qkv, A, C, 3 * C);
-  dumpOnce("mod", mod, A * 6 * C); dumpOnce("xm", xm, A * C); dumpOnce("qkv_raw", qkv, A * 3 * C);
   qkvPrepareK<<<blocks(A * a.heads * 32, 256), 256, 0, STREAM>>>(qkv, a.cosT, a.sinT, (int)A, C, a.heads, ATOM_BF16);
-  dumpOnce("qkv", qkv, A * 3 * C); dumpOnce("cos", a.cosT, A * 16);
   float* ctx = scratch<float>("atom.ctx", A * C);
-  if (getenv("EF2_DUMPDIR")) CK(cudaMemsetAsync(ctx, 0, A * C * 4, STREAM));
   if (a.nValid)
     swaWindowK<<<dim3((unsigned)((a.nValid + SWA_Q - 1) / SWA_Q), (unsigned)a.heads), SWA_Q / 4 * 32, 0, STREAM>>>(
         qkv, a.valid, a.nValid, ctx, C, std::min(halfWindow, (int)A), 1.f / sqrtf(32.f));
   float* gate = scratch<float>("atom.gate", A * C);
   gemm(xm, F(B + "attnGate"), gate, A, C, C);
-  dumpOnce("ctx", ctx, A * C);
   gateLiveK<float><<<blocks(acVec), 256, 0, STREAM>>>(ctx, gate, a.mask, ctx, A, C);
   gemm(ctx, F(B + "attnOut"), att, A, C, C);
   rmsModulateK<float><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(x, mod, xm, (int)A, C, 3, 4, att, 2);
@@ -732,7 +720,7 @@ inline void swaStack(const AtomCtx& a, float* x, const float* cond, const std::s
     sc = scBuf;
   }
   size_t modStride = (size_t)a.A * 6 * a.C;
-  bool canFuse = preModStack != nullptr && !getenv("EF2_DUMPDIR");
+  bool canFuse = preModStack != nullptr;
   for (int b = 0; b < blocksN; ++b) {
     const float* curMod = preModStack ? preModStack + b * modStride : nullptr;
     const float* prevMod = (canFuse && b > 0) ? (preModStack + (b - 1) * modStride) : nullptr;

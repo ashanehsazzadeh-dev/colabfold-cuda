@@ -73,7 +73,7 @@ inline int lmPairBlock(int T, int P) { return std::max(1, std::min(T, (int)(((si
 // --fast: the join and the pair MLP's hidden rows in bf16 into bf16 GEMMs (f32 accumulation), where the f32 form wrote
 // the [rows, 2P] join and the [rows, P] hidden rows in f32. bf16, not f16: ESM-C 6B's states make join products past
 // f16's 65504 (the f16 form folded 6MRR to NaN on the 6B model and passed ef2/gate.py's 600M). The output, its bias and
-// LayerNorm stay f32. LOCALFOLD_LM_PAIR16=0 keeps the f32 form.
+// LayerNorm stay f32.
 __global__ void pairJoinBfK(const float* __restrict__ s, __nv_bfloat16* __restrict__ out, int T, int i0, int bi, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)bi * T * C) return;
@@ -86,13 +86,9 @@ __global__ void biasGeluBfK(__nv_bfloat16* __restrict__ y, const float* __restri
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) y[t] = __float2bfloat16(geluF(__bfloat162float(y[t]) + __ldg(b + t % C)));
 }
-inline bool lmPair16() {
-  static const bool on = !getenv("LOCALFOLD_LM_PAIR16") || atoi(getenv("LOCALFOLD_LM_PAIR16")) != 0;
-  return on;
-}
 inline void lmPairRows(const float* s, int T, int P, int i0, int b, float* o) {
   int bi = lmPairBlock(T, P);
-  if (FAST && lmPair16()) {
+  if (FAST) {
     using B16 = __nv_bfloat16;
     B16* joinB = scratch<B16>("shim.joinbf", (size_t)bi * T * 2 * P); B16* hidB = scratch<B16>("shim.hidbf", (size_t)bi * T * P);
     size_t cells = (size_t)b * T;

@@ -42,13 +42,13 @@ inline const W& tiles8(const std::string& Tn, int C) {
 inline int form() { return (int)TILES4; }
 // does the e4m3 form run here: an FP8 card (fp8Tensor) and 256 channels
 inline bool applies(int C) { return fp8Tensor() && C == 256 && fitsSmem(triIn8Smem256(form())); }
-// triIn256's call on e4m3 MMAs: a, b e4m3 planes, t2 f16 or e4m3; false where the form does not apply
+// triIn256's call on e4m3 MMAs: a, b and t2 e4m3 planes; false where the form does not apply
 inline bool triIn(const std::string& Tn, const float* pair, const float* mask, const float* lnScale,
-                  const float* lnOffset, F8* a, F8* b, void* t2, bool t2e4m3, int n, int np, size_t cs, RectMap rm, int C) {
+                  const float* lnOffset, F8* a, F8* b, F8* t2, int n, int np, size_t cs, RectMap rm, int C) {
   if (!applies(C)) return false;
   const W& w = tiles8(Tn, C);
   Rect r; r.i0 = rm.i0; r.J = rm.J; r.j0 = rm.j0; r.size = rm.size; r.T = rm.T; r.ab0 = rm.ab0; r.ab1 = rm.ab1;
-  launchTriIn8_256(form(), PAIR16, t2e4m3, pair, mask, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, a, b, t2, n, np, cs, r, STREAM);
+  launchTriIn8_256(form(), PAIR16, pair, mask, lnScale, lnOffset, w.wt, w.inv / XN_SCALE, a, b, t2, n, np, cs, r, STREAM);
   return true;
 }
 }  // namespace f8t
