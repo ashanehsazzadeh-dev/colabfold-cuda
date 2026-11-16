@@ -700,7 +700,7 @@ pi-cation, a hydrophobic contact, a chain centroid, CATH on a structure, index g
 terminus flags, so until now the batch carrying them was compared only port against port. The
 three `featurise/gate-conditions*.json` jobs set all of them on raw 1PRW (calmodulin, its four
 calcium ions and their `metalc` bonds), and `tools/check-rfd4p-batch.py` (`upstream b`) builds
-upstream's batch for each with `tools/oracle/dump_batch_cpu.py` and holds the page's `buildBatch`
+upstream's batch for each with `dev/tools/oracle/dump_batch_cpu.py` and holds the page's `buildBatch`
 to it: every integer exactly, every float to 1e-4. All three are exact, and each condition was
 watched failing: a metal relabelled, a RASA bin, a salt-bridge charge, an index group merged, a
 centroid moved 0.5 A, a pi-cation side, a CATH level cleared, a hydrophobic residue, an H-bond role.
@@ -1597,7 +1597,7 @@ pinned checkpoint revision) found, and this round fixed:
   carries sin and cos but no log, so the noise is REPLAYED from the exporter rather than redrawn:
   one ulp in one draw diverges a sixty-step trajectory. The draw ORDER is a function of the schedule
   alone, so the exporter reproduces the stream without running the model - the same thing
-  `tools/oracle/dump_rfd4p.py` does for the JS sampler. Porting fdlibm's `__ieee754_log` into
+  `dev/tools/oracle/dump_rfd4p.py` does for the JS sampler. Porting fdlibm's `__ieee754_log` into
   `jsmath.h` is ~40 lines and would make the port's own sampler exact.
 
 🔴 **AND TWO BRANCHES ONLY RUN PAST 40,000 PAIRS, WHICH NO ORACLE CASE REACHES.** `--big`

@@ -9,10 +9,10 @@
 //
 // then a final PWA and transition over the MSA. Everything but the query-biased outer product, the input
 // embeddings and the heads is ef2's (ESMFold2's MSA encoder is the same module set): its kernels read the
-// weights tools/export_msap.py writes in ESMFold2's names and layouts.
+// weights dev/tools/export_msap.py writes in ESMFold2's names and layouts.
 //
 //   cf-msap --a3m=<alignment> --out=<dir> ...            contacts, logits, embeddings (USAGE below)
-//   cf-msap --oracle=<dir> --check                       tools/oracle/dump_msap.py's own subsample, every stage
+//   cf-msap --oracle=<dir> --check                       dev/tools/oracle/dump_msap.py's own subsample, every stage
 //                                                               compared with the reference's
 //
 // The fast path (f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - "FAST" below; --fast is
@@ -736,7 +736,7 @@ static const char* USAGE =
   "  --contacts-only: stop at the last contact head's layer (19 of 22) - no logits, no embeddings\n"
   "  --no-fp8: on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
   "  --mem: device memory in use at each phase, and the largest scratch buffers; --stages: each stage's time\n"
-  "cf-msap --oracle=<dump dir> [--check]    tools/oracle/dump_msap.py's subsample, its stages compared\n";
+  "cf-msap --oracle=<dump dir> [--check]    dev/tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
 int main(int argc, char** argv) {
   processSettings(argc, argv);     // (the process's own flags, out of argv: af3/src/common.cuh)

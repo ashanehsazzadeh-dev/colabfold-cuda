@@ -74,7 +74,7 @@ for byte as the page does (`tools/check-native-featuriser.py`, the `crosslinks` 
 (the same tokens and bonded token pairs). On the page it is the **Crosslink** row (`DSSO: A27 - B21`).
 Folded (`fixtures/crosslinks/barnase_barstar.json`, Boltz-2, no MSA, one sample): the crosslinked residues'
 CA-CA go from 12.4 / 45.6 / 33.1 A unlinked to 18.5 / 14.9 / 14.6 A, ipTM from 0.09 to 0.22, but only 3 of the 6
-residue-bridge bonds close under 2 A (WebGPU's int5 fold alike, `tools/gpu/fold-crosslinks.js`). A bond is a
+residue-bridge bonds close under 2 A (WebGPU's int5 fold alike, LocalFold's `tools/gpu/fold-crosslinks.js`). A bond is a
 declared feature, not a hard constraint: as af3x notes, crosslinks the model cannot satisfy together get broken -
 and here they cannot, since no lysine pair across the confident complex's interface is within DSSO's ~10 A. Two
 satisfiable ones (DSSO A19-A49 and A66-A108, folded on the page with an MSA): AlphaFold 3 closes all four bonds
@@ -179,7 +179,7 @@ fold through it is byte-identical to the map's but OpenDDE's, 0.010 A rms away a
 🔴 **A BLOB IS READ AS IT IS PUBLISHED** (common.cuh's blob reader): one zstd stream of haiku records, its
 tensor names the ones LocalFold's bundles were exported under - so the same walk reads either, checked on
 all eight: every bundle tensor is in its blob at its shape but chai1's structure-pair three, which
-`tools/add_chai1_structure_to_blob.py` added to af3-any-model's chai1 blobs (commit 28141c7, every other
+`dev/tools/add_chai1_structure_to_blob.py` added to af3-any-model's chai1 blobs (commit 28141c7, every other
 record byte-identical), and AlphaFold 3's two Fourier tensors - a constant of its source, frozen from a
 fixed seed, which DeepMind's file does not carry - compiled in as their values (`cpp/featurise/af3_fourier.inc`,
 a `c` line the walk emits for stock AF3): one walk reads the int5 bundle and the blob alike,
@@ -196,8 +196,8 @@ SEP 0.074 / 0.108).
 `chai*` flags in shared/af3/dialect.js), and takes two things nobody else does: ESM2 3B's embeddings,
 computed in the fold from af3-any-model's `lm/esm2.bin.zst` (`--esm-bundle=<its directory>`, within
 1.0e-2 of the float32 model, its int8 codes resident), and chai-lab's structure token-pair weights,
-which af3-any-model's converter drops and its chai1 blobs now carry (tools/export_chai1_structure_pair.py
-reads them out of chai-lab, tools/add_chai1_structure_to_blob.py adds them). Against af3-any-model at f32, every trunk seam
+which af3-any-model's converter drops and its chai1 blobs now carry (dev/tools/export_chai1_structure_pair.py
+reads them out of chai-lab, dev/tools/add_chai1_structure_to_blob.py adds them). Against af3-any-model at f32, every trunk seam
 is 2e-7 to 6e-7 on 6MRR and **5.4e-7 on 5CAJ with its crystal as template**; denoise 4.4e-7,
 confidence 1e-6. 6MRR from its sequence folds at 0.92-1.93 A over five samples (chai-lab
 0.95-1.78); 5CAJ at 2.32 A, 2.28 with its template - the N-terminal tag and the doubly-modelled
@@ -1603,7 +1603,7 @@ the single-GPU fold on 2 ranks (rf3 0.008); 1TIM dimer on 3 ranks, pLDDT/pTM/ipT
 intellifold2 0.007, protenix2 0.062. Phase 2 - 5CAJ self-templated 0.009 A on 2 and 3 ranks (boltz2 0.026, protenix2
 0.002, rf3 0.004); a 59-residue query with 1,024 MSA rows 0.007 A on 2 and 3; with the diffusion sharded too the
 same: 5CAJ 0.009 A on 2 and 3 ranks, boltz2 0.022, protenix2 0.002, rf3 0.009, the MSA fold 0.007. Speed is not measurable here (the ranks share one card and meet at every
-exchange); that waits on a real multi-GPU box - `python3 tools/check-multigpu.py` there builds, checks 5CAJ and the
+exchange); that waits on a real multi-GPU box - `python3 dev/tools/check-multigpu.py` there builds, checks 5CAJ and the
 1TIM dimer on one GPU against every GPU, and times complexes of 4/12/24 1TIM chains on 1, 2, 4, 8 GPUs with every GPU's
 peak memory (`--big=41` adds a 10,127-token fold on all of them), writing a markdown report.
 
@@ -1690,7 +1690,7 @@ On the box, after the run below: the 2,964-token fold with `LOCALFOLD_MG_FOLD_TR
 
 On the box: `sudo nvidia-smi -pm 1` first (persistence mode - run5's
 start-up, outside the fold's own clock, grew 6.0 -> 10.0 s from one GPU to eight, the likeliest cause each GPU's cold
-initialisation), then LocalFold's `python3 tools/check-multigpu.py --sizes=4,12,24 --big=41 --sim --times` (correctness on 1 vs 8,
+initialisation), then `python3 dev/tools/check-multigpu.py --sizes=4,12,24 --big=41 --sim --times` (correctness on 1 vs 8,
 scaling over 1/2/4/8, the 10,127-token fold; `--sim` added each size as one simulated rank of N on one of the box's
 GPUs, so the measured fold minus it WAS the interconnect's cost, size by size; `--times` the phases past the trunk),
 and `--full` for the default 3 recycles and 200 steps. That was the recipe on 2026-10-10 and is history: the tool is

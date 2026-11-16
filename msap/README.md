@@ -12,7 +12,7 @@ The model is 22 layers, 111.4 M parameters:
 - the pair is updated by a query-biased outer product (sequences weighted by a differential attention against the query row), then the two triangle multiplications and a transition;
 - there is no triangle attention.
 
-Every module but the outer product, the input embeddings and the heads is one ESMFold2's MSA encoder already has. This port runs ef2's kernels unchanged. `tools/export_msap.py` writes the checkpoint in ESMFold2's names and layouts:
+Every module but the outer product, the input embeddings and the heads is one ESMFold2's MSA encoder already has. This port runs ef2's kernels unchanged. `dev/tools/export_msap.py` writes the checkpoint in ESMFold2's names and layouts:
 - linears input-major;
 - each SwiGLU's halves swapped (MSA Pairformer gates the second half);
 - the triangle projections interleaved;
@@ -29,7 +29,7 @@ bash build.sh msap                                  # ./cf-msap
                                                     #   logits.npy [L][26], subsample.a3m
 ```
 
-The weights are not fetched: export them from the authors' release with LocalFold's `tools/export_msap.py` (it needs
+The weights are not fetched: export them from the authors' release with `dev/tools/export_msap.py` (it needs
 torch; the checkpoint is fetched by `MSAPairformer.from_pretrained`), and name the directory with `--weights=<dir>`
 (by default `weights/` beside the binary). `./cf-msap` with no arguments prints every option.
 
@@ -58,7 +58,7 @@ The variants run up to 16 a pass (`--batch=N`; by default as many as the free me
 - the pair side runs a variant at a time;
 - the final MSA update touches only the query rows.
 
-Against `tools/oracle/dump_msap_variants.py` (the reference on the same `subsample.a3m`, the notebook's procedure):
+Against `dev/tools/oracle/dump_msap_variants.py` (the reference on the same `subsample.a3m`, the notebook's procedure):
 
 | 5K9P, 512 × 75, all 20 amino acids (1,501 variants) | this port | reference float32 | reference bf16 (the notebook's) |
 |---|---|---|---|
@@ -91,7 +91,7 @@ The greedy stage does the selecting. A redundancy cut before it is quadratic in 
 
 ## Accuracy
 
-`tools/oracle/dump_msap.py` runs the reference in float32 (TF32 off, the plain PyTorch triangle) and writes:
+`dev/tools/oracle/dump_msap.py` runs the reference in float32 (TF32 off, the plain PyTorch triangle) and writes:
 - the subsample's tokens;
 - every module of layer 0 and the pair and MSA after chosen layers;
 - the heads.
