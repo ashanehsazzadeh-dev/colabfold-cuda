@@ -1,9 +1,9 @@
 // AlphaFold 3 in CUDA - the driver.
 //
-//   af3 <data-dir> [--fast] [--stages] [--repeat=N]
+//   af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb] ...
 //
-// Reads <data-dir>/model.{idx,bin} (export-model.mjs). Without --fast it runs the precise
-// path (f32 throughout) and checks every seam the oracle recorded; with --fast the f16 path.
+// Reads <data-dir>/model.{idx,bin} (cpp/featurise/af3-featurise) and folds it: the fast path by default, --exact the
+// float32 one; a seam the input carries an oracle for is checked on the way.
 #include "../../cpp/featurise/standalone_api.h"
 #include <dirent.h>
 #include <future>
@@ -19,7 +19,6 @@
 #include "../../cpp/af3/src/scores.cuh"
 #include "confidence.cuh"
 #include "structural.cuh"
-#include "benchops.cuh"
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
 
@@ -60,7 +59,7 @@ static void pairOntoRank0(Trunk& t) {
   sh::DLO = -1; sh::DROWS = 0;
 }
 static int foldMain(int argc, char** argv) {
-  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> [--fast] [--stages] [--repeat=N]\n"); return 1; }
+  if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
   // a fixed amount kept spare beside a whole form, not a fraction of the card (common.cuh, MEM_RESERVE)
@@ -74,13 +73,15 @@ static int foldMain(int argc, char** argv) {
   // attention's input and the fold's pLDDT fell 95.25 -> 84.69 with its coordinates nearly unmoved)
   SHARED_NESTED = { { "tmpl.", "tri." }, { "tmpl.", "grid." }, { "tmpl.", "tr." }, { "tmpl.", "p16." }, { "emb.", "p16." },
                     { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." } };
-  bool noGraphs = false;     // (--no-graphs: GRAPHS stays off where several GPUs turn it back on)
-  bool fast = false, doFold = false, profile = false; int repeat = 1, msaCap = 1024, steps = 200, recycles = 3, folds = 1, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
+  // the MSA rows a trunk pass reads at most: AlphaFold 3's num_msa, which every model of its lineage keeps (Boltz-2
+  // subsamples to 1024 too); the featuriser's --max-msa sets fewer, and more is refused (runInput)
+  const int msaCap = 1024;
+  bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
   bool af3Defaults = false, saveEmbeddings = false, saveDistogram = false;
-  uint64_t seed = 42; std::string out = "fold.pdb", weightsDir, bundleDir, family, seedsArg, framesDir, esmBundle;
+  uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
   bool waitInput = false;   // start up (CUDA, the weights on the device) while the input is still being exported
   bool waitForever = false; // ...for as long as it takes: --wait-input=0, which the standalone mode passes - its featuriser
                             // is a thread of this process that always ends in model.idx or model.failed, and an MMseqs2
@@ -95,24 +96,9 @@ static int foldMain(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--fast") || !strcmp(argv[i], "--exact")) {}   // (above)
     else if (!strcmp(argv[i], "--stages")) STAGES = true;
-    else if (!strncmp(argv[i], "--repeat=", 9)) repeat = atoi(argv[i] + 9);
-    else if (!strncmp(argv[i], "--msa=", 6)) {          // the trunk's MSA rows at most (the query among them)
-      // (atoi read --msa=none as 0 rows, and the first draw indexed an empty row list: a segfault, no message)
-      char* end = nullptr; const long v = strtol(argv[i] + 6, &end, 10);
-      if (end == argv[i] + 6 || *end || v < 1 || v > INT_MAX) {
-        fprintf(stderr, "--msa=%s: the trunk's MSA rows at most, a positive count (the query is one)\n", argv[i] + 6); return 1;
-      }
-      msaCap = (int)v;
-    }
-    else if (!strncmp(argv[i], "--msa-draw=", 11)) {     // which rows a pass reads: pass (AF3's), once, prefix
-      MSA_DRAW = argv[i] + 11;
-      if (MSA_DRAW != "pass" && MSA_DRAW != "once" && MSA_DRAW != "prefix") { fprintf(stderr, "--msa-draw=%s: not pass, once or prefix\n", MSA_DRAW.c_str()); return 1; }
-    }
-    else if (!strcmp(argv[i], "--fold")) doFold = true;
-    else if (!strcmp(argv[i], "--no-graphs")) { GRAPHS = false; noGraphs = true; }
+    else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
-    else if (!strncmp(argv[i], "--folds=", 8)) folds = atoi(argv[i] + 8);
     else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);
     else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
     else if (!strncmp(argv[i], "--memory=", 9)) memoryGB = atof(argv[i] + 9);   // GB this process may hold (common.cuh, MEM_BUDGET)
@@ -128,7 +114,6 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--seeds=", 8)) seedsArg = argv[i] + 8;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
-    else if (!strncmp(argv[i], "--weights=", 10)) weightsDir = argv[i] + 10;
     else if (!strncmp(argv[i], "--bundle=", 9)) bundleDir = argv[i] + 9;       // a published bundle, read as it is,
     else if (!strncmp(argv[i], "--family=", 9)) family = argv[i] + 9;          // whose bundle it is: its weight walk and dialect
     else if (!strncmp(argv[i], "--esm-bundle=", 13)) esmBundle = argv[i] + 13; // chai-1's ESM2 3B (af3-any-model's lm/esm2.bin.zst)
@@ -136,10 +121,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;
     else if (!strcmp(argv[i], "--wait-input=0")) { waitInput = true; waitForever = true; }   // (standalone: its own featuriser)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
-    else if (!strcmp(argv[i], "--detach-output") ||
-             !strncmp(argv[i], "--bench-", 8)) {}                                 // (read by their own loops below)
+    else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
+  if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
   if (memoryGB > 0) memBudget((size_t)(memoryGB * 1e9));     // (before the weights: they count)
   auto t0 = std::chrono::steady_clock::now();
   // a batch: `af3 dir1,dir2,... --out=a.pdb,b.pdb` folds each input in this one process, the weights
@@ -172,8 +157,7 @@ static int foldMain(int argc, char** argv) {
       } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
     }
   }
-  if (!weightsDir.empty()) M.load(weightsDir);      // the weights exported once (--weights-only)
-  else if (!bundleDir.empty())                      // ...or read as published, through the family's weight walk
+  if (!bundleDir.empty())                           // the weights read as published, through the family's weight walk
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
       lf::weights::Shapes S; S.shape = shapes;
       return lf::weights::af3WeightLines(family, S);
@@ -181,7 +165,7 @@ static int foldMain(int argc, char** argv) {
   // (its matrices stay resident as int8 codes and expand a layer at a time: plm/esm2.cuh)
   const int esmSeg = (int)M.segs.size();
   if (!esmBundle.empty()) M.loadBundle(esmBundle, "e", nullptr, "", "esm2/blocks/");   // (af3-any-model's lm/esm2.bin.zst)
-  const bool haveWeights = !weightsDir.empty() || !bundleDir.empty();
+  const bool haveWeights = !bundleDir.empty();
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   const bool keep16 = fast && ptc::ready();   // (pairStays16)
@@ -245,6 +229,12 @@ static int foldMain(int argc, char** argv) {
     }
   }
   M.load(inputs[which]); DATA_DIR = inputs[which];
+  // (the featuriser's --max-msa is the rows a pass reads, batch.numMsa: past msaCap it was capped there in silence)
+  if (M.has("batch.numMsa") && M.meta("batch.numMsa") > msaCap) {
+    fprintf(stderr, "--max-msa=%.0f: a trunk pass reads at most %d MSA rows (AlphaFold 3's num_msa, which every model of its "
+                    "lineage keeps) - a deeper alignment is drawn from, %d rows a pass\n", M.meta("batch.numMsa"), msaCap, msaCap);
+    return 1;
+  }
   if (inputs.size() > 1) out = outs[which];
   { const float* sm = M.f("batch.seqMask"); size_t k = M.len("batch.seqMask"); MASK_ALL_ONES = true;
     for (size_t i = 0; i < k; ++i) if (!(sm[i] > 0)) MASK_ALL_ONES = false; }
@@ -268,11 +258,6 @@ static int foldMain(int argc, char** argv) {
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
          (int)M.meta("batch.tokens"));
 
-  for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--bench-ops=", 12)) { const char* a = argv[i] + 12; const char* x = strchr(a, 'x'); benchOps(atoi(a), x ? atoi(x + 1) : 1); return 0; }
-  for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--bench-grid=", 13)) { benchGrid(atoi(argv[i] + 13)); return 0; }
-  for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--bench-grid16=", 15)) { benchGrid16(atoi(argv[i] + 15)); return 0; }
-  for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--bench-tri=", 12)) { benchTri(atoi(argv[i] + 12)); return 0; }
-  for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--bench-trans=", 14)) { benchTrans(atoi(argv[i] + 14)); return 0; }
   // One denoiser call on AF3's own inputs, against AF3's own output.
   for (const char* which : {"denoise", "realdenoise"}) {
     std::string O = std::string("oracle.") + which + ".";
@@ -387,7 +372,7 @@ static int foldMain(int argc, char** argv) {
   bool repl = false;
   if (mg::WORLD > 1 && nRuns > 1 && nRuns <= std::max<size_t>(samples, 10)) {
     const int Cp = (int)M.meta("trunk.embedder.pairChannels");
-    if (tokens < 1700 && mg::minOverRanks(foldFits(tokens, Cp, doFold && pairStays16(tokens, Cp, fast, keep16), true))) {
+    if (tokens < 1700 && mg::minOverRanks(foldFits(tokens, Cp, pairStays16(tokens, Cp, fast, keep16), true))) {
       const double rate = mg::pushRate();
       repl = rate < 30e9;
       if (mg::RANK == 0) printf("several GPUs: pushes at %.1f GB/s a GPU - %s\n", rate / 1e9,
@@ -396,13 +381,13 @@ static int foldMain(int argc, char** argv) {
   }
   if (repl) sh::ON = false;
   if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
-                doFold && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+                pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   // OpenDDE folds past its trunk on its structural tokens, ~2 a residue, and that is the fold's peak, so it is asked
   // too, before the trunk runs: the structural f32 pair and the refiner triangle's bf16 b (6 bytes a channel a
   // structural pair) beside the trunk's f32 pair and its recycled bf16 one (6 a residue pair). Measured on a 40 GB A100:
   // 1,836 residues (3,510 structural tokens) passed the trunk's own check and ran out in the refiner's triangle with
   // 29.6 GB held outside the scratch - the structural pair 18.9, the trunk's two 7.8
-  if (doFold && M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens")) {
+  if (M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens")) {
     const int ns = (int)M.meta("sbatch.tokens");
     const double C = M.meta("trunk.embedder.pairChannels");
     size_t f, t; deviceMemInfo(&f, &t);
@@ -430,18 +415,18 @@ static int foldMain(int argc, char** argv) {
     return (double)n * n * C * 4 * 1.5 + (double)spareKept(t, 20) <= (double)f;
   };
   const bool oneCardPast = mg::WORLD > 1 && sh::ON && (tokens < 512 || !oneSample) &&
-    foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), doFold && pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
+    foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
     wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels"));
   // (a confidence head with no sharded form - boltz2's, rf3's - runs on rank 0 with the pair gathered: refused up front
   // where that pair would not fit one GPU)
-  const bool confOnRank0 = mg::WORLD > 1 && sh::ON && doFold && !confidenceShardable();
+  const bool confOnRank0 = mg::WORLD > 1 && sh::ON && !confidenceShardable();
   if (confOnRank0 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true)) {
     fprintf(stderr, "this model's confidence head has no sharded form yet, and a %d-token pair does not fit one GPU\n", tokens);
     return 1;
   }
   if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
-  t = makeTrunk(nullptr, msaCap, doFold && fast, tfDev);
+  t = makeTrunk(nullptr, msaCap, fast, tfDev);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
   t.drawSeed = seedList[0];
   // (its atom encoder's scratch given back at once where the pair is large - nothing reads it once target_feat is
@@ -450,8 +435,7 @@ static int foldMain(int argc, char** argv) {
   if (mg::WORLD > 1) {
     // several GPUs (--gpus=N, multigpu.cuh): the trunk pair in a buffer every rank can read, the pair updates'
     // work split between them; the rest of the fold on rank 0
-    if (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty() ||
-        folds != 1 || repeat != 1 || !doFold) {
+    if (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty()) {
       fprintf(stderr, "several GPUs fold one job at a time, and not chai-1 or OpenDDE yet\n"); return 1;
     }
     if (repl) printf("trunk: whole on each of %d GPUs, the samples dealt\n", mg::WORLD);
@@ -475,14 +459,14 @@ static int foldMain(int argc, char** argv) {
   MEM_PHASE = "trunk";
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");
-  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows %s\n", t.P, t.drawMode == "once" ? "once, for every pass" : "afresh each pass");
-  else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d %s\n", t.S, t.P, t.drawMode == "once" ? "once, for every pass" : "afresh each pass");
+  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.P);
+  else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d afresh each pass\n", t.S, t.P);
   // (protenix's MC dropout on the recycled pair: decided once a seed - mcDropoutApplies - so its trunk is the seed's own)
   const double mcOdds = M.meta("trunk.dialect.recycleMcDropoutOdds", 0);
   const bool mcPossible = t.mcThreshold > 0 && mcOdds > 0;
   // the fold's pair in bf16 where every stack takes it (pair16Eligible)
-  const bool want16 = doFold && fast && pair16Eligible(t);
-  if (doFold && want16) printf("trunk: the pair in bf16\n");
+  const bool want16 = fast && pair16Eligible(t);
+  if (want16) printf("trunk: the pair in bf16\n");
   // 🔴 A TRUNK A SEED, WHERE THE TRUNK DEPENDS ON THE SEED. AlphaFold 3 runs its whole model once a seed, so every
   // seed's trunk draws its own MSA rows each pass (shared/af3/msa-draw.js); one trunk for every seed was the first
   // seed's draws under all of them. Where nothing is drawn - an alignment no deeper than the rows a pass reads, chai-1,
@@ -503,8 +487,7 @@ static int foldMain(int argc, char** argv) {
   std::vector<float> x, bestContact;
   std::vector<std::string> ranking;
   FrameStreamer frames;
-  for (int step = 0; doFold && step < folds * G; ++step) {
-    const int fi = step / G, gi = step % G;
+  for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
     t.drawSeed = seedGroups[gi][0];
     t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
@@ -514,7 +497,7 @@ static int foldMain(int argc, char** argv) {
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
-    if (step > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
+    if (gi > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
       if (!t.pair && !want16) t.pair = dalloc(pp);     // (left parked by the last fold)
       usePair16(t, want16);   // (in place, the pair is the recycled one; zeroed)
@@ -522,10 +505,17 @@ static int foldMain(int argc, char** argv) {
       t.pass = 0;
     }
     std::function<void(const char*, const float*, size_t)> none = [](const char*, const float*, size_t) {};
+    // an input carrying the trunk's oracle (LocalFold's export-model.mjs --oracle) has its first pass's seams checked
+    // against it - what the trunk-only mode (no --fold, removed) did; a fold's input carries none
+    std::function<void(const char*, const float*, size_t)> seam = [&](const char* name, const float* d, size_t n) {
+      std::string tap = std::string("oracle.trunk.stages.tap.") + name;
+      check(name, d, n, M.has(tap) ? tap : std::string("oracle.trunk.stages.") + name);
+    };
+    const bool trunkOracle = M.has("oracle.trunk.stages.target_feat");
     auto clock = [] { return std::chrono::steady_clock::now(); };
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     size_t pairs = (size_t)t.n * t.n;
-    bool profiling = profile && fi + 1 == folds;      // the last (warm) fold
+    const bool profiling = profile;
     if (profiling && gi == 0) prof::start();
     ++SCORE_ATOMS_GEN;                                // (this fold's input: its atoms are read once, scores.cuh)
     auto f0 = clock();
@@ -582,7 +572,7 @@ static int foldMain(int argc, char** argv) {
     for (int pass = 0; pass <= lastPass; ++pass) {
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
-        if (fast) runTrunk<half>(t, none); else runTrunk<float>(t, none);
+        if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         afterPass(pass); if (converged(pass)) break; continue;
       }
       // (capturing and instantiating costs ~15 ms and a replayed pass saves ~2 ms at 68 tokens, more
@@ -592,7 +582,7 @@ static int foldMain(int argc, char** argv) {
       // cannot do
       // (several GPUs on a sharded pair: the pass captured too - its fences count their generations on the device - where
       // the ranks have a GPU each; a rank's kernels are an eighth as long, so the launches are a larger share)
-      const bool shardGraph = sharded(t) && !noGraphs;
+      const bool shardGraph = sharded(t);
       // (nor protenix's: its MSA's row count and its dropout's key change pass to pass, which a replayed graph would fix)
       if (!(GRAPHS || shardGraph) || STAGES || !(lastPass >= 7 || t.n >= 200) || shortPair((size_t)t.n * t.n, t.C) || t.native || t.mcOn ||
           (!trunkGraph && (!recycledEagerly || graphRefused || (graphRefused = !sizeScratchForCapture())))) {
@@ -651,7 +641,7 @@ static int foldMain(int argc, char** argv) {
       mg::release({ "sh.whole" });
       keptLo = t.shardLo; keptRows = t.shardRows;
       t.pair = whole; t.shardLo = -1; t.shardRows = 0;        // (the whole pair's view; the slab stays in t.zS)
-      GRAPHS = !noGraphs;
+      GRAPHS = true;
     }
     TRUNK_PAIR16 = t.p16 && !saveEmbeddings && (pairStays16(t.n, t.C, fast, keep16) || sharded(t));
     if (sharded(t) && (saveEmbeddings || saveDistogram)) { fprintf(stderr, "a sharded pair: no --save-embeddings or --save-distogram yet\n"); return 1; }
@@ -735,7 +725,7 @@ static int foldMain(int argc, char** argv) {
     if (sharded(t)) {                    // the diffusion's conditioning and token attention on this rank's rows
       if (structural) { fprintf(stderr, "a sharded pair: not OpenDDE\n"); return 1; }
       sh::DLO = t.shardLo; sh::DROWS = t.shardRows; dP = pairBase(t);
-      GRAPHS = !noGraphs;   // (the steps' graphs: their fences count generations on the device)
+      GRAPHS = true;   // (the steps' graphs: their fences count generations on the device)
       if (DIFF_HALF && oneSample && !M.flag("diffusion.transformer.noResidual")) diffusionSharedBuffers(nD);
       // ...and short of room, this rank's share of the trunk pair waits in host memory from here: the streamed
       // preparation reads it a chunk of rows at a time from there and the sampler not at all (the one-GPU park's twin;
@@ -1120,8 +1110,8 @@ static int foldMain(int argc, char** argv) {
       for (auto& [k, v] : STAGE_MS) printf("  %-16s %9.1f ms  %4.1f%%\n", k.c_str(), v, 100 * v / total);
     }
     printf("mean pLDDT %.2f  pTM %.4f  ipTM %.4f  -> %s\n", conf.meanPlddt, conf.ptm, conf.iptm, out.c_str());
-    printf("fold %d: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
-           fi + 1, trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
+    printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
+           trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
     if (profiling) prof::stop(40);
     }
@@ -1129,30 +1119,8 @@ static int foldMain(int argc, char** argv) {
     df.preSingle = df.preSnProj = nullptr;
     releaseScratch();      // the next fold's trunk starts from the card it had
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
-    // illegal address on every fold after the first, --folds > 1, since before the tcgen05 work)
+    // illegal address on every fold after the first - a batch's next input, a served job - since before the tcgen05 work)
     CHIRALITY = Chirality{};
-    if (lastGroup && fi + 1 == folds) return 0;
-  }
-  std::function<void(const char*, const float*, size_t)> seam = [&](const char* name, const float* d, size_t n) {
-    std::string tap = std::string("oracle.trunk.stages.tap.") + name;
-    std::string plain = std::string("oracle.trunk.stages.") + name;
-    check(name, d, n, M.has(tap) ? tap : plain);
-  };
-  std::function<void(const char*, const float*, size_t)> quiet = [](const char*, const float*, size_t) {};
-  for (int it = 0; it < repeat; ++it) {
-    CK(cudaDeviceSynchronize());
-    if (it == 1) STAGE_MS.clear();
-    auto s = std::chrono::steady_clock::now();
-    stage(nullptr);
-    drawMsa(t);
-    if (fast) runTrunk<half>(t, it == 0 ? seam : quiet);
-    else runTrunk<float>(t, it == 0 ? seam : quiet);
-    CK(cudaDeviceSynchronize());
-    printf("trunk pass %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s).count());
-  }
-  if (STAGES) {
-    double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
-    for (auto& [k, v] : STAGE_MS) printf("  %-16s %9.1f ms  %4.1f%%\n", k.c_str(), v / std::max(1, repeat - 1), 100 * v / total);
   }
   return 0;
   };
@@ -1160,26 +1128,54 @@ static int foldMain(int argc, char** argv) {
   // end can return while the driver releases this process's device memory (0.25 s, the rest of the
   // exit); a batch reading it does
   if (!serveDir.empty()) {
-    // the job's flags: --out, --samples, --steps, --sigma-max, --frames, --recycles, --seed, --seeds
-    const int steps0 = steps, recycles0 = recycles, samples0 = samples, folds0 = folds;
-    const double sigmaMax0 = SAMPLER_SIGMA_MAX; const DiffusionOptions diffusion0 = diffusion;
+    // A job's flags are a fold's own settings, as a cold fold takes them - --out, --samples, --steps, --recycles,
+    // --seed, --seeds, --sigma-max, the sampler's (diffusionFlag), --frames, --af3-defaults, --recycle-tolerance,
+    // --save-embeddings, --save-distogram, --chai-second-order - each job starting from the server's own; the precision
+    // only where it is the server's. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this loop had no else, so --af3-defaults,
+    // --recycle-tolerance, --save-* and --chai-second-order handed to a server (cf-af3 --server=<dir>) folded as
+    // though they were not there
+    const int steps0 = steps, recycles0 = recycles, samples0 = samples;
+    const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
+    const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
-      steps = steps0; recycles = recycles0; samples = samples0; folds = folds0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
-      diffusion = diffusion0;
+      steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
+      diffusion = diffusion0; recycleTolerance = tolerance0;
+      saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear();
-      bool jobSeed = false; seed = seedArg; seedsArg = seedsArg0;
+      bool jobSeed = false, jobDefaults = false, setR = false, setS = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
-        else if (!f.compare(0, 10, "--samples=")) samples = atoi(f.c_str() + 10);
+        else if (!f.compare(0, 10, "--samples=")) { samples = atoi(f.c_str() + 10); setS = true; }
         else if (!f.compare(0, 8, "--steps=")) steps = atoi(f.c_str() + 8);
         else if (f == "--flow") { fprintf(stderr, "--flow: Flow was removed (docs/AF3.md, \"Flow removed\")\n"); return 1; }
         else if (diffusionFlag(f.c_str(), diffusion)) {}
         else if (!f.compare(0, 12, "--sigma-max=")) SAMPLER_SIGMA_MAX = atof(f.c_str() + 12);
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
-        else if (!f.compare(0, 11, "--recycles=")) recycles = atoi(f.c_str() + 11);
+        else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { seed = strtoull(f.c_str() + 7, nullptr, 10); jobSeed = true; }
         else if (!f.compare(0, 8, "--seeds=")) seedsArg = f.substr(8);
+        else if (f == "--af3-defaults") jobDefaults = true;
+        else if (!f.compare(0, 20, "--recycle-tolerance=")) recycleTolerance = atof(f.c_str() + 20);
+        else if (f == "--save-embeddings") saveEmbeddings = true;
+        else if (f == "--save-distogram") saveDistogram = true;
+        else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
+        else if (f == "--fold") {}
+        else if (f == "--fast" || f == "--exact") {
+          if ((f == "--exact") == fast) {
+            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
+                    fast ? "fast" : "float32 (--exact)", fast ? "" : "out");
+            return 1;
+          }
+        }
+        else {
+          fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
+                          "--recycles, --seed(s), the sampler's, --frames, --af3-defaults, --recycle-tolerance, --save-*, "
+                          "--chai-second-order); the rest are the server's, given when it starts\n", f.c_str());
+          return 1;
+        }
       }
+      if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
+      if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
@@ -1217,7 +1213,7 @@ int main(int argc, char** argv) {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
     if (world > 1)
       for (int i = 1; i < argc; ++i)
-        if (!strncmp(argv[i], "--serve", 7) || !strncmp(argv[i], "--folds=", 8) || !strncmp(argv[i], "--repeat=", 9) ||
+        if (!strncmp(argv[i], "--serve", 7) ||
             !strncmp(argv[i], "--save-", 7) || !strncmp(argv[i], "--frames", 8) || !strncmp(argv[i], "--recycle-tolerance", 19)) {
           fprintf(stderr, "several GPUs fold one job at a time: no %s\n", argv[i]); return 1;
         }

@@ -15,8 +15,8 @@
 //   cf-msap --oracle=<dir> --check                       tools/oracle/dump_msap.py's own subsample, every stage
 //                                                               compared with the reference's
 //
-// The fast path (f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - "--fast" below) is the
-// default: 3.2e-3 from the float32 reference on 5CAJ's contacts, where the reference's own bfloat16 is 5.3e-3 from it
+// The fast path (f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - "FAST" below; --fast is
+// accepted, as every port takes it) is the default: 3.2e-3 from the float32 reference on 5CAJ's contacts, where the reference's own bfloat16 is 5.3e-3 from it
 // (1B70). --exact runs every activation float32 - every stage within 2.6e-6 - the arm the oracle checks the port with.
 #include "../../ef2/src/shim.cuh"   // (trunk.cuh's streamed z_init reads it; unused here)
 #include "../../ef2/src/msa.cuh"
@@ -716,7 +716,8 @@ inline bool checking = false;
 
 static const char* USAGE =
   "cf-msap --a3m=<alignment> --out=<dir> [--exact] [--depth=512] [--chain-breaks=i,j] [--weights=<dir>]\n"
-  "               [--embeddings | --contacts-only] [--cov=70] [--qid=15] [--no-query-bias]\n"
+  "               [--embeddings | --contacts-only] [--cov=70] [--qid=15] [--no-query-bias] [--conservation]\n"
+  "               [--jacobian[=ACDE...] [--jacobian-full] [--batch=N]] [--no-fp8] [--mem] [--stages]\n"
   "  writes <dir>/cb_contacts.npy and confind_contacts.npy [L][L], logits.npy [L][26] (the query's 26 tokens,\n"
   "  ARNDCEQGHILKMFPSTWYVXBZUO-), subsample.a3m (the rows the model read), and with --embeddings query.npy [L][464]\n"
   "  (the final MSA's query row) and pair.npy [L][L][256] (the pair after the last layer); seq_weights.npy [layers][S] the\n"
@@ -733,12 +734,14 @@ static const char* USAGE =
   "  --chain-breaks: the residue each chain after the first starts at (a ColabFold '#' header gives them)\n"
   "  --exact: every activation float32 (the reference arm, ~4x slower; the pair is bf16 otherwise)\n"
   "  --contacts-only: stop at the last contact head's layer (19 of 22) - no logits, no embeddings\n"
-  "cf-msap --oracle=<dump dir> [--check] [--repeat=N]    tools/oracle/dump_msap.py's subsample, its stages compared\n";
+  "  --no-fp8: on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
+  "  --mem: device memory in use at each phase, and the largest scratch buffers; --stages: each stage's time\n"
+  "cf-msap --oracle=<dump dir> [--check]    tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
 int main(int argc, char** argv) {
   processSettings(argc, argv);     // (the process's own flags, out of argv: af3/src/common.cuh)
   FAST = true;                    // (the f16 path is the port; --exact is the reference arm)
-  std::string weights, oracle, a3m, out, breaksArg; int repeats = 1, maxDepth = 512; bool embeddings = false, contactsOnly = false;
+  std::string weights, oracle, a3m, out, breaksArg; int maxDepth = 512; bool embeddings = false, contactsOnly = false;
   float cov = 0.7f, qid = 0.15f;
   bool conservation = false, jacobianAll = false, jacobianFull = false; std::string jacobian; int batchArg = 0;       // (the authors' notebook's defaults: coverage 70%, query identity 15%)
   for (int i = 1; i < argc; ++i) {
@@ -760,12 +763,15 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--jacobian-full")) jacobianFull = true;
     else if (!strncmp(argv[i], "--batch=", 8)) batchArg = atoi(argv[i] + 8);
     else if (!strcmp(argv[i], "--exact")) FAST = false;   // (as every port names it)
+    else if (!strcmp(argv[i], "--fast")) {}               // (the default, accepted as every port accepts it)
     else if (!strcmp(argv[i], "--check")) checking = true;
-    else if (!strncmp(argv[i], "--repeat=", 9)) repeats = atoi(argv[i] + 9);
     else { fprintf(stderr, "unknown flag %s\n%s", argv[i], USAGE); return 1; }
   }
-  if ((conservation || !jacobian.empty()) && (!FAST || contactsOnly || checking || repeats != 1)) {
-    fprintf(stderr, "--conservation and --jacobian run the fast path's whole pass once (not --exact, --contacts-only, --check, --repeat)\n");
+  if (!FAST && std::find(argv + 1, argv + argc, std::string("--fast")) != argv + argc) {
+    fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1;
+  }
+  if ((conservation || !jacobian.empty()) && (!FAST || contactsOnly || checking)) {
+    fprintf(stderr, "--conservation and --jacobian run the fast path's whole pass once (not --exact, --contacts-only, --check)\n");
     return 1;
   }
   for (char c : jacobian) if (msapToken(c) >= 20 || c != toupper(c) || !msapToken(c) && c != 'A') { fprintf(stderr, "--jacobian=%s: amino acids ARNDCEQGHILKMFPSTWYV\n", jacobian.c_str()); return 1; }
@@ -835,7 +841,7 @@ int main(int argc, char** argv) {
   float* z = PAIR_BF16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(P * C)) : dalloc(P * C);
   float* pmask = dalloc(P); fillK<<<blocks(P), 256, 0, STREAM>>>(pmask, 1.f, P);
   float* wAll = dalloc((size_t)depth * S); float* cb = dalloc(P); float* cf = dalloc(P); float* logits = dalloc((size_t)L * 26);
-  for (int rep = 0; rep < repeats; ++rep) {
+  {
   CK(cudaStreamSynchronize(STREAM));
   t0 = std::chrono::steady_clock::now();
   msaEmbedK<<<blocks(R * Cm), 256, 0, STREAM>>>(tokD, F("msap/msaInit"), m, R, Cm);

@@ -424,6 +424,13 @@ static int foldInput(const Opts& o, bool warm) {
 // --detach-output: on success the last line is "ef2: done" and stdout closes, so a caller reading it to
 // its end returns while the driver releases this process's device (0.14 s of exit; ef2/fold does)
 static bool DETACH = false;
+// --inputs-window=<atoms>: the atom inputs' attention window, 128 (biohub's, the default) or 0 for dense
+static bool inputsWindowFlag(const char* f) {
+  if (strncmp(f, "--inputs-window=", 16)) return false;
+  const int w = atoi(f + 16);
+  INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
+  return true;
+}
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
@@ -455,12 +462,10 @@ static int foldMain(int argc, char** argv) {
     }
     else if (samplerFlag(argv[i], sampler)) {}                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
-    else if (!strncmp(argv[i], "--inputs-window=", 16)) {           // 128: biohub's (the default); 0: dense
-      int w = atoi(argv[i] + 16);
-      INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
-    }
+    else if (inputsWindowFlag(argv[i])) {}                             // --inputs-window=128: biohub's (the default); 0: dense
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
   }
+  if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   // the float32 path held to an oracle holds the atom attention in float32 too (atoms.cuh's ATOM_BF16): the oracles are
   // oracle.py --float32-attention's, the module's one bf16 cast neutralised - with it left in, 6MRR's trunk is 6.5e-5
   // and its first denoiser call 1.1e-4 from the oracle, where in float32 both are 1e-6 (README, "Exactness")
@@ -548,9 +553,13 @@ static int foldMain(int argc, char** argv) {
            warming ? " and warm-up" : "", std::chrono::duration<double, std::milli>(now - tCtx).count());
   }
   if (!serveDir.empty()) {
-    // (the input argument is unused: each job names its own) - the job's flags: --out, --seed, --steps, --frames
+    // (the input argument is unused: each job names its own) - the job's flags, a fold's own settings as a cold fold
+    // takes them: --out, --seed, --steps, --passes, the sampler's, --frames, --inputs-window, --profile, and the
+    // precision where it is the server's, each job from the server's own. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this
+    // loop had no else, and a flag it did not know folded as though it were not there
+    const int window0 = INPUTS_HALF_WINDOW;
     serveJobs(serveDir, "ef2", [&](const std::string& input, const std::vector<std::string>& flags) {
-      Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear();
+      Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) j.seed = strtoull(f.c_str() + 7, nullptr, 10);
@@ -561,7 +570,23 @@ static int foldMain(int argc, char** argv) {
         }
         else if (samplerFlag(f.c_str(), j.sampler)) {}
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
+        else if (inputsWindowFlag(f.c_str())) {}
+        else if (f == "--profile") j.profile = true;
+        else if (f == "--fast" || f == "--exact") {
+          if ((f == "--exact") == FAST) {
+            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
+                    FAST ? "fast" : "float32 (--exact)", FAST ? "" : "out");
+            return 1;
+          }
+        }
+        else {
+          fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
+                          "--passes, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
+                          "when it starts\n", f.c_str());
+          return 1;
+        }
       }
+      if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);
       int code = foldInput(j, false);

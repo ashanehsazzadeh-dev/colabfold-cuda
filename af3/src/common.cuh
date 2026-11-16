@@ -453,7 +453,7 @@ bundleDecodeK(const unsigned char* __restrict__ raw, const BDecode* __restrict__
   }
 }
 inline float hostHalf(const unsigned char* p) { __half_raw r; r.x = (unsigned short)(p[0] | (p[1] << 8)); return __half2float(__half(r)); }
-// model.idx/model.bin pairs, mapped: the input's directory and (af3 --weights=DIR) the weights'
+// model.idx/model.bin pairs, mapped: the input's directory and (af2, ef2 --weights=DIR) the weights'
 // On the device every tensor starts on 16 bytes (devOffset), wherever the file packed it: cuBLAS's
 // vector-load kernels need it (align1 kernels otherwise, and a batched GEMM, which cannot see its
 // pointers, faults). runs: the file's byte ranges and where each lands, in file order.
@@ -2690,6 +2690,18 @@ __global__ void quantiseK(const float* in, unsigned char* out, size_t n, float s
   if (i < n) out[i] = (unsigned char)fminf(255.f, fmaxf(0.f, rintf(in[i] / scale)));
 }
 // a file written whole: a temporary renamed into place, so a reader never sees half of one
+// --frames=<dir>: made where it is missing, its parents too (mkdir -p), as a fold's --out names a path the caller chose -
+// or refused, said, where it cannot be (a missing directory was a segfault at the first frame: fopen's null written to)
+inline bool framesDirReady(const std::string& dir) {
+  for (size_t at = 1; at <= dir.size(); ++at)
+    if (at == dir.size() || dir[at] == '/') mkdir(dir.substr(0, at).c_str(), 0755);
+  struct stat st;
+  if (stat(dir.c_str(), &st) || !S_ISDIR(st.st_mode)) {
+    fprintf(stderr, "--frames=%s: not a directory, and one cannot be made there\n", dir.c_str());
+    return false;
+  }
+  return true;
+}
 inline void writeWhole(const std::string& path, const void* data, size_t bytes) {
   FILE* f = fopen((path + ".tmp").c_str(), "wb"); fwrite(data, 1, bytes, f); fclose(f);
   rename((path + ".tmp").c_str(), path.c_str());

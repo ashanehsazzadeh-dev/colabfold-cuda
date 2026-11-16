@@ -6,7 +6,8 @@
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
 
-// --msa-draw=pass|once|prefix: which rows a trunk pass reads (shared/af3/msa-draw.js); "pass" is AF3's
+// which rows a trunk pass reads (shared/af3/msa-draw.js): "pass", a fresh draw every pass, is AF3's and every fold's;
+// "prefix", the first rows, is set by grad/'s template and embedder tests and its trainer, whose oracles keep them
 inline std::string MSA_DRAW = "pass";
 
 // acc += work - base (an update run on a copy of its input, added as a difference: chai-1's parallel blocks)
@@ -512,7 +513,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.Cs = (int)M.meta("trunk.embedder.singleChannels");
   t.Cm = (int)M.meta("trunk.embedder.msaChannels");
   t.F = (int)M.meta("trunk.embedder.targetFeatWidth");
-  // S of the pool's P rows a pass: --msa=, and the featuriser's own batch.numMsa (AF3's num_msa, the page's depth)
+  // S of the pool's P rows a pass: msaCap (af3.cu's), and the featuriser's own batch.numMsa (AF3's num_msa, the page's depth)
   t.P = (int)M.meta("batch.sequences");
   t.S = std::min(t.P, msaCap);
   if (M.has("batch.numMsa")) t.S = std::min(t.S, (int)M.meta("batch.numMsa"));
@@ -611,7 +612,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen) {
 // rows for ever.
 inline void drawMsa(Trunk& t) {
   if (!t.drawn) return;
-  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.drawMode == "once" ? 0 : t.pass, t.P)
+  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P)
                           : lf::msaDrawRows(t.drawMode, t.drawSeed, t.pass, t.P, t.S));
 }
 

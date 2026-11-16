@@ -33,8 +33,7 @@ static std::string readText(const std::string& path) {
 }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb"; uint64_t seed = 0; int samples = 5; int steps = 200;
-              bool stepsGiven = false; double stepScale = -1; int passes = 4; std::string frames;
-              std::string sampler = "edm", potentials; };
+              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials; };
 
 // ---- steering: the input's tables (steer/*, steering-tables.js's, the featuriser's --steering) as steer.h reads them
 static be2steer::Tables steerTables() {
@@ -464,16 +463,29 @@ static int foldInput(const Opts& o) {
   return 0;
 }
 
+// a fold's own settings, as a cold fold and a served job both take them
 static bool flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) o.seed = strtoull(f.c_str() + 7, nullptr, 10);
-  else if (!f.compare(0, 8, "--steps=")) { o.steps = atoi(f.c_str() + 8); o.stepsGiven = true; }
+  else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
   else if (!f.compare(0, 10, "--samples=")) o.samples = atoi(f.c_str() + 10);
   else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
   else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
+  // (the worker's protocol asks every port to stream what it has: BioEmu2 has no intermediate result, so nothing is
+  // written there - said, not dropped)
+  else if (!f.compare(0, 9, "--frames=")) printf("bioemu2: --frames streams nothing - a sample is written when it is done\n");
   else return false;
+  return true;
+}
+// what a fold's settings may be, refused by name
+static bool optsValid(const Opts& o) {
+  if (o.steps < 2) { fprintf(stderr, "BioEmu2 samples with at least 2 steps, got %d\n", o.steps); return false; }
+  if (o.sampler != "edm" && o.sampler != "edm_gd" && o.sampler != "edm_fk" && o.sampler != "edm_fkc") {
+    fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
+    return false;
+  }
   return true;
 }
 
@@ -502,11 +514,7 @@ static int foldMain(int argc, char** argv) {
     else if (!flagInto(a, o)) { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
   }
   if (weights.empty()) { fprintf(stderr, "--weights=<dir holding bioemu2*.bin.zst>\n"); return 1; }
-  if (o.steps < 2) { fprintf(stderr, "BioEmu2 samples with at least 2 steps, got %d\n", o.steps); return 1; }
-  if (o.sampler != "edm" && o.sampler != "edm_gd" && o.sampler != "edm_fk" && o.sampler != "edm_fkc") {
-    fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
-    return 1;
-  }
+  if (!optsValid(o)) return 1;
   auto tStart = std::chrono::steady_clock::now();
   M.loadBundle(weights, "w");
   for (int sgi = 0; sgi < (int)M.segs.size(); ++sgi) M.upload(sgi);
@@ -518,8 +526,24 @@ static int foldMain(int argc, char** argv) {
   const int weightSegs = (int)M.segs.size();
   if (!serveDir.empty()) {
     serveJobs(serveDir, "bioemu2", [&](const std::string& input, const std::vector<std::string>& flags) {
+      // 🔴 A FLAG flagInto DOES NOT KNOW IS REFUSED BY NAME: this loop dropped it, and the fold ran without it
       Opts j = o; j.dir = input; j.out = "fold.pdb"; j.oracle.clear();
-      for (auto& f : flags) flagInto(f, j);
+      for (auto& f : flags) {
+        if (flagInto(f, j)) continue;
+        if (f == "--fast" || f == "--exact") {
+          if ((f == "--exact") == fast) {
+            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
+                    fast ? "fast" : "float32 (--exact)", fast ? "" : "out");
+            return 1;
+          }
+          continue;
+        }
+        fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
+                        "--samples, --step-scale, --passes, --sampler, --potentials); the rest are the server's, given when "
+                        "it starts\n", f.c_str());
+        return 1;
+      }
+      if (!optsValid(j)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);
       int code = foldInput(j);

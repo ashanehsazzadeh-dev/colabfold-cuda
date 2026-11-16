@@ -107,12 +107,22 @@ inline int visibleGpus() {
   }
   return k;
 }
-// --gpus=N | --gpus=all from the command line, the flag taken out of it
+// --gpus=N | --gpus=all from the command line, the flag taken out of it - refused, said, past the GPUs this process can
+// see (it died in the ranks' cudaSetDevice with "invalid device ordinal") or where N is not a count
 inline int gpusArg(int& argc, char** argv) {
   int world = 1;
   for (int i = 1; i < argc; ++i) {
     if (strncmp(argv[i], "--gpus=", 7)) continue;
-    world = !strcmp(argv[i] + 7, "all") ? visibleGpus() : atoi(argv[i] + 7);
+    const char* v = argv[i] + 7;
+    char* end = nullptr;
+    world = !strcmp(v, "all") ? visibleGpus() : (int)strtol(v, &end, 10);
+    if (strcmp(v, "all") && (end == v || *end || world < 1)) {
+      fprintf(stderr, "--gpus=%s: a count of GPUs, or all\n", v); exit(1);
+    }
+    const int visible = visibleGpus();
+    if (world > 1 && world > visible) {
+      fprintf(stderr, "--gpus=%s: %d GPU%s visible to this process\n", v, visible, visible == 1 ? " is" : "s are"); exit(1);
+    }
     for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
     --argc; --i;
   }

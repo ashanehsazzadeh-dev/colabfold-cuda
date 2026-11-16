@@ -371,7 +371,6 @@ static LF_TLS bool RAW_CONFIDENCES = false;
 // after each pass from the second on, the RMS change of every C-alpha pair distance against the last pass,
 // over the sequence mask; the fold stops when it is strictly below this. 0 runs every pass.
 static LF_TLS double TOLERANCE = 0;
-static LF_TLS bool NO_GRAPHS = false;    // --no-graphs: every pass launched, none replayed (af3's flag)
 static double caPairChange(const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& mask, int L) {
   double sum = 0, weights = 0;
   for (int i = 0; i < L; ++i)
@@ -579,8 +578,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // drops one graph, so a served process's first fold does not pay the driver's first instantiate (~7.6 ms).
   // A fold at a shape the process has not folded runs pass 0 slowly on the host (its scratch grows, synchronously), so
   // nothing hides a capture there: such a fold runs pass 1 too and captures while the GPU runs THAT, one replay fewer.
-  // (Was: 8 passes and up, a capture at pass 1 measured against a cold fold.) --no-graphs: none
-  bool graphs = !NO_GRAPHS && oracle.empty() && (passes >= 2 || warm);
+  // (Was: 8 passes and up, a capture at pass 1 measured against a cold fold.)
+  bool graphs = oracle.empty() && (passes >= 2 || warm);
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
@@ -864,7 +863,6 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
-    else if (!strcmp(argv[i], "--no-graphs")) NO_GRAPHS = true;
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
@@ -873,6 +871,7 @@ static int foldMain(int argc, char** argv) {
     else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
   }
   if (weights.empty() == bundleDir.empty()) { fprintf(stderr, "--bundle=<dir> [--delta=<dir>], or --weights=<dir>\n"); return 1; }
+  if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
   auto t0 = std::chrono::steady_clock::now();
   if (!weights.empty()) M.load(weights);
   else                    // the page's bundle read as published, through the weight walk (cpp/featurise/af2_weights.h)
@@ -927,17 +926,33 @@ static int foldMain(int argc, char** argv) {
     std::string rm = "rm -rf '" + dir + "'"; if (system(rm.c_str())) {}
   }
   if (!serveDir.empty()) {
-    // (the input argument is unused: each job names its own) - the job's flags: --out, --recycles,
-    // --tolerance, --frames
-    const double tolerance0 = TOLERANCE;
+    // (the input argument is unused: each job names its own) - the job's flags, a fold's own settings as a cold fold
+    // takes them: --out, --recycles, --tolerance, --frames, --raw-confidences, and the precision where it is the
+    // server's. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this loop had no else, and a flag it did not know folded as
+    // though it were not there
+    const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES;
     serveJobs(serveDir, "af2", [&](const std::string& input, const std::vector<std::string>& flags) {
-      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; FRAMES_DIR.clear();
+      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
         else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
+        else if (f == "--raw-confidences") RAW_CONFIDENCES = true;
+        else if (f == "--fast" || f == "--exact") {
+          if ((f == "--exact") == FAST) {
+            fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
+                    FAST ? "fast" : "float32 (--exact)", FAST ? "" : "out");
+            return 1;
+          }
+        }
+        else {
+          fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --recycles, "
+                          "--tolerance, --frames, --raw-confidences); the rest are the server's, given when it starts\n", f.c_str());
+          return 1;
+        }
       }
+      if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);
       int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now());

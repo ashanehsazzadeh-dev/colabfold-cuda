@@ -44,11 +44,8 @@ struct Opts {
   // AlphaFold 3 (the default) or AlphaFold 2, as upstream's oracles do with DeepMind's (src/oracle.h).
   std::string refold;
   int seed = 0;      // a later design draws its own noise from seed + design
-  int recycles = 0;  // 0 = whatever the input directory says
-  int repeat = 0;    // time the forward this many times after a warm-up
   int designs = 1;   // generate this many times, so a WARM one can be timed
   bool fast = true;  // TF32 and f16 on the tensor cores (the default); --exact: float32 throughout
-  bool insertion = true;
 };
 
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t);
@@ -96,7 +93,7 @@ int run(const Opts& o) {
   d.condF = (int)M.meta("meta/condFeatDim");
   d.pairF = (int)M.meta("meta/pairFeatDim");
   d.pairCondF = (int)M.meta("meta/pairCondFeatDim");
-  const int nRecycle = o.recycles > 0 ? o.recycles : (int)M.meta("meta/nRecycle");
+  const int nRecycle = (int)M.meta("meta/nRecycle");     // (the input directory's)
   const size_t n = d.n, pairs = d.pairs();
   printf("rfd4p: %d tokens, %d layers, %d recycle%s\n", d.n, d.nlayers, nRecycle, nRecycle == 1 ? "" : "s");
 
@@ -196,7 +193,7 @@ int run(const Opts& o) {
   if (!o.gen.empty()) return generate(o, d, t);
 
   rfd4p::forward(t, Fdev("in/seq"), Fdev("in/cond0"), Fdev("in/cond1"), Fdev("in/pair"),
-                 Fdev("in/pairCond"), nRecycle, o.insertion, tap);
+                 Fdev("in/pairCond"), nRecycle, true, tap);
 
   // The decoder, when the input directory carries its tensors. It takes the trunk's latent and the
   // sequence that trunk's logits chose - both exported here so the two sides decode the SAME input
@@ -236,25 +233,6 @@ int run(const Opts& o) {
   }
   CK(cudaStreamSynchronize(STREAM));
 
-  // 🔴 TIME THE STEADY STATE, NOT THE FIRST PASS. The run above has already paid for the weights,
-  // every scratch buffer and cuBLAS's own first-call setup; a number that includes those describes
-  // starting the process, which is not what a sampler's sixtieth step costs.
-  if (o.repeat > 0) {
-    cudaEvent_t a, b;
-    CK(cudaEventCreate(&a));
-    CK(cudaEventCreate(&b));
-    CK(cudaEventRecord(a, STREAM));
-    for (int i = 0; i < o.repeat; ++i) {
-      rfd4p::forward(t, Fdev("in/seq"), Fdev("in/cond0"), Fdev("in/cond1"), Fdev("in/pair"),
-                     Fdev("in/pairCond"), nRecycle, o.insertion, nullptr);
-    }
-    CK(cudaEventRecord(b, STREAM));
-    CK(cudaEventSynchronize(b));
-    float ms = 0;
-    CK(cudaEventElapsedTime(&ms, a, b));
-    printf("trunk: %.3f ms a pass (%d tokens, %d recycle%s, %d passes)\n", ms / o.repeat, d.n,
-           nRecycle, nRecycle == 1 ? "" : "s", o.repeat);
-  }
   if (!o.oracle.empty()) {
     printf("worst stage %s at relRMS %.2e; %d stage%s past their bound (trunk %.0e, decoder %.0e)\n",
            worstAt.empty() ? "(none)" : worstAt.c_str(), worst, bad, bad == 1 ? "" : "s", bound,
@@ -905,11 +883,8 @@ int foldMain(int argc, char** argv) {
     else if (!f.compare(0, 6, "--job=")) o.job = f.substr(6);
     else if (!f.compare(0, 7, "--seed=")) o.seed = atoi(f.c_str() + 7);
     else if (!f.compare(0, 6, "--out=")) o.out = value("out");
-    else if (!f.compare(0, 11, "--recycles=")) o.recycles = atoi(f.c_str() + 11);
-    else if (!f.compare(0, 9, "--repeat=")) o.repeat = atoi(f.c_str() + 9);
     else if (!f.compare(0, 10, "--designs=")) o.designs = atoi(f.c_str() + 10);
     else if (f == "--fast" || f == "--exact") {}   // (above)
-    else if (f == "--no-insertion") o.insertion = false;
     else if (!f.compare(0, 14, "--dump-sample=")) o.dumpSample = f.substr(14);
     else if (!f.compare(0, 10, "--metrics=")) o.metrics = f.substr(10);
     else if (f == "--refold") o.refold = "af3";
@@ -940,6 +915,15 @@ int jobMain(int argc, char** argv) {
     else if (!f.compare(0, 7, "--int8=")) { int8 = f.substr(7); keep.push_back(f); }
     else if (!f.compare(0, 11, "--work-dir=")) outDir = f.substr(11);
     else if (!f.compare(0, 14, "--weights-dir=")) weightsDir = f.substr(14);
+    // 🔴 THE FEATURISER'S OTHER JOB NAMES ARE REFUSED, NOT DROPPED: --length=N (a bare segment) and --spec= name the
+    // design as --job= does, and --step=N picks the sampler step a single-forward export is taken at - with --job= they
+    // were stripped from the fold and never reached the featuriser, so `--job=x --length=100` designed x in silence
+    else if (!f.compare(0, 9, "--length=") || !f.compare(0, 7, "--spec="))
+      { fprintf(stderr, "%s: --job= names the design, so give one (rfd4p-featurise <dir> --length=N writes a bare segment's "
+                        "input)\n", f.c_str()); return 1; }
+    else if (!f.compare(0, 7, "--step="))
+      { fprintf(stderr, "%s: a --job= design runs every sampler step; --step= picks the one a single-forward export "
+                        "(rfd4p-featurise) is taken at\n", f.c_str()); return 1; }
     else keep.push_back(f);
   }
   // (neither named: the published int8 bundle, fetched the first time - as every other port's --model is)
@@ -973,7 +957,7 @@ int jobMain(int argc, char** argv) {
   // `--job --config=` died in silence: the featuriser ran, wrote its directory, and the fold
   // refused with "unknown flag" after the only lines anybody reads. The featuriser-only ones are
   // named here; everything else goes to the fold, so a new fold flag needs no change.
-  static const char* FEATURISER_ONLY[] = {"--config=", "--spec=", "--length=", "--step=", "--example="};
+  static const char* FEATURISER_ONLY[] = {"--config=", "--example="};
   std::vector<std::string> own = {argv[0], outDir, "--generate=" + outDir + "-gen"};
   // 🔴 A PARTIAL RUN NEEDS THE ENCODER'S INPUTS, AND ONLY A PARTIAL RUN. The featuriser writes
   // `<work>-enc` for one and says so in the generation's meta; handing `--encoder=` to an ordinary
@@ -1011,8 +995,25 @@ int main(int argc, char** argv) {
     if (!strncmp(argv[i], "--job=", 6)) return jobMain(argc, argv);
   }
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
-    fprintf(stderr, "usage: cf-rfd4p <input dir> --weights=<dir> [--oracle=<dir>]\n"
-                    "       cf-rfd4p --job=<spec.json> [--int8=<bundle> | --weights=<dir>] [--weights-dir=<dir>] [--out=<pdb>]\n");
+    fprintf(stderr,
+      "usage: cf-rfd4p --job=<spec.json|yaml> [--out=design.pdb] [options]\n"
+      "       cf-rfd4p <input dir> (--int8=<bundle> | --weights=<dir>) [--oracle=<dir>] ...   (a featurised directory)\n"
+      "\n"
+      "  --out=<path>            design.pdb by default; a .cif name writes mmCIF (design 2 on to <stem>_2, ...)\n"
+      "  --designs=N             designs from one featurisation, each with its own noise (seed + design)\n"
+      "  --seed=N                the job's seed (0), for the featuriser and the sampler alike\n"
+      "  --example=<name>        which example of a spec holding several (upstream's YAML)\n"
+      "  --config=<config.json>  the checkpoint's config.json (the bundle's own by default)\n"
+      "  --metrics=<file.json>   upstream's design metrics and pre-oracle filters, written per design\n"
+      "  --refold[=af3|af2]      refold each design that passes the filters with ./cf-af3 (default) or ./cf-af2\n"
+      "  --work-dir=<dir>        where the featurised input is written (<job>.featurised)\n"
+      "  --int8=<bundle> | --weights=<dir> | --weights-dir=<dir>\n"
+      "                          the published int8 bundle (fetched under --weights-dir the first time), or float weights\n"
+      "  --exact                 float32 throughout (the oracle arm); the default is TF32 and f16 on the tensor cores\n"
+      "  --no-fp8                on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
+      "  --mem                   device memory in use at each phase, and the largest scratch buffers\n"
+      "  --oracle=<dir> --gen-oracle=<dir> --enc-oracle=<dir> --dump-sample=<path>\n"
+      "                          the reference's stages compared, and the sampler's state dumped (rfd4p/README.md)\n");
     return 1;
   }
   return foldMain(argc, argv);
