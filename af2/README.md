@@ -22,7 +22,7 @@ difference against the browser is the network's, never the featuriser's, and no 
 taken before the rest (af3/src/common.cuh, `processSettings`): `--no-fp8` (the 16-bit forms on an FP8 card) and `--mem`,
 which prints the device memory in use at each phase and the largest scratch buffers. (The rehearsal hooks and
 diagnostics that once sat beside them - `--smem-limit=`, `--emulate-cc=`, `--big` and the rest - were removed in
-PURGED-IN; the measurements below that name them are history.)
+6809482; the measurements below that name them are history.)
 
 ```
 bash build.sh af2                          # once: the binary for this GPU (and the featuriser it links)
@@ -273,7 +273,7 @@ it from ~1,100 residues on 40 GB with 25 GB free - 17.5 / 35.9 / 63.7 s at 1,566
 peaks 7.7 / 11.7 / 16.7 GB. Taken alone, without reserving the triangle's room, it starved the triangle
 into its blocked form at 2,610 and the fold went to 104 s. The rest of what native keeps or gives back
 by length (the embedder's chunks, stage scratch released past a 64th of the card) was measured at no
-time either way here, so it stays lean. Every lean form forced (`--big`, since removed in PURGED-IN, which also turned on
+time either way here, so it stays lean. Every lean form forced (`--big`, since removed in 6809482, which also turned on
 the costly ones such as parking the residual in host memory) is 3.6 GB at 11.4 s at 1,044 against 7.2 GB
 at 6.4 s. On a smaller card the chunked forms come in by themselves where the memory runs out.
 
@@ -397,7 +397,7 @@ and q/k/v/gate (one pass where a LayerNorm pass and cuBLAS's GEMM were) and `pro
 into the f32 MSA (one pass where cuBLASLt's f32-output GEMM ran a GEMM and then its epilogue over the whole MSA).
 🔴 The outer product mean's fused LN and projections (`lnGemmK`) held 128 rows at 256 channels, 67.6 KB a block, and
 a T4 allows 64: every AF2 fold with an alignment died there on a Colab T4 until it took one row tile a warp where two
-do not fit. A new fused kernel was rehearsed under `--smem-limit=65536` before a T4 round, until PURGED-IN removed
+do not fit. A new fused kernel was rehearsed under `--smem-limit=65536` before a T4 round, until 6809482 removed
 the hook; build for sm_75 and fold on a T4 now.
 
 Two shared input kernels were waiting on loads they could have issued earlier: `gridInK` read AF2's gate bias from
@@ -820,7 +820,7 @@ On a card short of room (`shortPair`) AlphaFold 2 takes af3's approach - each st
 it alone used, and what is read once is taken in chunks of rows rather than held whole - and the levers
 that cost time engage only when the whole form would not fit with an eighth of the card to spare
 (`roomFor`). A fold that fits runs exactly as before (6MRR byte-identical); `--big` forced every
-path at any size, and the whole of `tools/check-native-worker.py` passed under it (the flag was removed in PURGED-IN).
+path at any size, and the whole of `tools/check-native-worker.py` passed under it (the flag was removed in 6809482).
 
 - **the recycled pair re-embedded in place**: every term of a row (the outer sum, the previous positions'
   distogram, the LayerNorm'd old row, the relative encoding) reads only that row, so no second pair.

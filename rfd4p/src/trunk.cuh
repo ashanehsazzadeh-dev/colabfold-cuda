@@ -458,7 +458,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
 //   long form      51.2     148.0     507.6
 //
 // The crossover is about 40,000 pairs. 🔴 AND THE LONG FORM IS UNREACHABLE BY THE ORACLE, whose only
-// case is 54 tokens - so `--big` forced it at any size (removed in PURGED-IN), exactly as af3's big-input
+// case is 54 tokens - so `--big` forced it at any size (removed in 6809482), exactly as af3's big-input
 // paths were checked. An untested branch that only runs on inputs nobody gates is how a port grows a
 // second, wrong implementation.
 // 🔴 AND UNDER --fast THE LONG FORM IS NOW THE ONLY FORM (2026-11-14). The table above was measured before the pair

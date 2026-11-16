@@ -28,7 +28,7 @@
 // confidence head - so the f32 pair is never made. Not for OpenDDE (its expander reads f32). foldFits sizes a
 // fold by it.
 // keep16: kept bf16 for speed wherever the model allows it, short of room or not (--fast where the tcgen05 pair kernels
-// run; widening it there was an arm, removed in PURGED-IN): the trunk's last pair is bf16 values already, so widening it bought only the confidence
+// run; widening it there was an arm, removed in 6809482): the trunk's last pair is bf16 values already, so widening it bought only the confidence
 // head's f32 kernels (2048 tokens 13.00 -> 12.84 s a fold, pTM / pLDDT the same to 1e-3)
 inline bool pairStays16(int n, int C, bool fast, bool keep16) {
   size_t pairs = (size_t)n * n;

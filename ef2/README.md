@@ -31,7 +31,7 @@ same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-30
 taken before the rest (af3/src/common.cuh, `processSettings`): `--no-fp8` (the 16-bit forms on an FP8 card) and `--mem`,
 which prints the device memory in use at each phase and the largest scratch buffers. (The rehearsal hooks and
 diagnostics that once sat beside them - `--smem-limit=`, `--emulate-cc=`, `--big` and the rest - were removed in
-PURGED-IN; the measurements below that name them are history.)
+6809482; the measurements below that name them are history.)
 
 ```
 bash build.sh ef2                          # once: the binary for this GPU (and the featuriser it links)
@@ -208,7 +208,7 @@ The alignment follows biohub's `esm` builder (prepare_input.py, paired_msa.py):
 - 10% of the non-query columns are masked, drawn from the seed, as the vendor does at inference.
 
 Rows of different chains are stacked unpaired: the vendor's taxonomy pairing is not done here.
-`--deterministic` turned off every random draw (z noise, LM dropout, column mask, subsample); since PURGED-IN that is a
+`--deterministic` turned off every random draw (z noise, LM dropout, column mask, subsample); since 6809482 that is a
 parameter of `foldingTrunk` and `msaEncode` that only grad/test_ef2trunk.cu sets.
 
 The weights are sokrypton/af3-any-model's, read as published - nothing converted, nothing stored twice: the folding
@@ -266,7 +266,7 @@ every seam, then runs Synthyra's head on the fold's own trunk pair and coordinat
 
 `--float32-attention` neutralises the one bf16 cast the module makes whatever the model's dtype: q, k
 and v of every atom attention. That is the control `cf-ef2 --exact` is held to when it checks an oracle (it holds
-the atom attention in float32 then; `--atom-f32` did that until PURGED-IN). 6MRR:
+the atom attention in float32 then; `--atom-f32` did that until 6809482). 6MRR:
 
 | seam | float32 | `--fast` |
 |---|---:|---:|
@@ -374,7 +374,7 @@ The tiles leave a small pair track's device idle, so the fused path starts at 80
 | cuBLASLt | **43.2 ms** | 71.5 | 201 | 368 | 1131 |
 | fused | 52.7 | **58.3** | **190** | **320** | **953** |
 
-`--no-fused256` was the cuBLASLt arm (removed in PURGED-IN). Its accuracy is the same: trunk 7.4e-4 against the
+`--no-fused256` was the cuBLASLt arm (removed in 6809482). Its accuracy is the same: trunk 7.4e-4 against the
 float32-attention oracle, against 8.2e-4 unfused.
 
 **The sampler** (warm, 6MRR / 5CAJ: 55 / 145 ms before, 28 / 48 after; the fold byte-identical
@@ -384,9 +384,9 @@ across the graph and warm-up arms, the denoiser 3.3e-4 against the oracle under 
   shared-memory tile, four queries a warp. 7.6 → 3.7 ms at 261 tokens, and the A² buffer is gone.
 - **Every projection of the single alone is one batched GEMM a step**: the 12 blocks' adaLN gates
   and shifts (from one LN of the single, scaled per block) and their out gates, 72 GEMMs.
-- **The denoiser's GEMMs run on f16 tensor cores** (`--no-sampler16`, removed in PURGED-IN: TF32), at 68 tokens no faster,
+- **The denoiser's GEMMs run on f16 tensor cores** (`--no-sampler16`, removed in 6809482: TF32), at 68 tokens no faster,
   at 261 a third.
-- **One step is captured as a CUDA graph and replayed** (`--no-sampler-graph` was the arm without it, removed in PURGED-IN): the noise level's
+- **One step is captured as a CUDA graph and replayed** (`--no-sampler-graph` was the arm without it, removed in 6809482): the noise level's
   scalars live on the device, so the graph serves every level.
 - **The pooling walks each token's atoms**, not every atom for every token (5.8 ms at 261).
 - **Every weight starts on 16 bytes on the device** (af3's loader lays the file out so, for
@@ -527,7 +527,7 @@ Peak device memory at 783 tokens (5CAJ's chain three times), `--fast`: **15.9 �
 - The ESM-C tower's four matrices a block run on their f16 mirror (`gemmH`), and their f32 device copy
   is dropped once the mirror is built (af3's `compactWeights`): 2.29 GB, the bulk of the 2.9 GB of
   weights. LM pair 2.4e-4 against the oracle, as under TF32, and slightly faster (783 tokens: 58.9 against
-  61.2 ms). `--no-tower16` kept the f32 copies (removed in PURGED-IN).
+  61.2 ms). `--no-tower16` kept the f32 copies (removed in 6809482).
 - From ~350 tokens (a pair over 128 MB) each phase gives its predecessor's scratch back. Below that the
   scratch is kept, because re-allocating it cost every phase `cudaMalloc`s (6MRR's language model 12 → 9 ms).
 - Each phase gives its buffers back when it is done: the language model's pair after z_init, z_init and
@@ -585,7 +585,7 @@ I tightened its bounds once to confirm it fails.
   later blocks were copied before they had arrived, for good: 1BRS through ESMFold2 at pLDDT 28.6 and 13.2 A where
   it is 94.1 and 0.58 A, the 600M model's 5CAJ 90.7 -> 63.6 and 1TIM 90.8 -> 50.6. It looked like nondeterminism (the
   same command right one hour, wrong the next) and was found only by comparing against upstream right after its 26 GB
-  model had emptied the page cache. `--slow-upload-ms=<ms>` made the slow disk on demand (removed in PURGED-IN), `test:standalone`
+  model had emptied the page cache. `--slow-upload-ms=<ms>` made the slow disk on demand (removed in 6809482), `test:standalone`
   holds a slow upload byte-identical to a fast one, and `test/cuda-derived-caches.test.js` requires every cache of
   device weights in this port's include graph to register a forget hook. The same warm-up also parked the ESM-C tower
   under its own upload when room was short ("cannot put a model.bin on the device"); it no longer parks at all.
@@ -605,7 +605,7 @@ I tightened its bounds once to confirm it fails.
 
 Single sequences (a 161-residue protein repeated), the default passes and steps, folded until one ran out. "T4" is
 a real Colab T4 for ESMFold2 and otherwise this A100 held to a T4's memory, shared-memory limit and kernel family
-(`--smem-limit=65536 --flash-reg=1 --emulate-cc=75`, hooks removed in PURGED-IN, a second process holding all but
+(`--smem-limit=65536 --flash-reg=1 --emulate-cc=75`, hooks removed in 6809482, a second process holding all but
 14.6 GiB - and for ESMFold2's own change the binary BUILT for sm_75, which is the only way the T4's device code runs).
 
 | | T4 (15 GB) | A100 (40 GB) | what holds the limit |

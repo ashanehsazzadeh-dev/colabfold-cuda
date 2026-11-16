@@ -21,7 +21,7 @@ ranking CSV, and on request the embeddings and the distogram. 6MRR folds in 0.45
 taken before the rest (af3/src/common.cuh, `processSettings`): `--no-fp8` (the 16-bit forms on an FP8 card) and `--mem`,
 which prints the device memory in use at each phase and the largest scratch buffers. (The rehearsal hooks and
 diagnostics that once sat beside them - `--smem-limit=`, `--emulate-cc=`, `--big` and the rest - were removed in
-PURGED-IN; the measurements below that name them are history.)
+6809482; the measurements below that name them are history.)
 
 ```
 bash build.sh af3                          # once: the binary for this GPU (and the featuriser it links)
@@ -83,7 +83,7 @@ depends on a pair's class and distance alone, so it is a table of a few rows the
 weights, added on the device after the kernels that build the pair (`af3/src/constraints.cuh`) - a job without
 constraints folds exactly as before. Measured on af3-any-model's four constraint cases
 (`fixtures/constraints/`): the features identical to its own, and each site's term against its own at
-1e-7 to 1.3e-6 (the f32 path, dumped by `--save-seams=<dir>`, since removed in PURGED-IN). On the page they are the **Pocket** and **Contact** rows
+1e-7 to 1.3e-6 (the f32 path, dumped by `--save-seams=<dir>`, since removed in 6809482). On the page they are the **Pocket** and **Contact** rows
 (`B: A9, A12, A16 @ 6`, `A41 - B1:PG @ 8`).
 
 **Crosslinks** - [af3x](https://github.com/KosinskiLab/af3x)'s `crosslinks`, as af3-any-model takes them: each pair
@@ -697,10 +697,10 @@ its own confidence head, mapped back onto residues through the layout's gathers.
 
 boltz2's denoise reads 2.5e-2 because its token transformer amplifies its input ~2.2e4x: the seams
 before it are 1.2e-6 (`transformer.act`), and the transformer fed the oracle's own input reads
-9.4e-4 (measured with `--oracle-tx-input`, since removed in PURGED-IN; the WebGPU f32 path's whole step is 3.5e-3). The seams are compared
+9.4e-4 (measured with `--oracle-tx-input`, since removed in 6809482; the WebGPU f32 path's whole step is 3.5e-3). The seams are compared
 whenever a stage oracle (`oracle-dumps/af3-oracle-stages-<model>.json`) was exported.
 
-With `--unread` (removed in PURGED-IN), after a first fold `af3` listed every weight family it never read; for these models the list was
+With `--unread` (removed in 6809482), after a first fold `af3` listed every weight family it never read; for these models the list was
 only what should be there (heads not computed, alternative per-block forms, absent bonds and
 template geometry) - rf3's atom-block q/k norms and chirality term were found by it.
 
@@ -711,7 +711,7 @@ A100, 91% trunk; 524 tokens, 18 s. The T4 has no `cp.async` and 64 KB of shared 
 grid attention's flash kernel, written for Ampere, ran at **3.5-6 TFLOP/s** there: its "async" copies
 become synchronous loads that stall each warp before every tile, and its two stages (39 KB at D 32) let
 one block an SM. `flashGridHalf<..., REG = true>` - taken on any device before Ampere
-(`--flash-reg=0|1` measured either form anywhere, until PURGED-IN removed it) - stages the next tile in registers while
+(`--flash-reg=0|1` measured either form anywhere, until 6809482 removed it) - stages the next tile in registers while
 this one computes and stores it into a single buffer, three blocks an SM: **2.64 -> 1.23 ms at 262
 tokens, 11.9 -> 8.2 at 524**, every output identical (`--bench-grid` compares the two forms, masked and
 not: 0 of 8,786,432 differ), whole folds 3.99 -> 3.73 s and 18.1 -> 17.2. On the A100 it would be 0.245
@@ -879,7 +879,7 @@ fused output kernel holds the whole 128 x 128 weight (71 KB). It takes `fused256
 instantiated at 128 channels, which stream that weight 16 columns a stage (~35 KB), with the contraction in
 f16 into f32 where the device has no bf16 MMA (`bf16Tensor`). Measured on a Colab T4, boltz2 at 255 tokens,
 arms interleaved: the trunk 3.38-3.51 -> 3.02-3.08 s, a fold ~3.95 -> ~3.55 s (pLDDT 32.04 -> 32.05: other
-kernels, not other arithmetic in kind). Rehearsed here under `--smem-limit=65536 --no-tri-bf16` (both removed in PURGED-IN),
+kernels, not other arithmetic in kind). Rehearsed here under `--smem-limit=65536 --no-tri-bf16` (both removed in 6809482),
 where the trunk is 425.7 -> 331.6 ms. The A100 and an L4, where the 128-channel kernels fit, are unchanged.
 The 256-channel triangle (Chai-1, protenix2) takes the same kernels on a T4 too, its input kernel at 4 warps
 where 8 do not fit (byte-identical per row; the stages then outgrow the rows, so the launch sizes the larger).
@@ -1496,14 +1496,14 @@ of this; at 100 steps, 0. The large folds here are checked at 100 steps, which a
 🔴 **AND A COMMA IS NOT A CHAIN BREAK HERE**: `--sequence=A,B` exports one chain with an unknown residue
 between, which is why these "repeats" are one chain.
 
-`--big` ran every big-input path at any size (removed in PURGED-IN); 6MRR through all seven AF3-lineage models agreed
+`--big` ran every big-input path at any size (removed in 6809482); 6MRR through all seven AF3-lineage models agreed
 with the ordinary paths within rounding (0.738 A for AlphaFold 3 either way).
 
 ### 🔴 And on a T4: 2,900 tokens
 
 Simulated on this A100 as a T4 sees it - `--smem-limit=65536` (its 64 KB of shared memory, so the
 fused triangle and grid kernels step aside for the unfused ones, as they do there), `--flash-reg=1`
-(its register-staged flash kernel; both hooks removed in PURGED-IN) and a second process holding all but 14.6 GiB - a T4 folds **2,900
+(its register-staged flash kernel; both hooks removed in 6809482) and a second process holding all but 14.6 GiB - a T4 folds **2,900
 tokens** (3 minutes of A100 arithmetic; clean geometry at 100 steps) where it folded 2,000 before this
 pass. What the T4's own paths needed beyond the A100's:
 
@@ -1591,7 +1591,7 @@ with heads 32 wide: its exponentials cost as much as its matrix work) - see the 
 ### 🔴 8,300 tokens on a 40 GB A100, and why not 9,200 (2026-10-15)
 
 **8,300 tokens folds on this 40 GB card, admitted by the fit check (~8,309), where ~7,900 was the line.** Found by
-folding past the check (`--no-fold-fits`, since removed in PURGED-IN) and reading what ran out:
+folding past the check (`--no-fold-fits`, since removed in 6809482) and reading what ran out:
 
 | ran out at | what | now |
 |---|---|---|
@@ -1672,7 +1672,7 @@ runs on every rank. After the sampler rank 0 gathers the pair for the contacts, 
 ~34 GB at 10K tokens) and the files. Refused by name for now: chai-1, OpenDDE, `--frames`, `--recycle-tolerance`,
 `--save-embeddings`/`--save-distogram`, more than ten seed x sample runs, a padded (masked) token set in diffusion.
 
-Checked with the ranks sharing this one A100 (`--gpu-map=0,0`, removed in PURGED-IN with the shared-card fences): phase 1 - 5CAJ self-templated 0.003 A from
+Checked with the ranks sharing this one A100 (`--gpu-map=0,0`, removed in 6809482 with the shared-card fences): phase 1 - 5CAJ self-templated 0.003 A from
 the single-GPU fold on 2 ranks (rf3 0.008); 1TIM dimer on 3 ranks, pLDDT/pTM/ipTM identical; 6MRR boltz2 0.022 A,
 intellifold2 0.007, protenix2 0.062. Phase 2 - 5CAJ self-templated 0.009 A on 2 and 3 ranks (boltz2 0.026, protenix2
 0.002, rf3 0.004); a 59-residue query with 1,024 MSA rows 0.007 A on 2 and 3; with the diffusion sharded too the
@@ -1696,7 +1696,7 @@ diffusion's preparation - it is freed there now. At 741 tokens the diffusion goe
 
 #### Toward N times faster on N GPUs, measured on ONE (2026-10-10)
 
-`--mg-simulate` with `--gpus=N` ran rank 0 of N alone on this one GPU (removed in PURGED-IN) - every peer's buffer its own, a
+`--mg-simulate` with `--gpus=N` ran rank 0 of N alone on this one GPU (removed in 6809482) - every peer's buffer its own, a
 peer copy a copy on the card, a fence nothing - so the fold was wrong and its TIMES were one rank's compute at the real
 shapes in the real memory (one rank of 8 on this 40 GB A100 is one rank of the rented 8 x A100 exactly). What it cannot
 see is the interconnect. Against the box: at 2,964 tokens a simulated rank of 8 computed the trunk in 3.44 s where the
@@ -1766,14 +1766,14 @@ On the box: `sudo nvidia-smi -pm 1` first (persistence mode - run5's
 start-up, outside the fold's own clock, grew 6.0 -> 10.0 s from one GPU to eight, the likeliest cause each GPU's cold
 initialisation), then `python3 tools/check-multigpu.py --sizes=4,12,24 --big=41 --sim --times` (correctness on 1 vs 8, scaling
 over 1/2/4/8, the 10,127-token fold; `--sim` adds each size as one simulated rank of N on one of the box's GPUs - through
-the binary's `--mg-simulate`, removed in PURGED-IN - so the
+the binary's `--mg-simulate`, removed in 6809482 - so the
 measured fold minus it IS the interconnect's cost, size by size; `--times` the phases past the trunk), and `--full` for
-the default 3 recycles and 200 steps. (Ranks SHARING one GPU - `--gpu-map=0,0`, how this box checked correctness until PURGED-IN removed it - fenced on the
+the default 3 recycles and 200 steps. (Ranks SHARING one GPU - `--gpu-map=0,0`, how this box checked correctness until 6809482 removed it - fenced on the
 host: a fence waiting in a kernel would hold the card while the peer it waits for needs it, and two contexts on one
 card take turns by time slice - a 3-rank trunk was 14.4 s against 0.4. `LOCALFOLD_MG_DEVICE_FENCES=1` kept them on
 the device there, to check them - arm removed in 40aeaf6.) `--mg-times` printed
 each phase past the trunk; `--profile` with `--profile-gaps=20` the kernels, the copies and the idle by what ended it
-(both diagnostics removed in PURGED-IN; `--profile` keeps its kernel table).
+(both diagnostics removed in 6809482; `--profile` keeps its kernel table).
 
 #### Measured on a second rented 8 x A100-SXM4-40GB (NVLink, NVSwitch), 2026-10-10 evening
 
@@ -1851,7 +1851,7 @@ thousand tokens, and 2 GPUs (one pair's traffic through the bridge a triangle) b
   was removed in 40aeaf6).
 
 Not yet measured on a box. Even overlapped the bridge caps such a box near 2x at 3,000 tokens and ~3x at 6,000.
-`--mg-times` printed the triangle's phases (input pass, exchange + GEMMs, product tail, output) on rank 0 (removed in PURGED-IN).
+`--mg-times` printed the triangle's phases (input pass, exchange + GEMMs, product tail, output) on rank 0 (removed in 6809482).
 
 #### Exchanges by copy engines, and what holds SMs (2026-10-12, before a box)
 
@@ -1946,7 +1946,7 @@ written on. Below `__CUDA_ARCH__` 750 flash.cuh computes the MMA from the fragme
 `ldmatrix`'s registers by shuffled addresses (both `__noinline__`: inlined into the unrolled kernels, cicc ran past
 35 minutes; called, the build is 5.4). Checked on the A100 by building `LOCALFOLD_CUDA_ARCHS=70` (the compute_70 PTX
 the driver compiles here - a V100 itself runs its own SASS, no JIT) and running with `--emulate-cc=70
---smem-limit=98304` (both removed in PURGED-IN), which made every host-side choice a V100's (`ccOf` in common.cuh): 5CAJ self-templated
+--smem-limit=98304` (both removed in 6809482), which made every host-side choice a V100's (`ccOf` in common.cuh): 5CAJ self-templated
 0.171 A against the crystal, 0.009 A from the native fold; 6MRR 0.165 A from it. 🔴 It is SLOW: that trunk is 10.7 s
 against 0.47 on the same card, 80% in flashGrid2R, fusedTransitionK, triInK and gridInK - a V100 would want m8n8k4
 helpers (its own tensor-core instruction) or cuBLAS paths in place of those four. AF2 and ESMFold2 share the helpers

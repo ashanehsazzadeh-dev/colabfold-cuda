@@ -18,7 +18,7 @@ correctly, and which no RMSD or bond check would ever have noticed.
 **`--no-fp8`** keeps the 16-bit forms on a card with FP8 tensor instructions (compute capability 8.9 on): the pair
 transition (and whatever else that card would take in FP8) runs as an A100 runs it. A card without FP8 takes the flag
 and changes nothing. It and `--mem` (the device memory in use at each phase) are the process flags every port shares
-(af3/src/common.cuh, `processSettings`); the rehearsal hooks once beside them were removed in PURGED-IN.
+(af3/src/common.cuh, `processSettings`); the rehearsal hooks once beside them were removed in 6809482.
 
 **`--designs=N` is a campaign**, not a timing flag: N different proteins out of one process with
 the weights already up - 0.43 s for the first and **0.27 s each after it**. Design 1 keeps the
@@ -1591,6 +1591,6 @@ pinned checkpoint revision) found, and this round fixed:
 
 🔴 **AND TWO BRANCHES ONLY RUN PAST 40,000 PAIRS, WHICH NO ORACLE CASE REACHES.** `--big`
 forced the long form at any size - as `af3`'s big-input paths were forced - and the gate ran
-every oracle case both ways for exactly that reason, until PURGED-IN removed the flag (under --fast the long form is
+every oracle case both ways for exactly that reason, until 6809482 removed the flag (under --fast the long form is
 the only form now, `longForm` in rfd4p/src/trunk.cuh). An untested branch that fires only on inputs
 nobody gates is how a port grows a second, wrong implementation.
