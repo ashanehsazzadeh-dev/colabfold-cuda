@@ -341,7 +341,7 @@ What made them pay, each measured:
   off f32 rows). 4,940 tokens: trunk 114 s, the stages 18.2 / 15.1 / 16.2 / 11.0 GB; 5,434: trunk 155 s, 20.9 GB at
   the trunk's end. 5CAJ with the short-of-room paths forced is 0.016 A from the f32 short path and 0.015 from the
   roomy one (those two are 0.023 apart); the bf16 head alone moves PAE 0.09 and pLDDT 0.04 at most. Next: 5,928 runs
-  out in the trunk's triangle, its fixed operand (18 GB, bf16) beside the pair; `LOCALFOLD_PAIR_F32=1` keeps f32.
+  out in the trunk's triangle, its fixed operand (18 GB, bf16) beside the pair; `LOCALFOLD_PAIR_F32=1` kept f32 (arm removed in b843351).
 - **Two blocks an SM again (2026-10-08).** `transitionUpK` was written for two 67.6 KB blocks an SM, and the
   wave-sized chunking assumes it - but it had grown to 160 registers, so the REGISTERS held it to one
   (Nsight Compute: occupancy 12.5%, the tensor pipe 48%), and nothing said so. `__launch_bounds__(256, 2)`
@@ -357,7 +357,7 @@ What made them pay, each measured:
   and the per-step a/b write-out with its two barriers. Eight warps of two tiles (one block an SM, so
   nothing overlaps a block's prologue) lost at 786; the existing GEMM form (`triingemm.cuh`) reached 706
   but its separate LN pass costs 141. Taken where an SM holds two blocks (an A100 or H100); an L4 or
-  RTX card holds one and keeps the one-tile form, unmeasured. `LOCALFOLD_TRIIN_FORM=1/2` forces it.
+  RTX card holds one and keeps the one-tile form, unmeasured. `LOCALFOLD_TRIIN_FORM=1/2` forced it (arm removed in b843351).
 - **Coalesced epilogue.** `triangleOutK` stages its output chunk and writes 16 bytes a thread:
   145 → 83 ms.
 - **But not always.** The same staging in `transitionUpK` cost it an SM's second block and was
@@ -399,7 +399,7 @@ Elsewhere:
   input and output kernels read and write half the bytes, and the transition writes its gated rows in bf16 so its
   second GEMM runs bf16 throughout and accumulates straight into the pair. 5CAJ, warm: trunk **204.2 -> 190.9 ms
   (-6.5%)**; CA RMSD 2.099-2.118 against 2.095-2.102 A on three seeds, mean pLDDT 90.83 -> 90.69.
-  `LOCALFOLD_PAIR_F32=1` keeps the f32 pair. The gate's 5CAJ case 2.102 -> 2.103 A.
+  `LOCALFOLD_PAIR_F32=1` kept the f32 pair (arm removed in b843351). The gate's 5CAJ case 2.102 -> 2.103 A.
 
 | A100, warm | 6MRR (68 tokens) | 5CAJ (261) |
 |---|---:|---:|
@@ -637,7 +637,7 @@ The notes below are older than this table where they disagree with it.
 against the room this process had at its first ask, where it was a 64th of the card - 790 residues on 40 GB, ~480 on
 a T4. At 1044 residues on the A100 the ordinary paths take the trunk 3424 -> 3197 ms (a cold fold) for a peak of 9.0
 GB against 7.8; under a simulated T4 (all but 14.6 GiB held, its shared-memory limit) 780 residues fold on the
-ordinary paths in ~6.7 GB. `LOCALFOLD_SHORT_PAIR_TIMES=0` is the old rule. (af2 keeps the old rule: at 1275
+ordinary paths in ~6.7 GB. `LOCALFOLD_SHORT_PAIR_TIMES=0` was the old rule (arm removed in b843351). (af2 keeps the old rule: at 1275
 residues its two modes are 9.90 against 9.84 s.)
 
 On a card short of room (`shortPair`): **z_init is streamed** - it is row-local (the language model's pair

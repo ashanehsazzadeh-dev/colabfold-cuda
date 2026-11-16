@@ -665,7 +665,6 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
   }
 }
 
-inline LF_TLS bool FUSED_TRIANGLE = true;
 constexpr int TI_WARPS = 8, TO_WARPS = 8;    // triInK: 8 warps fit two blocks an SM (1044 tokens: 828 -> 748 ms against 16)
 // rows a block, by size: a small input in the large tiles left most of the device idle (68 tokens:
 // 36 blocks of 256 rows on 108 SMs); the warps are the largest that still give two blocks an SM

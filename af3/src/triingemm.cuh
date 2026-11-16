@@ -309,8 +309,6 @@ inline const half* triInGemmWeights(const std::string& pre, int C) {
   triInGemmPackK<<<blocks(nel), 256, 0, STREAM>>>(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, w);
   return cache[pre] = w;
 }
-// LOCALFOLD_TRIIN_GEMM=0: triIn256K instead
-inline const bool TRIIN_GEMM = !getenv("LOCALFOLD_TRIIN_GEMM") || atoi(getenv("LOCALFOLD_TRIIN_GEMM"));
 template <int C, class TA>
 inline bool triInGemm(const float* pair, const float* mask, const float* sc, const float* of, const std::string& pre, TA* a, TA* b,
                       half* t2, int n, int np, size_t cs, bool tr = false) {
@@ -319,7 +317,7 @@ inline bool triInGemm(const float* pair, const float* mask, const float* sc, con
   // TA = __nv_fp8_e4m3 writes 1-byte e4m3 operands with 16-byte uint4 stores and tr = !outgoing so C = 384/512 take
   // fp8GemmTN: 12.3 ms vs 21.9 ms/pass on OpenDDE and 12.7 ms vs 21.8 ms/pass on IntelliFold-2 on RTX PRO 6000)
   constexpr size_t smem = triInGemmSmem();
-  if (C < 384 || !TRIIN_GEMM || !fitsSmem(smem)) return false;
+  if (C < 384 || !fitsSmem(smem)) return false;
   const half* Wg = triInGemmWeights(pre, C);
   size_t pp = (size_t)np * np, rowTiles = (pp + 127) / 128;
   constexpr int NT = C / 32 + C / 128;

@@ -897,7 +897,6 @@ static int foldMain(int argc, char** argv) {
   // past its room either way). The ordinary paths' peak measured 13.7x the f32 pair (22.8 GB at 1,800 with 5,120 extra
   // rows). A T4 keeps the 64th: its unfused kernels hold more, unmeasured under this rule
   if (ccMajor() >= 8) SHORT_PAIR_TIMES = 18;
-  bool tf32 = FAST && !getenv("AF2_NO_TF32");
   // --fast (every fold the standalone and the worker run): the modules' large scratch shared between them (af3/src/
   // common.cuh, SHARED SCRATCH), proved by scribbled folds bit-identical to the unshared build - 2,000 residues, a
   // 1,000:1,000 multimer, a 1,462-residue monomer and a 1,762-residue multimer with templates, and the shorter arms.
@@ -915,7 +914,7 @@ static int foldMain(int argc, char** argv) {
                                                                        { "tatt.", "ftatt." }, { "ftatt.", "fbias." } })
       SHARED_NESTED.push_back(p);
   }
-  CB(cublasSetMathMode(H, tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));   // float32 means float32 unless --fast
+  CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));   // float32 means float32 unless --fast
   M.upload(0);
   if (!warmShape.empty()) {
     int wl = 0, wn = 1, we = 1, wt = 0;

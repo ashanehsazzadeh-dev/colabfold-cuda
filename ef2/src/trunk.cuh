@@ -721,7 +721,7 @@ inline bool parcaeRecycle() { return M.has("f/recycle/decay"); }
 // Where every block takes the fused 256-channel path on Ampere or later (and the card has room), a run of blocks
 // works on a bf16 copy of the pair - the triangle's input and output kernels and the transition read and write
 // half the bytes, the transition's second GEMM accumulating into it in bf16 - converted in before the run and out
-// after it (the recycle's own arithmetic on z stays f32). LOCALFOLD_PAIR_F32=1 keeps the f32 pair.
+// after it (the recycle's own arithmetic on z stays f32).
 __global__ void ef2ToBf16K(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && ((uintptr_t)in & 15) == 0 && ((uintptr_t)out & 7) == 0) {
@@ -766,8 +766,7 @@ __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restri
   if (i < n) y[i] += __bfloat162float(x[i]);
 }
 inline bool ef2Pair16(int L, int C) {
-  static const bool off = getenv("LOCALFOLD_PAIR_F32") != nullptr;
-  return !off && FAST && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Big() && bf16Mma() &&
+  return FAST && FUSED256 && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Big() && bf16Mma() &&
          !shortPair((size_t)L * L, C);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,

@@ -44,7 +44,7 @@ inline LF_TLS Shm* SHM = nullptr;
 inline LF_TLS bool SIM = false;
 // ranks SHARING a GPU (LOCALFOLD_GPU_MAP=0,0 - how a one-GPU box checks a fold): their fences on the host, since a fence
 // waiting in a kernel holds the card while the peer it waits for needs it (two contexts on one card take turns by time
-// slice: a 3-rank trunk 14.4 s against 0.4); LOCALFOLD_MG_DEVICE_FENCES=1 keeps them on the device there
+// slice: a 3-rank trunk 14.4 s against 0.4)
 inline LF_TLS bool SHARED_DEVICE = false;
 inline LF_TLS bool FINISHED = false;
 inline LF_TLS std::vector<pid_t> CHILDREN;
@@ -169,7 +169,6 @@ inline void launch(int world) {
     if ((int)map.size() < world) { fprintf(stderr, "--gpu-map names %zu devices for %d ranks\n", map.size(), world); exit(1); }
     dev = map[RANK];
     for (int a = 0; a < world; ++a) for (int b = a + 1; b < world; ++b) SHARED_DEVICE = SHARED_DEVICE || map[a] == map[b];
-    if (getenv("LOCALFOLD_MG_DEVICE_FENCES")) SHARED_DEVICE = false;
   }
   CK(cudaSetDevice(dev));
   // CUDA IPC maps another GPU's memory only where the two can reach each other (NVLink, or PCIe peer-to-peer)

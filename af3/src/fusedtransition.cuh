@@ -439,7 +439,6 @@ void fusedTransitionAt(float* x, size_t rows, int I, const float* lnScale, const
     fusedTransitionK<C, WARPS, RELU, MT, NC, PT, NST><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       x, lnScale, lnOffset, w1t, W2, rows, I, b1, b2));
 }
-inline LF_TLS bool FUSED_TRANSITION = true;
 #ifndef FT_ONE_STAGE
 #define FT_ONE_STAGE 1
 #endif
@@ -447,7 +446,6 @@ inline LF_TLS bool FUSED_TRANSITION = true;
 // biases); false if the shape is not this kernel's or the device cannot hold its blocks
 // whether fusedTransitionRaw has a form for this shape on this device (the two-tile form, else the one-tile at 4 warps)
 inline bool fusedTransitionFits(size_t rows, int C, int I) {
-  if (!FUSED_TRANSITION) return false;
   if (C == 64) return (I % 16 == 0) && fitsSmem((size_t)16 * 4 * (64 + 8) * 2 + 2 * ftStage<64, 16, true>());
   if (C != 128 || I % FT_NC) return false;
   if ((rows + 127) / 128 >= MIN_BLOCKS && fitsSmem((size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16>())) return true;
@@ -480,7 +478,6 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   }
   if ((rows + 127) / 128 >= MIN_BLOCKS && fitsSmem((size_t)128 * (128 + 8) * 2 + 2 * ftStage<128, 16, RELU>())) {
     static const bool oneTile = [] {
-      if (const char* e = getenv("LOCALFOLD_FT_FORM")) return atoi(e) == 1;
       int dev, perSm = 0; CK(cudaGetDevice(&dev));
       CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
       // ...and where an SM holds ONE block of the two-tile form (59 KB: a GB10's 100 KB an SM), the one-tile form's two
@@ -503,7 +500,7 @@ inline bool fusedTransitionRaw(float* x, size_t rows, int C, int I, const float*
   return true;
 }
 inline bool fusedTransition(float* x, size_t rows, int C, int I, const std::string& pre) {
-  if (!FUSED_TRANSITION || C != 128 || I % FT_NC) return false;
+  if (C != 128 || I % FT_NC) return false;
   // a B200: the AF3 form on tcgen05 (pair_tc5.cuh)
   if (ptc::transTcRun(PAIR16, x, rows, C, I, W(pre + ".inputLayerNormScale"), W(pre + ".inputLayerNormOffset"),
                       Wh(pre + ".transition1"), Wh(pre + ".transition2"))) return true;

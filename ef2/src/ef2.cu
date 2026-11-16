@@ -230,9 +230,8 @@ static int foldInput(const Opts& o, bool warm) {
   }
   // a large input gives each phase the whole card: its predecessor's scratch released (a pair over
   // 128 MB, ~350 tokens). Below that the scratch is kept - re-allocating it cost every phase cudaMallocs
-  // (the trunk's pair bf16 where z_init streams and every block takes the fused bf16 forms: trunk.cuh's EF2_Z16;
-  // LOCALFOLD_PAIR_F32=1 keeps it f32)
-  EF2_Z16 = streamZ && !getenv("LOCALFOLD_PAIR_F32") && FAST && FUSED256 && C == 256 &&
+  // (the trunk's pair bf16 where z_init streams and every block takes the fused bf16 forms: trunk.cuh's EF2_Z16)
+  EF2_Z16 = streamZ && FAST && FUSED256 && C == 256 &&
             T >= FUSED256_MIN_TOKENS && fused256Fits();
   // 🔴 AND ON A CARD WITH NO bf16 TENSOR INSTRUCTIONS TOO (a T4, sm_75; 2026-11-14). The pair's STORAGE type and the
   // triangle's OPERAND type are two things: the fused kernels read and write a bf16 pair whatever they multiply, so a
@@ -428,9 +427,8 @@ static int foldInput(const Opts& o, bool warm) {
 static bool DETACH = false;
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
-  // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh,
-  // shortPair); LOCALFOLD_SHORT_PAIR_TIMES=0 is the old 64th-of-the-card rule
-  SHORT_PAIR_TIMES = getenv("LOCALFOLD_SHORT_PAIR_TIMES") ? atof(getenv("LOCALFOLD_SHORT_PAIR_TIMES")) : 18;
+  // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
+  SHORT_PAIR_TIMES = 18;
   std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;

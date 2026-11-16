@@ -14,8 +14,8 @@
 #include "pairtrack.cuh"
 
 namespace sh {
-// (the default with several GPUs; LOCALFOLD_MG_SHARDED=0 keeps phase 1, the pair replicated and its updates' work split)
-inline LF_TLS bool ON = !getenv("LOCALFOLD_MG_SHARDED") || atoi(getenv("LOCALFOLD_MG_SHARDED"));
+// (the default with several GPUs; off where af3.cu replicates the trunk on every rank)
+inline LF_TLS bool ON = true;
 // the diffusion's pair rows on this rank - the trunk's slab carried into it (DLO -1: the whole pair, one GPU)
 inline LF_TLS int DLO = -1, DROWS = 0;
 inline int padded(int n) { return (n + 15) / 16 * 16; }
@@ -138,17 +138,8 @@ inline PeerPlanes peerPlanes(const mg::Shared& a, const mg::Shared* b, int n) {
   }
   return pp;
 }
-// ...the operands exchanged e4m3 (LOCALFOLD_MG_FP8_EXCHANGE=1: half the bytes of the largest exchange there is) and
-// widened to bf16 here for the GEMM - 8 values a thread, vecs8 = np / 8 a row
-__device__ __forceinline__ uint4 widen8(uint2 s) {
-  const __nv_fp8_e4m3* e = reinterpret_cast<const __nv_fp8_e4m3*>(&s);
-  __align__(16) __nv_bfloat16 o[8];
-#pragma unroll
-  for (int k = 0; k < 8; ++k) o[k] = __float2bfloat16(float(e[k]));
-  return *reinterpret_cast<const uint4*>(o);
-}
 // each rank's slot of a step: this rank's rows [lo, lo + rows) of its channels [ch, ch + cnt) of this rank's a and b
-// ([C][rows][np] from channel 0, as sent: bf16, or e4m3 under LOCALFOLD_MG_FP8_EXCHANGE), written into its planes
+// ([C][rows][np] from channel 0, as sent), written into its planes
 // [g][np][np]; the ranks walked from this one (rot)
 struct PushSlots { uint4* a[mg::MAX_RANKS]; uint4* b[mg::MAX_RANKS]; int ch[mg::MAX_RANKS], cnt[mg::MAX_RANKS]; int world, rank; };
 // ...and the same moves by COPY ENGINES: each (rank, channel) piece is one run at both ends - a channel's plane's rows
@@ -175,11 +166,6 @@ inline void copyRows(const PeerPlanes& pp, const void* prod, int q0, int gc, int
       CK(cudaMemcpyAsync((char*)pp.p[r] + (size_t)(q0 + c) * piece, (const char*)prod + ((size_t)c * np + pp.lo[r]) * vecs * 16,
                          piece, cudaMemcpyDefault, st));
   }
-}
-// e4m3 planes widened to bf16, 8 values a thread
-__global__ void widenPlanesK(const uint2* __restrict__ in, uint4* __restrict__ out, size_t n8) {
-  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n8) out[t] = widen8(in[t]);
 }
 // (ONE DESTINATION AT A TIME, each rank starting at its own: through a PCIe host bridge 4 ranks' writes ran at 17 GB/s
 // a GPU so, at 6 where each GPU's consecutive writes went to every owner in turn - row by row within each channel)
@@ -229,8 +215,7 @@ inline size_t wholeFormBytes(int n, int C, size_t tqBytes) {
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
   int maxShare = 0; for (int r = 0; r < mg::WORLD; ++r) { int a0, a1; rowsOf(n, r, a0, a1); maxShare = std::max(maxShare, a1 - a0); }
   const size_t mine = (size_t)maxShare * np * C;
-  const int gs = getenv("LOCALFOLD_MG_TRI_GROUPS") ? atoi(getenv("LOCALFOLD_MG_TRI_GROUPS")) : 0;
-  const int grp = gs > 0 ? gs : np >= 4096 ? 8 : np >= 2048 ? 4 : 1, cg = (C + mg::WORLD - 1) / mg::WORLD;
+  const int grp = np >= 4096 ? 8 : np >= 2048 ? 4 : 1, cg = (C + mg::WORLD - 1) / mg::WORLD;
   const size_t gw = (size_t)((cg + grp - 1) / grp), slab = (size_t)std::max(hi - lo, 1) * np * C;
   return 2 * slab * tqBytes + slab * 2 + 4 * gw * plane * tqBytes + 2 * gw * plane * 2 + mine * 2 + ((size_t)1 << 30);
 }
@@ -249,26 +234,21 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   const half* wt = triInTiles(Wh(WNAME(pre, "projection")), Wh(WNAME(pre, "gate")), Wh(WNAME(pre, "gatingLinear")), C, 16);
   int maxShare = 0; for (int r = 0; r < mg::WORLD; ++r) { int a0, a1; rowsOf(n, r, a0, a1); maxShare = std::max(maxShare, a1 - a0); }
   const size_t mine = (size_t)maxShare * np * C;
-  // (LOCALFOLD_MG_FP8_EXCHANGE=1: a and b written e4m3 for the exchange, widened back to bf16 as they are pulled - the
-  // FP8 path's own operand precision, which folds within 0.03 A of bf16's; off by default until a box measures it)
-  static const bool X8 = getenv("LOCALFOLD_MG_FP8_EXCHANGE") && atoi(getenv("LOCALFOLD_MG_FP8_EXCHANGE"));
-  const bool x8 = X8 && !F8;
-  const std::string tag = std::to_string(C) + (F8 ? "f8" : x8 ? "x8" : "");
+  // (the operands exchanged e4m3 and widened back to bf16 as they were pulled: an arm removed in b843351)
+  const std::string tag = std::to_string(C) + (F8 ? "f8" : "");
   // this rank's rows' product ([C][rows][np]) is written by every rank
-  // ROUNDS (a card short of room; LOCALFOLD_MG_TRI_ROUNDS=1/0 forces either): a and b made a window of K channels at a
+  // ROUNDS (a card short of room): a and b made a window of K channels at a
   // time, every rank its rows' for the window, each rank contracting its slice of it - this rank's a and b a window
   // (K/C of a slab each) where they were two whole slabs: 9.4 -> 2.4 GB a rank at 12,103 tokens on 8. The input
   // pass's LayerNorm repeated a window
-  static const int R_SET = getenv("LOCALFOLD_MG_TRI_ROUNDS") ? atoi(getenv("LOCALFOLD_MG_TRI_ROUNDS")) : -1;
   // (asked of every rank, once a shape: the whole form's own buffers - a, b and the gate a slab each, two steps' slots,
   // two products, the product share - against what each has free. shortPair's rule, 18x an f32 pair a GPU, put a
   // simulated rank of 8 in rounds at 4,940 tokens with 30 GB to spare, where the input pass run a window at a time was
   // 41% of its GPU time)
   static LF_TLS std::map<std::pair<int, int>, bool> roundsOf;
   bool rounds = false;
-  if (!F8 && !x8) {
-    if (R_SET >= 0) rounds = R_SET > 0;
-    else if (proc().big) rounds = true;
+  if (!F8) {
+    if (proc().big) rounds = true;
     else {
       auto it = roundsOf.find({ n, C });
       if (it == roundsOf.end()) {
@@ -307,9 +287,8 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   // channels a group, two groups' planes held: group q - 1's product pushes (a side stream) run beside group q's GEMM
   // (small folds one group: a quarter of a rank's channels is a GEMM too small to fill the card - at 988 tokens four
   // groups of four planes ran the contraction at 70% of one group's rate. Past 2,048 the exchange and the GEMM are of a
-  // size and the exposed first exchange and last push shrink as 1/groups; LOCALFOLD_MG_TRI_GROUPS=k sets it)
-  static const int G_SET = getenv("LOCALFOLD_MG_TRI_GROUPS") ? atoi(getenv("LOCALFOLD_MG_TRI_GROUPS")) : 0;
-  const int groups = G_SET > 0 ? G_SET : np >= 4096 ? 8 : np >= 2048 ? 4 : 1;
+  // size and the exposed first exchange and last push shrink as 1/groups)
+  const int groups = np >= 4096 ? 8 : np >= 2048 ? 4 : 1;
   // (alike on every rank: the slots below are shared, and every rank meets the same fences)
   const int g = rounds ? gR : std::max(1, (maxCg + groups - 1) / groups);
   const int steps = rounds ? (C + K - 1) / K : (maxCg + g - 1) / g;
@@ -320,18 +299,16 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   // This rank's rows of a and b (all channels; or a window of K at a time, in rounds), local, and each rank's slots for
   // the planes it contracts ([g][np][np], two steps' worth), written by every rank
   const size_t aw = (size_t)std::max(rows, 1) * np * (rounds ? K : C);
-  void* aL = x8 ? (void*)scratch<__nv_fp8_e4m3>("trib.a8", aw) : (void*)scratch<TQ>("trib.a", aw);
-  void* bL = x8 ? (void*)scratch<__nv_fp8_e4m3>("trib.b8", aw) : (void*)scratch<TQ>("trib.b", aw);
+  void* aL = scratch<TQ>("trib.a", aw);
+  void* bL = scratch<TQ>("trib.b", aw);
   // (in rounds one step's slots, not two: a step's fill does not overlap the GEMM before it there, and a fence ahead of
   // each fill keeps a peer's GEMM off a slot being refilled - 2.4 GB a rank at 12,350 tokens on 4)
   mg::Shared* slotA[2]; mg::Shared* slotB[2];
   for (int k = 0; k < (rounds ? 1 : 2); ++k) {
-    slotA[k] = &mg::shared("sh.tsa" + tag + "." + std::to_string(k), (size_t)g * plane * (x8 ? 1 : sizeof(TQ)));
-    slotB[k] = &mg::shared("sh.tsb" + tag + "." + std::to_string(k), (size_t)g * plane * (x8 ? 1 : sizeof(TQ)));
+    slotA[k] = &mg::shared("sh.tsa" + tag + "." + std::to_string(k), (size_t)g * plane * sizeof(TQ));
+    slotB[k] = &mg::shared("sh.tsb" + tag + "." + std::to_string(k), (size_t)g * plane * sizeof(TQ));
   }
   if (rounds) { slotA[1] = slotA[0]; slotB[1] = slotB[0]; }
-  TQ* aW = x8 ? scratch<TQ>("trib.aw", (size_t)g * plane) : nullptr;   // (x8: a step's planes widened from the wire's e4m3)
-  TQ* bW = x8 ? scratch<TQ>("trib.bw", (size_t)g * plane) : nullptr;
   B16* pAll[2] = {};
   pAll[0] = scratch<B16>("trib.pall0", (size_t)g * plane);
   // (a second product - one step's push beside the next one's GEMM - where it fits)
@@ -347,7 +324,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   const RectMap mineRm{lo, np, 0, (size_t)rows * np};
   const PeerPlanes pPlanes = peerPlanes(pS, nullptr, n);
   const int vecsP = (int)((size_t)np * sizeof(B16) / 16);
-  const int vecsW = (int)((size_t)np * (x8 ? 1 : sizeof(TQ)) / 16);   // (16-byte pieces of a slot's row, as sent)
+  const int vecsW = (int)((size_t)np * sizeof(TQ) / 16);   // (16-byte pieces of a slot's row, as sent)
   // (at function scope: an if constexpr inside the generic lambdas below does not discard its other branch)
   auto gemmAll = [&](int gc, const TQ* A, const TQ* Bm, B16* P) {
     if constexpr (F8) fp8GemmTN(np, np, np, alpha, Bm, np, (long long)plane, A, np, (long long)plane, P, np, (long long)plane, gc);
@@ -364,9 +341,8 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
     wideWarps<CC>(C, [&](auto warps) {
       constexpr int WI = decltype(warps)::value;
       WITH_PAIR_T(
-        static LF_TLS bool attr = false, attr8 = false;
+        static LF_TLS bool attr = false;
         constexpr auto kern = triIn256For<CC, WI, TQ, PT>();
-        constexpr auto kern8 = triIn256For<CC, WI, __nv_fp8_e4m3, PT>();
         const unsigned grid = (unsigned)(((size_t)rows * np + triInRowsOf(WI) - 1) / triInRowsOf(WI));
         // this rank's rows of a and b, channels [k0, k1) (the gate's too where t2 is handed), at aL's channel 0
         // (a window - rounds' a few channels, one or two of the kernel's 8-channel steps a block - on the plain 8-warp form
@@ -378,7 +354,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           RectMap win = mineRm; win.ab0 = k0 / 8; win.ab1 = k1 / 8;
           const size_t back = (size_t)k0 * mineRm.size;
           if constexpr (WI == TRIIN_TWO_TILES) {
-            if (!x8 && rounds) {
+            if (rounds) {
               constexpr auto kernW = triIn256For<CC, 8, TQ, PT>();
               static LF_TLS bool attrW = false;
               if (!attrW) { smemAttr(kernW, (int)wideTriInSmemW(CC, 8)); attrW = true; }
@@ -387,15 +363,9 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
               return;
             }
           }
-          if (!x8) {
-            if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
-            kern<<<grid, 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-              base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win);
-          } else {
-            if (!attr8) { smemAttr(kern8, (int)wideTriInSmemW(CC, WI)); attr8 = true; }
-            kern8<<<grid, 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
-              base, mask, lnS, lnO, wt, (__nv_fp8_e4m3*)aL - back, (__nv_fp8_e4m3*)bL - back, gate, n, np, cs, nullptr, win);
-          }
+          if (!attr) { smemAttr(kern, (int)wideTriInSmemW(CC, WI)); attr = true; }
+          kern<<<grid, 32 * triInWarpsOf(WI), wideTriInSmemW(CC, WI), STREAM>>>(
+            base, mask, lnS, lnO, wt, (TQ*)aL - back, (TQ*)bL - back, gate, n, np, cs, nullptr, win);
         };
         // (--mg-times: the phases' GPU time on rank 0's stream, printed every 96 triangles)
         const bool tt = proc().mgTimes;
@@ -432,11 +402,6 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
           if (gc > 0) {
             if (used[sp]) CK(cudaStreamWaitEvent(STREAM, pushed[sp], 0));    // (the last pushes from this product done)
             const TQ *A = (const TQ*)slotA[sl]->local, *Bm = (const TQ*)slotB[sl]->local;
-            if (x8) {        // (e4m3 on the wire, widened here)
-              widenPlanesK<<<blocks((size_t)gc * plane / 8), 256, 0, STREAM>>>((const uint2*)A, (uint4*)aW, (size_t)gc * plane / 8);
-              widenPlanesK<<<blocks((size_t)gc * plane / 8), 256, 0, STREAM>>>((const uint2*)Bm, (uint4*)bW, (size_t)gc * plane / 8);
-              A = aW; Bm = bW;
-            }
             gemmAll(gc, A, Bm, pAll[sp]);
             CK(cudaEventRecord(gemmed[sp], STREAM));
             CK(cudaStreamWaitEvent(pushS, gemmed[sp], 0));
@@ -847,7 +812,7 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
   int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
   auto fusedAtt = [&](const std::string& p) {
     if constexpr (std::is_same_v<T, half>)
-      return FUSED_GRID && !skipFused("grid") && gridFusedFits() && !RESIDUAL_UNTRANSPOSED && C == 128 && heads * D == 128 &&
+      return gridFusedFits() && !RESIDUAL_UNTRANSPOSED && C == 128 && heads * D == 128 &&
              D == 32 && !hasW(p + ".gatingQueryBias") && !hasW(p + ".outputProjectionBias");
     return false;
   };
@@ -868,16 +833,14 @@ inline void pairUpdates(const mg::Shared& z, mg::Shared*& zTp, const std::string
   }
   stage("tri.in");
   att(z, pre + ".pairAttention1", false); stage("grid.row");
-  // (the transposes and the transition inside: rowAttention's `from`; LOCALFOLD_MG_FOLD_TRANSPOSES=0 the plain
-  // transposes, to measure what the overlap is worth over a real interconnect)
-  static const bool FOLD = !getenv("LOCALFOLD_MG_FOLD_TRANSPOSES") || atoi(getenv("LOCALFOLD_MG_FOLD_TRANSPOSES"));
+  // (the transposes and the transition inside: rowAttention's `from`)
   if (fusedAtt(pre + ".pairAttention2") && shortPair((size_t)n * n, C)) {
     columnAttentionRing(z, mask, n, C, heads, D, pre + ".pairAttention2", !swap, pre + ".pairTransition", transitionFactor);
     stage("grid.col+transition");
     return;
   }
   const mg::Shared& zT = zTof();
-  if (FOLD && fusedAtt(pre + ".pairAttention2")) {
+  if (fusedAtt(pre + ".pairAttention2")) {
     rowAttention(zT, mask, n, C, heads, D, pre + ".pairAttention2", !swap, &z, pre + ".pairTransition", transitionFactor);
     stage("grid.col+transition");
     return;
