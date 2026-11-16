@@ -131,7 +131,7 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
       } else {
         // (the plain blocked form - fewer than FUSED256_MIN_TOKENS tokens, or no bf16 tensor instructions - reads the
         // f32 interleaved projection and gate, which ef2Triangle derives only in f16: without them W() refused the
-        // fold at "model has no f/be2/.../gate", a 6MRR under --big)
+        // fold at "model has no f/be2/.../gate" - a short input on a card short of room)
         const char* names[2][2] = {{"projection", "p_in/weight"}, {"gate", "g_in/weight"}};
         for (auto& [name, src] : names) {
           if (WF.count("f/" + Tn + name)) continue;
