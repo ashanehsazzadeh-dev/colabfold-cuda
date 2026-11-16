@@ -5,8 +5,8 @@ designable at < 2 A - with the refold's pLDDT.
 
     python3 rfd4p/bench/designability.py <out dir> <L:N,L:N,...> [seed]
 
-The arms: ARMVAR names the switch the "off" arm sets to 0 (default LOCALFOLD_RFD4_FP8, the pair transition;
-LOCALFOLD_RFD4_TRI_FP8 for the triangle projections). Bundles, each overridable by environment variable:
+The arms: ARMFLAG names the flag the "off" arm adds (default --no-fp8, every FP8 form off: the pair transition and
+whatever else the card takes in FP8). Bundles, each overridable by environment variable:
 RFD4P_INT8 (~/.cache/localfold/model-rfd4p-int8), EF2_TRUNK (~/.cache/localfold/af3am-esmfold2_fast), EF2_TOWER
 (~/.cache/localfold/af3am-esmc) - af3-any-model's blobs, which `cpp/featurise/fetch-weights ef2-fast` fetches. Needs numpy, and cf-rfd4p and cf-ef2 built (bash build.sh rfd4p ef2).
 Written on the DGX Spark (2026-11-13); see rfd4p/FP8-HANDOFF.md.
@@ -45,15 +45,15 @@ def rmsd(a, b):
 
 os.makedirs(OUT, exist_ok=True)
 designs = []      # (arm, L, path)
-ARMVAR = os.environ.get("ARMVAR", "LOCALFOLD_RFD4_FP8")     # (the switch the off arm turns off)
-for arm, env in (("off", {ARMVAR: "0"}), ("on", {})):
+ARMFLAG = os.environ.get("ARMFLAG", "--no-fp8")     # (the flag the off arm adds)
+for arm, extra in (("off", [ARMFLAG]), ("on", [])):
     for L, N in SPEC:
         job = os.path.join(OUT, f"job-{L}.json")
         open(job, "w").write('{"contig":"a1:%d-%dP","nsteps":60,"recycleSchedule":"medium"}' % (L, L))
         base = os.path.join(OUT, f"{arm}-{L}.pdb")
         t = time.time()
         p = subprocess.run([os.path.join(REPO, "cf-rfd4p"), f"--job={job}", "--int8=" + INT8,
-                            f"--out={base}", "--fast", f"--designs={N}"] + SEED, cwd=REPO, env=dict(os.environ, **env), capture_output=True, text=True)
+                            f"--out={base}", "--fast", f"--designs={N}"] + SEED + extra, cwd=REPO, capture_output=True, text=True)
         if p.returncode: sys.exit(p.stdout[-800:] + p.stderr[-800:])
         files = [base] + [base[:-4] + f"_{k}.pdb" for k in range(2, N + 1)]
         print(f"{arm} L={L}: {N} designs in {time.time() - t:.0f} s", flush=True)
@@ -68,8 +68,7 @@ for i, (_, _, f) in enumerate(designs):
     if p.returncode: sys.exit(p.stderr[-500:])
 log = open(os.path.join(root, "server.log"), "w")
 proc = subprocess.Popen([os.path.join(REPO, "cf-ef2"), "-", f"--fold-bundle={TRUNK}", f"--esmc-bundle={TOWER}", "--fast",
-                         "--warm=96,800", f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT,
-                        env=dict(os.environ, EF2_PASSES="21"))
+                         "--warm=96,800", "--passes=21", f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
 while "serving" not in open(log.name).read():
     if proc.poll() is not None: sys.exit(open(log.name).read()[-800:])
     time.sleep(0.1)

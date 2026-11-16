@@ -19,14 +19,16 @@ The code is in `rfd4p/src/fp8.cuh`, with call sites in `trunk.cuh` (`pairReprUpd
 
 **When the FP8 paths run:**
 - the card has FP8 tensor instructions: `fp8Tensor()` in `af3/src/common.cuh`, i.e. compute capability ≥ 8.9 and
-  `LOCALFOLD_FP8` not set to 0;
+  no `--no-fp8` on the command line;
 - the run uses **`--fast`**, which gives f16 pair storage;
 - P and hidden are multiples of 16.
 
-The switches, all on by default where the card qualifies:
-- `LOCALFOLD_RFD4_FP8=0` turns off the transition;
-- `LOCALFOLD_RFD4_TRI_FP8=0` turns off the triangle (WIP branch only);
-- `LOCALFOLD_RFD4_FP8_AMAX=1` prints each transition call's max|h|.
+The switches, all on by default where the card qualifies (2026-11-16: the environment variables this handoff was written
+with became one flag; the WIP branch below still reads its own):
+- `--no-fp8` turns off the transition, with every other FP8 form the card would take (`fp8Tensor()` false; it was
+  `LOCALFOLD_RFD4_FP8=0`, which turned off the transition alone);
+- `LOCALFOLD_RFD4_TRI_FP8=0` turns off the triangle (WIP branch `archive/rfd4p-fp8-tri` only);
+- the max|h| print (`LOCALFOLD_RFD4_FP8_AMAX=1`) is deleted: step 3 below puts it back for a measurement.
 
 **Colab cards:**
 - With FP8: **L4 (sm_89)**, H100 (sm_90), RTX PRO 6000 (sm_120).
@@ -86,14 +88,15 @@ Write each result into the report section at the bottom.
      most) and much smaller than against the other form.
    - If it is the other way round on this architecture, the transition's bias would be scaled wrongly. Stop and report.
 2. **The gate, with FP8 on.**
-   - Run `python3 rfd4p/gate.py` on `main`, and again with `LOCALFOLD_RFD4_FP8=0`.
+   - Run `python3 rfd4p/gate.py` on `main`, and again with `--no-fp8` on every fold.
    - FP8 is an approximation and the sampler is chaotic, so signatures (CA-CA mean, motif RMSD) will move.
      Signature moves are expected and are not failures.
    - **What must hold in both arms:** every design is a chain, every motif is kept under 1 Å, the coverage jobs fold,
      the checks pass and the refusals refuse.
    - Treat a structural failure (not a chain, motif lost, crash, NaN) as a bug. Record which case failed.
-3. **Activation range.** Run a 512-token design with `LOCALFOLD_RFD4_FP8_AMAX=1` and record the largest max|h| in the
-   output. It must stay far below 28, which is 448 / 16. If it gets anywhere near, `H_SCALE` in `fp8.cuh` is wrong for
+3. **Activation range.** Put back the max|h| print (`transitionFp8Run`'s `amax` arm in `rfd4p/src/fp8.cuh` before
+   2026-11-16: cuBLASLt's amax of the up projection, printed a call), run a 512-token design and record the largest
+   max|h| in the output. It must stay far below 28, which is 448 / 16. If it gets anywhere near, `H_SCALE` in `fp8.cuh` is wrong for
    this card's numerics.
 4. **Speed.** Run `bash rfd4p/bench/ab.sh` with the default switch and lengths 128, 256 and 512. Report the on and
    off times per length.
@@ -118,17 +121,18 @@ Write each result into the report section at the bottom.
        sure at least one gate case of each size passes.
      - The masked-pair path (`PAIRS_ALL_LIVE` false: binders, motifs, multi-chain) is the riskiest. Note which gate
        cases take it.
-   - **(b)** Run `bash rfd4p/bench/ab.sh LOCALFOLD_RFD4_TRI_FP8`. This times the triangle with the transition on in
-       both arms.
-   - **(c)** Run `ARMVAR=LOCALFOLD_RFD4_TRI_FP8 python3 rfd4p/bench/designability.py /tmp/dsgt 256:24,128:16`, with
-       the same pass rule as B5. Run two seeds if the first is not clear-cut.
+   - **(b)** Time the triangle with the transition on in both arms: that branch's `rfd4p/bench/ab.sh` takes the
+       variable's name (`bash rfd4p/bench/ab.sh LOCALFOLD_RFD4_TRI_FP8`); on `main` the script takes the off arm's flag.
+   - **(c)** Likewise that branch's `ARMVAR=LOCALFOLD_RFD4_TRI_FP8 python3 rfd4p/bench/designability.py /tmp/dsgt
+       256:24,128:16` (on `main`, `ARMFLAG=` names a flag), with the same pass rule as B5. Run two seeds if the first
+       is not clear-cut.
    - **(d)** Report one of two outcomes:
      - **Merge candidate:** structural checks pass, designability is within noise, and the time gained is clear.
      - **Not merged:** say which of the three failed. If the triangle loses accuracy, the most likely suspects are
        the e4m3 `xNorm8` into the fused a/b/gate projection, and linear_z's input scale. Both are in
        `linearPlanes8` / `linear8`.
 7. **Optional, the same card:** `main` also carries FP8 in cf-ef2 (`transitionUpF8K`) and in the ESM-C tower GEMMs
-   (`plm`), also measured only on the GB10. `python3 ef2/gate.py` on an FP8 card, with and without `LOCALFOLD_FP8=0`,
+   (`plm`), also measured only on the GB10. `python3 ef2/gate.py` on an FP8 card, with and without `--no-fp8`,
    would give them a second card.
 
 ### Rules

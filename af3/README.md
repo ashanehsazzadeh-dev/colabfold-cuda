@@ -17,7 +17,9 @@ ranking CSV, and on request the embeddings and the distogram. 6MRR folds in 0.45
 
 ### Quick start
 
-`--help` prints every option; with no arguments the binary prints a short usage.
+`--help` prints every option; with no arguments the binary prints a short usage. `--help-testing` lists the
+rehearsal hooks and diagnostics (`--smem-limit=`, `--emulate-cc=`, `--big`, `--mem`, ...), which a fold anybody reads
+has no use for.
 
 ```
 bash build.sh af3                          # once: the binary for this GPU (and the featuriser it links)
@@ -79,7 +81,7 @@ depends on a pair's class and distance alone, so it is a table of a few rows the
 weights, added on the device after the kernels that build the pair (`af3/src/constraints.cuh`) - a job without
 constraints folds exactly as before. Measured on af3-any-model's four constraint cases
 (`fixtures/constraints/`): the features identical to its own, and each site's term against its own at
-1e-7 to 1.3e-6 (the f32 path, `LOCALFOLD_SAVE_SEAMS`). On the page they are the **Pocket** and **Contact** rows
+1e-7 to 1.3e-6 (the f32 path, `--save-seams=<dir>`). On the page they are the **Pocket** and **Contact** rows
 (`B: A9, A12, A16 @ 6`, `A41 - B1:PG @ 8`).
 
 **Crosslinks** - [af3x](https://github.com/KosinskiLab/af3x)'s `crosslinks`, as af3-any-model takes them: each pair
@@ -144,6 +146,7 @@ is the model's own.
 | `--af3-defaults` | | AlphaFold 3's own run settings: 10 recycles, 5 samples |
 | `--frames=<dir>` | | every intermediate result as it lands (below) |
 | `--save-embeddings`, `--save-distogram` | | what AlphaFold 3's flags of the same names write |
+| `--no-fp8` | | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 
 ### Output
 
@@ -412,7 +415,7 @@ tokens the 200 denoiser steps do. 2088 tokens: 11.3 s a trunk pass, 2.9 s of dif
 Memory: from 512 tokens (a pair over 128 MB) every phase - trunk, diffusion, confidence, and the
 next fold - starts from the card it had, its predecessor's scratch given back: 1044 tokens peaked
 at 21.3 GB with the trunk's 8 GB of scratch held to the end, and peaks at 14.8 GB (the trunk's
-phase) now, byte-identical and no slower. `LOCALFOLD_MEM=1` prints what is in use at each phase,
+phase) now, byte-identical and no slower. `--mem` prints what is in use at each phase,
 and the largest scratch buffers.
 
 Against AlphaFold 3 itself - af3-any-model's JAX (bf16, Triton flash attention) with DeepMind's
@@ -489,7 +492,7 @@ THE FOLD GATE COULD NOT SAY.** The gate's determined cases held under all three 
 against 2.033 beside it, templated 0.482 / 0.486, 1BRS 0.533 / 0.548, the nucleic bonds identical) and the kitchen-sink
 job moved 82.7 -> 75.0 pLDDT - but that case is CHAOTIC under these forms: switched on and off in every combination it
 read 64 to 83, best with every form on at one scale and worst with one form alone at the same scale. What ranks the
-forms is the trunk's own output: `--save-embeddings` under each arm against the all-f16 trunk (`LOCALFOLD_FP8=0`), the
+forms is the trunk's own output: `--save-embeddings` under each arm against the all-f16 trunk (`--no-fp8`), the
 final pair's relRMS (scratchpad af3bench/run_a6..a10):
 
 | pair relRMS against f16 | 261 + MSA | kitchen sink | 522 |
@@ -692,10 +695,10 @@ its own confidence head, mapped back onto residues through the layout's gathers.
 
 boltz2's denoise reads 2.5e-2 because its token transformer amplifies its input ~2.2e4x: the seams
 before it are 1.2e-6 (`transformer.act`), and the transformer fed the oracle's own input reads
-9.4e-4 (`TX_ORACLE_IN=1`; the WebGPU f32 path's whole step is 3.5e-3). The seams are compared
+9.4e-4 (`--oracle-tx-input`; the WebGPU f32 path's whole step is 3.5e-3). The seams are compared
 whenever a stage oracle (`oracle-dumps/af3-oracle-stages-<model>.json`) was exported.
 
-With `LOCALFOLD_UNREAD=1`, after a first fold `af3` lists every weight family it never read; for these models the list is
+With `--unread`, after a first fold `af3` lists every weight family it never read; for these models the list is
 only what should be there (heads not computed, alternative per-block forms, absent bonds and
 template geometry) - rf3's atom-block q/k norms and chirality term were found by it.
 
@@ -706,7 +709,7 @@ A100, 91% trunk; 524 tokens, 18 s. The T4 has no `cp.async` and 64 KB of shared 
 grid attention's flash kernel, written for Ampere, ran at **3.5-6 TFLOP/s** there: its "async" copies
 become synchronous loads that stall each warp before every tile, and its two stages (39 KB at D 32) let
 one block an SM. `flashGridHalf<..., REG = true>` - taken on any device before Ampere
-(`LOCALFOLD_FLASH_REG=0|1` to measure either form anywhere) - stages the next tile in registers while
+(`--flash-reg=0|1` to measure either form anywhere) - stages the next tile in registers while
 this one computes and stores it into a single buffer, three blocks an SM: **2.64 -> 1.23 ms at 262
 tokens, 11.9 -> 8.2 at 524**, every output identical (`--bench-grid` compares the two forms, masked and
 not: 0 of 8,786,432 differ), whole folds 3.99 -> 3.73 s and 18.1 -> 17.2. On the A100 it would be 0.245
@@ -874,7 +877,7 @@ fused output kernel holds the whole 128 x 128 weight (71 KB). It takes `fused256
 instantiated at 128 channels, which stream that weight 16 columns a stage (~35 KB), with the contraction in
 f16 into f32 where the device has no bf16 MMA (`bf16Tensor`). Measured on a Colab T4, boltz2 at 255 tokens,
 arms interleaved: the trunk 3.38-3.51 -> 3.02-3.08 s, a fold ~3.95 -> ~3.55 s (pLDDT 32.04 -> 32.05: other
-kernels, not other arithmetic in kind). Rehearsed here under `LOCALFOLD_SMEM_LIMIT=65536 --no-tri-bf16`,
+kernels, not other arithmetic in kind). Rehearsed here under `--smem-limit=65536 --no-tri-bf16`,
 where the trunk is 425.7 -> 331.6 ms. The A100 and an L4, where the 128-channel kernels fit, are unchanged.
 The 256-channel triangle (Chai-1, protenix2) takes the same kernels on a T4 too, its input kernel at 4 warps
 where 8 do not fit (byte-identical per row; the stages then outgrow the rows, so the launch sizes the larger).
@@ -901,13 +904,13 @@ are the two barriers a key tile (16%), the stores waiting on the register-staged
 load and a store there, so each copy had stalled every warp between two barriers): 65.6 -> 57.8 per thousand of the
 untouched kernels' time over boltz2's 5CAJ fold, the fold 0.8%, byte-identical. 🔴 Its `if constexpr (WQ == 1)` over
 the whole-weight loop is BRACED: CUDA 12.2 here compiled it unbraced as though the X tile's loop were inside it too,
-so the A100's rehearsal of this path (`LOCALFOLD_EMULATE_CC=75`) never loaded X and the confidence pTM came out NaN;
+so the A100's rehearsal of this path (`--emulate-cc=75`) never loaded X and the confidence pTM came out NaN;
 CUDA 13 on the T4 compiled it as written.
 ESMFold2 on a T4 ran its whole 256-channel pair track UNFUSED: `fused256Fits` asked all three of the
 8-warp kernels to fit, and none does in 64 KB. It now takes their T4 forms - the rounded input kernel, the
 output kernel's bf16 tile, and `transitionUpK` in rounds with 16-column stages (`transitionUpK<256, 16, 16,
 8>`, ~49 KB) - with its contraction in f16 where there is no bf16 MMA. Colab T4, 5CAJ: the trunk 2367/2385 ->
-1622/1647 ms (-31%), and under `LOCALFOLD_SMEM_LIMIT=65536` here it is byte-identical to the A100's fold. The
+1622/1647 ms (-31%), and under `--smem-limit=65536` here it is byte-identical to the A100's fold. The
 same transition form for the AF3 lineage measured level there (protenix2's 1083 ms against ~1100 for its
 LN, GEMM and SwiGLU passes) and is not taken.
 AlphaFold 2 on a T4 ran its triangle unfused for the same reason. `triIn256K` and `triangleOutK` take AF2's
@@ -959,7 +962,7 @@ attention's pair LayerNorm, its pair updates), boltz2's pre-MSA add and the dist
 (`layerNormPairRows`, `linearIntoPair`, `WITH_PT`), and it converts to f32 once when the trunk is done, for the
 heads, the sampler and the confidence head. The big-input paths take it too now (the blocked triangle's two pair
 kernels, in-place recycling, the chunked grid and single-track offsets, the pair parked at its own size). Measured
-for the ceiling by holding the card from a second process (`LOCALFOLD_NO_FOLD_FITS=1`), 1530 tokens: bf16 and f32
+for the ceiling by holding the card from a second process (`--no-fold-fits`), 1530 tokens: bf16 and f32
 both fold with 7.75 GB free and both fail at 7.5 - 🔴 THE MEMORY CEILING DID NOT MOVE, because what binds there is
 the template stack, which runs with the trunk's pair parked in host memory (its own 64-channel f32 activation and
 unfused triangle buffers); raising it means shrinking that stack. (Its bf16 chunk held into the next pass's
@@ -969,7 +972,7 @@ shrunk: near the card's limit (`TIGHT_STACK`) its triangles take the blocked for
 hands each update's scratch back before the next (`tri.`/`trib.`, `grid.`, `tr.`), and the embedder's
 `emb.prevln`/`emb.prevproj` and the bf16 chunks go before the stack starts. 1530 tokens now folds with **7.0 GB free in
 f32 and 6.5 in bf16** (was 7.75 both); f32 fails at 6.5 in `trib.t2`, and at 6.0 both fail in the blocked triangle
-(`trib.prod`/`trib.t2`), the next thing to shrink. On a simulated T4 (14.6 GiB, `LOCALFOLD_SMEM_LIMIT`) the template
+(`trib.prod`/`trib.t2`), the next thing to shrink. On a simulated T4 (14.6 GiB, `--smem-limit`) the template
 stack is not what binds: 3570 tokens folds in bf16 (trunk 262 s, before and after) and f32 runs out in `trib.a`;
 4080 fails in `trib.prod` either way. RMSDs on all three gates unchanged. Then three more releases on a card short of
 room: the target_feat atom encoder's buffers (`targetFeat.encoder.`, `enc.`, `apl.`, ~0.5 GB at 1530 tokens - nothing
@@ -1072,7 +1075,7 @@ level (327 -> 336 ms), so it was not taken. Fold-level timing on a T4 cannot res
   loads, the issue slots 12% used - latency-bound at two warps a scheduler (195 registers, two blocks an SM). Two
   ideas measured dead: the emulated k16's two dependent k8 halves are NOT issued back to back (`asm volatile` or
   not, ptxas interleaves them - identical schedules, 108 HMMAs a tile, none waiting on its neighbour); and the
-  register-staged form's shape, swept with `LOCALFOLD_BENCH_ONE=1 --bench-grid=N`, where 64-key tiles win the bench
+  register-staged form's shape, swept with `--bench-grid=N` (on a card without cp.async it times the register-staged forms alone), where 64-key tiles win the bench
   by 8% at 510 tokens and lose or tie in the fold (9.43/10.45/10.85 s against 9.76/11.10/10.79, and slower at 261).
   The shipped forms are the best of their family there; what would move the T4 is a different algorithm, not a knob.
 - **Research: what the T4's grid-attention flash kernel spends its time on** (2026-10-07, five Colab rounds; the
@@ -1299,7 +1302,7 @@ the first choice and padded the fused kernels' rows for nothing (68 tokens: 96^2
 
 ## Device memory: what a fold holds
 
-`LOCALFOLD_MEM=1` prints the device in use at each phase and the largest scratch buffers.
+`--mem` prints the device in use at each phase and the largest scratch buffers.
 
 - **The transformer's conditioning GEMMs are no longer precomputed over every step.** They were held
   for the schedule up to a 4 GB budget - rows x 24 blocks x 6C halves, **3.0 GB at 68 tokens x 200
@@ -1365,7 +1368,7 @@ card, 2200 folds and 2250 runs out, where 1725 was the limit before - **~2850 on
 **~4000 on a 40 GB A100** (3668 measured), and more on an 80 GB card, where time is the constraint
 (the trunk grows as the cube: ~4 minutes at 3668). 🔴 Past ~4096 tokens a pair tensor at 128
 channels is more than 2^31 elements, so any kernel indexing it with an `int` overflows; not audited.
-`LOCALFOLD_MEM=1` prints the device at every stage of the trunk; the peaks hunted here were INSIDE a
+`--mem` prints the device at every stage of the trunk; the peaks hunted here were INSIDE a
 phase (the diffusion's preparation held the conditioning pair, two normalised copies of it, the
 per-super-block logits and the 24 cached biases at once - 12.4 GB of scratch at 2096 tokens), which
 the per-phase lines alone could not show. The WebGPU page stops earlier and for a different reason:
@@ -1490,13 +1493,13 @@ of this; at 100 steps, 0. The large folds here are checked at 100 steps, which a
 🔴 **AND A COMMA IS NOT A CHAIN BREAK HERE**: `--sequence=A,B` exports one chain with an unknown residue
 between, which is why these "repeats" are one chain.
 
-`LOCALFOLD_BIG=1` runs every big-input path at any size; 6MRR through all seven AF3-lineage models agrees
+`--big` runs every big-input path at any size; 6MRR through all seven AF3-lineage models agrees
 with the ordinary paths within rounding (0.738 A for AlphaFold 3 either way).
 
 ### 🔴 And on a T4: 2,900 tokens
 
-Simulated on this A100 as a T4 sees it - `LOCALFOLD_SMEM_LIMIT=65536` (its 64 KB of shared memory, so the
-fused triangle and grid kernels step aside for the unfused ones, as they do there), `LOCALFOLD_FLASH_REG=1`
+Simulated on this A100 as a T4 sees it - `--smem-limit=65536` (its 64 KB of shared memory, so the
+fused triangle and grid kernels step aside for the unfused ones, as they do there), `--flash-reg=1`
 (its register-staged flash kernel) and a second process holding all but 14.6 GiB - a T4 folds **2,900
 tokens** (3 minutes of A100 arithmetic; clean geometry at 100 steps) where it folded 2,000 before this
 pass. What the T4's own paths needed beyond the A100's:
@@ -1550,11 +1553,11 @@ short of room (`pairStays16`) it stays bf16 and every reader takes bf16 rows: th
 bf16 transpose), the streamed diffusion preparation (each chunk widened as it is copied, from the device or from the
 parked pair), and the confidence head (its pair bf16, its blocks under `PAIR16`, its heads widening a chunk of rows).
 **The structure is byte-identical** (the diffusion reads exactly the values the widening made); the confidence head
-storing its pair in bf16 moves PAE by at most 0.12 A and pLDDT by 0.06 on 6MRR under `LOCALFOLD_BIG=1`. Every fold
+storing its pair in bf16 moves PAE by at most 0.12 A and pLDDT by 0.06 on 6MRR under `--big`. Every fold
 off the big-input path is byte-identical. Not for OpenDDE (its expander reads f32), which widens as before.
 **boltz2 takes it too**: its confidence head re-embeds the trunk's pair, whose one read is a row-wise LayerNorm, so on
 the last confidence call the re-embedding works in the trunk's own bf16 pair in place, and a bf16 copy for earlier
-samples (6MRR under `LOCALFOLD_BIG=1`: coordinates identical, PAE within 0.20 A, pLDDT 0.03). **rf3 takes it too, and its trunk is bf16 now at every size**: its grid attention's biases
+samples (6MRR under `--big`: coordinates identical, PAE within 0.20 A, pLDDT 0.03). **rf3 takes it too, and its trunk is bf16 now at every size**: its grid attention's biases
 (gating query, output projection) kept it on an f32 pair, though the unfused kernels its biased heads run take a bf16
 pair (the output bias added in f32, the sum laid in by `addGridK<PT>`); its global norm takes one as well. 6MRR 1.767
 -> 1.780 A at pLDDT 81.42 -> 81.43, 5CAJ self-templated 0.075 A both ways, the trunk 1507 -> 1430 ms at 494 tokens -
@@ -1585,7 +1588,7 @@ with heads 32 wide: its exponentials cost as much as its matrix work) - see the 
 ### 🔴 8,300 tokens on a 40 GB A100, and why not 9,200 (2026-10-15)
 
 **8,300 tokens folds on this 40 GB card, admitted by the fit check (~8,309), where ~7,900 was the line.** Found by
-folding past the check (`LOCALFOLD_NO_FOLD_FITS=1`) and reading what ran out:
+folding past the check (`--no-fold-fits`) and reading what ran out:
 
 | ran out at | what | now |
 |---|---|---|
@@ -1624,7 +1627,7 @@ The same 7,657-token fold (31 chains of 1TIM, one pass, 100 steps, this 40 GB A1
 
 pLDDT 32.76 against 32.79, CA-CA median 3.682 both, the structures 0.549 A apart over 7,657 alpha carbons (a
 single-sequence complex at pLDDT 33). Every big-input path checked against the ordinary one at 5CAJ under
-`LOCALFOLD_BIG=1` (0.003-0.005 A) and at 2,964 tokens (0.111 A, CA-CA identical). What moved:
+`--big` (0.003-0.005 A) and at 2,964 tokens (0.111 A, CA-CA identical). What moved:
 
 - **the blocked triangle on the whole form's kernels** (`triangleBlockedFused`, `RectMap`): triIn256K over the whole
   plane for b alone and over each block's rectangle for a and its gating rows, a bf16 contraction, triangleOutK over
@@ -1643,7 +1646,7 @@ latency-bound at 168 registers a thread with the L2 66% busy. At 10,000 tokens a
 
 ### Several GPUs on one fold (in progress, 2026-10-10)
 
-`./cf-af3 --gpus=N|all ...` (or `LOCALFOLD_GPUS=N`) folds one job across N GPUs: one process a GPU (multigpu.cuh - CUDA IPC
+`./cf-af3 --gpus=N|all ...` folds one job across N GPUs: one process a GPU (multigpu.cuh - CUDA IPC
 buffers, a host barrier under /dev/shm, explicit peer copies, so NVLink and plain PCIe boxes both work), each with
 the port's single-device state unchanged. **Phase 1 (this):** every rank holds the whole trunk pair; each pair
 update - both triangle multiplications (their blocked forms), row and column grid attention (their chunked forms)
@@ -1666,7 +1669,7 @@ runs on every rank. After the sampler rank 0 gathers the pair for the contacts, 
 ~34 GB at 10K tokens) and the files. Refused by name for now: chai-1, OpenDDE, `--frames`, `--recycle-tolerance`,
 `--save-embeddings`/`--save-distogram`, more than ten seed x sample runs, a padded (masked) token set in diffusion.
 
-Checked with the ranks sharing this one A100 (`LOCALFOLD_GPU_MAP=0,0`): phase 1 - 5CAJ self-templated 0.003 A from
+Checked with the ranks sharing this one A100 (`--gpu-map=0,0`): phase 1 - 5CAJ self-templated 0.003 A from
 the single-GPU fold on 2 ranks (rf3 0.008); 1TIM dimer on 3 ranks, pLDDT/pTM/ipTM identical; 6MRR boltz2 0.022 A,
 intellifold2 0.007, protenix2 0.062. Phase 2 - 5CAJ self-templated 0.009 A on 2 and 3 ranks (boltz2 0.026, protenix2
 0.002, rf3 0.004); a 59-residue query with 1,024 MSA rows 0.007 A on 2 and 3; with the diffusion sharded too the
@@ -1680,7 +1683,7 @@ head sharded by then, its time still counted in the diffusion's): 2,964 tokens -
 8.39 on 4, 6.17 on 8 (3.3x); 5,928 tokens - trunk 152.8 s against 30.5 on 8 (**5.0x**), the whole fold 169.4 against
 65.4 (2.6x); 2 GPUs ran out of memory at that size. What kept the fold at 2.6x was after
 the trunk: diffusion and confidence 14.8 s on one GPU and **23.9 on eight**, plus 11 s between them against 1.9.
-Two causes, both found here with the ranks sharing this card (`LOCALFOLD_MG_TIMES=1` makes every rank meet at named
+Two causes, both found here with the ranks sharing this card (`--mg-times` makes every rank meet at named
 points after the trunk and rank 0 print each phase): rank 0 **waited for the other ranks to exit** - their CUDA
 teardown, one after another, 0.17 s on 2 ranks and 0.42 on 4 at 741 tokens, in the fold's time - and they now leave at
 once (`mg::leave`, `_exit`) and are reaped as rank 0 itself exits; and every rank parked its **gathered whole pair** in
@@ -1690,7 +1693,7 @@ diffusion's preparation - it is freed there now. At 741 tokens the diffusion goe
 
 #### Toward N times faster on N GPUs, measured on ONE (2026-10-10)
 
-`LOCALFOLD_MG_SIMULATE=1` with `--gpus=N` runs rank 0 of N alone on this one GPU - every peer's buffer its own, a
+`--mg-simulate` with `--gpus=N` runs rank 0 of N alone on this one GPU - every peer's buffer its own, a
 peer copy a copy on the card, a fence nothing - so the fold is wrong and its TIMES are one rank's compute at the real
 shapes in the real memory (one rank of 8 on this 40 GB A100 is one rank of the rented 8 x A100 exactly). What it cannot
 see is the interconnect. Against the box: at 2,964 tokens a simulated rank of 8 computed the trunk in 3.44 s where the
@@ -1764,8 +1767,8 @@ measured fold minus it IS the interconnect's cost, size by size; `--times` the p
 the default 3 recycles and 200 steps. (Ranks SHARING one GPU - `--gpu-map=0,0`, how this box checks correctness - fence on the
 host: a fence waiting in a kernel would hold the card while the peer it waits for needs it, and two contexts on one
 card take turns by time slice - a 3-rank trunk was 14.4 s against 0.4. `LOCALFOLD_MG_DEVICE_FENCES=1` keeps them on
-the device there, to check them.) `LOCALFOLD_MG_TIMES=1` prints
-each phase past the trunk; `--profile` with `LOCALFOLD_PROF_GAPS=20` the kernels, the copies and the idle by what ended it.
+the device there, to check them.) `--mg-times` prints
+each phase past the trunk; `--profile` with `--profile-gaps=20` the kernels, the copies and the idle by what ended it.
 
 #### Measured on a second rented 8 x A100-SXM4-40GB (NVLink, NVSwitch), 2026-10-10 evening
 
@@ -1794,7 +1797,7 @@ The evening began at 2.10 / 6.13 / 32.1 s on 8 and the 10,127-token fold out of 
   live in 1 GB segments (one open for several), a buffer given back is kept mapped for the next of about its size, and
   the pool is freed only where some rank is short (collectively: multigpu.cuh, `release`, `freeIdle`).
 - **Rank skew at small sizes**: at 988 tokens ~45% of a trunk pass is ranks waiting at fences (no rank consistently
-  last); at 2,964, 3%. `LOCALFOLD_MG_FENCE_TIMES=1` reports every rank's fence waits by `--stages` stage.
+  last); at 2,964, 3%. `--mg-times` reports every rank's fence waits by `--stages` stage.
 - boltz2's confidence head is sharded now (it ran on rank 0 with the pair gathered: 24 s of a 5,928-token fold, 4.5 now),
   the encoder's trunk-pair projection is read from the rank holding each row (the 6.6 GB a rank all-gather at 10,127
   tokens is gone), and on a card short of room the template stack's buffers are given back after it (the MSA stack
@@ -1841,12 +1844,12 @@ thousand tokens, and 2 GPUs (one pair's traffic through the bridge a triangle) b
 - **`LOCALFOLD_MG_FP8_EXCHANGE=1` sends e4m3** (it widened before sending: no bytes saved, so it measured nothing).
 
 Not yet measured on a box. Even overlapped the bridge caps such a box near 2x at 3,000 tokens and ~3x at 6,000.
-`LOCALFOLD_MG_TRI_TIMES=1` prints the triangle's phases (input pass, exchange + GEMMs, product tail, output) on rank 0.
+`--mg-times` prints the triangle's phases (input pass, exchange + GEMMs, product tail, output) on rank 0.
 
 #### Exchanges by copy engines, and what holds SMs (2026-10-12, before a box)
 
 The EA1 S-layer fold on 8 x A100 80 GB (10,344 tokens) ran its trunk at 473 s a pass against 383 s for a simulated rank:
-~22 s a pass that is the interconnect's. `LOCALFOLD_MG_TIMES=1` now prints the bytes each rank sends, by kind, on the
+~22 s a pass that is the interconnect's. `--mg-times` now prints the bytes each rank sends, by kind, on the
 stream (waited on) and beside it (overlapped). One pass of EA1, simulated: **480 GB waited on** (the short-of-room
 column ring's transposes 313, the attentions' bias 79, the triangle's first operand step 78, the MSA's columns 9) and
 **859 GB beside** (the triangle's operands 547 and products 313). The exposed bytes at ~118 GB/s explain ~4 s of the
@@ -1889,7 +1892,7 @@ not measured.
 
 #### How large a fold fits 40 GB a GPU (2026-10-11, simulated ranks)
 
-The largest single-sequence AF3 fold on N x 40 GB, found on a simulated rank of N on this A100 (`LOCALFOLD_MG_SIMULATE`:
+The largest single-sequence AF3 fold on N x 40 GB, found on a simulated rank of N on this A100 (`--mg-simulate`:
 one rank's real memory, 25 steps, no recycles - a box adds what its peers' mappings take, so confirm there):
 
 | GPUs | before | then | now (later 2026-10-11) | first refused |
@@ -1926,7 +1929,7 @@ pair, so 2 GPUs took fewer tokens than 1. On a card short of room now: the chann
 a 16-channel window at a time into four buffers of 1/8 slab, `LOCALFOLD_MG_TRI_ROUNDS=1/0` forces either; 18.19 ->
 18.28 s for a simulated rank of 8 at 5,928 tokens), the template stack borrowing the trunk's z^T slab (its 64-channel f32
 slabs are the 128-channel bf16 one's size), and one product buffer where two do not fit. Each limit now falls on the
-next sub-GB buffer. With everything forced (`LOCALFOLD_BIG=1`), 5CAJ self-templated is 0.000 A from one GPU on 2 and 3
+next sub-GB buffer. With everything forced (`--big`), 5CAJ self-templated is 0.000 A from one GPU on 2 and 3
 ranks. (`--out=/dev/null` for such runs: a 13K fold's `_confidences.json` is 2.2 GB.)
 
 ### A V100 (sm_70): correct, through emulated tensor-core helpers (2026-10-10)
@@ -1935,8 +1938,8 @@ Volta has no m16n8k8/k16 MMA, no `ldmatrix`, no `tanh.approx` and no f16 `ex2`, 
 written on. Below `__CUDA_ARCH__` 750 flash.cuh computes the MMA from the fragments by warp shuffles and loads
 `ldmatrix`'s registers by shuffled addresses (both `__noinline__`: inlined into the unrolled kernels, cicc ran past
 35 minutes; called, the build is 5.4). Checked on the A100 by building `LOCALFOLD_CUDA_ARCHS=70` (the compute_70 PTX
-the driver compiles here - a V100 itself runs its own SASS, no JIT) and running with `LOCALFOLD_EMULATE_CC=70
-LOCALFOLD_SMEM_LIMIT=98304`, which makes every host-side choice a V100's (`ccOf` in common.cuh): 5CAJ self-templated
+the driver compiles here - a V100 itself runs its own SASS, no JIT) and running with `--emulate-cc=70
+--smem-limit=98304`, which makes every host-side choice a V100's (`ccOf` in common.cuh): 5CAJ self-templated
 0.171 A against the crystal, 0.009 A from the native fold; 6MRR 0.165 A from it. 🔴 It is SLOW: that trunk is 10.7 s
 against 0.47 on the same card, 80% in flashGrid2R, fusedTransitionK, triInK and gridInK - a V100 would want m8n8k4
 helpers (its own tensor-core instruction) or cuBLAS paths in place of those four. AF2 and ESMFold2 share the helpers

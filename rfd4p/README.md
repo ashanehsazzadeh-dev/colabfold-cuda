@@ -15,6 +15,11 @@ writes PDB. 🔴 **A multi-chain design comes out as more than one chain now** -
 go into chain A, which for a binder or a complex is a structure no viewer and no scorer can read
 correctly, and which no RMSD or bond check would ever have noticed.
 
+**`--no-fp8`** keeps the 16-bit forms on a card with FP8 tensor instructions (compute capability 8.9 on): the pair
+transition (and whatever else that card would take in FP8) runs as an A100 runs it. A card without FP8 takes the flag
+and changes nothing. `--help-testing` lists the process flags it shares with the other ports:
+`--big`, `--smem-limit=`, `--emulate-cc=`, `--mem` (af3/src/common.cuh, `processSettings`).
+
 **`--designs=N` is a campaign**, not a timing flag: N different proteins out of one process with
 the weights already up - 0.43 s for the first and **0.27 s each after it**. Design 1 keeps the
 featuriser's recorded noise so the trajectory gate still compares two sides that drew the same
@@ -206,7 +211,7 @@ reference). A 60-step generation, the `medium` recycle schedule, the warm design
 - **The transition's two passes are epilogues now.** `biasRelu` over [pairs, 768] and `biasAdd` over [pairs, 384] f32
   were 11% of a pair update. cuBLASLt's `RELU_BIAS` epilogue does the first inside the up projection, and where every
   pair is live the down projection accumulates straight into z with its bias (beta 1, C = D = z). 🔴 On an L4 this
-  alone equals the FP8 transition (18.01 s against 17.95 at 256 tokens with `LOCALFOLD_FP8=0`): most of what FP8
+  alone equals the FP8 transition (18.01 s against 17.95 at 256 tokens with `--no-fp8`): most of what FP8
   bought there was these two passes, which it also folds. On the RTX PRO 6000 the FP8 transition is still 9% ahead.
 - **A LayerNorm is affine a row, so `linear_z(LN(x))` is a GEMM of the RAW x and a fixup.** The contraction leaves x
   channel-major; the norm and the projection wanted it row-major, which cost a transpose and a norm, both writing
@@ -1584,7 +1589,7 @@ pinned checkpoint revision) found, and this round fixed:
   `tools/oracle/dump_rfd4p.py` does for the JS sampler. Porting fdlibm's `__ieee754_log` into
   `jsmath.h` is ~40 lines and would make the port's own sampler exact.
 
-🔴 **AND TWO BRANCHES ONLY RUN PAST 40,000 PAIRS, WHICH NO ORACLE CASE REACHES.** `LOCALFOLD_BIG`
+🔴 **AND TWO BRANCHES ONLY RUN PAST 40,000 PAIRS, WHICH NO ORACLE CASE REACHES.** `--big`
 forces the long form at any size - as `af3`'s big-input paths are forced - and the gate runs
 every oracle case both ways for exactly that reason. An untested branch that fires only on inputs
 nobody gates is how a port grows a second, wrong implementation.

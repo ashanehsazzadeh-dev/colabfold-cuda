@@ -1414,7 +1414,7 @@ inline void gridOutRaw(const half* gathered, const half* Wout, const float* ob, 
   static const bool four = [] {
     int dev, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-    size_t lim = getenv("LOCALFOLD_SMEM_LIMIT") ? smemLimit() : (size_t)perSm;
+    size_t lim = proc().smemLimit ? smemLimit() : (size_t)perSm;
     return lim >= 3 * (gridOutSmem(4, C) + 1024);
   }();
   // a part without cp.async (a T4): the weight a quarter at a time, two 4-warp blocks an SM (gridOutK's WQ)

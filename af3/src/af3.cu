@@ -401,7 +401,7 @@ static int foldMain(int argc, char** argv) {
   for (int i = 2; i < argc; ++i) if (!strcmp(argv[i], "--oracle-target-feat")) oracleTargetFeat = true;
   if (mg::WORLD > 1 && SHORT_PAIR_TIMES > 0) {    // (one room for every rank's short-of-room choices: common.cuh)
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
-    if (getenv("LOCALFOLD_MEM") && mg::RANK == 0)
+    if (proc().mem && mg::RANK == 0)
       fprintf(stderr, "  memory room for the ordinary paths %.2f GB, every rank's least\n", SHORT_PAIR_ROOM / 1e9);
   }
   // several GPUs, REPLICATED: every rank runs the whole trunk alone - nothing exchanged - then the samples and their
@@ -431,7 +431,7 @@ static int foldMain(int argc, char** argv) {
   // structural pair) beside the trunk's f32 pair and its recycled bf16 one (6 a residue pair). Measured on a 40 GB A100:
   // 1,836 residues (3,510 structural tokens) passed the trunk's own check and ran out in the refiner's triangle with
   // 29.6 GB held outside the scratch - the structural pair 18.9, the trunk's two 7.8
-  if (doFold && M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens") && !getenv("LOCALFOLD_NO_FOLD_FITS")) {
+  if (doFold && M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens") && !proc().noFoldFits) {
     const int ns = (int)M.meta("sbatch.tokens");
     const double C = M.meta("trunk.embedder.pairChannels");
     size_t f, t; deviceMemInfo(&f, &t);
@@ -478,7 +478,7 @@ static int foldMain(int argc, char** argv) {
   // built, and held into the template stack it was 3.4 GB of a simulated rank of 4's out-of-memory at 10,868 tokens)
   releaseScratch({ "targetFeat.encoder.", "enc.", "apl." });
   if (mg::WORLD > 1) {
-    // several GPUs (LOCALFOLD_GPUS, multigpu.cuh): the trunk pair in a buffer every rank can read, the pair updates'
+    // several GPUs (--gpus=N, multigpu.cuh): the trunk pair in a buffer every rank can read, the pair updates'
     // work split between them; the rest of the fold on rank 0
     if (M.flag("trunk.dialect.parallelPairformer") || M.flag("trunk.dialect.structuralTokens") || !serveDir.empty() ||
         folds != 1 || repeat != 1 || !doFold) {
@@ -551,11 +551,11 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMemsetAsync(t.prevSingle, 0, (size_t)t.n * t.Cs * 4, STREAM));
       t.pass = 0;
     }
-    // LOCALFOLD_SAVE_SEAMS=<dir> in a fold too: each seam the trunk reports as <dir>/<name>.npy, its last pass's
+    // --save-seams=<dir> in a fold too: each seam the trunk reports as <dir>/<name>.npy, its last pass's
     // (the f32 path, --recycles=0: a pass replayed as a CUDA graph reports none, and the f16 path's pair is bf16)
     std::function<void(const char*, const float*, size_t)> none = [&](const char* name, const float* d, size_t n) {
-      if (const char* dir = getenv("LOCALFOLD_SAVE_SEAMS"); dir != nullptr && !t.p16)
-        writeNpy(std::string(dir) + "/" + name + ".npy", download(d, n), { n });
+      if (!proc().saveSeams.empty() && !t.p16)
+        writeNpy(proc().saveSeams + "/" + name + ".npy", download(d, n), { n });
     };
     auto clock = [] { return std::chrono::steady_clock::now(); };
     auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -1172,7 +1172,7 @@ static int foldMain(int argc, char** argv) {
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
     if (planReport) { fflush(stdout); leverPlanReport(); }
     if (profiling) prof::stop(40);
-    if (fi == 0 && which == 0 && serveDir.empty() && getenv("LOCALFOLD_UNREAD")) unreadWeights();
+    if (fi == 0 && which == 0 && serveDir.empty() && proc().unread) unreadWeights();
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
     df.preSingle = df.preSnProj = nullptr;
@@ -1186,8 +1186,8 @@ static int foldMain(int argc, char** argv) {
     std::string tap = std::string("oracle.trunk.stages.tap.") + name;
     std::string plain = std::string("oracle.trunk.stages.") + name;
     check(name, d, n, M.has(tap) ? tap : plain);
-    // LOCALFOLD_SAVE_SEAMS=<dir>: each seam as <dir>/<name>.npy too, for an oracle too large to load here
-    if (const char* dir = getenv("LOCALFOLD_SAVE_SEAMS")) writeNpy(std::string(dir) + "/" + name + ".npy", download(d, n), { n });
+    // --save-seams=<dir>: each seam as <dir>/<name>.npy too, for an oracle too large to load here
+    if (!proc().saveSeams.empty()) writeNpy(proc().saveSeams + "/" + name + ".npy", download(d, n), { n });
   };
   std::function<void(const char*, const float*, size_t)> quiet = [](const char*, const float*, size_t) {};
   for (int it = 0; it < repeat; ++it) {
@@ -1263,6 +1263,7 @@ static int foldMain(int argc, char** argv) {
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `af3 <featurised dir> ...` and `af3 - --serve=<dir>` as before
 int main(int argc, char** argv) {
+  processSettings(argc, argv, "af3");      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: one fold across several GPUs (before any CUDA call: multigpu.cuh)
     if (world > 1)

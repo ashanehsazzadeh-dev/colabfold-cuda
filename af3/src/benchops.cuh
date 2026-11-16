@@ -96,7 +96,10 @@ inline void benchGrid(int n) {
     for (auto& v : hm) { s = s * 6364136223846793005ull + 1442695040888963407ull; v = (s >> 40) % 10 ? 1.f : 0.f; }
     CK(cudaMemcpy(mask, hm.data(), hm.size() * 4, cudaMemcpyHostToDevice)); }
   half* out2 = dallocT<half>(rows * n * Wd);
-  if (!getenv("LOCALFOLD_BENCH_ONE")) {      // (the cross-checks run cp.async forms a T4 has no room for)
+  // a card without cp.async (before Ampere: a T4 - or --flash-reg=1 rehearsing one) runs the register-staged forms
+  // alone: the cross-checks and every other arm are cp.async's
+  const bool regOnly = flashRegStaged();
+  if (!regOnly) {
   for (const float* mk : {(const float*)nullptr, (const float*)mask}) {
     flashGridHalfRun<32, 4, FA_BK, false>(qkvg, bias, stride, mk, out, n, heads, 0, rows, false, 0.17f, nullptr);
     flashGridHalfRun<32, 4, FA_BK, true>(qkvg, bias, stride, mk, out2, n, heads, 0, rows, false, 0.17f, nullptr);
@@ -201,7 +204,7 @@ inline void benchGrid(int n) {
     {"ONE w4 bk32 mt1 rr2", [&] { flashGrid2RRun<32, 4, 32, 1, 2, false, true>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
     {"ONE w2 bk64 mt1 rr2", [&] { flashGrid2RRun<32, 2, 64, 1, 2, false, true>(qkvg, bias, stride, out, n, heads, rows, 0.17f, nullptr); }},
   };
-  if (getenv("LOCALFOLD_BENCH_ONE"))           // (a T4: only the register-staged forms, the rest wanting cp.async's room)
+  if (regOnly)
     arms.erase(std::remove_if(arms.begin(), arms.end(), [](auto& a) { return a.first.rfind("ONE", 0) != 0; }), arms.end());
   std::vector<std::vector<float>> t(arms.size());
   cudaEvent_t a, b; cudaEventCreate(&a); cudaEventCreate(&b);

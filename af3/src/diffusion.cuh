@@ -1905,7 +1905,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
     copyAddBroadcastK<<<blocks((np & 3) == 0 ? (rp >> 2) : rp), 256, 0, STREAM>>>(f.enc.tokenAct, snProj, act, np, rp);
   }
   dtap("transformer.act", act, rp);
-  if (getenv("TX_ORACLE_IN") && M.has("oracle.stages.stages.transformer.act"))    // the transformer alone, on the oracle's input
+  if (proc().oracleTxInput && M.has("oracle.stages.stages.transformer.act"))    // the transformer alone, on the oracle's input
     CK(cudaMemcpyAsync(act, Fdev("oracle.stages.stages.transformer.act"), rows * perToken * 4, cudaMemcpyDeviceToDevice, STREAM));
   if (DIFF_HALF) diffusionTransformer<half>(act, cond.single, f.seqMask, n);
   else diffusionTransformer<float>(act, cond.single, f.seqMask, n);

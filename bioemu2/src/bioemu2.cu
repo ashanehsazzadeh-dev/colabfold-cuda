@@ -562,6 +562,7 @@ static int foldMain(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+  processSettings(argc, argv, "bioemu2");  // (the process's own flags, out of argv: af3/src/common.cuh)
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("bioemu2", argc, argv, foldMain);
   return foldMain(argc, argv);
 }

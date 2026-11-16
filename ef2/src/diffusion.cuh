@@ -648,7 +648,7 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   const bool shardedQ = EF2_QROWS > 0;
   if (shardedQ && !d.flashBias) { fprintf(stderr, "several GPUs: the token attention wants the flash form (--fast)\n"); exit(1); }
   const int biasRows = shardedQ ? EF2_QROWS : T;
-  if (shardedQ || BIG_FORCED || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes)) {
+  if (shardedQ || proc().big || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes)) {
     if (check) { fprintf(stderr, "the oracle check wants the whole conditioning pair\n"); exit(1); }
     for (int b = 0; b < d.tokenBlocks; ++b) {
       if (d.flashBias) {

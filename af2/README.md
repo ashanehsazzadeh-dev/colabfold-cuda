@@ -18,7 +18,9 @@ difference against the browser is the network's, never the featuriser's, and no 
 
 ### Quick start
 
-`--help` prints every option; with no arguments the binary prints a short usage.
+`--help` prints every option; with no arguments the binary prints a short usage. `--help-testing` lists the
+rehearsal hooks and diagnostics (`--smem-limit=`, `--emulate-cc=`, `--big`, `--mem`, ...), which a fold anybody reads
+has no use for.
 
 ```
 bash build.sh af2                          # once: the binary for this GPU (and the featuriser it links)
@@ -77,6 +79,7 @@ carrying any of them is refused by name rather than folded without it, and so ar
 | `--recycles=N` | 3 | N+1 passes through the network |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (the page's early stop) |
 | `--frames=<dir>` | | every pass's result as it lands (below) |
+| `--no-fp8` | | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 
 ### Output
 
@@ -268,7 +271,7 @@ it from ~1,100 residues on 40 GB with 25 GB free - 17.5 / 35.9 / 63.7 s at 1,566
 peaks 7.7 / 11.7 / 16.7 GB. Taken alone, without reserving the triangle's room, it starved the triangle
 into its blocked form at 2,610 and the fold went to 104 s. The rest of what native keeps or gives back
 by length (the embedder's chunks, stage scratch released past a 64th of the card) was measured at no
-time either way here, so it stays lean. Every lean form forced (`LOCALFOLD_BIG=1`, which also turns on
+time either way here, so it stays lean. Every lean form forced (`--big`, which also turns on
 the costly ones such as parking the residual in host memory) is 3.6 GB at 11.4 s at 1,044 against 7.2 GB
 at 6.4 s. On a smaller card the chunked forms come in by themselves where the memory runs out.
 
@@ -290,7 +293,7 @@ on, `opmOutK` reads the product where it lies instead: af3's 128 x 128 tensor-co
 stride of 32 and a chunk stride of L * 32, so that each 32-wide k chunk is one `a`) and an epilogue that adds
 (bias + 2^k y) / (1e-3 + norm) into the pair. No permuted copy, no f32 Y, no `opmAddK`. A T4 keeps cuBLAS and the permute.
 
-On a card with FP8 tensor instructions (`fp8Tensor`: compute capability 8.9 on; `LOCALFOLD_FP8=0` keeps f16) the
+On a card with FP8 tensor instructions (`fp8Tensor`: compute capability 8.9 on; `--no-fp8` keeps f16) the
 contraction itself is e4m3. Both projections are transposed to `[L*32][rows]` and padded to 16 rows (`opmToF8K`), and
 cuBLASLt's TN FP8 GEMM writes the f16 product.
 
@@ -392,7 +395,7 @@ and q/k/v/gate (one pass where a LayerNorm pass and cuBLAS's GEMM were) and `pro
 into the f32 MSA (one pass where cuBLASLt's f32-output GEMM ran a GEMM and then its epilogue over the whole MSA).
 🔴 The outer product mean's fused LN and projections (`lnGemmK`) held 128 rows at 256 channels, 67.6 KB a block, and
 a T4 allows 64: every AF2 fold with an alignment died there on a Colab T4 until it took one row tile a warp where two
-do not fit. Rehearse a new fused kernel under `LOCALFOLD_SMEM_LIMIT=65536` before a T4 round.
+do not fit. Rehearse a new fused kernel under `--smem-limit=65536` before a T4 round.
 
 Two shared input kernels were waiting on loads they could have issued earlier: `gridInK` read AF2's gate bias from
 global memory AFTER its MMAs, so the adds stalled on it (a fifth of the kernel's stall samples, Nsight Compute at 600
@@ -464,7 +467,7 @@ its rate there is not the padding).
 
 ### The MSA stack's four GEMMs on the FP8 tensor cores (2026-11-13)
 
-On a card with FP8 tensor instructions (`fp8Tensor`: compute capability 8.9 on; `LOCALFOLD_FP8=0` keeps f16) the MSA16
+On a card with FP8 tensor instructions (`fp8Tensor`: compute capability 8.9 on; `--no-fp8` keeps f16) the MSA16
 stack's row and column attention q/k/v/gate projections and the MSA transition's two layers run as e4m3 x e4m3 GEMMs
 (src/fp8msa.cuh): the LayerNorm'd rows written e4m3 at x16 (on 5CAJ's alignment an LN'd row is 0.04-0.2 typical, 6.7 at
 most, with 1% of it under 0.003 - e4m3 is normal from 2^-6), the weights once at a power-of-two scale that fills the
@@ -479,7 +482,7 @@ alignment 1.826 against 1.830, templated 0.211 against 0.218, 1BRS templated 0.2
 against 0.943), the unfolded ones (pLDDT 31-39) 0.1-0.8 A on 16-20. The earlier emulation (above, "Emulated and not
 taken") was declined for moving single-sequence folds past TF32's drift; approximations of this size are taken now.
 
-**Measured on a Colab RTX PRO 6000 (sm_120, CUDA 13).** `LOCALFOLD_FP8=0` turns off every FP8 form - the pair track's
+**Measured on a Colab RTX PRO 6000 (sm_120, CUDA 13).** `--no-fp8` turns off every FP8 form - the pair track's
 e4m3 triangle attention and contraction too - so the arms below are "all FP8" against "none"; by the kernel tables the
 MSA projections' share is ~6% of the alignment fold (the f16 q/k/v/gate GEMMs 121 -> 85 ms of a 4-pass fold, the LN
 passes writing e4m3 a little cheaper). On this card the MSA transition keeps `fusedTransitionSplit256`: its cuBLASLt
@@ -488,7 +491,7 @@ that route measured 691 ms against the fused kernel's 646. Resident server, 4 pa
 
 | | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
 |---|---:|---:|---:|---:|
-| FP8 off (`LOCALFOLD_FP8=0`) | 53.3 ms | 194.7 | 729 | 717 |
+| FP8 off (`--no-fp8`) | 53.3 ms | 194.7 | 729 | 717 |
 | FP8 on, as first built | 59.8 | 194.3 | 661 | 646 |
 | FP8 on, the triangle attention's e4m3 form from 256 residues | **46.6** | **188.1** | 661 | 646 |
 
@@ -600,7 +603,7 @@ a pass at any length. The old rule (8 passes) captured at pass 1, on the critica
 instantiate) now runs right after pass 0 is launched, while the GPU runs it; a shape the process has not folded runs
 pass 0 slowly on the host (its scratch grows), so it captures during pass 1 instead, one replay fewer. The warm-up fold
 captures and drops one graph. A100, resident server, 4 passes at 508:1024, two interleaved rounds (new = the process's
-first fold at that shape, repeat = the median of the next three), PDBs byte-identical to `AF2_NO_GRAPHS`:
+first fold at that shape, repeat = the median of the next three), PDBs byte-identical to `--no-graphs`:
 
 | | 68 res | 261 res | 522 res | 261 + 7,907-row MSA |
 |---|---:|---:|---:|---:|
@@ -712,7 +715,7 @@ Peak device memory, `--fast`: 783 residues from a single sequence **9.0 → 5.7 
 
 The chunked GEMMs round differently. A converged fold is unmoved (5CAJ 0.000 Å). An unfolded one,
 783 residues at pLDDT 34, lands somewhere else, 31.6 Å away, with pLDDT and pTM the same to four digits.
-`LOCALFOLD_MEM=1` prints what is in use after the Evoformer.
+`--mem` prints what is in use after the Evoformer.
 
 ## Gate
 
@@ -813,7 +816,7 @@ outlier its time share suggests.
 On a card short of room (`shortPair`) AlphaFold 2 takes af3's approach - each stage gives back what
 it alone used, and what is read once is taken in chunks of rows rather than held whole - and the levers
 that cost time engage only when the whole form would not fit with an eighth of the card to spare
-(`roomFor`). A fold that fits runs exactly as before (6MRR byte-identical); `LOCALFOLD_BIG=1` forces every
+(`roomFor`). A fold that fits runs exactly as before (6MRR byte-identical); `--big` forces every
 path at any size, and the whole of `tools/check-native-worker.py` passes under it.
 
 - **the recycled pair re-embedded in place**: every term of a row (the outer sum, the previous positions'
@@ -835,7 +838,7 @@ path at any size, and the whole of `tools/check-native-worker.py` passes under i
 - no CUDA graph on such a card (graphs run only at 8+ passes anyway), so a choice made from the free
   memory cannot differ between a pass and its capture.
 
-Measured single sequence, 4 passes: a simulated T4 (`LOCALFOLD_SMEM_LIMIT=65536 LOCALFOLD_FLASH_REG=1` and
+Measured single sequence, 4 passes: a simulated T4 (`--smem-limit=65536 --flash-reg=1` and
 a second process holding all but 14.6 GiB) folds **3,500 residues** in 4.8 minutes of A100 arithmetic,
 where ~1,300 was its limit; on the A100 3,144 residues peak at 34.9 GB on the whole forms (there is room
 for them). At 2,096 residues the big paths against the ordinary ones: pLDDT 20.18 / 20.17, 0.39 A apart

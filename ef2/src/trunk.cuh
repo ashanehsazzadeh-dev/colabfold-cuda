@@ -800,9 +800,9 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     // projected, into a per-channel decay of z, and runs the trunk; after the last pass the readout and the
     // coda (biohub's modeling_esmfold2.py _run_one_loop and forward)
     if (!zInitP || (!lmZ && !lmHost)) { fprintf(stderr, "the parcae recycle needs z_init and the language model's pair whole\n"); exit(1); }
-    // EF2_DETERMINISTIC=1: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from
-    // zeros), and with its LM_PAIR_DROPOUT set to 0 a fold the two can compare tensor for tensor
-    static const bool deterministic = getenv("EF2_DETERMINISTIC") != nullptr;
+    // --deterministic: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from zeros),
+    // and with its LM_PAIR_DROPOUT set to 0 a fold the two can compare tensor for tensor
+    const bool deterministic = proc().deterministic;
     const float p = deterministic ? 0.f : (float)M.meta("meta/lmDropout");
     const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
               codaBlocks = (int)M.meta("meta/codaBlocks");

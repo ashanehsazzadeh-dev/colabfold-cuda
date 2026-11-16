@@ -1908,10 +1908,10 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 }
 inline LF_TLS bool FLASH_SPLIT = true;
 // the register-staged form (see flashGridHalf's REG) where the device has no cp.async - before Ampere, a
-// T4 - unless LOCALFOLD_FLASH_REG says otherwise (0 or 1: to measure either form on any device)
+// T4 - unless --flash-reg says otherwise (0 or 1: to measure either form on any device)
 inline bool flashRegStaged() {
   static LF_TLS int v = [] {
-    if (const char* e = getenv("LOCALFOLD_FLASH_REG")) return atoi(e);
+    if (proc().flashReg >= 0) return proc().flashReg;
     return ccMajor() < 8 ? 1 : 0;
   }();
   return v != 0;

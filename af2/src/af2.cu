@@ -371,6 +371,7 @@ static LF_TLS bool RAW_CONFIDENCES = false;
 // after each pass from the second on, the RMS change of every C-alpha pair distance against the last pass,
 // over the sequence mask; the fold stops when it is strictly below this. 0 runs every pass.
 static LF_TLS double TOLERANCE = 0;
+static LF_TLS bool NO_GRAPHS = false;    // --no-graphs: every pass launched, none replayed (af3's flag)
 static double caPairChange(const std::vector<float>& a, const std::vector<float>& b, const std::vector<float>& mask, int L) {
   double sum = 0, weights = 0;
   for (int i = 0; i < L; ++i)
@@ -578,8 +579,8 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // drops one graph, so a served process's first fold does not pay the driver's first instantiate (~7.6 ms).
   // A fold at a shape the process has not folded runs pass 0 slowly on the host (its scratch grows, synchronously), so
   // nothing hides a capture there: such a fold runs pass 1 too and captures while the GPU runs THAT, one replay fewer.
-  // (Was: 8 passes and up, a capture at pass 1 measured against a cold fold.) AF2_NO_GRAPHS: none
-  bool graphs = !getenv("AF2_NO_GRAPHS") && oracle.empty() && (passes >= 2 || warm);
+  // (Was: 8 passes and up, a capture at pass 1 measured against a cold fold.) --no-graphs: none
+  bool graphs = !NO_GRAPHS && oracle.empty() && (passes >= 2 || warm);
   static LF_TLS std::array<int, 6> lastShape{};
   const std::array<int, 6> shape{ t.L, t.N, t.E, t.T, templates, (int)multimer };
   const int capturePass = warm || shape == lastShape ? 0 : 1;
@@ -864,6 +865,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
+    else if (!strcmp(argv[i], "--no-graphs")) NO_GRAPHS = true;
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
@@ -985,6 +987,7 @@ static int multiMain(int argc, char** argv) {
   finish(0);
 }
 int main(int argc, char** argv) {
+  processSettings(argc, argv, "af2");      // (the process's own flags, out of argv: common.cuh)
   if (argc > 1 && !strcmp(argv[1], "--multi")) return multiMain(argc, argv);
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af2", argc, argv, foldMain);
   return foldMain(argc, argv);

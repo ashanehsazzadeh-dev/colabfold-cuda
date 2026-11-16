@@ -1006,6 +1006,7 @@ int jobMain(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+  processSettings(argc, argv, "rfd4p");    // (the process's own flags, out of argv: af3/src/common.cuh)
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--job=", 6)) return jobMain(argc, argv);
   }

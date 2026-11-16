@@ -736,6 +736,7 @@ static const char* USAGE =
   "cf-msap --oracle=<dump dir> [--check] [--repeat=N]    tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
 int main(int argc, char** argv) {
+  processSettings(argc, argv, "msap");     // (the process's own flags, out of argv: af3/src/common.cuh)
   FAST = true;                    // (the f16 path is the port; --f32 is the reference arm)
   std::string weights, oracle, a3m, out, breaksArg; int repeats = 1, maxDepth = 512; bool embeddings = false, contactsOnly = false, pairF32Flag = false;
   float cov = 0.7f, qid = 0.15f;

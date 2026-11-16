@@ -5,7 +5,7 @@
 //      foldingTrunk, the distogram against both; the inputs embedder's s_inputs against both. Then a whole backward,
 //      timed;
 //   2. float32, --parcae=<bundle> (ESMFold2-Fast's, ESMFold2's): the parcae recycle - lmEncoder, the decay, the
-//      readout and the coda - against foldingTrunk under EF2_DETERMINISTIC on a random z_init and language-model
+//      readout and the coda - against foldingTrunk under --deterministic on a random z_init and language-model
 //      pair;
 //   3. -DGRAD_F64: the backward against central differences end to end (37 states -> shim -> z_init -> trunk ->
 //      distogram), on a small random input with truncated stacks; --parcae=<bundle> the parcae form with its
@@ -14,7 +14,7 @@
 //      head (Synthyra's) on 6MRR's vendor inputs.
 //   --confidence in float32: the head against the vendor's PAE logits and per-atom pLDDT (from its final trunk pair
 //      and coordinates) and against ef2's confidenceHead.
-//   --msa in float32: the full ESMFold2's MSA encoder against ef2's msaEncode (EF2_DETERMINISTIC: the first
+//   --msa in float32: the full ESMFold2's MSA encoder against ef2's msaEncode (--deterministic: the first
 //      1,024 rows, no column mask).
 //
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-ef2trunk grad/test_ef2trunk.cu -lcublas -lcublasLt -ldl -lcurand
@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--parcae=", 9)) parcae = argv[i] + 9;
   }
-  setenv("EF2_DETERMINISTIC", "1", 1);     // (the port's recycle: no dropout, a zero initial state)
+  processSettingsToSet().deterministic = true;     // (ef2's --deterministic: no dropout, a zero initial state)
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   g::STREAM = STREAM;
   g::init();

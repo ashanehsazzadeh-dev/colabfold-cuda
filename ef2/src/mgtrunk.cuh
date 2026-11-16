@@ -184,7 +184,7 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed = 0) {
 inline bool parkShareEf2(int T, int C) {
   const size_t bytes = (size_t)sh::storedRows(T, mg::RANK) * T * C * 2;
   size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
-  if (!BIG_FORCED && mg::everyRankHas(bytes + sh::wholeFormBytes(T, C, 2) + t / 8)) return true;
+  if (!proc().big && mg::everyRankHas(bytes + sh::wholeFormBytes(T, C, 2) + t / 8)) return true;
   shareHost(bytes);
   EF2_SHARE_HOST.bytes = EF2_ZS->bytes;
   if (bytes) CK(cudaMemcpyAsync(EF2_SHARE_HOST.p, EF2_ZS->local, bytes, cudaMemcpyDeviceToHost, STREAM));

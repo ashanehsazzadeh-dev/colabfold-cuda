@@ -67,7 +67,8 @@ static std::string writeWarmInput(int T, int A) {
 
 // one input, loaded: the whole fold. warm: the same launches on a synthetic input, nothing printed or
 // written - every weight conversion, cuBLAS plan and kernel module loaded while the real input is exported
-struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false; };
+struct Opts { std::string dir, oracle, out; uint64_t seed; SamplerSettings sampler; bool profile; bool stepsGiven = false;
+              int passes = 0; };     // (--passes=N: the trunk's passes; 0 the bundle's, meta/loops + 1, else 4)
 // --frames=DIR: the trunk's contact map (contacts-00-of-01.u8, a byte a pair) and every sampler step's
 // prediction (frame-SSSS-NNNN.pdb), written through common.cuh's AsyncTap so the fold does not wait for them
 static std::string FRAMES_DIR;
@@ -104,14 +105,8 @@ static int foldInput(const Opts& o, bool warm) {
   }
   bool profile = o.profile && !warm;
   auto say = [&](const char* fmt, auto... v) { if (!warm && mg::RANK == 0) printf(fmt, v...); };
-  // EF2_MEM: device memory in use at each phase boundary
-  auto mem = [&](const char* at) {
-    if (!warm && getenv("LOCALFOLD_MEM")) { memReport(at); return; }   // (common.cuh's, with the largest holders)
-    if (warm || !getenv("EF2_MEM")) return;
-    CK(cudaDeviceSynchronize()); size_t fr, tot; deviceMemInfo(&fr, &tot);
-    size_t held = 0; for (auto& [k, v] : SCRATCH) held += v.second;
-    printf("  memory %-22s %6.2f GB in use (scratch %.2f)\n", at, (tot - fr) / 1e9, held / 1e9);
-  };
+  // --mem: device memory in use at each phase boundary (common.cuh's report, with the largest holders)
+  auto mem = [&](const char* at) { if (!warm) memReport(at); };
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   int T = (int)M.meta("meta/tokens");
   buildBonds(T);
@@ -253,7 +248,7 @@ static int foldInput(const Opts& o, bool warm) {
   t0 = std::chrono::steady_clock::now();
   // --profile times the trunk's kernels
   if (profile) { prof::init(); prof::start(); }
-  const int passes = getenv("EF2_PASSES") ? atoi(getenv("EF2_PASSES")) : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
+  const int passes = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
   if (mg::WORLD > 1) {
     const int world = mg::WORLD;
     // (the language model's freed scratch handed back to the device first: its attention scores, 20 GB at 16,549 tokens,
@@ -333,7 +328,7 @@ static int foldInput(const Opts& o, bool warm) {
   else if (EF2_Z16) {
     // (kept on the device where there is the room for it and five pairs more beside it - the head's residual and its
     // triangle's operands, gate and product - else parked: pinning 4.5 GB was 3.1 s of a 2,964-token fold on 40 GB)
-    if (!BIG_FORCED && roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
+    if (!proc().big && roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
     else parkToHost(z, (size_t)T * T * C * 2);
   }
   mem("denoiser built");
@@ -436,7 +431,7 @@ static int foldMain(int argc, char** argv) {
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh,
   // shortPair); LOCALFOLD_SHORT_PAIR_TIMES=0 is the old 64th-of-the-card rule
   SHORT_PAIR_TIMES = getenv("LOCALFOLD_SHORT_PAIR_TIMES") ? atof(getenv("LOCALFOLD_SHORT_PAIR_TIMES")) : 18;
-  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir;
+  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
@@ -464,6 +459,10 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no-fused256")) FUSED256 = false;
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
+      passes = atoi(argv[i] + 9);
+      if (passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
+    }
     else if (samplerFlag(argv[i], sampler)) {}                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
     else if (!strncmp(argv[i], "--inputs-window=", 16)) {           // 128: biohub's (the default); 0: dense
@@ -498,7 +497,7 @@ static int foldMain(int argc, char** argv) {
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   auto tCtx = std::chrono::steady_clock::now();
-  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven};
+  Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
   // is forgotten after it. The warm fold needs only the shapes - it loads every kernel module and
@@ -548,7 +547,7 @@ static int foldMain(int argc, char** argv) {
       dropped = compactWeights(M.at("c/blocks/0/qkv/weights").seg, towerHalf);
     }
   }
-  if (getenv("EF2_STARTUP")) {
+  if (profile) {          // (--profile: the start-up's times too)
     auto now = std::chrono::steady_clock::now();
     printf("tower f32 copies dropped: %.2f GB\n", dropped / 1e9);
     printf("context %.0f ms, weights up%s %.0f ms\n", std::chrono::duration<double, std::milli>(tCtx - tStart).count(),
@@ -562,6 +561,10 @@ static int foldMain(int argc, char** argv) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) j.seed = strtoull(f.c_str() + 7, nullptr, 10);
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (!f.compare(0, 9, "--passes=")) {
+          j.passes = atoi(f.c_str() + 9);
+          if (j.passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
+        }
         else if (samplerFlag(f.c_str(), j.sampler)) {}
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
       }
@@ -594,6 +597,7 @@ static int foldMain(int argc, char** argv) {
 // the weights fetched, the input featurised in-process while the device starts, the fold (cpp/featurise/standalone.h);
 // `esmfold2 <featurised dir> ...` and `esmfold2 - --serve=<dir>` as before
 int main(int argc, char** argv) {
+  processSettings(argc, argv, "ef2");      // (the process's own flags, out of argv - before the ranks fork: common.cuh)
   {
     const int world = mg::gpusArg(argc, argv);   // --gpus=N|all: the trunk across several GPUs (before any CUDA call)
     if (world > 1)

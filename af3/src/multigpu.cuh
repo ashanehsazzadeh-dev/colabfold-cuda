@@ -117,9 +117,9 @@ inline int visibleGpus() {
   }
   return k;
 }
-// --gpus=N | --gpus=all (or LOCALFOLD_GPUS) from the command line, the flag taken out of it
+// --gpus=N | --gpus=all from the command line, the flag taken out of it
 inline int gpusArg(int& argc, char** argv) {
-  int world = getenv("LOCALFOLD_GPUS") ? atoi(getenv("LOCALFOLD_GPUS")) : 1;
+  int world = 1;
   for (int i = 1; i < argc; ++i) {
     if (strncmp(argv[i], "--gpus=", 7)) continue;
     world = !strcmp(argv[i] + 7, "all") ? visibleGpus() : atoi(argv[i] + 7);
@@ -131,13 +131,18 @@ inline int gpusArg(int& argc, char** argv) {
 // before any CUDA call: fork world - 1 ranks, choose each one's device
 inline void launch(int world) {
   WORLD = world;
+  if (world <= 1 && (proc().mgSimulate || !proc().gpuMap.empty())) {
+    fprintf(stderr, "%s is for a fold across several GPUs: give --gpus=N too\n", proc().mgSimulate ? "--mg-simulate" : "--gpu-map");
+    exit(1);
+  }
   if (world <= 1) return;
   if (world > MAX_RANKS) { fprintf(stderr, "at most %d GPUs\n", MAX_RANKS); exit(1); }
-  if (getenv("LOCALFOLD_MG_SIMULATE")) {
+  const std::vector<int>& map = proc().gpuMap;
+  if (proc().mgSimulate) {
     SIM = true;
-    fprintf(stderr, "mg: SIMULATING rank 0 of %d on one GPU (LOCALFOLD_MG_SIMULATE): times only, the fold is wrong\n", world);
+    fprintf(stderr, "mg: SIMULATING rank 0 of %d on one GPU (--mg-simulate): times only, the fold is wrong\n", world);
     setenv("LOCALFOLD_RANK", "0", 1);
-    CK(cudaSetDevice(getenv("LOCALFOLD_GPU_MAP") ? atoi(getenv("LOCALFOLD_GPU_MAP")) : 0));
+    CK(cudaSetDevice(map.empty() ? 0 : map[0]));
     return;
   }
   std::string path = "/dev/shm/localfold-mg-" + std::to_string(getpid());
@@ -160,17 +165,15 @@ inline void launch(int world) {
   setenv("LOCALFOLD_RANK", std::to_string(RANK).c_str(), 1);
   setenv("LOCALFOLD_MG_ID", runId.c_str(), 1);
   int dev = RANK;
-  if (const char* m = getenv("LOCALFOLD_GPU_MAP")) {       // "0,0" or "0,1,2,3"
-    std::vector<int> map; for (const char* s = m; *s;) { map.push_back(atoi(s)); while (*s && *s != ',') ++s; if (*s) ++s; }
-    if ((int)map.size() < world) { fprintf(stderr, "LOCALFOLD_GPU_MAP names %zu devices for %d ranks\n", map.size(), world); exit(1); }
+  if (!map.empty()) {       // --gpu-map=0,0 or 0,1,2,3
+    if ((int)map.size() < world) { fprintf(stderr, "--gpu-map names %zu devices for %d ranks\n", map.size(), world); exit(1); }
     dev = map[RANK];
     for (int a = 0; a < world; ++a) for (int b = a + 1; b < world; ++b) SHARED_DEVICE = SHARED_DEVICE || map[a] == map[b];
     if (getenv("LOCALFOLD_MG_DEVICE_FENCES")) SHARED_DEVICE = false;
   }
   CK(cudaSetDevice(dev));
   // CUDA IPC maps another GPU's memory only where the two can reach each other (NVLink, or PCIe peer-to-peer)
-  std::vector<int> devs; for (int r = 0; r < world; ++r) devs.push_back(r);
-  if (const char* mp = getenv("LOCALFOLD_GPU_MAP")) { devs.clear(); for (const char* s = mp; *s;) { devs.push_back(atoi(s)); while (*s && *s != ',') ++s; if (*s) ++s; } }
+  std::vector<int> devs = map; if (devs.empty()) for (int r = 0; r < world; ++r) devs.push_back(r);
   for (int r = 0; r < world; ++r) {
     int ok = 1;
     if (devs[r] != dev) CK(cudaDeviceCanAccessPeer(&ok, dev, devs[r]));
@@ -207,9 +210,9 @@ inline void freeIdle() {
   if (WORLD > 1) barrier();
   for (auto& g : sg) if (!g.dead && !g.live) { CK(cudaFree(g.local)); g.dead = true; }
 }
-// (LOCALFOLD_MEM: the shared segments this rank holds - named, kept in the pool, freed)
+// (--mem: the shared segments this rank holds - named, kept in the pool, freed)
 inline void segmentReport(const char* at) {
-  if (!getenv("LOCALFOLD_MEM") || RANK != 0) return;
+  if (!proc().mem || RANK != 0) return;
   size_t live = 0, idle = 0; int nl = 0, ni = 0;
   for (auto& g : segments()) if (!g.dead) { if (g.live) { live += g.size; ++nl; } else { idle += g.size; ++ni; } }
   size_t pooled = 0; for (auto& s : sharedPool()) pooled += s.bytes;
@@ -346,8 +349,7 @@ inline Shared& shared(const std::string& name, size_t bytes) {
     for (int r = 0; r < WORLD; ++r) s.peer[r] = (char*)g.peer[r] + g.used;
     g.used += want;
   }
-  static const bool diag = getenv("LOCALFOLD_MG_FENCE_TIMES") != nullptr;
-  if (diag && RANK == 0) fprintf(stderr, "  shared %-16s %9.1f MB %s seg %d\n", name.c_str(), bytes / 1e6, best >= 0 ? "(pool)" : "NEW", s.seg);
+  if (proc().mgTimes && RANK == 0) fprintf(stderr, "  shared %-16s %9.1f MB %s seg %d\n", name.c_str(), bytes / 1e6, best >= 0 ? "(pool)" : "NEW", s.seg);
   ++sg[s.seg].live;
   return m.emplace(name, s).first->second;
 }
@@ -433,7 +435,7 @@ inline void fenceByStage(const char* name);
 inline void fence() {
   if (WORLD == 1 || SIM) return;
   if (SHARED_DEVICE) { hostFence(); return; }
-  static const bool ft = getenv("LOCALFOLD_MG_FENCE_TIMES") != nullptr;
+  const bool ft = proc().mgTimes;
   if (ft && STAGES) STAGE_HOOK = fenceByStage;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (ft) CK(cudaStreamIsCapturing(STREAM, &cap));
@@ -485,11 +487,10 @@ inline void hostFence() {
   barrier();
 }
 
-// LOCALFOLD_MG_TIMES=1: every rank drained and met at named points, rank 0 printing the time since the last one (what
-// a phase costs across the ranks; the meeting itself adds a sync, so off by default)
+// --mg-times: every rank drained and met at named points, rank 0 printing the time since the last one (what a phase
+// costs across the ranks; the meeting itself adds a sync, so off by default)
 inline void tick(const char* what) {
-  static const bool on = getenv("LOCALFOLD_MG_TIMES") != nullptr;
-  if (!on) return;
+  if (!proc().mgTimes) return;
   static LF_TLS auto last = std::chrono::steady_clock::now();
   CK(cudaStreamSynchronize(STREAM));
   if (WORLD > 1) barrier();

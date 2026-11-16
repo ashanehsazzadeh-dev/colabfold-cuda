@@ -7,8 +7,9 @@
 // norm8 is the pair transition's LayerNorm written e4m3 by whatever produced it (the second triangle's gated add, or
 // layerNormIn on a short chain) - unscaled, as the triangle's FP8 operands are: a LayerNorm's output sits well inside
 // e4m3's range. Each weight is held e4m3 [out][in] (the TN layout an FP8 GEMM takes) at a per-tensor scale 448 /
-// max|W|, undone through alpha; h at H_SCALE (LOCALFOLD_RFD4_FP8_AMAX=1 prints each call's max|h|, unscaled). Where a pair is masked the residual cannot be accumulated blindly, so the down projection
-// writes f16 and a masked add follows. An approximation; LOCALFOLD_RFD4_FP8=0 keeps the f16 transition.
+// max|W|, undone through alpha; h at H_SCALE. Where a pair is masked the residual cannot be accumulated blindly, so the
+// down projection writes f16 and a masked add follows. An approximation; --no-fp8 keeps the f16 transition (with every
+// other FP8 form: fp8Tensor()).
 #pragma once
 #include <cublasLt.h>
 #include <cuda_fp8.h>
@@ -22,10 +23,7 @@ using F8 = __nv_fp8_e4m3;
 // Every pair live (the token mask all ones) - set once a design, read by the transition's in-place residual.
 inline bool PAIRS_ALL_LIVE = false;
 
-inline bool transitionFp8() {
-  static const bool on = fp8Tensor() && (!getenv("LOCALFOLD_RFD4_FP8") || atoi(getenv("LOCALFOLD_RFD4_FP8")) != 0);
-  return on;
-}
+inline bool transitionFp8() { return fp8Tensor(); }     // (--no-fp8: off with every other FP8 form)
 
 // D (m x n, column-major, ld m) = epi(alpha * A^T B + beta * C + bias); A k x m and B k x n e4m3 (ld k); C typed `ct`
 // (ld m), a separate buffer from D unless their types agree. A plan a shape, cached.
@@ -139,17 +137,8 @@ inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, si
   const W8 w1 = weight8(w1n), w2 = weight8(w2n);
   F8* h8 = scratch<F8>("rfd4p.pu.h8", rows * (size_t)hidden);
   half* cDummy = scratch<half>("rfd4p.pu.h8c", 8);     // (an e4m3 D's C must be its own buffer; beta 0 never reads it)
-  static const bool amax = getenv("LOCALFOLD_RFD4_FP8_AMAX") != nullptr;
-  float* am = amax ? scratch<float>("rfd4p.pu.amax", 1) : nullptr;
-  if (am) CK(cudaMemsetAsync(am, 0, sizeof(float), STREAM));
   lt8(hidden, (int)rows, P, w1.invS, w1.w, norm8, 0.f, cDummy, CUDA_R_16BF, h8, CUDA_R_8F_E4M3,
-      CUBLASLT_EPILOGUE_RELU_BIAS, biasAs<__nv_bfloat16>(b1n), CUDA_R_16BF, am, H_SCALE);
-  if (am) {
-    float v = 0.f;
-    CK(cudaMemcpyAsync(&v, am, sizeof v, cudaMemcpyDeviceToHost, STREAM));
-    CK(cudaStreamSynchronize(STREAM));
-    fprintf(stderr, "rfd4p fp8: %s max|h| %.3f\n", tr.c_str(), v);      // (cuBLASLt's amax: before the D scale)
-  }
+      CUBLASLT_EPILOGUE_RELU_BIAS, biasAs<__nv_bfloat16>(b1n), CUDA_R_16BF, nullptr, H_SCALE);
   const half* b2 = biasAs<half>(b2n);
   if (PAIRS_ALL_LIVE) {
     lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 1.f, z, CUDA_R_16F, z, CUDA_R_16F, CUBLASLT_EPILOGUE_BIAS, b2, CUDA_R_16F);

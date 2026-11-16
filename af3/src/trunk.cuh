@@ -450,7 +450,7 @@ constexpr double PAIR16_FIT_TIMES = 1.15;
 // added into the pair before the next block's b is read from it (4632f67 did, and folded the wrong model)
 constexpr double PAIR16_FUSED_FIT_TIMES = 1.06;
 inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
-  if (getenv("LOCALFOLD_NO_FOLD_FITS")) return true;     // (to find a ceiling by experiment)
+  if (proc().noFoldFits) return true;     // (--no-fold-fits: to find a ceiling by experiment)
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   const bool fusedTri = blockedFused(n, C) && !(C <= 256 && fp8Tensor());
@@ -1777,7 +1777,7 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // room they run in blocks of rows (a 1024-row alignment at 10761 tokens held five 5.6 GB tensors whole);
   // under LOCALFOLD_BIG a third of the rows, so a small input crosses blocks
   int Sc = shortPair("lean.msa", pairs, C) ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd))) : S;
-  if (BIG_FORCED) Sc = std::max(1, std::min(Sc, (S + 2) / 3));
+  if (proc().big) Sc = std::max(1, std::min(Sc, (S + 2) / 3));
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
   T* gate = vg + (size_t)Sc * n * Wd;

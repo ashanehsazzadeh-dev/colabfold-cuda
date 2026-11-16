@@ -27,7 +27,9 @@ same binary (`--fold-bundle=model-ef2-fast-300m-int5 --esmc-bundle=model-esmc-30
 
 ### Quick start
 
-`--help` prints every option; with no arguments the binary prints a short usage.
+`--help` prints every option; with no arguments the binary prints a short usage. `--help-testing` lists the
+rehearsal hooks and diagnostics (`--smem-limit=`, `--emulate-cc=`, `--big`, `--mem`, ...), which a fold anybody reads
+has no use for.
 
 ```
 bash build.sh ef2                          # once: the binary for this GPU (and the featuriser it links)
@@ -74,6 +76,8 @@ profile and `ef2` also runs its MSA encoder over it: `--a3m=<a.a3m>[,<b.a3m>]`, 
 | `--seed=N` | 0 | the sampler's noise (a job's `modelSeeds` are not read) |
 | `--steps=N` | 15, or 64 with a ligand or modified residue | scheduled sampler steps (15 runs 11). 🔴 Per-atom tokens - a ligand, an ion, a modified residue - are torn apart at the checkpoint's 15 and whole at 64, so a job carrying one is raised to 64 unless you set `--steps` |
 | `--frames=<dir>` | | intermediate results as they land (below) |
+| `--passes=N` | the checkpoint's (`meta/loops` + 1, else 4) | trunk passes |
+| `--no-fp8` | | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 
 ### Output
 
@@ -202,7 +206,7 @@ The alignment follows biohub's `esm` builder (prepare_input.py, paired_msa.py):
 - 10% of the non-query columns are masked, drawn from the seed, as the vendor does at inference.
 
 Rows of different chains are stacked unpaired: the vendor's taxonomy pairing is not done here.
-`EF2_DETERMINISTIC=1` turns off every random draw (z noise, LM dropout, column mask, subsample).
+`--deterministic` turns off every random draw (z noise, LM dropout, column mask, subsample).
 
 The weights are sokrypton/af3-any-model's, read as published - nothing converted, nothing stored twice: the folding
 network is `esmfold2/esmfold2.bin.zst` or `esmfold2_fast.bin.zst` (float32, blob convention 4) with its
@@ -227,7 +231,7 @@ GEMM at a time. Against the float32 exports (and the old int8 tower export, whic
 from its sequence at one seed moves 0.015 A on average (ESMFold2-Fast) and 0.004 A (ESMFold2), max 0.17 A.
 
 Measured against references:
-- ESMFold2, two passes against af3-any-model's `esmfold2` (float32, dropout off, `EF2_DETERMINISTIC=1`): the
+- ESMFold2, two passes against af3-any-model's `esmfold2` (float32, dropout off, `--deterministic`): the
   trunk's pair agrees to relRMS **1.89e-3**, the same as ESMFold2-Fast's 1.7e-3.
 - The MSA encoder at 256 rows of a real alignment, against biohub's own `MSAEncoder` fed native's z_init and
   s_inputs: **3.5e-7**. The rows and deletions are identical to the vendor's `construct_paired_msa`.
@@ -239,7 +243,7 @@ Measured against references:
 **On a T4: ESMFold2 folds up to about 1,750 tokens.** That is measured on a simulated T4 (the T4's shared-memory
 limit, plus a second process holding all but 14.6 GiB of the A100); 2,000 runs out. Two things a short card does
 that a large one does not, both decided by free memory (`roomFor`) and both bit-identical (relRMS 0 through
-`LOCALFOLD_BIG=1`):
+`--big`):
 - **the tower leaves the device after the language model.** ESM-C 6B's 6.4 GB of codes are idle until the next
   fold, which reads them back from the shards (`Model::parkResident` / `unparkResident`; 0.84 s here, from the
   page cache). Without this, 1,500 tokens ran out.
@@ -323,7 +327,7 @@ What made them pay, each measured:
   out preparing the diffusion: the conditioning pair was built whole in f32 (16 GB at that size) before each token
   block's bias was projected from it. Every step there is row-wise - [z | rel_pos], its norm, the projection, the
   two transitions, each block's norm and bias projection - so where the pair and the biases do not fit (`roomFor`,
-  or `LOCALFOLD_BIG=1`) each chunk of rows goes through all of them and into every block's bias at once. **3,952
+  or `--big`) each chunk of rows goes through all of them and into every block's bias at once. **3,952
   tokens folds** (183 s, pLDDT 64.5, 27.3 GB at the preparation); every input that fitted before takes the old path,
   byte-identical (and at 6MRR and 5CAJ the streamed one is too: one chunk). The next limit is the recycle's own
   state - `z`, the injection and the language model's pair are 256-channel f32 pairs (25 GB each at 4,940) - so
@@ -511,7 +515,7 @@ The fold's own compute is 0.09 and 0.40 s of that. The rest:
   closes stdout, and the driver releases the device after the wrapper has returned (0.14 s), as
   af3's does.
 
-`EF2_STARTUP=1` prints the context and upload times.
+`--profile` prints the context and upload times too.
 
 ## Memory
 
@@ -535,7 +539,7 @@ Peak device memory at 783 tokens (5CAJ's chain three times), `--fast`: **15.9 �
 - The weights' f16 mirror covers the folding bundle only. It used to convert ESM-C as well (1.2 GB),
   which reads only its f32 copy.
 
-`EF2_MEM=1` prints what is in use at each phase.
+`--mem` prints what is in use at each phase.
 
 ## Gate
 
@@ -577,7 +581,7 @@ I tightened its bounds once to confirm it fails.
   later blocks were copied before they had arrived, for good: 1BRS through ESMFold2 at pLDDT 28.6 and 13.2 A where
   it is 94.1 and 0.58 A, the 600M model's 5CAJ 90.7 -> 63.6 and 1TIM 90.8 -> 50.6. It looked like nondeterminism (the
   same command right one hour, wrong the next) and was found only by comparing against upstream right after its 26 GB
-  model had emptied the page cache. `LOCALFOLD_SLOW_UPLOAD_MS` makes the slow disk on demand, `test:standalone`
+  model had emptied the page cache. `--slow-upload-ms=<ms>` makes the slow disk on demand, `test:standalone`
   holds a slow upload byte-identical to a fast one, and `test/cuda-derived-caches.test.js` requires every cache of
   device weights in this port's include graph to register a forget hook. The same warm-up also parked the ESM-C tower
   under its own upload when room was short ("cannot put a model.bin on the device"); it no longer parks at all.
@@ -597,7 +601,7 @@ I tightened its bounds once to confirm it fails.
 
 Single sequences (a 161-residue protein repeated), the default passes and steps, folded until one ran out. "T4" is
 a real Colab T4 for ESMFold2 and otherwise this A100 held to a T4's memory, shared-memory limit and kernel family
-(`LOCALFOLD_SMEM_LIMIT=65536 LOCALFOLD_FLASH_REG=1 LOCALFOLD_EMULATE_CC=75`, a second process holding all but
+(`--smem-limit=65536 --flash-reg=1 --emulate-cc=75`, a second process holding all but
 14.6 GiB - and for ESMFold2's own change the binary BUILT for sm_75, which is the only way the T4's device code runs).
 
 | | T4 (15 GB) | A100 (40 GB) | what holds the limit |
@@ -615,9 +619,9 @@ and its transition's down projection goes through an f32 chunk of rows into the 
 folded and 2,800 ran out; **2,800 and 3,000 fold now**, 5CAJ lands 0.015 A from the f32 pair's fold (2.055 against
 2.053 A from its crystal, pLDDT 90.90 / 90.85), and the big-input trunk is **1.5x faster** - 1,000 residues
 51.4 -> 33.0 s - because the fused blocks it was excluded from are faster than the cuBLAS ones. An Ampere-or-newer
-card runs exactly what it ran: its folds are byte-identical, ordinary and `LOCALFOLD_BIG=1` alike.
+card runs exactly what it ran: its folds are byte-identical, ordinary and `--big` alike.
 
-🔴 **AND `LOCALFOLD_EMULATE_CC=75` ALONE DOES NOT REHEARSE THIS**: it changes the host's choices, and the device code
+🔴 **AND `--emulate-cc=75` ALONE DOES NOT REHEARSE THIS**: it changes the host's choices, and the device code
 is still the card's own build. The first two attempts died there in ways an sm_80 binary would have hidden - the
 output kernel's rectangle form refusing an f32 product, and the T4's transition writing f32 into a bf16 pair.
 `LOCALFOLD_CUDA_ARCHS=75 bash build.sh ef2` and the same environment runs the T4's device code on this card.
@@ -641,7 +645,7 @@ term comes from per-token states through a pair MLP, a block of rows at a time),
 a block at a time and adds it into z, in the stored form's block size and order: byte-identical, and
 neither z_init nor the language model's pair (two 256-channel f32 pairs) is kept. The **triangle
 multiplication goes in output blocks** (`triangleBlockedEf2`, on af3/src/triblocked.cuh, shared
-with af2) where the whole form would not fit with room to spare. `LOCALFOLD_BIG=1` forces both;
+with af2) where the whole form would not fit with room to spare. `--big` forces both;
 6MRR 1.422 A either way, and check-native-worker passes under it. A simulated T4 folds 1,600 residues.
 On the same short card the pair transition normalises a chunk of rows at a time (the whole f16 normalised
 pair was 2.95 GB at 2,400), the confidence head's last call normalises the trunk's z in place and parks its
@@ -653,7 +657,7 @@ arithmetic, byte-identical (contacts identical at 600). **A simulated T4 now fol
 not ported; at 2,800 the triangle's fixed operand (4 GB) no longer fits.
 
 **On several GPUs (`--gpus=N`, mgtrunk.cuh) 16,549 tokens fold on 8 x 40 GB** - AlphaFold 3's length there (simulated:
-one rank of 8, `LOCALFOLD_MG_SIMULATE=1`; trunk 372 s, the confidence head 26 s). Each rank holds two 17.65 GB shares of
+one rank of 8, `--mg-simulate`; trunk 372 s, the confidence head 26 s). Each rank holds two 17.65 GB shares of
 the 256-channel bf16 pair (its rows of z, and the triangle's product), so everything else had to come out of 6.8 GB:
 `token_bonds` stays on the host (`Model::hostOnly`; the kernels read each row's bonded columns, `Bonds` - its dense
 [T, T] was 1.1 GB a GPU, and a fold reading it so is byte-identical), the triangle's mask of ones is never made

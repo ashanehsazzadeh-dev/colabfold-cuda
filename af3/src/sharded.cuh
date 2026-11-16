@@ -268,7 +268,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   bool rounds = false;
   if (!F8 && !x8) {
     if (R_SET >= 0) rounds = R_SET > 0;
-    else if (BIG_FORCED) rounds = true;
+    else if (proc().big) rounds = true;
     else {
       auto it = roundsOf.find({ n, C });
       if (it == roundsOf.end()) {
@@ -290,7 +290,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
       const size_t k16 = C / 16, wins = 2 * (size_t)std::max(rows, 1) * np * k16 * sizeof(TQ) + 3 * ((k16 + mg::WORLD - 1) / mg::WORLD) * plane * 2
                        + (size_t)((rows + 15) / 16) * np * C * 2 + ((size_t)1 << 30);
       it = narrowOf.emplace(std::make_pair(n, C), mg::everyRankHas(wins) ? 16 : 32).first;
-      if (it->second == 32 && mg::RANK == 0 && getenv("LOCALFOLD_MEM")) fprintf(stderr, "  sharded triangle at %d tokens: windows of C / 32\n", n);
+      if (it->second == 32 && mg::RANK == 0 && proc().mem) fprintf(stderr, "  sharded triangle at %d tokens: windows of C / 32\n", n);
     }
     div = it->second;
   }
@@ -397,8 +397,8 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
               base, mask, lnS, lnO, wt, (__nv_fp8_e4m3*)aL - back, (__nv_fp8_e4m3*)bL - back, gate, n, np, cs, nullptr, win);
           }
         };
-        // (DIAG LOCALFOLD_MG_TRI_TIMES=1: the phases' GPU time on rank 0's stream, printed every 96 triangles)
-        static const bool tt = getenv("LOCALFOLD_MG_TRI_TIMES") != nullptr;
+        // (--mg-times: the phases' GPU time on rank 0's stream, printed every 96 triangles)
+        const bool tt = proc().mgTimes;
         static LF_TLS double acc[4] = {}; static LF_TLS int calls = 0;
         std::vector<cudaEvent_t> te;
         auto mark = [&]() { if (!tt) return; cudaEvent_t e; CK(cudaEventCreate(&e)); CK(cudaEventRecord(e, STREAM)); te.push_back(e); };

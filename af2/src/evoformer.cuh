@@ -1405,7 +1405,7 @@ inline bool af2Wide128() {
   static const bool wide128 = [] {
     int dev, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-    size_t lim = getenv("LOCALFOLD_SMEM_LIMIT") ? smemLimit() : (size_t)perSm;
+    size_t lim = proc().smemLimit ? smemLimit() : (size_t)perSm;
     return lim >= 96 * 1024 && ccMajor() >= 8;     // (an RTX PRO 6000's ~100 KB too: af3's pairtrack.cuh)
   }();
   return wide128;

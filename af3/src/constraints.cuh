@@ -25,9 +25,9 @@ __global__ void addConstraintTableK(float* pair, const float* __restrict__ index
   size_t at = p * C + c;
   pairSt<PT>(pair, at, pairLd<PT>(pair, at) + __ldg(table + (size_t)__ldg(index + p) * C + c));
 }
-// LOCALFOLD_SAVE_SEAMS=<dir>: a float buffer as <dir>/<name>.npy (a site's rows before and after its term: the term)
+// --save-seams=<dir>: a float buffer as <dir>/<name>.npy (a site's rows before and after its term: the term)
 inline void constraintSeam(const std::string& name, const float* d, size_t n) {
-  if (const char* dir = getenv("LOCALFOLD_SAVE_SEAMS")) writeNpy(std::string(dir) + "/" + name + ".npy", download(d, n), { n });
+  if (!proc().saveSeams.empty()) writeNpy(proc().saveSeams + "/" + name + ".npy", download(d, n), { n });
 }
 template <class PT = float>
 inline void addConstraintTable(float* pair, const ConstraintTable& t, size_t first, size_t end, int C,

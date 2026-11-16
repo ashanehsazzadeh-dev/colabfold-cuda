@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cerrno>
 #include <charconv>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -22,6 +23,7 @@
 #include <set>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <array>
 #include <map>
 #include <deque>
@@ -62,6 +64,106 @@ inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l
 #ifndef LF_LOG_DECLARED
 namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread = false; }
 #endif
+// ---------------------------------------------------------------- process settings
+// What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
+// port's main - before --gpus forks the ranks (each inherits them) and before anything reads one - and read through
+// proc() after it, never at static initialisation (a namespace-scope initialiser runs before main and would see the
+// defaults). Nothing changes them afterwards. --no-fp8 is a user's setting; the rest are rehearsal hooks and diagnostics,
+// listed by --help-testing rather than the help.
+struct ProcessSettings {
+  bool noFp8 = false;            // --no-fp8: no FP8 form on any card (fp8Tensor() false)
+  size_t smemLimit = 0;          // --smem-limit=<bytes>: shared memory a block, lowered to rehearse a smaller card (0: the device's)
+  int emulateCc = 0;             // --emulate-cc=<cc>: answer every host-side choice as compute capability <cc> (0: the device's)
+  int flashReg = -1;             // --flash-reg=0|1: the flash attention's register-staged form forced off or on (-1: the device's)
+  bool big = false;              // --big: every big-input path at any size
+  bool noFoldFits = false;       // --no-fold-fits: fold past af3's up-front fit check (to find a ceiling by experiment)
+  int slowUploadMs = 0;          // --slow-upload-ms=<ms>: every weight shard's upload delayed, a cold page cache on demand
+  bool mgSimulate = false;       // --mg-simulate: rank 0 of --gpus=N alone on this GPU (times only, the fold is wrong)
+  std::vector<int> gpuMap;       // --gpu-map=0,0: the device each rank of --gpus=N runs on (empty: rank r on device r)
+  bool deterministic = false;    // --deterministic (ef2): no random draw - af3-any-model's reading, for a tensor comparison
+  bool mem = false;              // --mem: device memory in use at each phase, and the largest scratch buffers
+  int profileGaps = 0;           // --profile-gaps=N: with --profile, the N longest stretches the device sat idle
+  bool unread = false;           // --unread (af3): after the first fold, every weight family it never read
+  std::string saveSeams;         // --save-seams=<dir> (af3): each seam as <dir>/<name>.npy
+  bool oracleTxInput = false;    // --oracle-tx-input (af3): the diffusion transformer run on the oracle's own input
+  bool mgTimes = false;          // --mg-times: --gpus=N's phase, fence and triangle times
+};
+inline ProcessSettings& processSettingsToSet() { static ProcessSettings s; return s; }   // (processSettings(); a test program)
+inline const ProcessSettings& proc() { return processSettingsToSet(); }
+inline const char* const TESTING_HELP = R"(TESTING (rehearsal hooks and diagnostics - not for a fold anybody reads; each is the whole process's)
+  --smem-limit=<bytes>     shared memory a block lowered to this, so the fused kernels step aside as on a smaller card
+                           (65536: a T4's)
+  --emulate-cc=<cc>        every host-side choice made as compute capability <cc> (75: a T4's; a binary built for that
+                           architecture runs its device code here)
+  --flash-reg=0|1          the flash attention's register-staged form off or on, whatever the card
+  --big                    every big-input path at any size, to check them against the ordinary ones on a small input
+  --no-fold-fits           (af3) fold past the up-front check that the input fits the card
+  --slow-upload-ms=<ms>    every weight shard's upload delayed this long: a slow disk on demand
+  --gpu-map=0,0            (af3, ef2) the device each rank of --gpus=N runs on: ranks sharing one card to test there
+  --mg-simulate            (af3, ef2) rank 0 of --gpus=N alone on this GPU: its times, and a wrong fold
+  --deterministic          (ef2) no random draw (noise, dropout, column mask, subsample): af3-any-model's reading
+  --mem                    device memory in use at each phase, and the largest scratch buffers
+  --profile-gaps=N         (with --profile) the N longest stretches the device sat idle, and the kernels either side
+  --mg-times               (af3, ef2) --gpus=N: each phase's time across the ranks, the fence waits, the triangle's phases
+  --unread                 (af3) after the first fold, every weight family it never read
+  --save-seams=<dir>       (af3) each seam as <dir>/<name>.npy
+  --oracle-tx-input        (af3) the diffusion transformer run on the oracle's own input
+)";
+// Every process flag taken out of argv (argc and argv rewritten); one a port does not take is refused by name, and a
+// value that does not parse is refused rather than read as 0. `port` is the binary's name (af3, af2, ef2, ...).
+inline void processSettings(int& argc, char** argv, const char* port) {
+  ProcessSettings& s = processSettingsToSet();
+  const std::string p = port;
+  int kept = 1;
+  for (int i = 1; i < argc; ++i) {
+    const char* a = argv[i];
+    auto value = [&](const char* name) -> const char* {
+      const size_t n = strlen(name);
+      return !strncmp(a, name, n) && a[n] == '=' ? a + n + 1 : nullptr;
+    };
+    auto number = [&](const char* v, long lo, long hi) {
+      char* end = nullptr; errno = 0;
+      const long x = strtol(v, &end, 10);
+      if (!*v || *end || errno || x < lo || x > hi) { fprintf(stderr, "%s: not a number from %ld to %ld\n", a, lo, hi); exit(1); }
+      return x;
+    };
+    auto only = [&](std::initializer_list<const char*> ports) {
+      for (const char* q : ports) if (p == q) return;
+      std::string list; for (const char* q : ports) list += (list.empty() ? "" : ", ") + std::string(q);
+      fprintf(stderr, "%s takes no %s (%s only)\n", port, a, list.c_str()); exit(1);
+    };
+    const char* v = nullptr;
+    if (!strcmp(a, "--help-testing")) { fputs(TESTING_HELP, stdout); exit(0); }
+    else if (!strcmp(a, "--no-fp8")) s.noFp8 = true;
+    else if ((v = value("--smem-limit"))) s.smemLimit = (size_t)number(v, 1, 1L << 30);
+    else if ((v = value("--emulate-cc"))) s.emulateCc = (int)number(v, 10, 1000);
+    else if ((v = value("--flash-reg"))) s.flashReg = (int)number(v, 0, 1);
+    else if (!strcmp(a, "--big")) s.big = true;
+    else if (!strcmp(a, "--no-fold-fits")) { only({"af3"}); s.noFoldFits = true; }
+    else if ((v = value("--slow-upload-ms"))) s.slowUploadMs = (int)number(v, 0, 3600000);
+    else if (!strcmp(a, "--mg-simulate")) { only({"af3", "ef2"}); s.mgSimulate = true; }
+    else if ((v = value("--gpu-map"))) {
+      only({"af3", "ef2"});
+      s.gpuMap.clear();
+      for (std::string rest = v;;) {
+        const size_t comma = rest.find(',');
+        s.gpuMap.push_back((int)number(rest.substr(0, comma).c_str(), 0, 1023));
+        if (comma == std::string::npos) break;
+        rest = rest.substr(comma + 1);
+      }
+    }
+    else if (!strcmp(a, "--deterministic")) { only({"ef2"}); s.deterministic = true; }
+    else if (!strcmp(a, "--mem")) s.mem = true;
+    else if ((v = value("--profile-gaps"))) { only({"af3", "af2", "ef2"}); s.profileGaps = (int)number(v, 0, 1000000); }
+    else if (!strcmp(a, "--mg-times")) { only({"af3", "ef2"}); s.mgTimes = true; }
+    else if (!strcmp(a, "--unread")) { only({"af3"}); s.unread = true; }
+    else if ((v = value("--save-seams"))) { only({"af3"}); if (!*v) { fprintf(stderr, "--save-seams=<dir>\n"); exit(1); } s.saveSeams = v; }
+    else if (!strcmp(a, "--oracle-tx-input")) { only({"af3"}); s.oracleTxInput = true; }
+    else argv[kept++] = argv[i];
+  }
+  argc = kept;
+  argv[argc] = nullptr;
+}
 // The named scratch comes from one stream-ordered pool that keeps what it is given back (release threshold: never):
 // a large input gives each stage's scratch back for the next, and a fresh cudaMalloc of a big buffer is not cheap
 // here - 0.9 ms at 1 GB, 37 at 2, 145 at 4 - while the pool hands the same pages to the next stage's buffers, of
@@ -1042,9 +1144,9 @@ struct Model {
     BDecode* sdt[2] = {nullptr, nullptr};
     for (int k = 0; k < 2 && !s.srcRecs.empty(); ++k) if (devMalloc(&sdt[k], std::max<size_t>(maxSrcRecs, 1) * sizeof(BDecode)) != cudaSuccess) return false;
     for (size_t fi = 0; fi < s.files.size(); ++fi) {
-      // LOCALFOLD_SLOW_UPLOAD_MS: every shard's upload delayed, the slow disk a cold page cache is, on demand - the
-      // warm-up then runs on weights still arriving, which is what forgetDerivedWeights() must undo (tools/check-standalone.py)
-      if (const char* d = getenv("LOCALFOLD_SLOW_UPLOAD_MS")) usleep((useconds_t)atoi(d) * 1000);
+      // --slow-upload-ms: every shard's upload delayed, the slow disk a cold page cache is, on demand - the warm-up
+      // then runs on weights still arriving, which is what forgetDerivedWeights() must undo (tools/check-standalone.py)
+      if (proc().slowUploadMs) usleep((useconds_t)proc().slowUploadMs * 1000);
       int k = (int)(fi & 1);
       if (fi >= 2 && cudaEventSynchronize(done[k]) != cudaSuccess) return false;     // buffer k free again
       int fd = open(shardPath(s, s.files[fi]).c_str(), O_RDONLY);
@@ -1336,7 +1438,7 @@ struct Model {
           return false;
       }
       if (cudaEventRecord(ev[b], st) != cudaSuccess) return false;
-      if (const char* d = getenv("LOCALFOLD_SLOW_UPLOAD_MS")) usleep((useconds_t)atoi(d) * 1000);   // (as in bundleUp)
+      if (proc().slowUploadMs) usleep((useconds_t)proc().slowUploadMs * 1000);   // (as in bundleUp)
     }
     bool ok = cudaStreamSynchronize(st) == cudaSuccess;
     for (int b = 0; b < NB; ++b) { lfFreeHost(stage[b]); cudaEventDestroy(ev[b]); }
@@ -1486,9 +1588,8 @@ inline void releaseScratch() {
 // was only where the pair was over 128 MB - 512 tokens at 128 channels - so a 512-token fold held its trunk's scratch
 // through the diffusion and peaked 2 GB above a 768-token one; given back always, warm folds at 68, 256 and 512 tokens
 // are the same time within 0.3%: the scratch pool hands it out again.)
-// LOCALFOLD_BIG=1: every big-input path at any size (shortPair true, roomFor false) - how they are checked
-// against the ordinary ones on an input small enough to fold both ways
-inline const bool BIG_FORCED = getenv("LOCALFOLD_BIG") != nullptr;
+// --big (proc().big): every big-input path at any size (shortPair true, roomFor false) - how they are checked against
+// the ordinary ones on an input small enough to fold both ways
 // ...and short of room. AF3 (SHORT_PAIR_TIMES, set by af3.cu): when SHORT_PAIR_TIMES times the f32 pair does not
 // fit the room this process had at its first ask - free memory, held scratch counted, a 20th of the card spare,
 // fixed then so a warm fold decides as a cold one does (and a second process holding memory moves it, which a card
@@ -1552,12 +1653,12 @@ inline bool shortPair(const char* group, size_t pairs, int C) {
   return !ordinary;
 }
 inline bool shortPairRule(size_t pairs, int C) {
-  if (BIG_FORCED) return true;
+  if (proc().big) return true;
   if (SHORT_PAIR_TIMES > 0) {
     static LF_TLS size_t own = 0;
     if (!SHORT_PAIR_ROOM && !own) {
       own = shortPairRoomHere();
-      if (getenv("LOCALFOLD_MEM")) fprintf(stderr, "  memory room for the ordinary paths %.2f GB (a pair up to %.2f GB)\n",
+      if (proc().mem) fprintf(stderr, "  memory room for the ordinary paths %.2f GB (a pair up to %.2f GB)\n",
                                            own / 1e9, own / 1e9 / SHORT_PAIR_TIMES);
     }
     const size_t room = SHORT_PAIR_ROOM ? SHORT_PAIR_ROOM : own;
@@ -1607,7 +1708,7 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
 // under any of `held` already counts toward it, since the whole form would reuse it.
 inline LF_TLS std::map<std::pair<size_t, std::string>, bool> ROOM_ANSWERED;     // (a request -> the eager answer)
 inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) {
-  if (BIG_FORCED) return false;
+  if (proc().big) return false;
   std::pair<size_t, std::string> asked{bytes, held.size() ? *held.begin() : ""};
   const void* seen[16]; int nSeen = 0;
   for (const char* p : held) {
@@ -1737,11 +1838,11 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
 }
 #include <cuda_fp8.h>
 // The device's compute capability (major * 10 + minor), which every host-side choice of kernel family reads -
-// LOCALFOLD_EMULATE_CC=<cc> answers as an older card, to rehearse its paths on this one (=70: a V100's, with the
-// binary built for compute_70 so the driver runs the sm_70 device code here; pair it with LOCALFOLD_SMEM_LIMIT)
+// --emulate-cc=<cc> answers as an older card, to rehearse its paths on this one (=70: a V100's, with the binary built
+// for compute_70 so the driver runs the sm_70 device code here; pair it with --smem-limit)
 inline int ccOf() {
   static const int cc = [] {
-    if (const char* e = getenv("LOCALFOLD_EMULATE_CC")) return atoi(e);
+    if (proc().emulateCc) return proc().emulateCc;
     int d, ma, mi; CK(cudaGetDevice(&d));
     CK(cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d)); CK(cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d));
     return ma * 10 + mi;
@@ -1749,10 +1850,12 @@ inline int ccOf() {
   return cc;
 }
 inline int ccMajor() { return ccOf() / 10; }
-// FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on; an A100 has none). LOCALFOLD_FP8=0 keeps bf16
+// FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on; an A100 has none). --no-fp8 keeps the 16-bit
+// forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
+// in every port asks this (af2's emulated one asks proc().noFp8 too)
 inline bool fp8Tensor() {
   static const bool on = [] {
-    if (getenv("LOCALFOLD_FP8") && !atoi(getenv("LOCALFOLD_FP8"))) return false;
+    if (proc().noFp8) return false;
     return ccOf() >= 89;
   }();
   return on;
@@ -1955,9 +2058,9 @@ inline void serveJobs(const std::string& dir, const char* name,
     rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
   }
 }
-// LOCALFOLD_MEM=1: device memory in use at a phase boundary, and the largest scratch buffers
+// --mem: device memory in use at a phase boundary, and the largest scratch buffers
 inline void memReport(const char* at) {
-  if (!getenv("LOCALFOLD_MEM")) return;
+  if (!proc().mem) return;
   cudaStreamCaptureStatus capturing;                 // (a recycle pass being captured: no sync there)
   CK(cudaStreamIsCapturing(STREAM, &capturing));
   if (capturing != cudaStreamCaptureStatusNone) return;
@@ -1970,7 +2073,7 @@ inline void memReport(const char* at) {
   printf("\n");
 }
 // Shared memory a block may take: the device's opt-in limit (227 KB on an A100, 64 KB on a T4),
-// lowered by LOCALFOLD_SMEM_LIMIT to rehearse a smaller device here. A fused path that would need more
+// lowered by --smem-limit to rehearse a smaller device here. A fused path that would need more
 // asks fitsSmem() and takes its unfused path; smemAttr() refuses, naming the kernel, rather than
 // letting a launch fail with "invalid argument".
 inline LF_TLS size_t SMEM_LIMIT = 0;
@@ -1979,7 +2082,7 @@ inline size_t smemLimit() {
     int dev = 0, v = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
     SMEM_LIMIT = (size_t)v;
-    if (const char* e = getenv("LOCALFOLD_SMEM_LIMIT")) SMEM_LIMIT = std::min(SMEM_LIMIT, (size_t)atol(e));
+    if (proc().smemLimit) SMEM_LIMIT = std::min(SMEM_LIMIT, proc().smemLimit);
   }
   return SMEM_LIMIT;
 }
