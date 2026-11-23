@@ -43,6 +43,22 @@ inline Structure readPdb(const std::string& text) {
     return s;
 }
 
+// PDB text as OpenMM's PDBFile writes it (AlphaFold's relaxed output): one TER a chain, positions in A to 0.001
+inline std::string writePdb(const Structure& s) {
+    std::string out; char buf[128]; int serial = 1;
+    for (const auto& ch : s.chains) {
+        for (const Residue& R : ch) for (const Atom& a : R.atoms) {
+            std::string an = a.name; if (an.size() < 4 && isalpha(an[0]) && a.element.size() < 2) an = " " + an;
+            snprintf(buf, sizeof buf, "ATOM  %5d %-4s %3s %s%5s   %8.3f%8.3f%8.3f  1.00%6.2f          %2s  \n", serial++ % 100000, an.c_str(), R.name.c_str(), R.chain.c_str(), R.id.c_str(),
+                     a.x[0] * 10, a.x[1] * 10, a.x[2] * 10, a.bfactor, a.element.c_str());
+            out += buf;
+        }
+        const Residue& L = ch.back();
+        snprintf(buf, sizeof buf, "TER   %5d      %3s %s%5s\n", serial++ % 100000, L.name.c_str(), L.chain.c_str(), L.id.c_str()); out += buf;
+    }
+    return out + "END\n";
+}
+
 // ---- the tables
 struct TermDef { char kind, next; std::vector<std::pair<int, std::string>> at; double p[3]; };   // kind: B(ond) C(onstraint) A(ngle) T(orsion); next: '*' any, 'A' not a proline, 'P' a proline
 struct AtomDef { std::string name, element, cls; double q, sig, eps, mass; };
@@ -54,6 +70,7 @@ struct Tables {
     std::map<char, std::vector<TermDef>> ssbond;         // the terms between two disulfide-bonded CYX (sides 0 and 1)
     std::vector<HydrogenDef> hydrogens;
     std::vector<ImproperDef> impropers;           // amber99sb's, in its order
+    std::map<std::string, std::vector<TermDef>> oxtSoft;   // PDBFixer's soft force field through a C-terminal residue's OXT
 };
 inline const Tables& tables() {
     static Tables T; static bool done = false;
@@ -75,8 +92,9 @@ inline const Tables& tables() {
         else if (tag == "CONS") curTerms->push_back(term(ls, 'C'));
         else if (tag == "ANGLE") curTerms->push_back(term(ls, 'A'));
         else if (tag == "TORS") curTerms->push_back(term(ls, 'T'));
+        else if (tag == "OXTSOFT") { std::string rn, k; ls >> rn >> k; T.oxtSoft[rn].push_back(term(ls, k == "BOND" ? 'B' : k == "ANGLE" ? 'A' : k == "IMPR" ? 'I' : 'T')); }
         else if (tag == "IMPR") curTerms->push_back(term(ls, 'I'));
-        else if (tag == "H") { HydrogenDef h; ls >> h.res >> h.name >> h.parent >> h.maxph >> h.variants >> h.terminal; T.hydrogens.push_back(h); }
+        else if (tag == "H") { HydrogenDef h; std::string mp; ls >> h.res >> h.name >> h.parent >> mp >> h.variants >> h.terminal; h.maxph = std::strtod(mp.c_str(), nullptr); T.hydrogens.push_back(h); }   // (maxph may be "inf")
     }
     done = true; return T;
 }
@@ -217,6 +235,37 @@ inline System buildSystem(const Structure& s) {
         else S.exceptions.push_back({i, j, 0.833333 * S.q[i] * S.q[j], 0.5 * (S.sig[i] + S.sig[j]), 0.5 * std::sqrt(S.eps[i] * S.eps[j])});
     }
     return S;
+}
+
+// a periodic torsion k (1 + cos(n phi - phase)) on atoms i j l m: its energy, its forces added to f (GROMACS's
+// formulation: phi the IUPAC dihedral)
+inline double torsionTerm(const double* x, int i, int j, int l, int m, int per, double phase, double k, double* f) {
+    auto cross = [](const double* a, const double* b, double* o) { o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0]; };
+    auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    double rij[3], rkj[3], rkl[3]; for (int q = 0; q < 3; q++) { rij[q] = x[3 * i + q] - x[3 * j + q]; rkj[q] = x[3 * l + q] - x[3 * j + q]; rkl[q] = x[3 * l + q] - x[3 * m + q]; }
+    double mv[3], nv[3]; cross(rij, rkj, mv); cross(rkj, rkl, nv);
+    const double m2 = dot(mv, mv), n2 = dot(nv, nv), rkjn = std::sqrt(dot(rkj, rkj));
+    double c = dot(mv, nv) / std::sqrt(m2 * n2); c = std::max(-1.0, std::min(1.0, c));
+    const double phi = (dot(rij, nv) < 0 ? -1.0 : 1.0) * std::acos(c);
+    const double E = k * (1 + std::cos(per * phi - phase)), dV = -k * per * std::sin(per * phi - phase);
+    const double p_ = dot(rij, rkj) / (rkjn * rkjn), q_ = dot(rkl, rkj) / (rkjn * rkjn);
+    for (int q = 0; q < 3; q++) {
+        const double fi = -dV * rkjn / m2 * mv[q], fl = dV * rkjn / n2 * nv[q];
+        f[3 * i + q] += fi; f[3 * m + q] += fl; f[3 * j + q] += -fi + p_ * fi - q_ * fl; f[3 * l + q] += -fl - p_ * fi + q_ * fl;
+    }
+    return E;
+}
+// a harmonic angle 0.5 k (theta - th0)^2 on i j l
+inline double angleTerm(const double* x, int i, int j, int l, double th0, double k, double* f) {
+    double u[3], v[3]; for (int q = 0; q < 3; q++) { u[q] = x[3 * i + q] - x[3 * j + q]; v[q] = x[3 * l + q] - x[3 * j + q]; }
+    const double ru = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), rv = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    double c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (ru * rv); c = std::max(-1.0, std::min(1.0, c));
+    const double dth = std::acos(c) - th0, s = std::max(1e-12, std::sqrt(1 - c * c)), g = -k * dth / s;
+    for (int q = 0; q < 3; q++) {
+        const double dci = (v[q] / (ru * rv) - c * u[q] / (ru * ru)), dcl = (u[q] / (ru * rv) - c * v[q] / (rv * rv));
+        f[3 * i + q] -= g * dci; f[3 * l + q] -= g * dcl; f[3 * j + q] += g * (dci + dcl);
+    }
+    return 0.5 * k * dth * dth;
 }
 
 // ---- energies (kJ/mol) and forces (kJ/mol/nm) on the host, in double: bonds, angles, torsions, nonbonded (all pairs, no

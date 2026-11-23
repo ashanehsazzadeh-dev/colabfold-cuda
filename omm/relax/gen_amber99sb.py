@@ -169,6 +169,25 @@ for name in STD + EXTRA:
         rows.append((name, state, atoms, sorted(own)))
         if cross: cys[state] = sorted(cross)
 
+# PDBFixer's soft force field (pdbfixer/soft.xml), the terms through each C-terminal residue's OXT: how addMissingAtoms
+# moves the OXT it adds (everything else fixed) - in a heavy-atom dipeptide as PDBFixer's own system is
+import pdbfixer
+SOFT = app.ForceField(os.path.join(os.path.dirname(pdbfixer.__file__), 'soft.xml'))
+oxt = []
+for name in ['ALA', 'ARG', 'ASN', 'ASP', 'CYS', 'GLN', 'GLU', 'GLY', 'HIS', 'ILE', 'LEU', 'LYS', 'MET', 'PHE', 'PRO', 'SER',
+             'THR', 'TRP', 'TYR', 'VAL']:
+    top = app.Topology(); c = top.addChain(); pos = []
+    for ri, rn in enumerate(['ALA', name]):
+        r = top.addResidue(rn, c)
+        for an, el, x in heavy(rn): top.addAtom(an, el, r); pos.append(x)
+    top.addAtom('OXT', elem.oxygen, r)
+    top.createStandardBonds()
+    sysm = SOFT.createSystem(top)
+    atoms = list(top.atoms()); ox = [a.index for a in atoms if a.name == 'OXT'][0]
+    rel = lambda i: (atoms[i].residue.index - 1, atoms[i].name)
+    for kind, idx, par in terms(top, sysm)[1]:
+        if ox in idx: oxt.append((name, kind, tuple(rel(i) for i in idx), par))
+
 # hydrogen definitions (OpenMM's hydrogens.xml, as Modeller reads them) for the protein residues
 app.Modeller._loadStandardHydrogenDefinitions()
 hyd = []
@@ -198,5 +217,7 @@ with open(OUT, 'w') as f:
         while f'periodicity{k}' in im.attrib: terms.append((im.attrib[f'periodicity{k}'], im.attrib[f'phase{k}'], im.attrib[f'k{k}'])); k += 1
         f.write('IMPDEF ' + ' '.join(c if c else '*' for c in cl) + f' {len(terms)} ' + ' '.join(' '.join(t) for t in terms) + '\n')
     for h in hyd: f.write('H %s %s %s %.10g %s %s\n' % h)
+    for name, kind, rel, par in oxt:
+        f.write('OXTSOFT ' + name + ' ' + kind + ' * ' + ' '.join(f'{d} {n}' for d, n in rel) + ' ' + ' '.join('%.10g' % p for p in par) + '\n')
     f.write(')TAB";\n')
 print(f'{len(rows)} residue variants, {sum(len(r[3]) for r in rows)} terms, {sum(len(c) for c in cys.values())} disulfide terms, {len(hyd)} hydrogen definitions -> {OUT}')
