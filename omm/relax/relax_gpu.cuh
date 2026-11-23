@@ -12,7 +12,8 @@ namespace omm_relax {
 
 #define RCK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) fail(std::string("CUDA: ") + cudaGetErrorString(e_) + " at " #x); } while (0)
 
-constexpr int EXW = 128;   // the exclusion mask's window: bit d - 1 for the pair (i, i + d), d = 1..128
+constexpr int EXW = 128;
+constexpr int RXJ = 1024;   // the others a block takes (rxNonbonded's grid is atoms / 128 x atoms / RXJ)   // the exclusion mask's window: bit d - 1 for the pair (i, i + d), d = 1..128
 
 __global__ void rxNonbonded(int n, const double* x, const float* q, const float* sig, const float* eps, const ulonglong2* exm, double* f, double* energy) {
     __shared__ double sx[128][3]; __shared__ float sq[128], ss[128], se[128];
@@ -20,13 +21,15 @@ __global__ void rxNonbonded(int n, const double* x, const float* q, const float*
     double xi[3] = {0, 0, 0}; float qi = 0, si = 0, ei = 0; ulonglong2 mi = make_ulonglong2(0, 0);
     if (i < n) { for (int m = 0; m < 3; m++) xi[m] = x[3 * i + m]; qi = q[i]; si = sig[i]; ei = eps[i]; mi = exm[i]; }
     double fx = 0, fy = 0, fz = 0, e = 0;
-    for (int j0 = 0; j0 < n; j0 += 128) {
+    // (blockIdx.y: a chunk of RXJ of the others - a few thousand atoms fill the GPU only so)
+    const int jEnd = min(n, (int)(blockIdx.y + 1) * RXJ);
+    for (int j0 = blockIdx.y * RXJ; j0 < jEnd; j0 += 128) {
         const int jl = j0 + threadIdx.x;
         __syncthreads();
-        if (jl < n) { for (int m = 0; m < 3; m++) sx[threadIdx.x][m] = x[3 * jl + m]; sq[threadIdx.x] = q[jl]; ss[threadIdx.x] = sig[jl]; se[threadIdx.x] = eps[jl]; }
+        if (jl < jEnd) { for (int m = 0; m < 3; m++) sx[threadIdx.x][m] = x[3 * jl + m]; sq[threadIdx.x] = q[jl]; ss[threadIdx.x] = sig[jl]; se[threadIdx.x] = eps[jl]; }
         __syncthreads();
         if (i >= n) continue;
-        const int jn = min(128, n - j0);
+        const int jn = min(128, jEnd - j0);
         for (int t = 0; t < jn; t++) {
             const int j = j0 + t; if (j == i) continue;
             const int d = j - i;
@@ -157,7 +160,7 @@ struct GpuSystem {
     double evaluate(const double* hx, double* force) {
         RCK(cudaMemcpyAsync(x, hx, 3 * n * 8, cudaMemcpyHostToDevice, st)); RCK(cudaMemsetAsync(f, 0, 3 * n * 8, st)); RCK(cudaMemsetAsync(energy, 0, 8, st));
         auto G = [](int m) { return (m + 127) / 128; };
-        rxNonbonded<<<G(n), 128, 0, st>>>(n, x, q, sig, eps, exm, f, energy);
+        rxNonbonded<<<dim3(G(n), (n + RXJ - 1) / RXJ), 128, 0, st>>>(n, x, q, sig, eps, exm, f, energy);
         if (np) rxPairs<<<G(np), 128, 0, st>>>(np, pairs, x, f, energy);
         if (nb) rxBonds<<<G(nb), 128, 0, st>>>(nb, bonds, x, f, energy);
         if (na) rxAngles<<<G(na), 128, 0, st>>>(na, angles, x, f, energy);

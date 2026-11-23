@@ -206,14 +206,38 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     std::vector<std::array<int, 3>> angles;   // X-O-H, an oxygen with two bonded atoms one of them a hydrogen (within its residue)
     for (int i = 0; i < na; i++) if (element[i] == "O" && nbNew[i].size() == 2 && (element[nbNew[i][0]] == "H" || element[nbNew[i][1]] == "H")) angles.push_back({nbNew[i][0], i, nbNew[i][1]});
     std::vector<int> mob; for (int i = 0; i < na; i++) if (mobile[i]) mob.push_back(i);
-    struct HData { std::vector<std::array<double, 3>>* pos; std::vector<int>* mob; std::vector<char>* mobile; std::vector<std::pair<int, int>>* hp; std::vector<std::array<int, 3>>* ang; };
-    HData hd{&pos, &mob, &mobile, &hParent, &angles};
+    // (the 1/r^4 term's pairs from a list of every atom within 1.3 nm of a hydrogen, rebuilt when a hydrogen has moved
+    // 0.15 nm since: the term itself is cut at 1 nm, as Modeller's CutoffNonPeriodic force is)
+    struct HData { std::vector<std::array<double, 3>>* pos; std::vector<int>* mob; std::vector<char>* mobile; std::vector<std::pair<int, int>>* hp; std::vector<std::array<int, 3>>* ang;
+                   std::vector<std::pair<int, int>> pairs; std::vector<double> built; std::function<void(HData&, const double*)> buildPairs; };
+    HData hd{&pos, &mob, &mobile, &hParent, &angles, {}, {}, {}};
+    auto buildPairs = [](HData& D, const double* x) {
+        auto& P = *D.pos; const int na = P.size(); D.pairs.clear(); D.built.assign(x, x + 3 * na);
+        double lo[3] = {1e30, 1e30, 1e30}; for (int i = 0; i < na; i++) for (int m = 0; m < 3; m++) lo[m] = std::min(lo[m], x[3 * i + m]);
+        const double w = 1.3; std::map<std::array<int, 3>, std::vector<int>> cells;
+        auto cell = [&](int i) { return std::array<int, 3>{(int)((x[3 * i] - lo[0]) / w), (int)((x[3 * i + 1] - lo[1]) / w), (int)((x[3 * i + 2] - lo[2]) / w)}; };
+        for (int i = 0; i < na; i++) cells[cell(i)].push_back(i);
+        for (int i : *D.mob) {
+            const auto c = cell(i);
+            for (int a = -1; a <= 1; a++) for (int b = -1; b <= 1; b++) for (int e = -1; e <= 1; e++) {
+                auto it = cells.find({c[0] + a, c[1] + b, c[2] + e}); if (it == cells.end()) continue;
+                for (int j : it->second) {
+                    if (j == i || ((*D.mobile)[j] && j < i)) continue;
+                    double r2 = 0; for (int m = 0; m < 3; m++) r2 += (x[3 * i + m] - x[3 * j + m]) * (x[3 * i + m] - x[3 * j + m]);
+                    if (r2 < w * w) D.pairs.push_back({i, j});
+                }
+            }
+        }
+    };
+    hd.buildPairs = buildPairs;
     auto energy = [](void* inst, const lbfgsfloatval_t* x, lbfgsfloatval_t* g, const int n, const lbfgsfloatval_t) -> lbfgsfloatval_t {
         HData& D = *(HData*)inst; auto& P = *D.pos; const int na = P.size();
         std::vector<double> xx(x, x + n), gg(n, 0.0); double E = 0;
         // 100/(r/0.1)^4 within 1 nm, every pair with a hydrogen that moves (a fixed pair is a constant)
-        for (int i : *D.mob) for (int j = 0; j < na; j++) {
-            if (j == i || ((*D.mobile)[j] && j < i)) continue;
+        bool stale = D.built.empty();
+        if (!stale) for (int i : *D.mob) { double r2 = 0; for (int m = 0; m < 3; m++) r2 += (x[3 * i + m] - D.built[3 * i + m]) * (x[3 * i + m] - D.built[3 * i + m]); if (r2 > 0.15 * 0.15) { stale = true; break; } }
+        if (stale) D.buildPairs(D, x);
+        for (auto [i, j] : D.pairs) {
             double d[3], r2 = 0; for (int m = 0; m < 3; m++) { d[m] = xx[3 * i + m] - xx[3 * j + m]; r2 += d[m] * d[m]; }
             if (r2 >= 1.0) continue;
             const double s = 0.01 / r2, e = 100 * s * s; E += e;
