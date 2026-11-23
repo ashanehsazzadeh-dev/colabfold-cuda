@@ -242,3 +242,27 @@ kernel alone was 32 / 115 us); four lanes a constraint cluster in the integrator
    short-range LJ + ESP pair kernel with its neighbour list; held to `ref/esp.py` and to stock OpenMM.
 3. The OpenMM plugin: a drop-in for `NonbondedForce` (and the integrator, where cuPotential's Apache-2.0 code can
    be taken with attribution).
+
+## Beyond the two systems (2026-11-23, later)
+
+Same sitting, interleaved, ns/day on the A100 (omm / cuPotential). The two systems everything above was tuned on, plus
+OpenMM benchmark.py's own set - its `amber20-dhfr` (JAC: the Amber20 suite's prmtop, 6.16 nm box) and its protocol,
+4 fs with hydrogen mass 1.5 amu (`tools/systems.py` builds every system for both the exporter and the harness):
+
+| system | protocol | omm | cuPotential |
+|---|---|---:|---:|
+| DHFR (amber14) | 2 fs | **1712** | 1429-1478 |
+| ApoA1 | 2 fs | **526** | 519-525 |
+| JAC (Amber20 prmtop) | 2 fs | **1596** | 1381-1421 |
+| DHFR | 4 fs, H 1.5 amu | 2636 | **2856-2900** |
+| JAC | 4 fs, H 1.5 amu | 2681 | **2815-2820** |
+| ApoA1 | 4 fs, H 1.5 amu | 830 (952 at skins 0.15 / 0.2 nm) | **1048** |
+
+**The 4 fs protocol loses**: the skins were tuned at 2 fs, and at 4 fs the list is rebuilt every ~2 steps (best skins
+there 0.15 / 0.2: every 4.9 steps, still 9% behind). A skin chosen for one time step is overfitting, and the rebuild's
+cost (~240 us on ApoA1) is the gap. **Cellulose (409k atoms) and STMV (1.07M) do not run**: their boxes are orthorhombic
+and omm takes a cube only.
+
+Also measured and not taken: the mesh stream at high priority (no change: the pairs slow by what the mesh gains); the
+relist's branch captured before the mesh (2.6 us slower); the list kernels on a grid sized to the device, looping over
+groups (11 us slower: the early exits were not the cost); every integrator load hoisted to the start (12 us slower).

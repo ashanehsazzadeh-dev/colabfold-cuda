@@ -2,6 +2,8 @@
 
   run omm/bench_openmm.py --system=dhfr|apoa1 --arm=stock|cupo|cupo-pme --check     force error vs a tight PME reference
   run omm/bench_openmm.py --system=dhfr --arm=stock --steps=5000                      ns/day, NVT, 2 fs, HBonds, mixed
+  run omm/bench_openmm.py --system=stmv --amber-suite=<dir> --hmass=1.5 --dt=4 ...    OpenMM benchmark.py's protocol
+(the systems: tools/systems.py)
 """
 import argparse, time, sys, os
 import numpy as np
@@ -11,15 +13,15 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--arm', default='stock')
 ap.add_argument('--steps', type=int, default=0); ap.add_argument('--check', action='store_true')
 ap.add_argument('--npt', action='store_true'); ap.add_argument('--profile', action='store_true'); ap.add_argument('--cutoff', type=float, default=0.9)
+ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass, amu')
+ap.add_argument('--amber-suite', default=None)
 a = ap.parse_args()
-
-D = os.path.join(sys.prefix, 'share/openmm/examples/benchmarks')
-pdb = app.PDBFile(os.path.join(D, {'dhfr': '5dfr_solv-cube_equil.pdb', 'apoa1': 'apoa1.pdb'}[a.system]))
-ff = app.ForceField('amber14-all.xml', 'amber14/tip3p.xml')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
+import systems
+_, POS, _ = systems.make(a.system, a.cutoff, 5e-4, a.hmass, a.amber_suite)
 
 def make(tol):
-    s = ff.createSystem(pdb.topology, nonbondedMethod=app.PME, nonbondedCutoff=a.cutoff*u.nanometer,
-                        constraints=app.HBonds, ewaldErrorTolerance=tol)
+    s = systems.make(a.system, a.cutoff, tol, a.hmass, a.amber_suite)[0]
     for f in s.getForces():
         if isinstance(f, mm.NonbondedForce): f.setUseDispersionCorrection(True)
     if a.npt: s.addForce(mm.MonteCarloBarostat(1*u.bar, 300*u.kelvin))
@@ -27,7 +29,7 @@ def make(tol):
 
 def arm(s, name):
     if name == 'stock':
-        return s, mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, 0.002*u.picoseconds)
+        return s, mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
     import nv_openmm_plugin as nv
     i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
     src.setPMEParameters(0, 0, 0, 0)
@@ -37,11 +39,11 @@ def arm(s, name):
     if a.npt:
         j = [k for k, g in enumerate(s.getForces()) if isinstance(g, mm.MonteCarloBarostat)][0]
         s.removeForce(j); s.addForce(nv.MonteCarloBarostat(1*u.bar, 300*u.kelvin))
-    return s, nv.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, 0.002*u.picoseconds)
+    return s, nv.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
 
 CUDA = mm.Platform.getPlatformByName('CUDA')
 def ctx(s, integ, prec='mixed'):
-    c = mm.Context(s, integ, CUDA, {'Precision': prec}); c.setPositions(pdb.positions); return c
+    c = mm.Context(s, integ, CUDA, {'Precision': prec}); c.setPositions(POS); return c
 
 def forces(c):
     st = c.getState(getForces=True, getEnergy=True)
@@ -64,4 +66,4 @@ if a.steps:
         import ctypes; rt = ctypes.CDLL('libcudart.so.13'); rt.cudaProfilerStart()
     t = time.perf_counter(); integ.step(a.steps); c.getState(getEnergy=True); dt = time.perf_counter() - t
     if a.profile: rt.cudaProfilerStop()
-    print(f'  {a.steps} steps {dt:.2f} s  ->  {a.steps*0.002e-3/dt*86400:.1f} ns/day')
+    print(f'  {a.steps} steps {dt:.2f} s  ->  {a.steps*a.dt*1e-6/dt*86400:.1f} ns/day')

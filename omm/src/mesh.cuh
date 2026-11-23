@@ -50,7 +50,7 @@ __device__ __forceinline__ int wrapIndex(int m) { int n = MC.n; m += m < 0 ? n :
 // line); the tile is added into the mesh once, z contiguous (coalesced). Atoms are staged SPCH at a time. Groups of 2 x 2
 // columns (fewer, bigger tiles) were 2 us slower a step, 3 x 3 slower still.
 constexpr int SPCH = 256;
-constexpr float TILE_FIX = 16777216.f;   // the tile in fixed point, 2^-24: shared-memory float atomics are a compare-and-swap loop on sm_80
+constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
 template <int P>
 __global__ void __launch_bounds__(256) spreadTile(int ncol, int cg, int TW, const int* colPadStart, const int* colPadEnd,
                                                   const float4* spos, const int* slotAtom, float* grid, int* overflow) {

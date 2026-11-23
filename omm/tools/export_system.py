@@ -1,6 +1,7 @@
 """Export an OpenMM system's NonbondedForce to omm's flat binary, with OpenMM's own nonbonded forces as reference.
 
-  run omm/tools/export_system.py --system=dhfr|apoa1 --out=<file.ommsys>
+  run omm/tools/export_system.py --system=dhfr|apoa1|jac|cellulose|stmv --out=<file.ommsys> [--hmass=1.5] [--amber-suite=<dir>]
+(the systems: tools/systems.py)
 
 Layout (little endian):
   int32 magic 0x4f4d4d31 ('OMM1'), int32 N, int32 nexc
@@ -24,12 +25,12 @@ import openmm as mm, openmm.app as app, openmm.unit as u
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--out', required=True)
 ap.add_argument('--cutoff', type=float, default=0.9)
+ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass (amu), repartitioned from the heavy atom')
+ap.add_argument('--amber-suite', default=None, help='the extracted Amber20 benchmark suite (jac, cellulose, stmv)')
 a = ap.parse_args()
-D = os.path.join(sys.prefix, 'share/openmm/examples/benchmarks')
-pdb = app.PDBFile(os.path.join(D, {'dhfr': '5dfr_solv-cube_equil.pdb', 'apoa1': 'apoa1.pdb'}[a.system]))
-ff = app.ForceField('amber14-all.xml', 'amber14/tip3p.xml')
-s = ff.createSystem(pdb.topology, nonbondedMethod=app.PME, nonbondedCutoff=a.cutoff*u.nanometer,
-                    constraints=app.HBonds, ewaldErrorTolerance=1e-6)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import systems
+s, positions, _ = systems.make(a.system, a.cutoff, 1e-6, a.hmass, a.amber_suite)
 nb = [f for f in s.getForces() if isinstance(f, mm.NonbondedForce)][0]
 nb.setUseDispersionCorrection(False)
 assert not nb.getUseSwitchingFunction()
@@ -46,9 +47,9 @@ for k in range(E):
     ei[k], ej[k] = i, j; eqq[k] = qq.value_in_unit(u.elementary_charge**2)
     es[k] = sg.value_in_unit(u.nanometer); ee[k] = ep.value_in_unit(u.kilojoule_per_mole)
 box = np.array([v[k].value_in_unit(u.nanometer) for k, v in enumerate(s.getDefaultPeriodicBoxVectors())])
-pos = np.array(pdb.positions.value_in_unit(u.nanometer))
+pos = np.array(positions.value_in_unit(u.nanometer))
 c = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName('CUDA'), {'Precision': 'double'})
-c.setPositions(pdb.positions)
+c.setPositions(positions)
 st = c.getState(getForces=True, getEnergy=True, groups={1})
 F = st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole/u.nanometer)
 En = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
