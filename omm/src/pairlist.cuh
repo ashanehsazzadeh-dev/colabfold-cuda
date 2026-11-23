@@ -313,6 +313,102 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     if (l == 0) { llen[g] = min(count, LCAP); if (count > LCAP) atomicMax(overflow, count); }
 }
 
+// Overflow atoms. The list holds every pair within the cutoff while each atom is within its half skin of where it was at
+// the build (d_i <= h_i): the pair's reach was rc + h_i + h_j. On a million atoms the fastest few pass their half skin
+// every ~3 steps and a whole rebuild followed. Instead the integrator lists the atoms past it (flags[1] of them, from
+// flags[2]; past EXCAP it raises the rebuild flag, flags[0]); for one step they are taken out of the pair kernel (the sign
+// of their slj.x flipped: their charge and LJ read as zero there) and their pairs computed here directly, a warp an atom,
+// from the columns. Every pair without such an atom still meets the list's condition. A step that relists has none.
+constexpr int EXCAP = 1024;   // the most overflow atoms a step can hold (the cap in use, chosen by timing, is at most this)
+__global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* slj) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x, count = flags[1];
+    if (flags[0] || count > cap || t >= count) return;
+    float2* p = slj + inv[flags[2 + t]];
+    p->x = __uint_as_float(__float_as_uint(p->x) ^ 0x80000000u);
+}
+__global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, int ncx, int ncy, float colwx, float colwy,
+        const unsigned* driftBits, const unsigned* maxHz, const float* sortZ, const int* zbin, const int* colPadStart,
+        const int* colPadEnd, const float4* spos, const float2* slj, const int* slotAtom, const int* inv,
+        const int* exStart, const int* exList, float4* force) {
+    const int count = flags[1];
+    __shared__ int rEnd[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
+    const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, l = threadIdx.x & 31, wl = threadIdx.x >> 5;
+    if (flags[0] || count > cap || w >= count) return;
+    const int i = flags[2 + w], si = inv[i];
+    const float4 c = spos[si]; const float qi = c.w * PC.k_coul; const float2 li = slj[si];
+    const float sgi = fabsf(li.x);                       // (its sign is the overflow mark)
+    const int e0 = exStart[i], e1 = exStart[i + 1];
+    const float slack = __uint_as_float(*driftBits), rc = PC.rc;
+    const int mx = min((int)ceilf((rc + slack) / colwx) + 1, (ncx - 1) / 2), my = min((int)ceilf((rc + slack) / colwy) + 1, (ncy - 1) / 2);
+    const int ccx = min(ncx - 1, max(0, (int)(c.x / colwx))), ccy = min(ncy - 1, max(0, (int)(c.y / colwy)));
+    const int sidey = 2 * my + 1, ncand = (2 * mx + 1) * sidey;
+    const float zreach = rc + __uint_as_float(*maxHz) + slack;
+    float fx = 0.f, fy = 0.f, fz = 0.f;
+    for (int c0 = 0; c0 < ncand; c0 += 32) {
+        const int ci = c0 + l;
+        int q0 = 0, q1 = 0, r0 = 0, r1 = 0;
+        if (ci < ncand) {
+            int cx = ccx + ci / sidey - mx, cy = ccy + ci % sidey - my;
+            cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
+            const float dx = fmaxf(0.f, fabsf(wrap((cx + 0.5f) * colwx - c.x, 0)) - 0.5f * colwx - slack),
+                        dy = fmaxf(0.f, fabsf(wrap((cy + 0.5f) * colwy - c.y, 1)) - 0.5f * colwy - slack);
+            if (dx * dx + dy * dy < PC.rc2) {
+                const int col = cx * ncy + cy, g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
+                auto lower = [&](float z) {
+                    int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB))), a = zbin[col * NZB + bb];
+                    while (a < g1 && sortZ[a] < z) a++;
+                    return a;
+                };
+                const float lo = c.z - zreach, hi = c.z + zreach;
+                if (hi - lo >= PC.L[2]) { q0 = g0; q1 = g1; }
+                else {
+                    const float a_ = lo - PC.L[2] * floorf(lo * PC.invL[2]), b_ = hi - PC.L[2] * floorf(hi * PC.invL[2]);
+                    if (a_ <= b_) { q0 = lower(a_); q1 = lower(b_); }
+                    else { q0 = g0; q1 = lower(b_); r0 = lower(a_); r1 = g1; }
+                }
+            }
+        }
+        // the warp's runs packed end to end (as the list search does), a lane a candidate slot
+        const int n0 = q1 - q0, n1 = r1 - r0;
+        int inc = (n0 + n1) * GS;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { int v = __shfl_up_sync(0xffffffffu, inc, o); if (l >= o) inc += v; }
+        const int all = __shfl_sync(0xffffffffu, inc, 31);
+        __syncwarp();
+        rEnd[wl][l] = inc; rS0[wl][l] = q0 * GS; rN0[wl][l] = n0 * GS; rS1[wl][l] = r0 * GS;
+        __syncwarp();
+        for (int base = 0; base < all; base += 32) {
+            const int it = base + l;
+            if (it >= all) continue;
+            int o = 0;
+#pragma unroll
+            for (int step = 16; step; step >>= 1) if (rEnd[wl][o + step - 1] <= it) o += step;
+            const int off = it - (o ? rEnd[wl][o - 1] : 0), k0 = rN0[wl][o];
+            const int sl = off < k0 ? rS0[wl][o] + off : rS1[wl][o] + off - k0;
+            const int j = slotAtom[sl];
+            if (j < 0 || j == i) continue;
+            const float4 pj = spos[sl];
+            const float dx = wrap(c.x - pj.x, 0), dy = wrap(c.y - pj.y, 1), dz = wrap(c.z - pj.z, 2);
+            const float r2 = dx * dx + dy * dy + dz * dz;
+            if (r2 >= PC.rc2) continue;
+            const float2 lj = slj[sl];
+            if ((__float_as_uint(lj.x) >> 31) && j < i) continue;   // both overflow: the pair once, by the lower index
+            bool ex = false;
+            for (int e = e0; e < e1; e++) ex |= exList[e] == j;
+            if (ex) continue;
+            const float ir = rsqrtf(r2), ir2 = ir * ir, u = r2 * PC.inv_rc2;
+            float fr = qi * pj.w * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u));
+            const float ep24 = li.y * lj.y;
+            if (ep24 != 0.f) { const float sg = sgi + fabsf(lj.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2; fr += ep24 * sr6 * (2.f * sr6 - 1.f) * ir2; }
+            fx += fr * dx; fy += fr * dy; fz += fr * dz;
+            atomicAdd(&force[sl].x, -fr * dx); atomicAdd(&force[sl].y, -fr * dy); atomicAdd(&force[sl].z, -fr * dz);
+        }
+        __syncwarp();
+    }
+    for (int o = 16; o; o >>= 1) { fx += __shfl_xor_sync(0xffffffffu, fx, o); fy += __shfl_xor_sync(0xffffffffu, fy, o); fz += __shfl_xor_sync(0xffffffffu, fz, o); }
+    if (l == 0) { atomicAdd(&force[si].x, fx); atomicAdd(&force[si].y, fy); atomicAdd(&force[si].z, fz); }
+}
+
 // exception partners in slot numbers (per rebuild), and each slot's lowest and highest partner slot: a list build skips
 // the partner loop for a group no partner is in (it was a third of the build's stalls, in dependent loads)
 // ...and each slot's partners as (group, mask) pairs - the group, and which of its 8 atoms are partners - at most EXG
@@ -356,8 +452,9 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
     }
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, g = w / nchunk, c0 = (w % nchunk) * chunk;
     if (g < ngroups && l < GS) {
-        float4 p = spos[g * GS + l]; p.w *= PC.k_coul;
-        ip[wl][l] = p; il[wl][l] = slj[g * GS + l];
+        float4 p = spos[g * GS + l]; p.w *= PC.k_coul; float2 q = slj[g * GS + l];
+        if (__float_as_uint(q.x) >> 31) { p.w = 0.f; q.y = 0.f; }      // an overflow atom: its pairs are overflowForces'
+        ip[wl][l] = p; il[wl][l] = q;
     }
     __syncthreads();
     if (g >= ngroups) return;
@@ -378,6 +475,7 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
         float4 pj = pjn; float2 lj = ljn; const unsigned ex = exn;
         if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = __ldg(spos + (ent >> 5)); ljn = __ldg(slj + (ent >> 5)); }
         pj.x += sh.x; pj.y += sh.y; pj.z += sh.z;          // j's image near the group
+        if (__float_as_uint(lj.x) >> 31) { pj.w = 0.f; lj.y = 0.f; }   // an overflow atom: its pairs are overflowForces'
         float gx = 0, gy = 0, gz = 0;
 #pragma unroll
         for (int a = 0; a < GS; a++) {

@@ -206,6 +206,7 @@ int main(int argc, char** argv) {
     // every force once, with energy if asked (reports, --check): system-order f gets the bonded terms, the exceptions and
     // the slot forces. bondedE gets the bonded terms' and the exceptions' energy.
     auto forcesAll = [&](bool withEnergy, double* bondedE) {
+        nb.rebuild(posq, st);     // the lists from here (a step's may hold overflow atoms, which only the dynamics handle)
         nb.gather(posq, st);
         nb.forces(withEnergy, st);
         const TermSet& T = tsAll;
@@ -219,6 +220,7 @@ int main(int argc, char** argv) {
     // the starting velocities obey the constraints
     constrainVelocities<<<gC, B, 0, st>>>(nCl, dC, x, dinvm, v);
 
+    bool checkDynamics = false;
     if (check) {
         forcesAll(true, bondedE); CK(cudaStreamSynchronize(st)); nb.checkFlags("check");
         std::vector<float4> hf(n); CK(cudaMemcpy(hf.data(), f, n * sizeof(float4), cudaMemcpyDeviceToHost));
@@ -239,14 +241,15 @@ int main(int argc, char** argv) {
         }
         printf("bonded (by term) vs OpenMM: force rel RMS %.2e\n", std::sqrt(b1 / b2));
         printf("all forces vs OpenMM: energy %.3f vs %.3f kJ/mol (diff %+.3f), force rel RMS %.2e\n", en + eb, hs.all_energy, en + eb - hs.all_energy, std::sqrt(s1 / s2));
-        return 0;
+        checkDynamics = true;
     }
 
     // K steps as one graph: the atoms re-sorted into columns at its start, then each step relists if an atom moved half
     // the skin the step before (early-exit kernels on a flag; the flags alternate with the step's parity, and the gather
     // clears the one the next step's integration will set)
     unsigned long long* nrebuild; CK(cudaMalloc(&nrebuild, 8)); CK(cudaMemset(nrebuild, 0, 8));
-    int* flags; CK(cudaMalloc(&flags, 8)); CK(cudaMemset(flags, 0, 8));
+    constexpr int FL = 2 + EXCAP;   // a step's flags: relist, the overflow count, the overflow atoms (pairlist.cuh)
+    int* flags; CK(cudaMalloc(&flags, 2 * FL * 4)); CK(cudaMemset(flags, 0, 2 * FL * 4));
     cudaGraphExec_t ge = nullptr;
     auto capture = [&]() {
     if (ge) CK(cudaGraphExecDestroy(ge));
@@ -255,22 +258,47 @@ int main(int argc, char** argv) {
     nb.rebuild(posq, st);
     for (int s = 0; s < K; s++) {
         double* Pprev = P + 3 * (s % 2); double* Pnext = P + 3 * ((s + 1) % 2);
-        int* seen = flags + (s + 1) % 2;      // set by the step before
-        int* mine = flags + s % 2;            // this step's integration sets it; cleared here first
+        int* seen = flags + (s + 1) % 2 * FL;     // set by the step before
+        int* mine = flags + s % 2 * FL;           // this step's integration sets it; cleared here first
         nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
         if (s > 0) nb.beforePairs = [&](cudaStream_t s1) { nb.relist(posq, s1, seen, nrebuild); };
         nb.extra = [&](cudaStream_t s2) { const TermSet& T = tsDyn;
                                           termForces<false><<<(T.nTerms + 255) / 256, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
                                           sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.own, T.slot, f); };
+        nb.overflow = s > 0 && nb.ovCap > 0 ? seen : nullptr;     // (a graph starts with a rebuild: nothing overflows)
         nb.forces(false, st, true);
-        nb.extra = nullptr; nb.beforePairs = nullptr;
+        nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
         StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
-                    nb.sortRef, nb.driftBits, nb.halfSkin};
+                    nb.sortRef, nb.driftBits, nb.halfSkin, nb.ovCap};
         stepUnits<<<(nU + 127) / 128, 128, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));
     };
     capture();
+    // --check, the dynamics' half: run until a step hands the next overflow atoms (atoms past their half skin, with no
+    // relist), then the nonbonded forces that step would compute - the list as it stands, the overflow atoms by
+    // overflowForces - against a fresh list's
+    if (checkDynamics) {
+        int* last = flags + (K - 1) % 2 * FL; int hf[2] = {0, 0}, runs = 0;
+        while (runs < 200) {
+            CK(cudaGraphLaunch(ge, st)); CK(cudaStreamSynchronize(st)); nb.checkFlags("check"); runs++;
+            CK(cudaMemcpy(hf, last, 8, cudaMemcpyDeviceToHost));
+            if (!hf[0] && hf[1] > 0) break;
+        }
+        if (hf[0] || hf[1] == 0) { fprintf(stderr, "omm --check: no step with overflow atoms and no relist in %d graphs\n", runs); return 1; }
+        std::vector<float4> a(n), b(n);
+        auto nonbondedOnly = [&](const int* ov, std::vector<float4>& out) {
+            nb.gather(posq, st); nb.overflow = ov; nb.forces(false, st); nb.overflow = nullptr;
+            CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st)); nb.addForces(f, st); CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(out.data(), f, n * sizeof(float4), cudaMemcpyDeviceToHost));
+        };
+        nonbondedOnly(last, a);
+        nb.rebuild(posq, st); nonbondedOnly(nullptr, b);
+        double s1 = 0, s2 = 0;
+        for (int i = 0; i < n; i++) { double d[3] = {a[i].x - b[i].x, a[i].y - b[i].y, a[i].z - b[i].z}; s1 += d[0] * d[0] + d[1] * d[1] + d[2] * d[2]; s2 += (double)b[i].x * b[i].x + (double)b[i].y * b[i].y + (double)b[i].z * b[i].z; }
+        printf("overflow atoms vs a fresh list (%d atoms past their half skin, after %d graphs): nonbonded force rel RMS %.2e\n", hf[1], runs, std::sqrt(s1 / s2));
+        return 0;
+    }
     // the skins, chosen by timing: the cost of a step is the pair kernel's (growing with the skin) and the list's rebuilds
     // (fewer with it), and where they balance depends on the system and the time step - 0.05 / 0.15 nm on ApoA1 at 2 fs,
     // 0.08 / 0.15 on STMV, 0.15 / 0.2 on ApoA1 at 4 fs. Each trial runs whole graphs for at least 0.15 s (and two), the
@@ -285,12 +313,15 @@ int main(int argc, char** argv) {
             return t / (runs * K);
         };
         // a grid, not a coordinate search: the two interact (a coordinate search stopped at 0.07 / 0.077 on ApoA1 at 4 fs,
-        // 6% slower than the grid's 0.13 / 0.17)
-        double sk = 0, skH = 0, best = 1e30;
-        for (double a : {0.04, 0.06, 0.09, 0.13, 0.18, 0.25})
-            for (double b : {0.12, 0.17, 0.24, 0.32}) { double t = trial(a, b); if (t < best) { best = t; sk = a; skH = b; } }
+        // 6% slower than the grid's 0.13 / 0.17) - and with them the overflow cap: carrying atoms past their half skin pays
+        // on a million atoms and costs on 23,000, where relisting at once is cheaper
+        double sk = 0, skH = 0, best = 1e30; int cap = 0;
+        for (int c : {0, 128, EXCAP})
+            for (double a : {0.04, 0.07, 0.11, 0.17})
+                for (double b : {0.12, 0.17, 0.24}) { nb.ovCap = c; double t = trial(a, b); if (t < best) { best = t; sk = a; skH = b; cap = c; } }
+        nb.ovCap = cap;
         nb.setSkins(hs, sk, skH); capture();
-        printf("skins by timing: %.3f nm (hydrogens %.3f), %.1f us a step in the trials\n", sk, skH, best * 1e6);
+        printf("skins by timing: %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step in the trials\n", sk, skH, nb.ovCap, best * 1e6);
         CK(cudaMemset(nrebuild, 0, 8));
     }
     auto measure = [&](double& pe, double& temp) {

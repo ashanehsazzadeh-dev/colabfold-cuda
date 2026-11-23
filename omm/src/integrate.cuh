@@ -295,7 +295,8 @@ struct StepArgs {
     int nunits; const Cluster* units; double3 *x, *v; const double *invm, *mass, *q; const float4 *f, *fslot; const int* slotOf;
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
-    const float* halfSkin;                          // each atom's: past it since the list was built, the list is rebuilt
+    const float* halfSkin;                          // each atom's: past it since the list was built, an overflow atom
+    int ovCap;                                      // overflow atoms a step at most (past it: a relist)
 };
 // the bond pairs of a shape: water (0,1) (0,2) (1,2); star (0,1) (0,2) (0,3)
 template <bool WATER> __device__ __forceinline__ int pa(int c) { return WATER ? (c == 2 ? 1 : 0) : 0; }
@@ -419,7 +420,10 @@ __global__ void stepUnits(StepArgs A) {
             double m = A.mass[i]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
             float4 r0 = A.ref[i]; float dx = pq.x - r0.x, dy = pq.y - r0.y, dz = pq.z - r0.z;
             const float hs_ = A.halfSkin[i];
-            mv |= dx * dx + dy * dy + dz * dz > hs_ * hs_;
+            if (dx * dx + dy * dy + dz * dz > hs_ * hs_) {      // past its half skin: an overflow atom next step (moved[1] the
+                const int k = atomicAdd(A.moved + 1, 1);         // count, from moved[2]), or a relist past EXCAP
+                if (k < A.ovCap) A.moved[2 + k] = i; else mv = true;
+            }
             float4 r1 = A.sortRef[i]; float ex = pq.x - r1.x, ey = pq.y - r1.y, ez = pq.z - r1.z;
             drift = fmaxf(drift, ex * ex + ey * ey + ez * ez);
         }

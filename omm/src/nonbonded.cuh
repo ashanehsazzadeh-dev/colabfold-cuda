@@ -27,11 +27,12 @@ namespace omm {
 
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
-struct StepStart { int* clear; unsigned long long* step; double* Pnext; };   // the step's bookkeeping, done by thread 0
+struct StepStart { int* clear; unsigned long long* step; double* Pnext; };   // the step's bookkeeping, done by thread 0 (clear:
+                                                                              // the relist flag and the overflow count)
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
                             float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
-    if (s == 0 && ss.step) { *ss.clear = 0; *ss.step += 1; ss.Pnext[0] = ss.Pnext[1] = ss.Pnext[2] = 0; }
+    if (s == 0 && ss.step) { ss.clear[0] = ss.clear[1] = 0; *ss.step += 1; ss.Pnext[0] = ss.Pnext[1] = ss.Pnext[2] = 0; }
     if (s < n && f) f[s] = make_float4(0.f, 0.f, 0.f, 0.f);
     if (s < ngrid && grid) grid[s] = 0.f;
     if (s >= nslots) return;
@@ -104,11 +105,14 @@ struct Nonbonded {
     float *grid = nullptr, *G = nullptr; cufftComplex* spec = nullptr; cufftHandle fwd = 0, inv_ = 0;
     double* energy = nullptr;
     void* tmp = nullptr; size_t tmpb = 0;
-    cudaStream_t sMesh = nullptr, sExc = nullptr; cudaEvent_t evFork = nullptr, evMesh = nullptr, evExc = nullptr;
+    cudaStream_t sMesh = nullptr, sExc = nullptr, sOvf = nullptr; cudaEvent_t evFork = nullptr, evMesh = nullptr, evExc = nullptr, evFlip = nullptr, evOvf = nullptr;
     std::function<void(cudaStream_t)> extra;     // more work for the exception stream (omm-md: the bonded forces)
     // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
     // its kernels (or their early exits) overlap the mesh instead of holding it up
     std::function<void(cudaStream_t)> beforePairs;
+    const int* overflow = nullptr;               // a step's flags (relist, count, the overflow atoms: pairlist.cuh): set, the
+                                                 // overflow atoms leave the pair kernel for overflowForces this step
+    int ovCap = EXCAP;                           // ...at most this many (omm-md chooses it by timing; 0: relist at the first)
     bool exceptionsHere = true;                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
 
     void setup(const HostSystem& hs, const NonbondedParams& p) {
@@ -176,8 +180,8 @@ struct Nonbonded {
         CK(cudaMalloc(&maxHz, 4)); CK(cudaMalloc(&sortZ, maxGroups * sizeof(float)));
         for (int** q : {&ovf, &spov, &moved}) { CK(cudaMalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
         CK(cudaMalloc(&energy, 8));
-        CK(cudaStreamCreateWithFlags(&sMesh, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking));
-        for (cudaEvent_t* e : {&evFork, &evMesh, &evExc}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+        CK(cudaStreamCreateWithFlags(&sMesh, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sOvf, cudaStreamNonBlocking));
+        for (cudaEvent_t* e : {&evFork, &evMesh, &evExc, &evFlip, &evOvf}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
         size_t t1 = 0, t2 = 0;
         cub::DeviceRadixSort::SortPairs(nullptr, t1, ckey, cskey, idx, order, n);
         cub::DeviceScan::ExclusiveSum(nullptr, t2, colCount, colStart, ncols);
@@ -313,7 +317,15 @@ struct Nonbonded {
         CK(cudaEventRecord(evExc, sExc));
         // the pairs
         if (beforePairs) beforePairs(st);
+        if (overflow) {
+            flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj);
+            CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));
+            overflowForces<<<(ovCap * 32 + 127) / 128, 128, 0, sOvf>>>(overflow, ovCap, ncx, ncy, colwx, colwy, driftBits, maxHz, sortZ, zbin, colPadStart,
+                                                               colPadEnd, spos, slj, slotAtom, inv, exStart, exList, fslot);
+            CK(cudaEventRecord(evOvf, sOvf));
+        }
         pairs(withEnergy, st);
+        if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
     void pairs(bool withEnergy, cudaStream_t st) {
