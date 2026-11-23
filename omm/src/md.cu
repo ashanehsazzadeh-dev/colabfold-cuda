@@ -284,10 +284,18 @@ int main(int argc, char** argv) {
     // relist), then the nonbonded forces that step would compute - the list as it stands, the overflow atoms by
     // overflowForces - against a fresh list's
     if (checkDynamics) {
-        int* last = flags + (K - 1) % 2 * FL; int hf[2] = {0, 0}, runs = 0;
-        while (runs < 200) {
-            CK(cudaGraphLaunch(ge, st)); CK(cudaStreamSynchronize(st)); nb.checkFlags("check"); runs++;
-            CK(cudaMemcpy(hf, last, 8, cudaMemcpyDeviceToHost));
+        if (autoCap) nb.ovCap = EXCAP;   // (the check needs overflow atoms; a given --overflow is kept)
+        capture();
+        // a graph's last step is read: with relists at fixed points in the graph, a length can end each one just after a
+        // relist, with nothing past its half skin yet - so several lengths
+        int hf[2] = {0, 0}, runs = 0; int* last = nullptr;
+        for (int Kc : {10, 20, 30, 50, 100}) {
+            K = Kc; capture(); last = flags + (K - 1) % 2 * FL;
+            for (int r = 0; r < 20; r++) {
+                CK(cudaGraphLaunch(ge, st)); CK(cudaStreamSynchronize(st)); nb.checkFlags("check"); runs++;
+                CK(cudaMemcpy(hf, last, 8, cudaMemcpyDeviceToHost));
+                if (!hf[0] && hf[1] > 0) break;
+            }
             if (!hf[0] && hf[1] > 0) break;
         }
         if (hf[0] || hf[1] == 0) { fprintf(stderr, "omm --check: no step with overflow atoms and no relist in %d graphs\n", runs); return 1; }

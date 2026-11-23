@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const float4* brec, const int* slotAtom, const int* inv,
                            const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, const unsigned long long* exBloom,
                            int* list, Mask* lexcl, int* llen, int* overflow, bool half,
-                           const int* when, unsigned long long* counter) {
+                           const int* when, unsigned long long* counter, int* work) {
     if (when && !*when) return;
     if (PH == 2 && counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
@@ -162,12 +162,21 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     __shared__ int rEnd[BW][32], rS0[BW][32], rN0[BW][32], rS1[BW][32];   // phase 1: each lane's runs, packed
     // the candidate groups live in global memory (gcand), written by phase 1 and read by phase 2: in shared memory they
     // were 16 KB a block and held the build's occupancy down
-    int* candG = gcand + (size_t)((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * GCAP;
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
-    int g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (g >= ngroups) return;
+    // with work, a warp takes the next group from a counter (*work, zeroed before the launch) and the grid is as many blocks
+    // as the device holds: a step with nothing to rebuild retires a few hundred blocks, not one a four groups (~60 us a step
+    // on STMV), and a rebuild stays balanced (a fixed group a warp, a grid's width apart, was 11 us slower on ApoA1).
+    // Without (a grid the device holds at once anyway: the counter only costs, 4 us a step on DHFR), a group a warp.
+    bool once = false;
+    for (;;) {
+    int g = 0;
+    if (work) { if (l == 0) g = atomicAdd(work, 1); g = __shfl_sync(0xffffffffu, g, 0); }
+    else { if (once) break; once = true; g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; }
+    if (g >= ngroups) break;
+    __syncwarp();
+    int* candG = gcand + (size_t)g * GCAP;
     float4 c = bc[g], h = bh[g];
-    if (c.w < 0) { if (l == 0) { llen[g] = 0; gnc[g] = 0; } return; }
+    if (c.w < 0) { if (l == 0) { llen[g] = 0; gnc[g] = 0; } continue; }
     if (l < GS) { const float4 b = brec[g * GS + l]; gp[wl][l] = b.w >= 0.f ? make_float4(b.x, b.y, b.z, rc + b.w) : make_float4(1e30f, 1e30f, 1e30f, 0.f); }
     __syncwarp();
     const float r2max = reach * reach;
@@ -246,7 +255,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     if (nc > GCAP) { if (l == 0) atomicMax(overflow, 100000 + nc); nc = GCAP; }
     __syncwarp();
     if (l == 0) gnc[g] = nc;
-    return;
+    continue;
     } else {
         nc = gnc[g];
     }
@@ -311,6 +320,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         count += __popc(b);
     }
     if (l == 0) { llen[g] = min(count, LCAP); if (count > LCAP) atomicMax(overflow, count); }
+    }
 }
 
 // Overflow atoms. The list holds every pair within the cutoff while each atom is within its half skin of where it was at

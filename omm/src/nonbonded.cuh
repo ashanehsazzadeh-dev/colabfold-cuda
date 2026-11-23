@@ -27,11 +27,12 @@ namespace omm {
 
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
-struct StepStart { int* clear; unsigned long long* step; double* Pnext; };   // the step's bookkeeping, done by thread 0 (clear:
+struct StepStart { int* clear; unsigned long long* step; double* Pnext; int* work = nullptr; };   // the step's bookkeeping, done by thread 0 (clear:
                                                                               // the relist flag and the overflow count)
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
                             float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s == 0 && ss.work) ss.work[0] = ss.work[1] = 0;   // the list kernels' group counters, for a relist this step
     if (s == 0 && ss.step) { ss.clear[0] = ss.clear[1] = 0; *ss.step += 1; ss.Pnext[0] = ss.Pnext[1] = ss.Pnext[2] = 0; }
     if (s < n && f) f[s] = make_float4(0.f, 0.f, 0.f, 0.f);
     if (s < ngrid && grid) grid[s] = 0.f;
@@ -83,6 +84,7 @@ struct NonbondedParams {
 
 struct Nonbonded {
     NonbondedParams prm;
+    int lb1 = 0, lb2 = 0; int* work = nullptr; bool fetch = false;   // the list kernels' grids (as many blocks as the device holds) and their group counters
     int nm[3] = {0, 0, 0}; size_t ngrid = 0;   // mesh points along each axis, and in all
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
@@ -221,6 +223,14 @@ struct Nonbonded {
         CK(cudaMalloc(&grid, ngrid * 4)); CK(cudaMalloc(&G, nspec * 4)); CK(cudaMalloc(&spec, nspec * sizeof(cufftComplex)));
         CK(cudaMemcpy(G, Gh.data(), nspec * 4, cudaMemcpyHostToDevice));
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
+        {
+            int dev = 0, sms = 0, o1 = 0, o2 = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, buildLists<1>, BW * 32, 0)); CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, buildLists<2>, BW * 32, 0));
+            const int full = (maxGroups + BW - 1) / BW;
+            fetch = full > std::min(sms * o1, sms * o2);            // the counters only where the grid would not fit at once
+            lb1 = fetch ? sms * o1 : full; lb2 = fetch ? sms * o2 : full;
+            CK(cudaMalloc(&work, 8)); CK(cudaMemset(work, 0, 8));
+        }
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
         tileW = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + p.P + 3;
@@ -260,12 +270,13 @@ struct Nonbonded {
         CK(cudaMemsetAsync(maxHz, 0, 4, st));
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, nullptr, maxHz, sortZ);
         columnZBins<<<(ncols * NZB + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPadEnd, sortZ, zbin);
+        CK(cudaMemsetAsync(work, 0, 8, st));
         CK(cudaMemsetAsync(driftBits, 0, 4, st)); recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, nullptr, nullptr);
         slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange, exGroup, exBloom, ovf);
-        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr);
-        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr);
+        buildLists<1><<<lb1, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
+                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr, fetch ? work : nullptr);
+        buildLists<2><<<lb2, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
+                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr, fetch ? work + 1 : nullptr);
     }
     // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now (spos must be
     // current: after gather). `when`: a device flag - each kernel returns at once unless it is set (a graph conditional
@@ -273,10 +284,10 @@ struct Nonbonded {
     void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
         recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz);
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, when, maxHz, nullptr);
-        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter);
-        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter);
+        buildLists<1><<<lb1, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
+                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter, fetch ? work : nullptr);
+        buildLists<2><<<lb2, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
+                                                                 exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter, fetch ? work + 1 : nullptr);
     }
     void gather(const float4* posq, cudaStream_t st, float4* fsys = nullptr, int nsys = 0) {
         int m = std::max(std::max(maxSlots, nsys), (int)ngrid);
@@ -285,6 +296,7 @@ struct Nonbonded {
     // the step's start in one kernel: slot positions, slot forces and mesh zeroed, fsys (system order) zeroed
     void gatherAndClear(const float4* posq, float4* fsys, int nsys, cudaStream_t st, StepStart ss = StepStart{}) {
         int m = std::max(std::max(maxSlots, nsys), (int)ngrid);
+        ss.work = work;
         gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, fslot, nsys, fsys, (int)ngrid, grid, ss);
     }
     void checkDisplacement(const float4* posq, cudaStream_t st) {
