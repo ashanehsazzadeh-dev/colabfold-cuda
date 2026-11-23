@@ -202,7 +202,7 @@ struct Nonbonded {
         CK(cudaMalloc(&maxHz, 4)); CK(cudaMalloc(&sortZ, maxGroups * sizeof(float)));
         for (int** q : {&ovf, &spov, &moved}) { CK(cudaMalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
         CK(cudaMalloc(&energy, 8));
-        CK(cudaStreamCreateWithFlags(&sMesh, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sOvf, cudaStreamNonBlocking));
+        { int lo, hi; CK(cudaDeviceGetStreamPriorityRange(&lo, &hi)); CK(cudaStreamCreateWithPriority(&sMesh, cudaStreamNonBlocking, hi)); } CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sOvf, cudaStreamNonBlocking));
         for (cudaEvent_t* e : {&evFork, &evMesh, &evExc, &evFlip, &evOvf}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
         size_t t1 = 0, t2 = 0;
         cub::DeviceRadixSort::SortPairs(nullptr, t1, ckey, cskey, idx, order, n);

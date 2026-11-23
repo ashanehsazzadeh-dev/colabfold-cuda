@@ -15,6 +15,7 @@ ap.add_argument('--steps', type=int, default=0); ap.add_argument('--check', acti
 ap.add_argument('--npt', action='store_true'); ap.add_argument('--profile', action='store_true'); ap.add_argument('--cutoff', type=float, default=0.9)
 ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass, amu')
 ap.add_argument('--amber-suite', default=None)
+ap.add_argument('--omm-list', default=None, help="the omm arms' list settings skin,skin_h,overflow (default: chosen from the system's size)")
 ap.add_argument('--ref-tolerance', type=float, default=1e-6, help="--check's reference PME tolerance (1e-5 on Cellulose, 3e-5 on STMV: OpenMM in double breaks below)")
 a = ap.parse_args()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
@@ -38,7 +39,8 @@ def arm(s, name):
         # omm: the plugin's force, OpenMM's integrator; omm+int: and omm's integrator (runs of steps as CUDA graphs)
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'openmm')); import omm_openmm
         i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
-        s.addForce(omm_openmm.NonbondedForce(src)); s.removeForce(i)
+        kw = dict(zip(('skin', 'skin_h', 'overflow'), (float(a.omm_list.split(',')[0]), float(a.omm_list.split(',')[1]), int(a.omm_list.split(',')[2])))) if a.omm_list else {}
+        s.addForce(omm_openmm.NonbondedForce(src, **kw)); s.removeForce(i)
         if name == 'omm+int': return s, omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3)
         return s, stockInteg()
     import nv_openmm_plugin as nv

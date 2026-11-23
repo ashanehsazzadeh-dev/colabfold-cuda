@@ -182,12 +182,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
 
 void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset) {
     context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
+    if (ommJoinPending) { CK(cudaStreamWaitEvent(st, ommForceDone, 0)); ommJoinPending = false; }   // (omm's force, beside OpenMM's: OmmForce.cu)
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
     if (cu.getUseDoublePrecision())
-        ommIntegrate<double4><<<(nunits + 127) / 128, 128, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset);
+        ommIntegrate<double4><<<(nunits + 63) / 64, 64, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset);
     else
-        ommIntegrate<float4><<<(nunits + 127) / 128, 128, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset);
+        ommIntegrate<float4><<<(nunits + 63) / 64, 64, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset);
 }
 
 void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps) {
@@ -209,10 +210,10 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
                 ommDynamicsOnly = true;   // (omm's force leaves out what the constraints take: OmmForce.cu)
                 try { for (int s = 0; s < K; s++) oneStep(context, integ, gs, s); ommAdvance<<<1, 1, 0, gs>>>(stepCount, K); } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
-                ommDynamicsOnly = false;
+                ommDynamicsOnly = false; ommJoinPending = false;
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
-                if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, 0) != cudaSuccess) {
+                if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, cudaGraphInstantiateFlagUseNodePriority) != cudaSuccess) {
                     cudaGetLastError(); if (g) cudaGraphDestroy(g); graph = nullptr; graphable = false;
                     fprintf(stderr, "OmmLangevinMiddleIntegrator: a force cannot be captured into a graph; stepping one at a time\n");
                     continue;

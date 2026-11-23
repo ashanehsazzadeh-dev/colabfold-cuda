@@ -73,7 +73,8 @@ private:
     // a DHFR step): the ordinary one and the rebuild, captured for the pointers and box they were captured with
     cudaGraphExec_t gStep = nullptr, gRebuild = nullptr; cudaStream_t sCap = nullptr;
     const void *capPos = nullptr, *capForce = nullptr, *capIndex = nullptr;
-    void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow);
+    void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false);
+    cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
     void dropGraphs() { for (auto* g : {&gStep, &gRebuild}) if (*g) { CK(cudaGraphExecDestroy(*g)); *g = nullptr; } }
 };
 static int engines = 0;   // the engine's constants are __constant__ globals: one force a process
@@ -82,6 +83,10 @@ static int engines = 0;   // the engine's constants are __constant__ globals: on
 // constrained bond is taken entirely by the constraint - omm-md leaves them out the same way). Energies, and forces
 // anyone else asks for, keep them.
 static bool ommDynamicsOnly = false;
+// and those evaluations run on a stream of the force's own, forked from OpenMM's and joined back by omm's integrator just
+// before it integrates (ommJoinPending: ommForceDone recorded and not yet waited on) - so OpenMM's bonded terms, issued on
+// its stream after this force, run beside the pairs instead of after them (the forces go into the buffer atomically then)
+static cudaEvent_t ommForceDone = nullptr; static bool ommJoinPending = false;
 CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() { if (nb) engines--; dropGraphs(); }
 
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
@@ -122,12 +127,14 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 // the slot forces into OpenMM's buffer, in its order (one gathered read an atom, its writes coalesced; in slot order the
 // three read-modify-writes were scattered, 4.4 us of a DHFR step to 2.x); and the next evaluation's relist flag and
 // overflow count zeroed - everything reading them has run (a memset node of its own costs ~4 us of a step in latency)
+template <bool ATOMIC>
 __global__ void ommOut(int n, const int* atomIndex, const int* slotOf, const float4* fslot, int padded, long long* force, int* flags) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k == 0) flags[0] = flags[1] = 0; if (k >= n) return;
     const float4 v = fslot[slotOf[atomIndex[k]]];
-    force[k] += __double2ll_rn((double)v.x * 4294967296.0);
-    force[k + padded] += __double2ll_rn((double)v.y * 4294967296.0);
-    force[k + 2 * padded] += __double2ll_rn((double)v.z * 4294967296.0);
+    const long long f[3] = {__double2ll_rn((double)v.x * 4294967296.0), __double2ll_rn((double)v.y * 4294967296.0), __double2ll_rn((double)v.z * 4294967296.0)};
+    for (int c = 0; c < 3; c++)
+        if (ATOMIC) atomicAdd((unsigned long long*)&force[k + c * padded], (unsigned long long)f[c]);
+        else force[k + c * padded] += f[c];
 }
 
 static void boxOf(ContextImpl& context, double* b) {
@@ -168,7 +175,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
 
 // an evaluation's kernels, on st (or captured from it): positions in, the list kept (rebuilt, or relisted past the cap
 // with the overflow atoms computed directly), the forces out into OpenMM's buffer
-void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow) {
+void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut) {
     const int G = (n + 255) / 256;
     const float4* ref = rebuild ? nullptr : nb->ref;
     if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
@@ -182,7 +189,8 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     }
     nb->forces(energy, st, true);
     nb->beforePairs = nullptr; nb->overflow = nullptr;
-    ommOut<<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
+    if (atomicOut) ommOut<true><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
+    else ommOut<false><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
 }
 
 double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
@@ -213,16 +221,21 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
     } else if ([&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs != cudaStreamCaptureStatusNone; }()) {
         // inside a capture (omm's integrator taking a run of steps as one graph): the kernels go into that graph directly
         // (an instantiated graph cannot be launched into a capturing stream)
-        if (ommDynamicsOnly) nb->nexcNow = nexcFree;
-        evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap);
-        nb->nexcNow = -1;
+        if (ommDynamicsOnly) {
+            if (!sDyn) { CK(cudaStreamCreateWithFlags(&sDyn, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&evDyn, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ommForceDone, cudaEventDisableTiming)); }
+            nb->nexcNow = nexcFree;
+            CK(cudaEventRecord(evDyn, st)); CK(cudaStreamWaitEvent(sDyn, evDyn, 0));
+            evaluate(sDyn, rebuild, false, pos, corr, atomIndex, force, cap, true);
+            CK(cudaEventRecord(ommForceDone, sDyn)); ommJoinPending = true;
+            nb->nexcNow = -1;
+        } else evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap);
     } else {
         cudaGraphExec_t& g = rebuild ? gRebuild : gStep;
         if (!g) {
             cudaGraph_t graph;
             CK(cudaStreamBeginCapture(sCap, cudaStreamCaptureModeThreadLocal));
             evaluate(sCap, rebuild, false, pos, corr, atomIndex, force, cap);
-            CK(cudaStreamEndCapture(sCap, &graph)); CK(cudaGraphInstantiate(&g, graph, 0)); CK(cudaGraphDestroy(graph));
+            CK(cudaStreamEndCapture(sCap, &graph)); CK(cudaGraphInstantiate(&g, graph, cudaGraphInstantiateFlagUseNodePriority)); CK(cudaGraphDestroy(graph));
         }
         CK(cudaGraphLaunch(g, st));
     }

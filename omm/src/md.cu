@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
         nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
         StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
                     nb.sortRef, nb.driftBits, nb.halfSkin, nb.ovCap};
-        stepUnits<<<(nU + 127) / 128, 128, 0, st>>>(sa);
+        stepUnits<<<(nU + 31) / 32, 32, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));
     };
