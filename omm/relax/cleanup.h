@@ -35,10 +35,12 @@ inline std::string heavyVariant(const std::string& rn) { return rn == "HIS" ? "H
 
 inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     const Tables& T = tables();
-    // OXT
-    for (auto& ch : s.chains) {
-        Residue& R = ch.back();
+    // OXT (only where it is missing: a structure that has one - a relax pass's output - keeps it where it is)
+    std::vector<char> newOxt(s.chains.size(), 0);
+    for (size_t ci = 0; ci < s.chains.size(); ci++) {
+        Residue& R = s.chains[ci].back();
         if (R.find("OXT") >= 0) continue;
+        newOxt[ci] = 1;
         const int ca = R.find("CA"), c = R.find("C"), o = R.find("O");
         if (ca < 0 || c < 0 || o < 0) fail("residue " + R.name + " " + R.id + ": no CA, C and O to put an OXT by");
         double dco[3], dcc[3], v[3], nn = 0, dd = 0;
@@ -79,6 +81,7 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         struct OT { char kind; std::vector<int> a; double p[3]; };
         std::vector<OT> ot; std::vector<int> oxts; std::vector<std::set<int>> excl;
         for (int c = 0; c < (int)s.chains.size(); c++) {
+            if (!newOxt[c]) continue;
             const int r = s.chains[c].size() - 1; auto it = T.oxtSoft.find(s.chains[c][r].name);
             if (it == T.oxtSoft.end()) fail("no soft terms for a C-terminal " + s.chains[c][r].name);
             const int o = idx[{c, r, "OXT"}]; oxts.push_back(o); std::set<int> ex{o};
@@ -117,6 +120,8 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
             for (int o : *D.oxts) for (int q = 0; q < 3; q++) g[3 * o + q] = -f[3 * o + q];
             return E;
         };
+        if (oxts.empty()) goto softDone;
+        {
         lbfgsfloatval_t* x = lbfgs_malloc(3 * nh); double norm = 0;
         for (int i = 0; i < nh; i++) for (int m = 0; m < 3; m++) { x[3 * i + m] = X(i)[m]; norm += X(i)[m] * X(i)[m]; }
         norm /= nh; norm = norm < 1 ? 1 : std::sqrt(norm);
@@ -124,6 +129,8 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         lbfgsfloatval_t fx; lbfgs(3 * nh, x, &fx, soft, nullptr, &sd, &prm);
         for (int o : oxts) for (int m = 0; m < 3; m++) X(o)[m] = x[3 * o + m];
         lbfgs_free(x);
+        }
+        softDone:;
     }
     // acceptors (O and N) for the histidines' H-bond test
     std::vector<int> acc; for (size_t i = 0; i < flat.size(); i++) { const Ref& f = flat[i]; const std::string& e = s.chains[f.c][f.r].atoms[f.a].element; if (e == "O" || e == "N") acc.push_back(i); }

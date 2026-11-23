@@ -32,3 +32,4 @@ __pycache__/
 omm/nbtest
 omm/omm-md
 omm/openmm/lib/
+omm/omm-relax
