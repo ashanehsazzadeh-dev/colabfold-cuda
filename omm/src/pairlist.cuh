@@ -37,6 +37,7 @@ constexpr int EXG = 16;           // (group, mask) pairs of exception partners a
 
 // column key: column id in the high 12 bits, z quantised in the low 20 (one 32-bit radix sort: half the passes of 64)
 __global__ void columnKeys(int n, const float4* pos, int ncx, int ncy, float colwx, float colwy, unsigned* key, int* idx, int* colCount) {
+    colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
     float4 p = pos[i];
     float x = p.x - PC.L[0] * floorf(p.x * PC.invL[0]), y = p.y - PC.L[1] * floorf(p.y * PC.invL[1]), z = p.z - PC.L[2] * floorf(p.z * PC.invL[2]);
@@ -155,6 +156,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                            int* list, Mask* lexcl, int* llen, int* overflow, bool half,
                            const int* when, unsigned long long* counter, int* work) {
     if (when && !*when) return;
+    colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
     if (PH == 2 && counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
     const float slack = __uint_as_float(*driftBits);
@@ -341,6 +343,7 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
         const int* colPadEnd, const float4* spos, const float2* slj, const int* slotAtom, const int* inv,
         const int* exStart, const int* exList, float4* force) {
     const int count = flags[1];
+    colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
     __shared__ int rEnd[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, l = threadIdx.x & 31, wl = threadIdx.x >> 5;
     if (flags[0] || count > cap || w >= count) return;

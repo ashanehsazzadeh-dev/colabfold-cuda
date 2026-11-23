@@ -1,0 +1,273 @@
+// The OpenMM plugin: OmmNonbondedForce, its ForceImpl, the CUDA kernel that runs omm's engine (omm/src/nonbonded.cuh)
+// inside OpenMM's CUDA context, the kernel factory and the serialization proxy. One library: OpenMM loads it with
+// Platform.loadPluginsFromDirectory, which calls registerKernelFactories below.
+//
+// Each force evaluation: OpenMM's positions (its own atom order, mixed precision's correction added) into the engine's
+// system-order posq; atoms past their half skin since the list was built found here (OpenMM integrates, not omm) - the
+// list relisted past the overflow cap, else those atoms computed directly; a full rebuild (the atoms re-sorted into
+// columns) every RESORT evaluations, when the box changes (a barostat), when OpenMM reorders its atoms, and whenever
+// energy is asked for (the overflow path computes forces only); the forces added into OpenMM's 64-bit fixed-point buffer.
+#include "OmmForce.h"
+#include "../src/nonbonded.cuh"
+#include "openmm/OpenMMException.h"
+#include "openmm/Platform.h"
+#include "openmm/KernelImpl.h"
+#include "openmm/KernelFactory.h"
+#include "openmm/internal/ForceImpl.h"
+#include "openmm/internal/ContextImpl.h"
+#include "openmm/internal/NonbondedForceImpl.h"
+#include "openmm/cuda/CudaContext.h"
+#include "openmm/cuda/CudaPlatform.h"
+#include "openmm/serialization/SerializationProxy.h"
+#include "openmm/serialization/SerializationNode.h"
+#include <cmath>
+
+using namespace OpenMM;
+
+namespace OmmPlugin {
+
+// ---- the force
+OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
+    if (src.getNonbondedMethod() != NonbondedForce::PME && src.getNonbondedMethod() != NonbondedForce::Ewald)
+        throw OpenMMException("OmmNonbondedForce: the NonbondedForce must use PME (or Ewald): omm computes the same split with its own mesh");
+    if (src.getUseSwitchingFunction()) throw OpenMMException("OmmNonbondedForce: no switching function (omm cuts LJ off at the cutoff, as NonbondedForce does without one)");
+    if (src.getNumGlobalParameters() || src.getNumParticleParameterOffsets() || src.getNumExceptionParameterOffsets())
+        throw OpenMMException("OmmNonbondedForce: parameter offsets are not supported");
+    cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection();
+    const int n = src.getNumParticles();
+    q.resize(n); sig.resize(n); eps.resize(n);
+    for (int i = 0; i < n; i++) src.getParticleParameters(i, q[i], sig[i], eps[i]);
+    const int ne = src.getNumExceptions();
+    ei.resize(ne); ej.resize(ne); eqq.resize(ne); esig.resize(ne); eeps.resize(ne);
+    for (int k = 0; k < ne; k++) src.getExceptionParameters(k, ei[k], ej[k], eqq[k], esig[k], eeps[k]);
+    setForceGroup(src.getForceGroup());
+}
+NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
+    NonbondedForce f;
+    f.setNonbondedMethod(NonbondedForce::PME); f.setCutoffDistance(cutoff); f.setUseDispersionCorrection(dispersionCorrection);
+    for (size_t i = 0; i < q.size(); i++) f.addParticle(q[i], sig[i], eps[i]);
+    for (size_t k = 0; k < ei.size(); k++) f.addException(ei[k], ej[k], eqq[k], esig[k], eeps[k]);
+    f.setForceGroup(getForceGroup());
+    return f;
+}
+
+// ---- the kernel
+class CalcOmmNonbondedKernel : public KernelImpl {
+public:
+    static std::string Name() { return "CalcOmmNonbonded"; }
+    CalcOmmNonbondedKernel(std::string name, const Platform& platform, CudaContext& cu) : KernelImpl(name, platform), cu(cu) {}
+    ~CalcOmmNonbondedKernel();
+    void initialize(const System& system, const OmmNonbondedForce& force);
+    double execute(ContextImpl& context, bool includeForces, bool includeEnergy);
+private:
+    void setup(ContextImpl& context);
+    CudaContext& cu;
+    const OmmNonbondedForce* force = nullptr; const System* system = nullptr;
+    std::unique_ptr<omm::Nonbonded> nb;
+    float4* posq = nullptr; float* qf = nullptr; int *flags = nullptr, *internal = nullptr;
+    double box[3] = {0, 0, 0}, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0; bool rebuildNext = true;
+    static constexpr int RESORT = 50;
+    // an evaluation's kernels as CUDA graphs, replayed on OpenMM's stream (launched one by one, the host was a quarter of
+    // a DHFR step): the ordinary one and the rebuild, captured for the pointers and box they were captured with
+    cudaGraphExec_t gStep = nullptr, gRebuild = nullptr; cudaStream_t sCap = nullptr;
+    const void *capPos = nullptr, *capForce = nullptr, *capIndex = nullptr;
+    void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow);
+    void dropGraphs() { for (auto* g : {&gStep, &gRebuild}) if (*g) { CK(cudaGraphExecDestroy(*g)); *g = nullptr; } }
+};
+static int engines = 0;   // the engine's constants are __constant__ globals: one force a process
+CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() { if (nb) engines--; dropGraphs(); }
+
+void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
+    force = &f; system = &sys; n = sys.getNumParticles();
+    if ((int)f.q.size() != n) throw OpenMMException("OmmNonbondedForce: its particle count is not the system's");
+    if (f.dispersionCorrection) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
+}
+
+// OpenMM's positions (internal order, P float4 or double4, mixed precision's correction) into system order with charges,
+// and each atom's internal index (for the forces' way back); given ref, the atoms past their half skin since the list was
+// built in the same pass - listed for the overflow path (flags[1] of them from flags[2]), past cap the relist flag
+// (flags[0]) - and the largest drift since the re-sort (driftBits, the searches' slack)
+template <typename P>
+__global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out, int* internal,
+                      const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    float drift = 0.f;
+    if (k < n) {
+        const int a = atomIndex[k]; const P p = pos[k];
+        double x = p.x, y = p.y, z = p.z;
+        if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
+        const float4 pq = make_float4((float)x, (float)y, (float)z, q[a]);
+        out[a] = pq; internal[a] = k;
+        if (ref) {
+            const float4 r = ref[a], s = sortRef[a];
+            const float dx = pq.x - r.x, dy = pq.y - r.y, dz = pq.z - r.z, h = halfSkin[a];
+            if (dx * dx + dy * dy + dz * dz > h * h) { const int m = atomicAdd(flags + 1, 1); if (m < cap) flags[2 + m] = a; else atomicOr(flags, 1); }
+            const float ex = pq.x - s.x, ey = pq.y - s.y, ez = pq.z - s.z; drift = ex * ex + ey * ey + ez * ez;
+        }
+    }
+    if (ref) {
+        for (int o = 16; o; o >>= 1) drift = fmaxf(drift, __shfl_xor_sync(0xffffffffu, drift, o));
+        if ((threadIdx.x & 31) == 0 && drift > 0.f) atomicMax(driftBits, __float_as_uint(sqrtf(drift)));
+    }
+}
+// the slot forces straight into OpenMM's buffer: 64-bit fixed point (2^32), x then y then z each paddedNumAtoms long
+// (an atom has one slot, so no atomics)
+__global__ void ommOut(int nslots, const int* slotAtom, const float4* fslot, const int* internal, int padded, long long* force) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
+    const int a = slotAtom[s]; if (a < 0) return;
+    const int k = internal[a]; const float4 v = fslot[s];
+    force[k] += __double2ll_rn((double)v.x * 4294967296.0);
+    force[k + padded] += __double2ll_rn((double)v.y * 4294967296.0);
+    force[k + 2 * padded] += __double2ll_rn((double)v.z * 4294967296.0);
+}
+
+static void boxOf(ContextImpl& context, double* b) {
+    Vec3 a, bb, c; context.getPeriodicBoxVectors(a, bb, c);
+    if (a[1] != 0 || a[2] != 0 || bb[0] != 0 || bb[2] != 0 || c[0] != 0 || c[1] != 0)
+        throw OpenMMException("OmmNonbondedForce: a rectangular box only (omm's columns and mesh are along the axes)");
+    b[0] = a[0]; b[1] = bb[1]; b[2] = c[2];
+}
+
+void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
+    if (engines > 0) throw OpenMMException("OmmNonbondedForce: one context with it a process (its constants are device globals)");
+    omm::HostSystem hs;
+    hs.n = n; hs.nexc = force->ei.size(); hs.cutoff = force->cutoff; hs.tol = 0;
+    boxOf(context, hs.box); for (int k = 0; k < 3; k++) box[k] = hs.box[k];
+    std::vector<Vec3> pos; context.getPositions(pos);
+    hs.pos.resize(3 * n); for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) hs.pos[3 * i + k] = pos[i][k];
+    hs.q = force->q; hs.sig = force->sig; hs.eps = force->eps;
+    hs.ei = force->ei; hs.ej = force->ej; hs.eqq = force->eqq; hs.esig = force->esig; hs.eeps = force->eeps;
+    hs.full = true; hs.mass.resize(n); for (int i = 0; i < n; i++) hs.mass[i] = system->getParticleMass(i);
+    // the list's skins and overflow cap: given, or as omm-md's timing chose them at 2 fs (DHFR / ApoA1 / STMV sizes)
+    omm::NonbondedParams prm;
+    const bool small = n < 50000, mid = n < 200000;
+    prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
+    prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
+    cap = force->overflowCap >= 0 ? force->overflowCap : (small ? 0 : mid ? 1024 : omm::EXCAP);
+    if (cap > omm::EXCAP) throw OpenMMException("OmmNonbondedForce: the overflow cap is at most " + std::to_string(omm::EXCAP));
+    nb = std::make_unique<omm::Nonbonded>(); nb->setup(hs, prm); nb->ovCap = cap; nb->exceptionsHere = true; engines++;
+    std::vector<float> q(force->q.begin(), force->q.end());
+    CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&internal, n * 4)); CK(cudaMalloc(&qf, n * 4));
+    CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
+}
+
+// an evaluation's kernels, on st (or captured from it): positions in, the list kept (rebuilt, or relisted past the cap
+// with the overflow atoms computed directly), the forces out into OpenMM's buffer
+void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow) {
+    const int G = (n + 255) / 256;
+    if (!rebuild) { CK(cudaMemsetAsync(flags, 0, 8, st)); CK(cudaMemsetAsync(nb->work, 0, 8, st)); }
+    const float4* ref = rebuild ? nullptr : nb->ref;
+    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, internal, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
+    else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, internal, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
+    if (rebuild) { nb->rebuild(posq, st); nb->gather(posq, st); }
+    else {
+        nb->gather(posq, st);
+        nb->beforePairs = [&](cudaStream_t s1) { nb->relist(posq, s1, flags, nullptr); };
+        if (capNow > 0) nb->overflow = flags;
+    }
+    nb->forces(energy, st);
+    nb->beforePairs = nullptr; nb->overflow = nullptr;
+    ommOut<<<(nb->maxSlots + 255) / 256, 256, 0, st>>>(nb->maxSlots, nb->slotAtom, nb->fslot, internal, cu.getPaddedNumAtoms(), force);
+}
+
+double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
+    cu.pushAsCurrent();
+    if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }
+    cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
+    double b[3]; boxOf(context, b);
+    // a new box (a barostat's move): its constants on OpenMM's stream, read at run time, so the graphs stay; the list stays
+    // too - the move's displacements count against the half skins like any other (isotropic moves are ~0.1% of the box)
+    if (b[0] != box[0] || b[1] != box[1] || b[2] != box[2]) { nb->setBox(b, st); for (int k = 0; k < 3; k++) box[k] = b[k]; }
+    const void* pos = (const void*)cu.getPosq().getDevicePointer();
+    const float4* corr = cu.getUseMixedPrecision() ? (const float4*)cu.getPosqCorrection().getDevicePointer() : nullptr;
+    const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
+    long long* force = (long long*)cu.getLongForceBuffer().getDevicePointer();
+    if (pos != capPos || force != capForce || atomIndex != capIndex) { dropGraphs(); capPos = pos; capForce = force; capIndex = atomIndex; }
+    const bool rebuild = rebuildNext || cu.getAtomsWereReordered() || ++sinceSort >= RESORT;
+    if (rebuild) { rebuildNext = false; sinceSort = 0; }
+    double energy = 0;
+    if (includeEnergy || !includeForces) {
+        // (energy is asked for rarely - reports, a barostat's moves: launched directly, with no overflow atoms - the
+        // overflow path computes no energy - so relisted at the first atom past its half skin)
+        evaluate(st, rebuild, includeEnergy, pos, corr, atomIndex, force, 0);
+        if (!includeForces) { /* the forces went into the buffer too; OpenMM clears it before the next force evaluation */ }
+        if (includeEnergy) {
+            double e; CK(cudaMemcpyAsync(&e, nb->energy, 8, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
+            energy = e + nb->eSelf + nb->eBg + dispCoef / (box[0] * box[1] * box[2]);
+        }
+    } else {
+        cudaGraphExec_t& g = rebuild ? gRebuild : gStep;
+        if (!g) {
+            cudaGraph_t graph;
+            CK(cudaStreamBeginCapture(sCap, cudaStreamCaptureModeThreadLocal));
+            evaluate(sCap, rebuild, false, pos, corr, atomIndex, force, cap);
+            CK(cudaStreamEndCapture(sCap, &graph)); CK(cudaGraphInstantiate(&g, graph, 0)); CK(cudaGraphDestroy(graph));
+        }
+        CK(cudaGraphLaunch(g, st));
+    }
+    nb->checkFlagsIfDue(st);
+    cu.popAsCurrent();
+    return energy;
+}
+
+// ---- the ForceImpl
+class OmmNonbondedForceImpl : public ForceImpl {
+public:
+    explicit OmmNonbondedForceImpl(const OmmNonbondedForce& owner) : owner(owner) {}
+    void initialize(ContextImpl& context) override {
+        kernel = context.getPlatform().createKernel(CalcOmmNonbondedKernel::Name(), context);
+        kernel.getAs<CalcOmmNonbondedKernel>().initialize(context.getSystem(), owner);
+    }
+    const OmmNonbondedForce& getOwner() const override { return owner; }
+    void updateContextState(ContextImpl&, bool&) override {}
+    double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
+        if ((groups & (1 << owner.getForceGroup())) == 0) return 0;
+        return kernel.getAs<CalcOmmNonbondedKernel>().execute(context, includeForces, includeEnergy);
+    }
+    std::map<std::string, double> getDefaultParameters() override { return {}; }
+    std::vector<std::string> getKernelNames() override { return {CalcOmmNonbondedKernel::Name()}; }
+private:
+    const OmmNonbondedForce& owner; Kernel kernel;
+};
+ForceImpl* OmmNonbondedForce::createImpl() const { return new OmmNonbondedForceImpl(*this); }
+
+// ---- the factory and the proxy
+class OmmKernelFactory : public KernelFactory {
+public:
+    KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
+        auto& data = *static_cast<CudaPlatform::PlatformData*>(context.getPlatformData());
+        if (data.contexts.size() != 1) throw OpenMMException("OmmNonbondedForce: one GPU a context");
+        if (name == CalcOmmNonbondedKernel::Name()) return new CalcOmmNonbondedKernel(name, platform, *data.contexts[0]);
+        throw OpenMMException("OmmNonbondedForce: no kernel " + name);
+    }
+};
+// serialized as the NonbondedForce it stands for, under its own type, with omm's settings beside: so Python makes one by
+// serializing a NonbondedForce and renaming its type (omm_openmm.py), with no wrapper build
+class OmmNonbondedForceProxy : public SerializationProxy {
+public:
+    OmmNonbondedForceProxy() : SerializationProxy("OmmNonbondedForce") {}
+    void serialize(const void* object, SerializationNode& node) const override {
+        const OmmNonbondedForce& f = *static_cast<const OmmNonbondedForce*>(object);
+        NonbondedForce nbf = f.toNonbondedForce();
+        SerializationProxy::getProxy(typeid(NonbondedForce)).serialize(&nbf, node);
+        node.setDoubleProperty("ommSkin", f.skin).setDoubleProperty("ommSkinH", f.skinH).setIntProperty("ommOverflow", f.overflowCap);
+    }
+    void* deserialize(const SerializationNode& node) const override {
+        NonbondedForce* nbf = static_cast<NonbondedForce*>(SerializationProxy::getProxy("NonbondedForce").deserialize(node));
+        OmmNonbondedForce* f = new OmmNonbondedForce(*nbf); delete nbf;
+        f->skin = node.getDoubleProperty("ommSkin", -1); f->skinH = node.getDoubleProperty("ommSkinH", -1); f->overflowCap = node.getIntProperty("ommOverflow", -1);
+        return f;
+    }
+};
+
+}  // namespace OmmPlugin
+
+extern "C" OPENMM_EXPORT void registerPlatforms() {}
+extern "C" OPENMM_EXPORT void registerKernelFactories() {
+    using namespace OmmPlugin;
+    for (int i = 0; i < Platform::getNumPlatforms(); i++) {
+        Platform& p = Platform::getPlatform(i);
+        if (p.getName() == "CUDA") p.registerKernelFactory(CalcOmmNonbondedKernel::Name(), new OmmKernelFactory());
+    }
+    SerializationProxy::registerProxy(typeid(OmmNonbondedForce), new OmmNonbondedForceProxy());
+}

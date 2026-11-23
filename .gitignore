@@ -31,3 +31,4 @@ __pycache__/
 /cf-*
 omm/nbtest
 omm/omm-md
+omm/openmm/lib/

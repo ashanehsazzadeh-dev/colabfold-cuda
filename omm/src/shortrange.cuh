@@ -17,6 +17,8 @@ struct PairConsts {
     float L[3], invL[3];
     float pg[NPG], dpg[NPG];                      // Pg and dPg/du, lowest first
     float inv_rc2, dpgs[NPG];                     // 1/rc^2; dPg/du times 2/rc^3 (the pair kernel's force term, folded)
+    float colw[2];                                // the columns' widths along x and y (they follow the box: setBox; read at run time
+                                                  // so a captured graph survives a box change)
 };
 __constant__ PairConsts PC;
 

@@ -103,7 +103,9 @@ struct Nonbonded {
     int lb1 = 0, lb2 = 0; int* work = nullptr; bool fetch = false;   // the list kernels' grids (as many blocks as the device holds) and their group counters
     int nm[3] = {0, 0, 0}; size_t ngrid = 0;
     std::unique_ptr<Prolate> winP, splitP;       // the window and the split (setBox recomputes the influence function from them)
-    double* dQuad = nullptr; double* dW1 = nullptr; int nquad = 0; double qsum = 0;   // mesh points along each axis, and in all
+    double* dQuad = nullptr; double* dW1 = nullptr; int nquad = 0; double qsum = 0;
+    struct { float L[3], invL[3], colw[2]; } hostBox;   // what setBox copies to the device asynchronously (alive till it lands)
+    MeshConsts hostMesh{}; std::vector<double> hostW1;   // mesh points along each axis, and in all
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
@@ -220,7 +222,7 @@ struct Nonbonded {
             MeshConsts mc{}; mc.P = p.P;
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
             for (int j = 0; j < NWIN; j++) { mc.win[j] = winP->a[j]; if (j) mc.dwin[j - 1] = j * winP->a[j]; }
-            CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc));
+            CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc)); hostMesh = mc;
         }
         const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
         {   // the split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i): its quadrature on the device
@@ -252,7 +254,7 @@ struct Nonbonded {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
         }
-        setBox(box);
+        setBox(box); CK(cudaDeviceSynchronize());
     }
 
     // the skins (heavy atoms, hydrogens): each atom's half skin and the searches' reach. Takes effect at the next rebuild;
@@ -269,25 +271,29 @@ struct Nonbonded {
     // a new box (rectangular; the mesh's point counts and the columns' counts stay, their spacings follow): the constants,
     // the influence function (on the device: a 48-point quadrature a wavevector) and the background term. The lists and
     // slots are the old box's - rebuild before the next forces.
-    void setBox(const double* b) {
+    void setBox(const double* b, cudaStream_t st = 0) {   // (on st: ordered after the work before it, no synchronisation)
         for (int k = 0; k < 3; k++) box[k] = b[k];
         for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
         float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
-        CK(cudaMemcpyToSymbol(PC, L, sizeof L, offsetof(PairConsts, L))); CK(cudaMemcpyToSymbol(PC, invL, sizeof invL, offsetof(PairConsts, invL)));
         colwx = box[0] / ncx; colwy = box[1] / ncy;
+        hostBox.L[0] = L[0]; hostBox.L[1] = L[1]; hostBox.L[2] = L[2]; hostBox.invL[0] = invL[0]; hostBox.invL[1] = invL[1]; hostBox.invL[2] = invL[2];
+        hostBox.colw[0] = (float)colwx; hostBox.colw[1] = (float)colwy;
+        CK(cudaMemcpyToSymbolAsync(PC, hostBox.L, sizeof hostBox.L, offsetof(PairConsts, L), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyToSymbolAsync(PC, hostBox.invL, sizeof hostBox.invL, offsetof(PairConsts, invL), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyToSymbolAsync(PC, hostBox.colw, sizeof hostBox.colw, offsetof(PairConsts, colw), cudaMemcpyHostToDevice, st));
         double hk[3];
-        MeshConsts mc{}; CK(cudaMemcpyFromSymbol(&mc, MC, sizeof mc));
+        MeshConsts& mc = hostMesh;
         for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = hk[k]; mc.inv_h[k] = nm[k] / box[k]; mc.two_over_Ph[k] = 2 / (prm.P * hk[k]); }
-        CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc));
+        CK(cudaMemcpyToSymbolAsync(MC, &mc, sizeof mc, 0, cudaMemcpyHostToDevice, st));
         const int tw = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + prm.P + 3;
         if (tw > tileW) { fprintf(stderr, "omm: the box changed shape too far for the spread tile (%d points across, room for %d)\n", tw, tileW); exit(1); }
         std::vector<double> w1; w1.reserve(nm[0] + nm[1] + nm[2]);
         for (int k = 0; k < 3; k++)
             for (int m = 0; m < nm[k]; m++) { int f = m <= nm[k] / 2 ? m : m - nm[k]; w1.push_back((prm.P * hk[k] / 2) * winP->mass * winP->chihat(2 * M_PI * std::abs(f) / box[k] * prm.P * hk[k] / 2)); }
-        CK(cudaMemcpy(dW1, w1.data(), w1.size() * 8, cudaMemcpyHostToDevice));
+        hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
         const double V = box[0] * box[1] * box[2];
-        influence<<<(nspec + 255) / 256, 256>>>(nm[0], nm[1], nm[2], box[0], box[1], box[2], rc, std::pow(hk[0] * hk[1] * hk[2], 2) / V, dQuad, nquad, dW1, G);
-        CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+        influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], box[0], box[1], box[2], rc, std::pow(hk[0] * hk[1] * hk[2], 2) / V, dQuad, nquad, dW1, G);
+        CK(cudaGetLastError());
         eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
     }
     void rebuild(const float4* posq, cudaStream_t st) {
@@ -384,6 +390,9 @@ struct Nonbonded {
     void addForces(float4* f, cudaStream_t st) {
         addSlotForces<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, fslot, f);
     }
+    // the flags checked every 100th call (a synchronisation): the OpenMM plugin, which has no reporting points of its own
+    int checkCount = 0;
+    void checkFlagsIfDue(cudaStream_t st) { if (++checkCount % 100) return; CK(cudaStreamSynchronize(st)); checkFlags("OpenMM plugin"); }
     // the flags a run must check (fails loudly): list overflow, spread overflow
     void checkFlags(const char* where) {
         int a = 0, b = 0;

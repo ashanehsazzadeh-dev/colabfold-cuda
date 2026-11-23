@@ -1,6 +1,6 @@
 """Stock OpenMM vs cuPotential on OpenMM's benchmark systems.
 
-  run omm/bench_openmm.py --system=dhfr|apoa1 --arm=stock|cupo|cupo-pme --check     force error vs a tight PME reference
+  run omm/bench_openmm.py --system=dhfr|apoa1 --arm=stock|cupo|cupo-pme|cupo-stock|omm --check     force error vs a tight PME reference
   run omm/bench_openmm.py --system=dhfr --arm=stock --steps=5000                      ns/day, NVT, 2 fs, HBonds, mixed
   run omm/bench_openmm.py --system=stmv --amber-suite=<dir> --hmass=1.5 --dt=4 ...    OpenMM benchmark.py's protocol
 (the systems: tools/systems.py)
@@ -29,14 +29,23 @@ def make(tol):
     return s
 
 def arm(s, name):
+    # stock: OpenMM's own; omm: omm's plugin for the NonbondedForce (omm/openmm), OpenMM's integrator and barostat;
+    # cupo: cuPotential's force with its own integrator and barostat; cupo-stock: cuPotential's force, OpenMM's integrator
+    stockInteg = lambda: mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
     if name == 'stock':
-        return s, mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
+        return s, stockInteg()
+    if name == 'omm':
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'openmm')); import omm_openmm
+        i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
+        s.addForce(omm_openmm.NonbondedForce(src)); s.removeForce(i)
+        return s, stockInteg()
     import nv_openmm_plugin as nv
     i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
     src.setPMEParameters(0, 0, 0, 0)
     f = nv.NonbondedForce(src) if name == 'cupo' else nv.NonbondedForce(src, nv.NonbondedForce.AutoBoxSafety, nv.NonbondedForce.PME)
     f.setForceGroup(src.getForceGroup())
     s.addForce(f); s.removeForce(i)
+    if name == 'cupo-stock': return s, stockInteg()
     if a.npt:
         j = [k for k, g in enumerate(s.getForces()) if isinstance(g, mm.MonteCarloBarostat)][0]
         s.removeForce(j); s.addForce(nv.MonteCarloBarostat(1*u.bar, 300*u.kelvin))
