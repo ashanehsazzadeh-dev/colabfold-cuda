@@ -104,14 +104,17 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
 // group boxes over the real atoms (centre, half extent); a group straddling the box edge is unwrapped against its first
 // (and the largest half-extent in z into *maxHz, for buildLists' z window; with sortZ, the centres' z at the re-sort -
 // wrapped, and monotonic along a column, which is what buildLists searches)
-__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, float4* bc, float4* bh, const int* when,
-                           unsigned* maxHz, float* sortZ) {
+// ...and each slot's build record, brec: its position and half skin (negative: no atom) - one load where the list build
+// read the slot's atom, position and half skin from three arrays
+__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, const float* shalf, float4* brec, float4* bc, float4* bh,
+                           const int* when, unsigned* maxHz, float* sortZ) {
     if (when && !*when) return;
     int g = blockIdx.x * blockDim.x + threadIdx.x; if (g >= ngroups) return;
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, x0[3]; bool first = true;
     for (int a = 0; a < GS; a++) {
-        int s = g * GS + a; if (slotAtom[s] < 0) continue;
+        int s = g * GS + a; if (slotAtom[s] < 0) { brec[s] = make_float4(0.f, 0.f, 0.f, -1.f); continue; }
         float4 p = spos[s]; float x[3] = {p.x, p.y, p.z};
+        brec[s] = make_float4(p.x, p.y, p.z, shalf[s]);
         if (first) { x0[0] = x[0]; x0[1] = x[1]; x0[2] = x[2]; first = false; }
         for (int k = 0; k < 3; k++) { float v = x0[k] + wrap(x[k] - x0[k], k); lo[k] = fminf(lo[k], v); hi[k] = fmaxf(hi[k], v); }
     }
@@ -147,7 +150,7 @@ template <int PH>
 __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int ngroups, int ncx, int ncy, float colwx, float colwy, float reach, float rc,
                            const float* shalf, const unsigned* driftBits, const unsigned* maxHz,
                            const float* sortZ, const int* zbin, const float4* bc, const float4* bh,
-                           const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
+                           const int* colPadStart, const int* colPadEnd, const float4* spos, const float4* brec, const int* slotAtom, const int* inv,
                            const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, const unsigned long long* exBloom,
                            int* list, Mask* lexcl, int* llen, int* overflow, bool half,
                            const int* when, unsigned long long* counter) {
@@ -155,7 +158,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     if (PH == 2 && counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
     const float slack = __uint_as_float(*driftBits);
-    __shared__ float4 gp[BW][GS]; __shared__ float gh[BW][GS];   // the group's atoms, and their half skins
+    __shared__ float4 gp[BW][GS];   // the group's atoms, w: the cutoff and the atom's half skin
     __shared__ int rEnd[BW][32], rS0[BW][32], rN0[BW][32], rS1[BW][32];   // phase 1: each lane's runs, packed
     // the candidate groups live in global memory (gcand), written by phase 1 and read by phase 2: in shared memory they
     // were 16 KB a block and held the build's occupancy down
@@ -165,7 +168,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     if (g >= ngroups) return;
     float4 c = bc[g], h = bh[g];
     if (c.w < 0) { if (l == 0) { llen[g] = 0; gnc[g] = 0; } return; }
-    if (l < GS) { gp[wl][l] = slotAtom[g * GS + l] >= 0 ? spos[g * GS + l] : make_float4(1e30f, 1e30f, 1e30f, 0.f); gh[wl][l] = shalf[g * GS + l]; }
+    if (l < GS) { const float4 b = brec[g * GS + l]; gp[wl][l] = b.w >= 0.f ? make_float4(b.x, b.y, b.z, rc + b.w) : make_float4(1e30f, 1e30f, 1e30f, 0.f); }
     __syncwarp();
     const float r2max = reach * reach;
     int nc = 0;
@@ -253,12 +256,12 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     auto fetch = [&](int k0, int& s_, bool& ok_, float4& p_, int2& r_, float& hj_) {
         const int kq = k0 + l / GS;
         s_ = kq < nc ? __ldg(candG + kq) * GS + (l & (GS - 1)) : -1;
-        // three independent loads (not a chain: validity, then position, then range)
+        // two independent loads (the build record holds position, half skin and validity)
         const int sc = s_ >= 0 ? s_ : 0;
-        const int at_ = __ldg(slotAtom + sc); p_ = __ldg(spos + sc); hj_ = __ldg(shalf + sc);
+        p_ = __ldg(brec + sc); hj_ = p_.w;
         const unsigned long long bl = __ldg(exBloom + sc);
         r_ = ((bl >> (g & 63)) & 1ull) ? make_int2(0, 0x7fffffff) : make_int2(0x7fffffff, -1);   // (x, y): might / cannot
-        ok_ = s_ >= 0 && at_ >= 0;
+        ok_ = s_ >= 0 && hj_ >= 0.f;
     };
     int sN; bool okN; float4 pN; int2 rN; float hN;
     constexpr int GPP = 32 / GS;       // candidate groups a pass (a lane an atom)
@@ -279,7 +282,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                 for (int a = 0; a < GS; a++) {
                     float4 q = gp[wl][a];
                     float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
-                    const float rr = rc + gh[wl][a] + hj;     // the pair's reach: the cutoff and both half skins
+                    const float rr = q.w + hj;                 // the pair's reach: the cutoff and both half skins
                     if (dx * dx + dy * dy + dz * dz < rr * rr) im |= 1u << a;
                 }
             }

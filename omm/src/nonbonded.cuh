@@ -87,7 +87,7 @@ struct Nonbonded {
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
     float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
-    std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr;   // a half skin an atom; by slot
+    std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr; float4* brec = nullptr;   // a half skin an atom; by slot; the slots' build records (groupBoxes)
     double box[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0;
     // device
     float2* lj = nullptr; float4* eprm = nullptr; int *ei = nullptr, *ej = nullptr, *exStart = nullptr, *exList = nullptr;
@@ -166,7 +166,7 @@ struct Nonbonded {
         CK(cudaMalloc(&bkey, n * 4)); CK(cudaMalloc(&border, n * 4));
         CK(cudaMalloc(&exSlot, std::max<size_t>(1, exL.size()) * 4)); CK(cudaMalloc(&exRange, maxSlots * sizeof(int2)));
         CK(cudaMalloc(&exGroup, (size_t)maxSlots * EXG * sizeof(int2))); CK(cudaMalloc(&exBloom, (size_t)maxSlots * 8)); CK(cudaMemset(exBloom, 0, (size_t)maxSlots * 8));
-        CK(cudaMalloc(&shalf, maxSlots * 4));
+        CK(cudaMalloc(&shalf, maxSlots * 4)); CK(cudaMalloc(&brec, maxSlots * sizeof(float4)));
         CK(cudaMalloc(&gcand, (size_t)maxGroups * GCAP * 4)); CK(cudaMalloc(&gnc, maxGroups * 4)); CK(cudaMalloc(&zbin, (size_t)ncols * NZB * 4));
         CK(cudaMalloc(&slotAtom, maxSlots * 4)); CK(cudaMalloc(&img, maxSlots * sizeof(int4)));
         CK(cudaMalloc(&spos, maxSlots * sizeof(float4))); CK(cudaMalloc(&slj, maxSlots * sizeof(float2))); CK(cudaMalloc(&fslot, maxSlots * sizeof(float4)));
@@ -254,13 +254,13 @@ struct Nonbonded {
         slotHalfSkin<<<(n + 255) / 256, 256, 0, st>>>(n, inv, halfSkin, shalf);
         recordImages<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, posq, img, ref);
         CK(cudaMemsetAsync(maxHz, 0, 4, st));
-        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, nullptr, maxHz, sortZ);
+        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, nullptr, maxHz, sortZ);
         columnZBins<<<(ncols * NZB + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPadEnd, sortZ, zbin);
         CK(cudaMemsetAsync(driftBits, 0, 4, st)); recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, nullptr, nullptr);
         slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange, exGroup, exBloom, ovf);
-        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr);
-        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr);
     }
     // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now (spos must be
@@ -268,10 +268,10 @@ struct Nonbonded {
     // node cost ~11 us a step on an A100 whether it ran its body or not; three early exits cost a few)
     void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
         recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz);
-        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, when, maxHz, nullptr);
-        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, when, maxHz, nullptr);
+        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter);
-        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter);
     }
     void gather(const float4* posq, cudaStream_t st, float4* fsys = nullptr, int nsys = 0) {
