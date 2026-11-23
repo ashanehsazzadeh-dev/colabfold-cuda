@@ -114,11 +114,13 @@ struct Nonbonded {
         PairConsts pc{};
         pc.rc = rc; pc.rc2 = rc * rc; pc.inv_rc = 1 / rc; pc.two_inv_rc3 = 2 / (rc * rc * rc); pc.k_coul = 138.935456f;
         for (int k = 0; k < 3; k++) { pc.L[k] = hs.box[k]; pc.invL[k] = 1 / hs.box[k]; }
-        for (int j = 0; j < NPG; j++) { pc.pg[j] = pg[j]; if (j) pc.dpg[j - 1] = j * pg[j]; }
+        for (int j = 0; j < NPG; j++) { pc.pg[j] = pg[j]; if (j) { pc.dpg[j - 1] = j * pg[j]; pc.dpgs[j - 1] = (float)(j * pg[j] * 2 / (rc * rc * rc)); } }
+        pc.inv_rc2 = 1 / (rc * rc);
         CK(cudaMemcpyToSymbol(PC, &pc, sizeof pc));
 
         std::vector<float2> hlj(n);
-        for (int i = 0; i < n; i++) hlj[i] = make_float2(0.5 * hs.sig[i], std::sqrt(hs.eps[i]));
+        // (sigma/2, sqrt(24 eps)): a pair's sigma is the sum, its 24 eps the product - the pair kernel's LJ prefactor directly
+        for (int i = 0; i < n; i++) hlj[i] = make_float2(0.5 * hs.sig[i], std::sqrt(24 * hs.eps[i]));
         std::vector<float4> heprm(nexc);
         for (int e = 0; e < nexc; e++) heprm[e] = make_float4(hs.eqq[e], hs.esig[e], hs.eeps[e], 0);
         std::vector<int> exS(n + 1, 0), exL(2 * (size_t)nexc);

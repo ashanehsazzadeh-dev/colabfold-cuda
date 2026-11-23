@@ -356,17 +356,16 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
             const float r2 = dx * dx + dy * dy + dz * dz;
             const bool on = ((ex >> a) & 1u) && r2 < PC.rc2;
             const float rs = on ? r2 : PC.rc2;                 // a safe argument where off
-            const float ir = rsqrtf(rs), ir2 = ir * ir, u = rs * PC.inv_rc * PC.inv_rc;
+            const float ir = rsqrtf(rs), ir2 = ir * ir, u = rs * PC.inv_rc2;
             const float qq = on ? pi.w * pj.w : 0.f;
-            const float dpg = horner<NPG - 1>(PC.dpg, u);
-            float fr = qq * (ir * ir2 + dpg * PC.two_inv_rc3);
+            float fr = qq * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u));     // dpgs: dPg/du with 2/rc^3 folded in
             if (ENERGY) e += qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc);
             const float2 li = il[wl][a];
             if (li.y != 0.f) {                                 // uniform: the group's atom has LJ (not a water hydrogen)
-                const float ep = on ? li.y * lj.y : 0.f;
+                const float ep24 = on ? li.y * lj.y : 0.f;     // 24 eps (each atom holds sqrt(24 eps))
                 const float sg = li.x + lj.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
-                if (ENERGY) e += 4.f * ep * (sr6 * sr6 - sr6);
-                fr += 24.f * ep * (2.f * sr6 * sr6 - sr6) * ir2;
+                if (ENERGY) e += (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6);
+                fr += ep24 * sr6 * (2.f * sr6 - 1.f) * ir2;
             }
             fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
             gx += fr * dx; gy += fr * dy; gz += fr * dz;

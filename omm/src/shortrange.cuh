@@ -16,6 +16,7 @@ struct PairConsts {
     float rc, rc2, inv_rc, two_inv_rc3, k_coul;   // k_coul = 138.935456 (OpenMM's 1/(4 pi eps0))
     float L[3], invL[3];
     float pg[NPG], dpg[NPG];                      // Pg and dPg/du, lowest first
+    float inv_rc2, dpgs[NPG];                     // 1/rc^2; dPg/du times 2/rc^3 (the pair kernel's force term, folded)
 };
 __constant__ PairConsts PC;
 
