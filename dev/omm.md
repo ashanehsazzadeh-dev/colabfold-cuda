@@ -374,3 +374,31 @@ energy every step (-1240 to -1580 kJ/mol/ns on DHFR without a thermostat, at 1 f
 error), fixed in double at no cost; and the reported potential left out the dispersion correction (-2157 kJ/mol on DHFR:
 the exports carry OpenMM's coefficient now). OpenMM reports a LangevinMiddleIntegrator's kinetic energy from its half-step
 velocities, as omm-md does, so NVE is compared with LangevinMiddle at zero friction in every arm.
+
+## The plugin's speed pass (2026-11-23)
+
+Profiled the plugin under omm's integrator (DHFR, 2 fs) through nsys with graph nodes traced: 148 us a step, the GPU
+86% busy. Each step's first ~18 us were two 8-byte memset graph nodes (the relist flag and overflow count, the list
+counters) and the latency around them. Taken, each against the build before it, ns/day omm+int (plugin under
+OpenMM's integrator):
+
+| change | DHFR | ApoA1 |
+|---|---:|---:|
+| before | 1288 (1046) | |
+| no memset nodes: the flags zeroed by ommOut for the next evaluation, slot forces/mesh/counters by the gather | 1422 (1093) | |
+| constrained exceptions left out while omm's integrator captures (as omm-md) | 1449 | |
+| the integrator's inverse atom map at a run's start and after a reorder, not a step; the noise counter a graph argument | 1468 | |
+| ommOut in OpenMM's order (a gathered slot read, coalesced writes; was three scattered read-modify-writes) | 1488 (1106-1114) | 502 |
+| the integrator's step kernel in blocks of 32 (128: ~80 blocks on 108 SMs) | 1497 | |
+| the force forked onto its own stream under omm's integrator, joined just before integrating: OpenMM's bonded kernel (37 us of ApoA1 alone before) beside the pairs, ommOut atomic | 1555 | 518 |
+| the mesh stream at the highest priority, graphs instantiated with node priorities (the FFTs had waited for the pair kernel to leave the SMs, then trailed it by ~30 us) | 1559 | 541 |
+
+The GPU is 99% busy after the memsets went: what is left is work. Measured and not taken: not calling
+`cu.reorderAtoms()` in the integrator (neutral; OpenMM's behaviour kept); dropping the force's internal-index map once
+ommOut stopped using it (neutral, kept for simplicity - it is gone); integrator blocks of 64 (1491 against 32's 1497);
+list skins and the overflow cap re-swept under omm's integrator on ApoA1 (0.04-0.07 / 0.10-0.15, cap 0-4096: 485-502,
+the size-chosen default best); omm-md's graph with node priorities (DHFR +1%, ApoA1 -1.1% in three pairs: left out; its
+step kernel in blocks of 32 kept, 1695 -> 1704). Validation after the last: DHFR NVE 500 ps +7 kJ/mol/ns, NVT 500 ps
+-298290 +- 23 against stock -298237 +- 24 (300.40 / 300.22 K), forces 3.12e-4. Against cuPotential with its own
+integrator, in one sitting: DHFR 1560 / 1449, JAC 1479 / 1386, ApoA1 541 / 526, Cellulose 128.1 / 148.4, STMV
+54.4 / 57.9.

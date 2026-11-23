@@ -9,7 +9,8 @@ builds its default splitting on. cuPotential's compute core is a closed binary; 
 Two ways to use it:
 
 - **`omm/openmm`: an OpenMM plugin.** `OmmNonbondedForce` replaces a `NonbondedForce` (PME, a rectangular box) on
-  OpenMM's CUDA platform; integrators, constraints, barostats and every other force stay OpenMM's.
+  OpenMM's CUDA platform; integrators, constraints, barostats and every other force stay OpenMM's - or, for the most
+  speed, `OmmLangevinMiddleIntegrator` takes OpenMM's place as the integrator.
 - **`omm-md`: a standalone NVT engine** - the force, the bonded terms, SETTLE/SHAKE constraints and LangevinMiddle
   dynamics in one CUDA graph a few tens of steps long - on a system exported from OpenMM.
 
@@ -30,6 +31,16 @@ system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 `omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
 system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Limits: PME or Ewald,
 no switching function, no parameter offsets, a rectangular box, one GPU, one such force per process.
+
+```python
+integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=
+```
+
+OpenMM's LangevinMiddle scheme with its update fused into one kernel a constraint cluster (SETTLE for waters, SHAKE
+for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation included - replayed as one CUDA
+graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
+beside OpenMM's bonded terms. Mixed or double precision; HBonds-style constraints; a barostat in the system takes it
+back to one step at a time.
 
 ## omm-md
 
@@ -52,7 +63,7 @@ omm-md against cuPotential with its own integrator (its fastest configuration):
 
 | system | atoms | step | omm-md | cuPotential | stock OpenMM |
 |---|---:|---|---:|---:|---:|
-| DHFR (amber14, TIP3P) | 23,558 | 2 fs | **1693** | 1446-1481 | 655 |
+| DHFR (amber14, TIP3P) | 23,558 | 2 fs | **1704** | 1446-1481 | 655 |
 | JAC (Amber20 suite) | 23,558 | 2 fs | **1727** | 1380-1448 | 685 |
 | ApoA1 | 92,224 | 2 fs | **564** | 523-530 | 242 |
 | DHFR | 23,558 | 4 fs, H 1.5 amu | **3034** | 2875-2943 | |
@@ -61,21 +72,22 @@ omm-md against cuPotential with its own integrator (its fastest configuration):
 | Cellulose (Amber20 suite) | 408,609 | 2 fs | 130.9 | **148.3** | 66.1 |
 | STMV (Amber20 suite) | 1,067,095 | 2 fs | 53.8 | **57.9** | 23.1 |
 
-The plugin inside OpenMM, with OpenMM's LangevinMiddleIntegrator, against cuPotential's force under the same integrator
-and with its own:
+The plugin inside OpenMM: under OpenMM's LangevinMiddleIntegrator against cuPotential's force under the same, and
+under omm's integrator against cuPotential's force with its own:
 
-| system | stock OpenMM | omm plugin | cuPotential force | cuPotential + its integrator |
-|---|---:|---:|---:|---:|
-| DHFR | 655 | 1046 | **1111** | 1476 |
-| JAC | 685 | 997 | **1088** | 1391 |
-| ApoA1 | 242 | **405** | 389 | 523 |
-| Cellulose | 66.1 | 108.6 | **109.2** | 148.4 |
-| STMV | 23.1 | **44.3** | 41.7 | 57.9 |
-| DHFR, NPT (MonteCarloBarostat) | 540 | 753 | | 1275 (its barostat) |
+| system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
+|---|---:|---:|---:|---:|---:|
+| DHFR | 655 | **1106** | 1101 | **1560** | 1449 |
+| JAC | 684 | 1060 | **1095** | **1479** | 1386 |
+| ApoA1 | 242 | **438** | 390 | **541** | 526 |
+| Cellulose | 66.1 | **112.4** | 109.2 | 128.1 | **148.4** |
+| STMV | 23.1 | **45.6** | 41.8 | 54.4 | **57.9** |
+| DHFR, NPT (MonteCarloBarostat) | 543 | 786 | | | 1320 (its barostat) |
 
-omm-md is slower than cuPotential on the two largest systems: there the list's rebuilds (the fastest of a million
+omm is slower than cuPotential on the two largest systems: there the list's rebuilds (the fastest of a million
 atoms passes its half skin every few steps) and the charge spread (125 mesh points an atom at this accuracy, to
-cuPotential's 64) cost more than its other kernels save. Inside OpenMM most of cuPotential's lead is its integrator.
+cuPotential's 64) cost more than its other kernels save. Under a barostat omm's integrator steps one at a time, and
+cuPotential's own barostat is the fastest arm there.
 
 ## Accuracy and validation
 
@@ -89,14 +101,15 @@ Forces against OpenMM's PME at a 1e-6 tolerance in double precision (relative RM
 
 (Cellulose's reference is at 1e-5 and STMV's at 3e-5: OpenMM's PME in double breaks below those.) Dynamics on DHFR at
 2 fs against stock OpenMM (`tools/validate.py`): energy drift without a thermostat over 500 ps omm-md +50, the plugin
--152, stock -137 kJ/mol/ns; mean potential energy over 200 ps at 300 K -298385, -298290, -298250 (+-35); density over
-1 ns at 1 bar (the plugin under OpenMM's barostat) 1023.0 against 1022.7 kg/m^3.
+-152, stock -137 kJ/mol/ns (the plugin under omm's integrator +7); mean potential energy over 200 ps at 300 K -298385,
+-298290, -298250 (+-35) (over 500 ps: the plugin under omm's integrator -298290 +- 23, stock -298237 +- 24); density
+over 1 ns at 1 bar (the plugin under OpenMM's barostat) 1023.0 against 1022.7 kg/m^3.
 
 ## Layout
 
 - `src/` - the engine: `nonbonded.cuh` (pair list, mesh, exceptions), `pairlist.cuh`, `mesh.cuh`, `bonded.cuh`,
   `integrate.cuh`, and the drivers `md.cu` (omm-md) and `nbtest.cu`
-- `openmm/` - the plugin (`OmmForce.h`, `OmmForce.cu`, `build.sh`, `omm_openmm.py`) and its tests
+- `openmm/` - the plugin (`OmmForce.h`, `OmmForce.cu`, `OmmIntegrator.h`, `OmmIntegrator.cuh`, `build.sh`, `omm_openmm.py`) and its tests
 - `ref/` - the numpy reference (the prolate split, ESP, exact Ewald) and the checkers holding the CUDA code to it
 - `tools/` - `systems.py` (the benchmark systems), `export_system.py`, `validate.py`
 - `bench_openmm.py` - stock OpenMM, cuPotential and the plugin on the same systems
