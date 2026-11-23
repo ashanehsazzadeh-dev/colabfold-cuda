@@ -140,6 +140,41 @@ __device__ void settle(const Cluster& C, const double3* x, const double* invm, d
                                                                           A1.z + com.z + ex.z * xd + ey.z * yd + ez.z * zd); };
     xp[C.atom[0]] = back(xa3d, ya3d, za3d); xp[C.atom[1]] = back(xb3d, yb3d, zb3d); xp[C.atom[2]] = back(xc3d, yc3d, zc3d);
 }
+// SETTLE in single precision on the relative vectors (~0.1 nm, against a 1e-5 relative tolerance: float's 1e-7 is plenty),
+// the result added back onto the oxygen's double position. In double the chain of square roots and divisions was most
+// of the step kernel on DHFR.
+__device__ void settleLocalF(const Cluster& C, const double3* x0, const double* w, double3* xq) {
+    const float mO = (float)(1 / w[0]), mH = (float)(1 / w[1]), M = mO + 2 * mH;
+    const float rc = 0.5f * (float)C.dHH, h = sqrtf((float)(C.dOH * C.dOH) - rc * rc), ra = 2 * mH * h / M, rb = h - ra;
+    auto rel = [](double3 p, double3 q) { return make_float3((float)wrapd(p.x - q.x, 0), (float)wrapd(p.y - q.y, 1), (float)wrapd(p.z - q.z, 2)); };
+    auto crs = [](float3 p, float3 q) { return make_float3(p.y * q.z - p.z * q.y, p.z * q.x - p.x * q.z, p.x * q.y - p.y * q.x); };
+    auto dt3 = [](float3 p, float3 q) { return p.x * q.x + p.y * q.y + p.z * q.z; };
+    auto nrm = [&](float3 p) { float l = rsqrtf(dt3(p, p)); return make_float3(p.x * l, p.y * l, p.z * l); };
+    const float3 b0 = rel(x0[1], x0[0]), c0 = rel(x0[2], x0[0]);
+    const double3 A1 = xq[0];
+    const float3 b1 = rel(xq[1], A1), c1 = rel(xq[2], A1);
+    const float3 com = make_float3(mH * (b1.x + c1.x) / M, mH * (b1.y + c1.y) / M, mH * (b1.z + c1.z) / M);
+    const float3 a1 = make_float3(-com.x, -com.y, -com.z), bb1 = make_float3(b1.x - com.x, b1.y - com.y, b1.z - com.z), cc1 = make_float3(c1.x - com.x, c1.y - com.y, c1.z - com.z);
+    const float3 ez = nrm(crs(b0, c0)), ex = nrm(crs(a1, ez)), ey = crs(ez, ex);
+    const float xb0d = dt3(ex, b0), yb0d = dt3(ey, b0), xc0d = dt3(ex, c0), yc0d = dt3(ey, c0);
+    const float za1d = dt3(ez, a1), xb1d = dt3(ex, bb1), yb1d = dt3(ey, bb1), zb1d = dt3(ez, bb1), xc1d = dt3(ex, cc1), yc1d = dt3(ey, cc1), zc1d = dt3(ez, cc1);
+    const float sinphi = za1d / ra, cosphi = sqrtf(fmaxf(0.f, 1 - sinphi * sinphi));
+    const float sinpsi = (zb1d - zc1d) / (2 * rc * cosphi), cospsi = sqrtf(fmaxf(0.f, 1 - sinpsi * sinpsi));
+    const float ya2d = ra * cosphi, xb2d = -rc * cospsi, t1 = -rb * cosphi, t2 = rc * sinpsi * sinphi;
+    const float yb2d = t1 - t2, yc2d = t1 + t2;
+    const float alpha = xb2d * (xb0d - xc0d) + yb0d * yb2d + yc0d * yc2d;
+    const float beta = xb2d * (yc0d - yb0d) + xb0d * yb2d + xc0d * yc2d;
+    const float gamma = xb0d * yb1d - xb1d * yb0d + xc0d * yc1d - xc1d * yc0d;
+    const float al2be2 = alpha * alpha + beta * beta;
+    const float sintheta = (alpha * gamma - beta * sqrtf(fmaxf(0.f, al2be2 - gamma * gamma))) / al2be2, costheta = sqrtf(fmaxf(0.f, 1 - sintheta * sintheta));
+    const float xa3d = -ya2d * sintheta, ya3d = ya2d * costheta, za3d = za1d;
+    const float xb3d = xb2d * costheta - yb2d * sintheta, yb3d = xb2d * sintheta + yb2d * costheta, zb3d = zb1d;
+    const float xc3d = -xb2d * costheta - yc2d * sintheta, yc3d = -xb2d * sintheta + yc2d * costheta, zc3d = zc1d;
+    auto back = [&](float xd, float yd, float zd) { return make_double3(A1.x + (double)(com.x + ex.x * xd + ey.x * yd + ez.x * zd),
+                                                                        A1.y + (double)(com.y + ex.y * xd + ey.y * yd + ez.y * zd),
+                                                                        A1.z + (double)(com.z + ex.z * xd + ey.z * yd + ez.z * zd)); };
+    xq[0] = back(xa3d, ya3d, za3d); xq[1] = back(xb3d, yb3d, zb3d); xq[2] = back(xc3d, yc3d, zc3d);
+}
 // SETTLE and SHAKE on a cluster's own registers (stepUnits): x0 the old positions, w the inverse masses, xp in/out
 __device__ void settleLocal(const Cluster& C, const double3* x0, const double* w, double3* xq) {
     const double mO = 1 / w[0], mH = 1 / w[1], M = mO + 2 * mH;
@@ -265,35 +300,38 @@ struct StepArgs {
 template <bool WATER> __device__ __forceinline__ int pa(int c) { return WATER ? (c == 2 ? 1 : 0) : 0; }
 template <bool WATER> __device__ __forceinline__ int pb(int c) { return WATER ? (c == 2 ? 2 : c + 1) : c + 1; }
 template <bool WATER, int NC>
-__device__ __forceinline__ void velocityConstraints(const double3* x0, double3* v0, const double* w) {
-    double3 r[NC]; double rhs[NC], M_[NC][NC];
+__device__ __forceinline__ void velocityConstraints(const double3* x0, double3* v0, const double* w_) {
+    // in single precision: relative vectors and velocities, the corrections added onto the double velocities
+    float3 r[NC]; float rhs[NC], M_[NC][NC], w[4];
+#pragma unroll
+    for (int a = 0; a < 4; a++) w[a] = (float)w_[a];
 #pragma unroll
     for (int c = 0; c < NC; c++) {
         const int p = pa<WATER>(c), q = pb<WATER>(c);
-        r[c] = make_double3(wrapd(x0[p].x - x0[q].x, 0), wrapd(x0[p].y - x0[q].y, 1), wrapd(x0[p].z - x0[q].z, 2));
-        rhs[c] = -(r[c].x * (v0[p].x - v0[q].x) + r[c].y * (v0[p].y - v0[q].y) + r[c].z * (v0[p].z - v0[q].z));
+        r[c] = make_float3((float)wrapd(x0[p].x - x0[q].x, 0), (float)wrapd(x0[p].y - x0[q].y, 1), (float)wrapd(x0[p].z - x0[q].z, 2));
+        rhs[c] = -(r[c].x * (float)(v0[p].x - v0[q].x) + r[c].y * (float)(v0[p].y - v0[q].y) + r[c].z * (float)(v0[p].z - v0[q].z));
     }
 #pragma unroll
     for (int a = 0; a < NC; a++)
 #pragma unroll
         for (int b = 0; b < NC; b++) {
             const int pk = pa<WATER>(a), qk = pb<WATER>(a), pl = pa<WATER>(b), ql = pb<WATER>(b);
-            const double spk = (pk == pl ? 1 : 0) - (pk == ql ? 1 : 0), sqk = (qk == pl ? 1 : 0) - (qk == ql ? 1 : 0);
+            const float spk = (pk == pl ? 1 : 0) - (pk == ql ? 1 : 0), sqk = (qk == pl ? 1 : 0) - (qk == ql ? 1 : 0);
             M_[a][b] = (r[a].x * r[b].x + r[a].y * r[b].y + r[a].z * r[b].z) * (w[pk] * spk - w[qk] * sqk);
         }
-    double g[NC];
+    float g[NC];
     if (NC == 1) g[0] = rhs[0] / M_[0][0];
-    else if (NC == 2) { double d = M_[0][0] * M_[1][1] - M_[0][1] * M_[1][0];
+    else if (NC == 2) { float d = M_[0][0] * M_[1][1] - M_[0][1] * M_[1][0];
         g[0] = (rhs[0] * M_[1][1] - M_[0][1] * rhs[NC - 1]) / d; g[NC - 1] = (M_[0][0] * rhs[NC - 1] - rhs[0] * M_[NC - 1][0]) / d; }
     else {
-        const double (*m)[NC] = M_;
+        const float (*m)[NC] = M_;
         auto det3 = [&](int k) {      // the determinant with column k replaced by rhs
-            double a00 = k == 0 ? rhs[0] : m[0][0], a01 = k == 1 ? rhs[0] : m[0][NC > 1 ? 1 : 0], a02 = k == 2 ? rhs[0] : m[0][NC > 2 ? 2 : 0];
-            double a10 = k == 0 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][0], a11 = k == 1 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][NC > 1 ? 1 : 0], a12 = k == 2 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][NC > 2 ? 2 : 0];
-            double a20 = k == 0 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][0], a21 = k == 1 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][NC > 1 ? 1 : 0], a22 = k == 2 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][NC > 2 ? 2 : 0];
+            float a00 = k == 0 ? rhs[0] : m[0][0], a01 = k == 1 ? rhs[0] : m[0][NC > 1 ? 1 : 0], a02 = k == 2 ? rhs[0] : m[0][NC > 2 ? 2 : 0];
+            float a10 = k == 0 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][0], a11 = k == 1 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][NC > 1 ? 1 : 0], a12 = k == 2 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][NC > 2 ? 2 : 0];
+            float a20 = k == 0 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][0], a21 = k == 1 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][NC > 1 ? 1 : 0], a22 = k == 2 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][NC > 2 ? 2 : 0];
             return a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
         };
-        double d = det3(-1);
+        float d = det3(-1);
 #pragma unroll
         for (int k = 0; k < NC; k++) g[k] = det3(k) / d;
     }
@@ -364,7 +402,7 @@ __global__ void stepUnits(StepArgs A) {
             }
             xp[a] = p; xu[a] = p; v0[a] = vv;
         }
-        if (C.water) settleLocal(C, x0, w, xp);
+        if (C.water) settleLocalF(C, x0, w, xp);
         else if (C.nc == 1) shakeStar<1>(C, x0, w, xp);
         else if (C.nc == 2) shakeStar<2>(C, x0, w, xp);
         else if (C.nc == 3) shakeStar<3>(C, x0, w, xp);

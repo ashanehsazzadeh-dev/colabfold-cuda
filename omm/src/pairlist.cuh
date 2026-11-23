@@ -297,10 +297,16 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
                 float ir = rsqrtf(r2), ir2 = ir * ir, u = r2 * PC.inv_rc * PC.inv_rc;
                 float qq = pi.w * pj.w;
                 float dpg = horner<NPG - 1>(PC.dpg, u);
-                float sg = li.x + lj.x, ep = li.y * lj.y;
-                float sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
-                if (ENERGY) e += qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc) + 4.f * ep * (sr6 * sr6 - sr6);
-                float fr = qq * (ir * ir2 + dpg * PC.two_inv_rc3) + 24.f * ep * (2.f * sr6 * sr6 - sr6) * ir2;
+                float fr = qq * (ir * ir2 + dpg * PC.two_inv_rc3);
+                if (ENERGY) e += qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc);
+                // Lennard-Jones only where both atoms have it: a water hydrogen (TIP3P) has none, so with one as the group's
+                // atom every lane skips this together
+                const float ep = li.y * lj.y;
+                if (ep != 0.f) {
+                    float sg = li.x + lj.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
+                    if (ENERGY) e += 4.f * ep * (sr6 * sr6 - sr6);
+                    fr += 24.f * ep * (2.f * sr6 * sr6 - sr6) * ir2;
+                }
                 fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
                 gx += fr * dx; gy += fr * dy; gz += fr * dz;
             }
