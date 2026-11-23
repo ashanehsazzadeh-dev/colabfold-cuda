@@ -31,7 +31,8 @@ def make(tol):
 
 def arm(s, name):
     # stock: OpenMM's own; omm: omm's plugin for the NonbondedForce (omm/openmm), OpenMM's integrator and barostat;
-    # cupo: cuPotential's force with its own integrator and barostat; cupo-stock: cuPotential's force, OpenMM's integrator
+    # cupo: cuPotential's force with its own integrator and barostat; cupo-pme: the same with its PME splitting;
+    # cupo-stock: cuPotential's PME force, OpenMM's integrator
     stockInteg = lambda: mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
     if name == 'stock':
         return s, stockInteg()
@@ -46,6 +47,7 @@ def arm(s, name):
     import nv_openmm_plugin as nv
     i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
     src.setPMEParameters(0, 0, 0, 0)
+    # (cupo: its default Prolate splitting; cupo-pme: its PME, OpenMM's own numerics, with its integrator; cupo-stock: PME, OpenMM's integrator)
     f = nv.NonbondedForce(src) if name == 'cupo' else nv.NonbondedForce(src, nv.NonbondedForce.AutoBoxSafety, nv.NonbondedForce.PME)
     f.setForceGroup(src.getForceGroup())
     s.addForce(f); s.removeForce(i)
