@@ -138,6 +138,11 @@ struct GpuSystem {
     Bond* bonds = nullptr; Angle* angles = nullptr; Torsion* tors = nullptr; DPair* pairs = nullptr; DSpring* springs = nullptr; DSpring* cons = nullptr;
     int nb = 0, na = 0, nt = 0, np = 0, ns = 0, nc = 0; cudaStream_t st = nullptr;
     std::vector<DSpring> hcons;
+    GpuSystem() = default; GpuSystem(const GpuSystem&) = delete; GpuSystem& operator=(const GpuSystem&) = delete;
+    ~GpuSystem() {   // (a resident server relaxes job after job: nothing kept)
+        for (void* p : {(void*)x, (void*)f, (void*)energy, (void*)q, (void*)sig, (void*)eps, (void*)exm, (void*)bonds, (void*)angles, (void*)tors, (void*)pairs, (void*)springs, (void*)cons}) if (p) cudaFree(p);
+        if (st) cudaStreamDestroy(st);
+    }
     template <typename T> static void up(T*& d, const std::vector<T>& v) { if (v.empty()) return; RCK(cudaMalloc(&d, v.size() * sizeof(T))); RCK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); }
     void setup(const System& S, const std::vector<char>& restrain, const std::vector<double>& x0, double kRestraint) {
         n = S.n; RCK(cudaStreamCreate(&st));

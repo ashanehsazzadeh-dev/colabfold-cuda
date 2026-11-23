@@ -78,6 +78,7 @@ carrying any of them is refused by name rather than folded without it, and so ar
 | `--recycles=N` | 3 | N+1 passes through the network |
 | `--tolerance=<A>` | off | stop early once a pass moves the structure less than this (ColabFold's rule, from the second pass on) |
 | `--frames=<dir>` | | every pass's result as it lands (below) |
+| `--relax` | | AlphaFold 2's amber relax on the fold, as `run_alphafold.py` runs it, natively on the GPU ([`omm/relax`](../omm/relax/README.md)): `<stem>_relaxed.pdb` beside the fold |
 | `--exact` | | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
 | `--no-fp8` | | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
 | `--mem` | | the device memory in use at each phase, and the largest scratch buffers |
@@ -94,6 +95,7 @@ For `--out=fold.pdb`:
 | `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities, token chain/residue ids - AlphaFold 3's layout, so the same viewers read it |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
 | `fold.a3m` | the searched alignment (`--search`) |
+| `fold_relaxed.pdb` | (`--relax`) the relaxed structure, hydrogens included, B-factors the residue's pLDDT |
 
 ## What it prints
 

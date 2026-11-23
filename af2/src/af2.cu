@@ -392,6 +392,10 @@ static double caPairChange(const std::vector<float>& a, const std::vector<float>
 // one input, already loaded: the passes, the heads and the PDB. warm: the embedder, ONE block of
 // each stack, the structure module and the heads, nothing written - every kernel loaded, every
 // cuBLASLt plan and scratch buffer made, at this input's shapes
+// --relax: AlphaFold2's amber relax on the fold (omm/relax: run_alphafold.py's settings), written beside it as
+// <stem>_relaxed.pdb - natively, on this GPU (omm/relax/relax_lib.cu)
+namespace omm_relax { std::string relaxPdbText(const std::string& pdb, int maxOuter, int maxIterations, unsigned seed, std::string& summary); }
+static LF_TLS bool RELAX = false;
 static int foldInput(const std::string& oracle, const std::string& out, int recycles, bool profile, bool warm,
                      std::chrono::steady_clock::time_point t0) {
   Trunk t{};
@@ -835,6 +839,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (chains) printf("  ipTM %.4f", iptm);
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
+  if (RELAX) {
+    const auto r0 = std::chrono::steady_clock::now();
+    std::string text; { FILE* rf = fopen(out.c_str(), "rb"); char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf); }
+    std::string summary; const std::string relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary);
+    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
+    printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
+  }
   release();
   return 0;
 }
@@ -863,6 +875,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
+    else if (!strcmp(argv[i], "--relax")) RELAX = true;
     else if (!strcmp(argv[i], "--wait-input")) waitInput = true;     // start up while the input is still being exported
     else if (!strcmp(argv[i], "--wait-input=0")) waitInput = waitForever = true;   // ...with no timeout (the standalone mode: its own featuriser)
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
@@ -930,15 +943,16 @@ static int foldMain(int argc, char** argv) {
     // takes them: --out, --recycles, --tolerance, --frames, --raw-confidences, and the precision where it is the
     // server's. 🔴 ANY OTHER FLAG IS REFUSED BY NAME: this loop had no else, and a flag it did not know folded as
     // though it were not there
-    const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES;
+    const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES, relax0 = RELAX;
     serveJobs(serveDir, "af2", [&](const std::string& input, const std::vector<std::string>& flags) {
-      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; FRAMES_DIR.clear();
+      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
         else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--raw-confidences") RAW_CONFIDENCES = true;
+        else if (f == "--relax") RELAX = true;
         else if (f == "--fast" || f == "--exact") {
           if ((f == "--exact") == FAST) {
             fprintf(stderr, "%s: this server folds on the %s path - start one with%s --exact for this fold\n", f.c_str(),
@@ -948,7 +962,7 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --recycles, "
-                          "--tolerance, --frames, --raw-confidences); the rest are the server's, given when it starts\n", f.c_str());
+                          "--tolerance, --frames, --raw-confidences, --relax); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }

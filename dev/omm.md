@@ -497,3 +497,32 @@ the flag for that.
 Also: the previous round's block-reduced centre-of-mass sum is reverted - neutral on the large systems, it cost DHFR's
 plugin 2% (1503 -> 1472 ns/day, A/B against the commit before it): its last block's serial reduction is a tail on a
 110 us step.
+
+## AlphaFold 2's relax natively (2026-11-23)
+
+AlphaFold 2 publishes its predictions after an amber relax (alphafold/relax: PDBFixer's cleaning, amber99sb in vacuum,
+heavy-atom restraints, L-BFGS, a violation-driven outer loop). omm/relax does it natively - cf-af2 --relax, omm-relax
+- held to AlphaFold's own code (af2_reference.py: AmberRelaxation with run_alphafold.py's settings; ~/.venv-af2relax:
+OpenMM 8.6.1 and PDBFixer over ~/.venv-colabfold's alphafold, jax and haiku).
+
+What it took, in the order the pieces were held to the reference:
+- **The force field, exact.** gen_amber99sb.py has OpenMM parameterise every amber99sb protein template in short peptides
+  built as the cleaning leaves them (PDB names, OXT, Modeller's hydrogens), and writes each residue's terms relative to it.
+  Three things the tables alone could not hold: a term through the next residue depends on whether it is a proline (the
+  terms are tagged); OpenMM orders an improper's atoms by atom index where two are one element, so the impropers are
+  redone in C++ with _matchImproper's own rules on the real order (a tabulated one was wrong for every residue whose
+  order differs from the generator's peptide); and "inf" in the hydrogen table. Then: every term count identical and
+  forces 2e-9 from createSystem's on AlphaFold's own cleaned structures.
+- **The cleaning.** PDBFixer puts the OXT at O + 2v (away from the C-CA axis, not across it) and relies on minimizing it
+  in its soft force field (soft.xml) - so that minimization is reproduced (OXT exact to 0.001 A); Modeller's hydrogens start
+  with an unseeded random tilt, so two AlphaFold runs differ by 1.2 A rms in their hydrogens and ours by the same from
+  either.
+- **The minimizer:** OpenMM 8.6's CPU platform's (ReferenceMinimize: liblbfgs, strong Wolfe, constraints as springs
+  stiffened tenfold until they hold). Its GPU platform's minimizer (CommonMinimizeKernel) is a different one, not matched.
+- **The violations:** find_structural_violations with its quirks (the CA-C-N angle at the C-N bond's sigma; residues by
+  number across chains; atom14 slot 5 never a clash) - the same residues as AlphaFold's on ten structures.
+
+The result lands inside AlphaFold's own spread (omm/relax/README.md: heavy atoms 0.06-0.11 A from AlphaFold's where its
+runs differ by 0.08-0.14; final energies among its runs'), 7-25x faster. Measured and left: the hydrogens' force field
+on the host (2 s of an 816-residue pass, from a neighbour list; was 3.6 s at 494 residues without one); the nonbonded
+kernel over a 2D grid (an evaluation 1.79 -> 0.57 ms at 3758 atoms; now launch-bound).

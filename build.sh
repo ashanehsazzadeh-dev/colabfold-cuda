@@ -155,6 +155,7 @@ for port in "${ports[@]}"; do
   extra=(); link=("$sobj"); linkstamp="$sobj.stamp"; linkwant="$fstamp"
   [ "$port" != msap ] || { extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu); link=(); }
   [ "$port" != bioemu2 ] || extra=("$here"/ef2/src/*.cuh "$here"/ef2/src/fp8tri.cu)
+  [ "$port" != af2 ] || extra=("$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/*.inc "$here"/omm/relax/relax_lib.cu "$here"/omm/relax/lbfgs/*)
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
   # cpp/rfd4p/featurise, whose pipeline shares nothing with AF3's - so `--job=<spec>` featurises
   # and folds in one process)
@@ -179,6 +180,8 @@ for port in "${ports[@]}"; do
   others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
+  # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own)
+  [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu")
   ( cd "$here/$port" && $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" ${defines[@]+"${defines[@]}"} -c src/$port.cu \
       -o "$out.o" >> "$log" 2>&1 \
     && for x in ${others[@]+"${others[@]}"}; do $prio nvcc -O1 -std=c++17 $archflags --split-compile 0 --default-stream per-thread $fast "${cupti[@]}" \

@@ -70,7 +70,7 @@ licence.
 #include <stdlib.h>
 #include <math.h>
 
-#include <lbfgs.h>
+#include "lbfgs.h"   /* (omm/relax: quotes, so it builds without an include path - the one change to the vendored file) */
 
 #ifdef  _MSC_VER
 #define inline  __inline
