@@ -307,3 +307,34 @@ column tiles (flat); a thread a mesh line sweeping z-sorted atoms with a registe
 STMV: a thread walks every atom of its column); a thread an (atom, x row) in the spread, and z margins instead of wraps
 (fewer instructions, more bank conflicts or a 40% bigger tile: ApoA1 +7 to +10 us); a 4-point window (the numpy study:
 4e-4 needs a 6.6x bigger mesh).
+
+### Overflow atoms (2026-11-23, later still)
+
+An atom past its half skin is an overflow atom for the next step: its slj.x sign is flipped (the pair kernel reads its
+charge and LJ as zero, for nothing a pair) and its pairs are computed directly from the columns, a warp an atom with the
+column runs packed end to end; the list is rebuilt only past a cap (`--overflow`, 0..4096; 0 is OpenMM's criterion).
+Every other pair still meets the list's condition. `--check` runs the dynamics until a step hands on overflow atoms and
+holds that step's nonbonded forces to a fresh list's (4.8e-7 DHFR, 6.5e-7 ApoA1); the reporting path rebuilds first.
+The skins and the cap are chosen together by timing (a 4 x 3 x 4 grid, then the skins refined at the best cap): the
+small systems keep cap 0, ApoA1 takes 1024, Cellulose and STMV 4096.
+
+Interleaved with cuPotential, two rounds each, ns/day:
+
+| system | protocol | omm | cuPotential |
+|---|---|---:|---:|
+| DHFR | 2 fs | **1693-1697** | 1446-1481 |
+| JAC | 2 fs | **1727** | 1380-1448 |
+| ApoA1 | 2 fs | **564** | 523-530 |
+| DHFR | 4 fs, H 1.5 amu | **3034-3038** | 2875-2943 |
+| JAC | 4 fs, H 1.5 amu | **3185-3186** | 2818-2821 |
+| ApoA1 | 4 fs, H 1.5 amu | **1054** | 1039-1048 |
+| Cellulose | 2 fs | 129.5 | **148.5** |
+| STMV | 2 fs | 53.7 | **58.0** |
+
+On STMV the median step is now 2980 us - cuPotential's mean - and the mean 3269: what is left is the rebuilds (every 12.5
+steps, ~3.7 ms each) and the overflow kernel (~100 us a step, as much on Cellulose with 2.6x fewer atoms). On Cellulose
+the pair kernel is also 744 us against cuPotential's 654.
+
+Not taken: one graph conditional around the relist, now that rebuilds are rare (STMV -33 us, Cellulose +16, ApoA1 +27);
+the mesh stream at high priority, again (STMV -14, ApoA1 +6.5); waters and the rest in two integrator kernels (slower on
+all three: the second launch is serial); 4-atom groups (ApoA1 307 -> 436 us a step, STMV 3219 -> 4804).
