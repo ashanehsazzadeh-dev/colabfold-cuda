@@ -169,6 +169,39 @@ The kernel prefetches the next entry's j. Pair kernel alone: **65 us DHFR (cuPot
 (entry, atom) slots in range, and on DHFR latency-bound too (35% of warps resident). Not taken: a two-phase kernel
 (stage 128 entries, queue the in-range pairs per atom with ballot/popc, then run each queue on full warps): 92 / 283 us.
 
+## omm-md: dynamics (2026-11-23)
+
+`src/md.cu` (CUDA 12.4+ for graph conditionals; on this box the conda CUDA 13.0 at `~/md-bench/cuda13`, since the
+system nvcc is 12.2): NVT, Langevin middle (OpenMM's), the bonded forces in OpenMM's forms (`bonded.cuh`), constraints
+(`integrate.cuh`). `--check`: all forces at the start against OpenMM's - **3.1e-4 (DHFR), 2.9e-4 (ApoA1)**, bonded
+alone 5e-5 / 1.2e-4. DHFR NVT 22 ps: 300.6 K mean; with no friction the total energy holds (no drift over 2 ps beyond
+the +/-100 kJ/mol fluctuation); constraints held to < 1e-6 relative. ApoA1's potential climbs ~300,000 kJ/mol in the
+first picoseconds while the temperature dips to 198 K - and stock OpenMM does exactly the same on the same system
+(-1,157,350 at step 200 against omm's -1,156,765; -1,074,096 against -1,076,680 at step 1000): the CHARMM-equilibrated
+PDB relaxing under amber14 (`tools/openmm_trajectory.py`).
+
+Bugs on the way, each caught by a number: torsion forces with two sign conventions mixed (energies exact - amber's
+phases are 0 or pi, so E(phi) is even - forces 30% off: now GROMACS's do_dih_fup form); v = (x' - x)/dt after the
+constraints, which averages the velocities either side of the thermostat's kick and settled the system at 153 K (now
+OpenMM's v += (x'_c - x'_u)/dt); a list rebuilt on a fixed count of steps (H atoms at 300 K move half a 0.1 nm skin in
+~4 steps; now OpenMM's criterion, an atom past half the skin, decided on the device every step through a graph
+conditional).
+
+Speed, DHFR (A100, wall):
+
+| change | us a step | ns/day |
+|---|---:|---:|
+| first correct run (iterated SHAKE/RATTLE, 10 kernels of integration) | 310 | 558 |
+| SETTLE for waters, exact velocity constraints | 267 | 648 |
+| list build: group boxes first, counting sort, exception partners in slots | 221 | 783 |
+| the whole integration step one kernel (a thread a constraint cluster) | 192 | 900 |
+| noise in single precision; bonded beside the pairs; fused clears | 177 | 977 |
+| no per-group sort of list entries (it slowed the pair kernel) | 171 | 1010 |
+| relist without re-sorting (a full re-sort every 4th rebuild) | 169 | **1021** |
+
+ApoA1: **346 ns/day** (499 us a step). cuPotential: 1430 / 525. Under nsys the GPU is busy 79% of a DHFR step: ~40 us
+of launch and dependency gaps between ~25 graph nodes. Skin 0.08-0.2 nm: 760-846 ns/day before the last rows.
+
 ## Next
 
 1. Time stock and cuPotential (NVT and NPT, DHFR and ApoA1) and profile where each spends a step.

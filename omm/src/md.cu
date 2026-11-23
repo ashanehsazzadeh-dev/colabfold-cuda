@@ -5,7 +5,7 @@
 //   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft        (CUDA 12.4 or later: graph conditionals)
 //   omm/omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]
 //              [--graph=10] [--report=1000] [--tolerance=1e-5] [--check]
-//              [nonbonded: --skin=0.1 --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
+//              [nonbonded: --skin=0.1 --resort=4 --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
 //
 // --check: forces at the starting positions against OpenMM's (the export's references), and nothing else.
 // The list is rebuilt when an atom has moved past half the skin since the last rebuild (OpenMM's criterion: no pair
@@ -23,10 +23,16 @@
 using namespace omm;
 
 // the rebuild's condition: an atom has moved past half the skin since the last rebuild
-__global__ void setCondition(cudaGraphConditionalHandle h, const int* moved, unsigned long long* count) {
+// (it also starts the step: the step counter the noise is keyed on, the flag cleared, the next momentum sum zeroed)
+// a rebuild is full (atoms re-sorted into columns) every `resort`-th time, a relist otherwise
+__global__ void setCondition(cudaGraphConditionalHandle hFull, cudaGraphConditionalHandle hList, int resort, int* moved,
+                             unsigned long long* count, unsigned long long* step, double* Pnext) {
     unsigned v = *moved ? 1u : 0u;
-    cudaGraphSetConditional(h, v);
+    bool full = v && (*count % resort == resort - 1);
+    cudaGraphSetConditional(hFull, full ? 1u : 0u);
+    cudaGraphSetConditional(hList, v && !full ? 1u : 0u);
     if (v) *count += 1;
+    *moved = 0; *step += 1; Pnext[0] = Pnext[1] = Pnext[2] = 0;
 }
 
 int main(int argc, char** argv) {
@@ -46,6 +52,7 @@ int main(int argc, char** argv) {
         else if (!val("--tolerance=").empty()) tol = std::stod(val("--tolerance="));
         else if (a == "--check") check = true;
         else if (!val("--skin=").empty()) prm.skin = std::stod(val("--skin="));
+        else if (!val("--resort=").empty()) prm.resort = std::stoi(val("--resort="));
         else if (!val("--c=").empty()) prm.c = std::stod(val("--c="));
         else if (!val("--P=").empty()) prm.P = std::stoi(val("--P="));
         else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));
@@ -55,6 +62,7 @@ int main(int argc, char** argv) {
     }
     if (sys_path.empty()) { fprintf(stderr, "--system=<file.ommsys> is required\n"); return 1; }
     if (report % K) { fprintf(stderr, "--report must be a multiple of --graph\n"); return 1; }
+    if (K % 2) { fprintf(stderr, "--graph must be even (the momentum sums alternate)\n"); return 1; }
     HostSystem hs = HostSystem::load(sys_path);
     if (!hs.full) { fprintf(stderr, "%s has no bonded terms or masses: re-export it with omm/tools/export_system.py\n", sys_path.c_str()); return 1; }
     const int n = hs.n;
@@ -111,6 +119,12 @@ int main(int argc, char** argv) {
     }
     const int nCl = hc.size();
     int nWater = 0; for (auto& C : hc) nWater += C.water;
+    // units for the fused step: every cluster, then every atom in none
+    std::vector<Cluster> hu = hc;
+    { std::vector<char> inCl(n, 0); for (auto& C : hc) for (int a = 0; a < C.na; a++) inCl[C.atom[a]] = 1;
+      for (int i = 0; i < n; i++) if (!inCl[i]) { Cluster U{}; U.atom[0] = i; U.na = 1; U.nc = 0; U.water = 0; hu.push_back(U); } }
+    const int nU = hu.size();
+    Cluster* dU; CK(cudaMalloc(&dU, nU * sizeof(Cluster))); CK(cudaMemcpy(dU, hu.data(), nU * sizeof(Cluster), cudaMemcpyHostToDevice));
     Cluster* dC; CK(cudaMalloc(&dC, std::max(1, nCl) * sizeof(Cluster))); CK(cudaMemcpy(dC, hc.data(), nCl * sizeof(Cluster), cudaMemcpyHostToDevice));
 
     // state
@@ -122,9 +136,9 @@ int main(int argc, char** argv) {
       for (int i = 0; i < n; i++) { double s = invm[i] > 0 ? std::sqrt(kB * T * invm[i]) : 0; hv[i] = make_double3(s * N(rng), s * N(rng), s * N(rng));
                                     px += hs.mass[i] * hv[i].x; py += hs.mass[i] * hv[i].y; pz += hs.mass[i] * hv[i].z; }
       for (int i = 0; i < n; i++) { hv[i].x -= px / totalMass[0]; hv[i].y -= py / totalMass[0]; hv[i].z -= pz / totalMass[0]; } }
-    double3 *x, *xp, *xu, *v; double *dinvm, *dmass, *dq, *mom, *ke; float4 *posq, *f; unsigned long long* step;
+    double3 *x, *xp, *xu, *v; double *dinvm, *dmass, *dq, *mom, *ke, *P; float4 *posq, *f; unsigned long long* step;
     CK(cudaMalloc(&x, n * sizeof(double3))); CK(cudaMalloc(&xp, n * sizeof(double3))); CK(cudaMalloc(&xu, n * sizeof(double3))); CK(cudaMalloc(&v, n * sizeof(double3)));
-    CK(cudaMalloc(&dinvm, n * 8)); CK(cudaMalloc(&dmass, n * 8)); CK(cudaMalloc(&dq, n * 8)); CK(cudaMalloc(&mom, 3 * 8)); CK(cudaMalloc(&ke, 8));
+    CK(cudaMalloc(&dinvm, n * 8)); CK(cudaMalloc(&dmass, n * 8)); CK(cudaMalloc(&dq, n * 8)); CK(cudaMalloc(&mom, 3 * 8)); CK(cudaMalloc(&P, 6 * 8)); CK(cudaMemset(P, 0, 6 * 8)); CK(cudaMalloc(&ke, 8));
     CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&f, n * sizeof(float4))); CK(cudaMalloc(&step, 8)); CK(cudaMemset(step, 0, 8));
     { std::vector<double3> hx(n); std::vector<float4> hp(n);
       for (int i = 0; i < n; i++) { hx[i] = make_double3(hs.pos[3 * i], hs.pos[3 * i + 1], hs.pos[3 * i + 2]); hp[i] = make_float4(hx[i].x, hx[i].y, hx[i].z, hs.q[i]); }
@@ -183,28 +197,30 @@ int main(int argc, char** argv) {
     cudaGraph_t g; cudaGraphExec_t ge;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     for (int s = 0; s < K; s++) {
-        CK(cudaMemsetAsync(nb.moved, 0, 4, st));
-        nb.checkDisplacement(posq, st);
+        double* Pprev = P + 3 * (s % 2); double* Pnext = P + 3 * ((s + 1) % 2);
         cudaStreamCaptureStatus cs; cudaGraph_t cg; const cudaGraphNode_t* deps; size_t ndeps;
         CK(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, nullptr, &ndeps));
-        cudaGraphConditionalHandle h; CK(cudaGraphConditionalHandleCreate(&h, cg, 0, cudaGraphCondAssignDefault));
-        setCondition<<<1, 1, 0, st>>>(h, nb.moved, nrebuild);
-        CK(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, nullptr, &ndeps));
-        cudaGraphNodeParams cp = {}; cp.type = cudaGraphNodeTypeConditional;
-        cp.conditional.handle = h; cp.conditional.type = cudaGraphCondTypeIf; cp.conditional.size = 1;
-        cudaGraphNode_t cn; CK(cudaGraphAddNode(&cn, cg, deps, nullptr, ndeps, &cp));
-        CK(cudaStreamUpdateCaptureDependencies(st, &cn, nullptr, 1, cudaStreamSetCaptureDependencies));
-        CK(cudaStreamBeginCaptureToGraph(sb, cp.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed));
-        nb.rebuild(posq, sb);
-        CK(cudaStreamEndCapture(sb, nullptr));
-        forcesAll(false, nullptr);
-        kick<<<gN, B, 0, st>>>(n, f, dinvm, v);
-        constrainVelocities<<<gC, B, 0, st>>>(nCl, dC, x, dinvm, v);
-        drift<<<gN, B, 0, st>>>(n, x, dinvm, v, xp, xu, step);
-        constrainPositions<<<gC, B, 0, st>>>(nCl, dC, x, dinvm, xp);
-        zeroMomentum<<<1, 32, 0, st>>>(mom);
-        finish<<<gN, B, 0, st>>>(n, x, xp, xu, v, dmass, dq, posq, mom, step);
-        removeMomentum<<<gN, B, 0, st>>>(n, v, mom, 1.0 / totalMass[0]);
+        cudaGraphConditionalHandle hF, hL;
+        CK(cudaGraphConditionalHandleCreate(&hF, cg, 0, cudaGraphCondAssignDefault));
+        CK(cudaGraphConditionalHandleCreate(&hL, cg, 0, cudaGraphCondAssignDefault));
+        setCondition<<<1, 1, 0, st>>>(hF, hL, prm.resort, nb.moved, nrebuild, step, Pnext);
+        for (int which = 0; which < 2; which++) {
+            CK(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, nullptr, &ndeps));
+            cudaGraphNodeParams cp = {}; cp.type = cudaGraphNodeTypeConditional;
+            cp.conditional.handle = which ? hL : hF; cp.conditional.type = cudaGraphCondTypeIf; cp.conditional.size = 1;
+            cudaGraphNode_t cn; CK(cudaGraphAddNode(&cn, cg, deps, nullptr, ndeps, &cp));
+            CK(cudaStreamUpdateCaptureDependencies(st, &cn, nullptr, 1, cudaStreamSetCaptureDependencies));
+            CK(cudaStreamBeginCaptureToGraph(sb, cp.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed));
+            if (which) nb.relist(posq, sb); else nb.rebuild(posq, sb);
+            CK(cudaStreamEndCapture(sb, nullptr));
+        }
+        // the forces (the slot forces are read where they are by the step), then the step
+        nb.gatherAndClear(posq, f, n, st);
+        nb.extra = [&](cudaStream_t s2) { bondedForces<false><<<gBd, B, 0, s2>>>(nB, dB, nA, dA, nT, dT, posq, f, nullptr); };
+        nb.forces(false, st, true);
+        nb.extra = nullptr;
+        StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), nb.moved, Pprev, Pnext, 1.0 / totalMass[0], step};
+        stepUnits<<<(nU + 127) / 128, 128, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0));
     auto measure = [&](double& pe, double& temp) {

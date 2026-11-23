@@ -29,12 +29,15 @@ __device__ __forceinline__ uint4 philox(uint4 ctr, uint2 key) {
     }
     return ctr;
 }
+// three standard normals by Box-Muller in single precision (the noise needs to be Gaussian, not to 1e-16; in double the
+// logarithms and sines were most of the step kernel)
 __device__ __forceinline__ double3 gauss3(unsigned seed, int atom, unsigned long long step) {
     uint4 r = philox(make_uint4((unsigned)atom, (unsigned)step, (unsigned)(step >> 32), 0x6f6d6du), make_uint2(seed, 0x5eedu));
-    const double s = 2.3283064365386963e-10;    // 2^-32
-    double u1 = (r.x + 0.5) * s, u2 = (r.y + 0.5) * s, u3 = (r.z + 0.5) * s, u4 = (r.w + 0.5) * s;
-    double m1 = sqrt(-2.0 * log(u1)), m2 = sqrt(-2.0 * log(u3));
-    return make_double3(m1 * cospi(2.0 * u2), m1 * sinpi(2.0 * u2), m2 * cospi(2.0 * u4));
+    const float s = 2.3283064365386963e-10f;    // 2^-32
+    float u1 = (r.x + 0.5f) * s, u2 = (r.y + 0.5f) * s, u3 = (r.z + 0.5f) * s, u4 = (r.w + 0.5f) * s;
+    float m1 = sqrtf(-2.f * __logf(u1)), m2 = sqrtf(-2.f * __logf(u3)), s1, c1, s2, c2;
+    sincospif(2.f * u2, &s1, &c1); sincospif(2.f * u4, &s2, &c2);
+    return make_double3(m1 * c1, m1 * s1, m2 * c2);
 }
 
 struct IntegratorConsts { double dt, a, kT, L[3]; unsigned seed; float tol; };
@@ -137,6 +140,59 @@ __device__ void settle(const Cluster& C, const double3* x, const double* invm, d
                                                                           A1.z + com.z + ex.z * xd + ey.z * yd + ez.z * zd); };
     xp[C.atom[0]] = back(xa3d, ya3d, za3d); xp[C.atom[1]] = back(xb3d, yb3d, zb3d); xp[C.atom[2]] = back(xc3d, yc3d, zc3d);
 }
+// SETTLE and SHAKE on a cluster's own registers (stepUnits): x0 the old positions, w the inverse masses, xp in/out
+__device__ void settleLocal(const Cluster& C, const double3* x0, const double* w, double3* xq) {
+    const double mO = 1 / w[0], mH = 1 / w[1], M = mO + 2 * mH;
+    const double rc = 0.5 * C.dHH, h = sqrt(C.dOH * C.dOH - rc * rc), ra = 2 * mH * h / M, rb = h - ra;
+    auto sub = [](double3 p, double3 q) { return make_double3(p.x - q.x, p.y - q.y, p.z - q.z); };
+    auto crs = [](double3 p, double3 q) { return make_double3(p.y * q.z - p.z * q.y, p.z * q.x - p.x * q.z, p.x * q.y - p.y * q.x); };
+    auto dt3 = [](double3 p, double3 q) { return p.x * q.x + p.y * q.y + p.z * q.z; };
+    auto nrm = [&](double3 p) { double l = rsqrt(dt3(p, p)); return make_double3(p.x * l, p.y * l, p.z * l); };
+    auto wr = [](double3 p) { return make_double3(wrapd(p.x, 0), wrapd(p.y, 1), wrapd(p.z, 2)); };
+    double3 b0 = wr(sub(x0[1], x0[0])), c0 = wr(sub(x0[2], x0[0]));
+    double3 A1 = xq[0], b1 = wr(sub(xq[1], A1)), c1 = wr(sub(xq[2], A1));
+    double3 com = make_double3((mH * (b1.x + c1.x)) / M, (mH * (b1.y + c1.y)) / M, (mH * (b1.z + c1.z)) / M);
+    double3 a1 = make_double3(-com.x, -com.y, -com.z), bb1 = sub(b1, com), cc1 = sub(c1, com);
+    double3 ez = nrm(crs(b0, c0)), ex = nrm(crs(a1, ez)), ey = crs(ez, ex);
+    double xb0d = dt3(ex, b0), yb0d = dt3(ey, b0), xc0d = dt3(ex, c0), yc0d = dt3(ey, c0);
+    double za1d = dt3(ez, a1), xb1d = dt3(ex, bb1), yb1d = dt3(ey, bb1), zb1d = dt3(ez, bb1), xc1d = dt3(ex, cc1), yc1d = dt3(ey, cc1), zc1d = dt3(ez, cc1);
+    double sinphi = za1d / ra, cosphi = sqrt(fmax(0.0, 1 - sinphi * sinphi));
+    double sinpsi = (zb1d - zc1d) / (2 * rc * cosphi), cospsi = sqrt(fmax(0.0, 1 - sinpsi * sinpsi));
+    double ya2d = ra * cosphi, xb2d = -rc * cospsi, t1 = -rb * cosphi, t2 = rc * sinpsi * sinphi;
+    double yb2d = t1 - t2, yc2d = t1 + t2;
+    double alpha = xb2d * (xb0d - xc0d) + yb0d * yb2d + yc0d * yc2d;
+    double beta = xb2d * (yc0d - yb0d) + xb0d * yb2d + xc0d * yc2d;
+    double gamma = xb0d * yb1d - xb1d * yb0d + xc0d * yc1d - xc1d * yc0d;
+    double al2be2 = alpha * alpha + beta * beta;
+    double sintheta = (alpha * gamma - beta * sqrt(fmax(0.0, al2be2 - gamma * gamma))) / al2be2, costheta = sqrt(fmax(0.0, 1 - sintheta * sintheta));
+    double xa3d = -ya2d * sintheta, ya3d = ya2d * costheta, za3d = za1d;
+    double xb3d = xb2d * costheta - yb2d * sintheta, yb3d = xb2d * sintheta + yb2d * costheta, zb3d = zb1d;
+    double xc3d = -xb2d * costheta - yc2d * sintheta, yc3d = -xb2d * sintheta + yc2d * costheta, zc3d = zc1d;
+    auto back = [&](double xd, double yd, double zd) { return make_double3(A1.x + com.x + ex.x * xd + ey.x * yd + ez.x * zd,
+                                                                          A1.y + com.y + ex.y * xd + ey.y * yd + ez.y * zd,
+                                                                          A1.z + com.z + ex.z * xd + ey.z * yd + ez.z * zd); };
+    xq[0] = back(xa3d, ya3d, za3d); xq[1] = back(xb3d, yb3d, zb3d); xq[2] = back(xc3d, yc3d, zc3d);
+}
+__device__ void shakeLocal(const Cluster& C, const double3* x0, const double* w, double3* pr) {
+    double3 r0[3];
+    for (int k = 0; k < C.nc; k++) {
+        double3 a = x0[C.ca[k]], b = x0[C.cb[k]];
+        r0[k] = make_double3(wrapd(a.x - b.x, 0), wrapd(a.y - b.y, 1), wrapd(a.z - b.z, 2));
+    }
+    for (int it = 0; it < 200; it++) {
+        bool done = true;
+        for (int k = 0; k < C.nc; k++) {
+            int p = C.ca[k], q = C.cb[k];
+            double rx = wrapd(pr[p].x - pr[q].x, 0), ry = wrapd(pr[p].y - pr[q].y, 1), rz = wrapd(pr[p].z - pr[q].z, 2);
+            double diff = C.d2[k] - (rx * rx + ry * ry + rz * rz);
+            if (fabs(diff) > 2.0 * IC.tol * C.d2[k]) done = false;
+            double g = diff / (2.0 * (rx * r0[k].x + ry * r0[k].y + rz * r0[k].z) * (w[p] + w[q]));
+            pr[p].x += g * w[p] * r0[k].x; pr[p].y += g * w[p] * r0[k].y; pr[p].z += g * w[p] * r0[k].z;
+            pr[q].x -= g * w[q] * r0[k].x; pr[q].y -= g * w[q] * r0[k].y; pr[q].z -= g * w[q] * r0[k].z;
+        }
+        if (done) break;
+    }
+}
 __global__ void constrainPositions(int nc, const Cluster* cl, const double3* x, const double* invm, double3* xp) {
     int c = blockIdx.x * blockDim.x + threadIdx.x; if (c >= nc) return;
     Cluster C = cl[c];
@@ -190,6 +246,92 @@ __global__ void kinetic(int n, const double3* v, const double* mass, double* ke)
     if (i < n) { double3 u = v[i]; e = 0.5 * mass[i] * (u.x * u.x + u.y * u.y + u.z * u.z); }
     for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
     if ((threadIdx.x & 31) == 0) atomicAdd(ke, e);
+}
+
+// The whole integration step in one kernel, a thread a UNIT - a constraint cluster, or an atom on its own (nc = 0):
+//   v -= P_prev / M (the centre-of-mass removal of the step before);  v += dt (f + f_slot)/m  (the bonded and slot forces
+//   read where they are: no separate sum);  the velocity constraints;  the drift with the thermostat;  SETTLE or SHAKE;
+//   v += (x'_c - x'_u)/dt;  x = x';  the float copy;  this step's momentum into P_next;  a flag if an atom has moved half
+//   the skin since the list was built (the next step's rebuild condition).
+// (Seven kernels a step before: kick, velocity constraints, drift, position constraints, momentum zero, finish, removal.)
+struct StepArgs {
+    int nunits; const Cluster* units; double3 *x, *v; const double *invm, *mass, *q; const float4 *f, *fslot; const int* slotOf;
+    float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
+};
+__global__ void stepUnits(StepArgs A) {
+    int u = blockIdx.x * blockDim.x + threadIdx.x;
+    double px = 0, py = 0, pz = 0; bool mv = false;
+    if (u < A.nunits) {
+        Cluster C = A.units[u];
+        double3 x0[4], v0[4], xp[4], xu[4]; double w[4];
+        const double cx = A.Pprev[0] * A.invM, cy = A.Pprev[1] * A.invM, cz = A.Pprev[2] * A.invM;
+        const unsigned long long st = *A.step;
+        for (int a = 0; a < C.na; a++) {
+            int i = C.atom[a];
+            x0[a] = A.x[i]; double3 vv = A.v[i]; w[a] = A.invm[i];
+            vv.x -= cx; vv.y -= cy; vv.z -= cz;
+            if (w[a] != 0) {
+                float4 g = A.f[i], h = A.fslot[A.slotOf[i]];
+                vv.x += IC.dt * (g.x + h.x) * w[a]; vv.y += IC.dt * (g.y + h.y) * w[a]; vv.z += IC.dt * (g.z + h.z) * w[a];
+            }
+            v0[a] = vv;
+        }
+        if (C.nc) {   // velocity constraints, exactly (as constrainVelocities)
+            double3 r[3]; double rhs[3], M_[3][3];
+            for (int k = 0; k < C.nc; k++) {
+                int p = C.ca[k], q = C.cb[k];
+                r[k] = make_double3(wrapd(x0[p].x - x0[q].x, 0), wrapd(x0[p].y - x0[q].y, 1), wrapd(x0[p].z - x0[q].z, 2));
+                rhs[k] = -(r[k].x * (v0[p].x - v0[q].x) + r[k].y * (v0[p].y - v0[q].y) + r[k].z * (v0[p].z - v0[q].z));
+            }
+            for (int k = 0; k < C.nc; k++) for (int l = 0; l < C.nc; l++) {
+                int pk = C.ca[k], qk = C.cb[k], pl = C.ca[l], ql = C.cb[l];
+                double spk = (pk == pl ? 1 : 0) - (pk == ql ? 1 : 0), sqk = (qk == pl ? 1 : 0) - (qk == ql ? 1 : 0);
+                M_[k][l] = (r[k].x * r[l].x + r[k].y * r[l].y + r[k].z * r[l].z) * (w[pk] * spk - w[qk] * sqk);
+            }
+            double g[3] = {0, 0, 0};
+            if (C.nc == 1) g[0] = rhs[0] / M_[0][0];
+            else if (C.nc == 2) { double d = M_[0][0] * M_[1][1] - M_[0][1] * M_[1][0];
+                g[0] = (rhs[0] * M_[1][1] - M_[0][1] * rhs[1]) / d; g[1] = (M_[0][0] * rhs[1] - rhs[0] * M_[1][0]) / d; }
+            else {
+                auto det = [](double a[3][3]) { return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]); };
+                double d = det(M_);
+                for (int k = 0; k < 3; k++) { double Mk[3][3]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Mk[i][j] = j == k ? rhs[i] : M_[i][j]; g[k] = det(Mk) / d; }
+            }
+            for (int l = 0; l < C.nc; l++) {
+                int p = C.ca[l], q = C.cb[l];
+                v0[p].x += w[p] * g[l] * r[l].x; v0[p].y += w[p] * g[l] * r[l].y; v0[p].z += w[p] * g[l] * r[l].z;
+                v0[q].x -= w[q] * g[l] * r[l].x; v0[q].y -= w[q] * g[l] * r[l].y; v0[q].z -= w[q] * g[l] * r[l].z;
+            }
+        }
+        const double hdt = 0.5 * IC.dt;
+        for (int a = 0; a < C.na; a++) {   // the drift and the thermostat
+            double3 p = x0[a], vv = v0[a];
+            if (w[a] != 0) {
+                p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
+                double3 gn = gauss3(IC.seed, C.atom[a], st);
+                double b = sqrt(IC.kT * (1 - IC.a * IC.a) * w[a]);
+                vv.x = IC.a * vv.x + b * gn.x; vv.y = IC.a * vv.y + b * gn.y; vv.z = IC.a * vv.z + b * gn.z;
+                p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
+            }
+            xp[a] = p; xu[a] = p; v0[a] = vv;
+        }
+        if (C.water) settleLocal(C, x0, w, xp);
+        else if (C.nc) shakeLocal(C, x0, w, xp);
+        for (int a = 0; a < C.na; a++) {
+            int i = C.atom[a];
+            double3 vv = v0[a];
+            vv.x += (xp[a].x - xu[a].x) / IC.dt; vv.y += (xp[a].y - xu[a].y) / IC.dt; vv.z += (xp[a].z - xu[a].z) / IC.dt;
+            A.x[i] = xp[a]; A.v[i] = vv;
+            float4 pq = make_float4((float)xp[a].x, (float)xp[a].y, (float)xp[a].z, (float)A.q[i]);
+            A.posq[i] = pq;
+            double m = A.mass[i]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
+            float4 r0 = A.ref[i]; float dx = pq.x - r0.x, dy = pq.y - r0.y, dz = pq.z - r0.z;
+            mv |= dx * dx + dy * dy + dz * dz > A.limit2;
+        }
+    }
+    for (int o = 16; o; o >>= 1) { px += __shfl_xor_sync(0xffffffffu, px, o); py += __shfl_xor_sync(0xffffffffu, py, o); pz += __shfl_xor_sync(0xffffffffu, pz, o); }
+    if ((threadIdx.x & 31) == 0) { atomicAdd(&A.Pnext[0], px); atomicAdd(&A.Pnext[1], py); atomicAdd(&A.Pnext[2], pz); }
+    if (__any_sync(0xffffffffu, mv) && (threadIdx.x & 31) == 0) atomicOr(A.moved, 1);
 }
 
 // the largest relative constraint violation, |r^2 - d^2| / d^2, into *err (float bits, atomicMax on non-negatives)

@@ -48,16 +48,13 @@ __device__ __forceinline__ int wrapIndex(int m) { int n = MC.n; m %= n; return m
 // each slab point is added into the mesh once.
 constexpr int ZS = 8, SPMAX = 256, NSUB = 4, WMAX = 12;   // slab depth (the code assumes 8), atoms a block, atom quarters, sub-mesh side
 template <int P>
-__global__ void __launch_bounds__(256) spreadDense(int ncol, float colw, int W, int margin, const int* colPadStart, const int* colPadEnd,
+__global__ void __launch_bounds__(256) spreadDense(const int* colPadStart, const int* colPadEnd,
                                                    const float4* spos, const int* slotAtom, float* grid, int* overflow) {
     __shared__ int sx0[SPMAX], sy0[SPMAX]; __shared__ float swx[SPMAX][P], swy[SPMAX][P];
     __shared__ __align__(16) float szr[SPMAX][ZS];
-    __shared__ float tile[NSUB][WMAX * WMAX * ZS]; __shared__ int cnt;   // a copy a quarter: plain stores, no atomics
+    __shared__ float tile[NSUB][WMAX * WMAX * ZS]; __shared__ int cnt, lo[2], hi[2];   // a copy a quarter: plain stores
     const int nz = (MC.n + ZS - 1) / ZS, col = blockIdx.x / nz, z0 = (blockIdx.x % nz) * ZS, n = MC.n;
-    const int cx = col / ncol, cy = col % ncol;
-    // the first mesh index an atom of this column can touch, less the drift allowed between rebuilds
-    const int bx = (int)floorf(cx * colw * MC.inv_h - 0.5f * P) - margin, by = (int)floorf(cy * colw * MC.inv_h - 0.5f * P) - margin;
-    if (threadIdx.x == 0) cnt = 0;
+    if (threadIdx.x == 0) { cnt = 0; lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff; }
     __syncthreads();
     for (int s = colPadStart[col] + threadIdx.x; s < colPadEnd[col]; s += blockDim.x) {
         if (slotAtom[s] < 0) continue;
@@ -69,7 +66,8 @@ __global__ void __launch_bounds__(256) spreadDense(int ncol, float colw, int W, 
         int k = atomicAdd(&cnt, 1); if (k >= SPMAX) { atomicMax(overflow, k + 1); continue; }
         int mx, my; float wx[P], wy[P];
         windowAxis<P>(p.x, mx, wx, d); windowAxis<P>(p.y, my, wy, d);
-        sx0[k] = mx - bx; sy0[k] = my - by;
+        sx0[k] = mx; sy0[k] = my;
+        atomicMin(&lo[0], mx); atomicMax(&hi[0], mx); atomicMin(&lo[1], my); atomicMax(&hi[1], my);
 #pragma unroll
         for (int a = 0; a < P; a++) { swx[k][a] = p.w * wx[a]; swy[k][a] = wy[a]; }
 #pragma unroll
@@ -79,7 +77,14 @@ __global__ void __launch_bounds__(256) spreadDense(int ncol, float colw, int W, 
         }
     }
     __syncthreads();
-    const int na = min(cnt, SPMAX), lines = W * W;
+    // the slab's x and y extent from the atoms' own window starts (atoms drift from their column between re-sorts)
+    const int na = min(cnt, SPMAX);
+    if (na == 0) return;
+    const int bx = lo[0], by = lo[1], Wx = hi[0] - lo[0] + P, Wy = hi[1] - lo[1] + P;
+    if (Wx > WMAX || Wy > WMAX) { if (threadIdx.x == 0) atomicMax(overflow, 300000 + max(Wx, Wy)); return; }
+    for (int k = threadIdx.x; k < na; k += blockDim.x) { sx0[k] -= bx; sy0[k] -= by; }
+    __syncthreads();
+    const int W = Wy, lines = Wx * Wy;
     for (int i = threadIdx.x; i < lines * NSUB; i += blockDim.x) {
         const int line = i % lines, sub = i / lines, lx = line / W, ly = line % W;
         float v[ZS];
@@ -97,7 +102,7 @@ __global__ void __launch_bounds__(256) spreadDense(int ncol, float colw, int W, 
         out[0] = make_float4(v[0], v[1], v[2], v[3]); out[1] = make_float4(v[4], v[5], v[6], v[7]);
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < W * W * ZS; i += blockDim.x) {
+    for (int i = threadIdx.x; i < lines * ZS; i += blockDim.x) {
         float v = tile[0][i] + tile[1][i] + tile[2][i] + tile[3][i]; int lz = i % ZS;
         if (v == 0.f || z0 + lz >= n) continue;
         int ly = (i / ZS) % W, lx = i / (ZS * W);

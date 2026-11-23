@@ -6,8 +6,8 @@
 //
 // Lists. A group lists every real atom within cutoff + skin of any of its atoms (half: of later groups, or later in its
 // own), with an INTERACT byte per entry: bit k says the group's k-th atom is within reach of this one and is not an
-// exception with it (nor itself). sortLists then orders each group's entries by that byte, so a warp's 32 lanes mostly
-// share a pattern and skip the same atoms together (the pair kernel's branch on the byte is then nearly uniform).
+// exception with it (nor itself). (Sorting each group's entries by that byte, so a warp's lanes share patterns, cost 22 us
+// a rebuild and made the pair kernel slower, 56 -> 61 us on DHFR.)
 // Measured on DHFR (numpy, omm/ref): 35% of the evaluated slots are real pairs, against 6-9% for 32x32 cluster
 // tiles in any ordering.
 //
@@ -96,7 +96,7 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
 // the group's 8 atoms: an entry, with its interact byte, for every atom within reach of one of them. (Walking every atom
 // of a 9x9 neighbourhood of columns, even with a binary search of each column's z range, was ~200-240 us on DHFR.)
 constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups a warp
-__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const float4* bc, const float4* bh,
+__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, float slack, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
                            const int* exStart, const int* exSlot, const int2* exRange, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half) {
     __shared__ int cand[BW][GCAP];
@@ -109,7 +109,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
     if (l < GS) gp[wl][l] = slotAtom[g * GS + l] >= 0 ? spos[g * GS + l] : make_float4(1e30f, 1e30f, 1e30f, 0.f);
     __syncwarp();
     const float r2max = reach * reach;
-    int m = (int)ceilf((reach + fmaxf(h.x, h.y)) / colw) + 1;      // columns either side worth visiting
+    int m = (int)ceilf((reach + slack + fmaxf(h.x, h.y)) / colw) + 1;      // columns either side worth visiting
     m = min(m, (ncol - 1) / 2);
     int ccx = min(ncol - 1, max(0, (int)(c.x / colw))), ccy = min(ncol - 1, max(0, (int)(c.y / colw)));
     int nc = 0;
@@ -118,7 +118,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
         cx += cx < 0 ? ncol : (cx >= ncol ? -ncol : 0); cy += cy < 0 ? ncol : (cy >= ncol ? -ncol : 0);
         const int col = cx * ncol + cy;
         float rx = (cx + 0.5f) * colw, ry = (cy + 0.5f) * colw;
-        float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colw), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colw);
+        // (the column's rectangle widened by how far its atoms can have drifted since the last re-sort)
+        float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colw - slack), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colw - slack);
         if (dx * dx + dy * dy >= r2max) continue;
         const int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
         for (int q0 = g0; q0 < g1; q0 += 32) {
@@ -185,21 +186,6 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
     int lo = 0x7fffffff, hi = -1;
     for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = inv[exList[k]]; exSlot[k] = ps; lo = min(lo, ps); hi = max(hi, ps); }
     exRange[inv[o]] = make_int2(lo, hi);
-}
-
-// each group's entries ordered by their interact byte (a counting sort, a block a group)
-__global__ void sortLists(int ngroups, int* list, uint8_t* lbyte, const int* llen) {
-    __shared__ int cnt[256]; __shared__ int ent[LCAP]; __shared__ uint8_t by[LCAP];
-    const int g = blockIdx.x; if (g >= ngroups) return;
-    const int len = llen[g];
-    int* L_ = list + (size_t)g * LCAP; uint8_t* B_ = lbyte + (size_t)g * LCAP;
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) cnt[i] = 0;
-    __syncthreads();
-    for (int i = threadIdx.x; i < len; i += blockDim.x) { ent[i] = L_[i]; by[i] = B_[i]; atomicAdd(&cnt[by[i]], 1); }
-    __syncthreads();
-    if (threadIdx.x == 0) { int run = 0; for (int k = 0; k < 256; k++) { int c = cnt[k]; cnt[k] = run; run += c; } }
-    __syncthreads();
-    for (int i = threadIdx.x; i < len; i += blockDim.x) { int at = atomicAdd(&cnt[by[i]], 1); L_[at] = ent[i]; B_[at] = by[i]; }
 }
 
 // The half list, transposed: lane l takes list entry l of each 32 and walks the group's 8 i atoms (read from shared
