@@ -266,3 +266,44 @@ and omm takes a cube only.
 Also measured and not taken: the mesh stream at high priority (no change: the pairs slow by what the mesh gains); the
 relist's branch captured before the mesh (2.6 us slower); the list kernels on a grid sized to the device, looping over
 groups (11 us slower: the early exits were not the cost); every integrator load hoisted to the start (12 us slower).
+
+### After: non-cubic boxes, skins by timing (2026-11-23, later still)
+
+The whole set, interleaved with cuPotential in one sitting, ns/day (omm chooses its skins by timing at the start):
+
+| system | atoms | protocol | omm | cuPotential |
+|---|---:|---|---:|---:|
+| DHFR (amber14) | 23,558 | 2 fs | **1718** | 1429-1478 |
+| JAC (Amber20 prmtop) | 23,558 | 2 fs | **1743** | 1381-1421 |
+| ApoA1 | 92,224 | 2 fs | **536** | 519-525 |
+| DHFR | | 4 fs, H 1.5 amu | **3073** | 2856-2900 |
+| JAC | | 4 fs, H 1.5 amu | **3224** | 2815-2820 |
+| ApoA1 | | 4 fs, H 1.5 amu | 1002 | **1045-1048** |
+| Cellulose (Amber20) | 408,609 | 2 fs | 123.0 | **148.5-148.7** |
+| STMV (Amber20) | 1,067,095 | 2 fs | 50.3 | **58.0** |
+
+Forces against OpenMM PME (all forces): DHFR 3.12e-4, ApoA1 2.87e-4, JAC 3.06e-4, Cellulose 3.55e-4 (cuPotential
+4.22e-4, stock 5.68e-4 against the same 1e-5 reference), STMV 3.46e-4 (3e-5 reference: OpenMM's PME in double breaks below).
+
+What closed the 4 fs gap on the small systems was not a kernel: the skins. 0.05 / 0.15 nm was tuned on DHFR and ApoA1 at
+2 fs; the best is 0.04-0.13 / 0.12-0.17 at 2 fs and 0.13-0.18 / 0.12-0.24 at 4 fs, depending on the system. A grid of
+6 x 4 skins timed at the start (whole graphs, >= 0.15 s a trial); a coordinate search stuck at 0.07 / 0.077 on ApoA1 at 4 fs.
+
+On the large systems the list is rebuilt when the fastest of a million atoms passes its half skin - every ~3 steps at
+the old skins - and the per-atom cost of a rebuild is the same as on ApoA1. STMV against cuPotential's profile (us a step,
+skins 0.13 / 0.17): pairs 1775 / 1666, list ~470 / ~150 (a sort and migrate every step, no rebuilds), spread 422 / 140,
+integrator 360 / 263 (with its centre-of-mass passes), bonded + exceptions 408 / 333, interpolation 153 / 308.
+
+Taken, each measured interleaved: rectangular boxes; the spread tile's rows odd in length (an even row put an atom's 25
+lines in 2 shared-memory banks: STMV 4155 -> 3918 us a step); groups closed at gaps in a column (a group bridging a small
+void was 4 nm tall on ApoA1 and 10 on STMV, and the tallest group set every group's z search: phase 1 972 -> 540 us a
+rebuild on STMV); lighter spread blocks; a build record a slot for the list's atom phase.
+
+Not taken: an exact list-validity check (atoms past their half skin checked against their neighbours: the rebuild interval
+7.1 -> 8.1 steps on DHFR, 3.3 -> 4.2 on STMV - most rebuilds are real - for a check costing 21 us a step on DHFR); one graph
+conditional around the relist (11 us a step, +10 on DHFR, -31 on STMV); the mesh stream at high priority (no change); a
+grid sized to the device for the list kernels (11 us slower); register caps on the integrator (spills); 2 x 2 and 3 x 3
+column tiles (flat); a thread a mesh line sweeping z-sorted atoms with a register window, no shared atomics (spread 1524 us on
+STMV: a thread walks every atom of its column); a thread an (atom, x row) in the spread, and z margins instead of wraps
+(fewer instructions, more bank conflicts or a 40% bigger tile: ApoA1 +7 to +10 us); a 4-point window (the numpy study:
+4e-4 needs a 6.6x bigger mesh).
