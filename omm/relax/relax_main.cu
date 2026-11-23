@@ -1,7 +1,8 @@
 // omm-relax: AlphaFold2's amber relax, natively on the GPU - a predicted PDB in, the relaxed PDB (hydrogens included,
 // B-factors per residue) out, as alphafold.relax.AmberRelaxation with run_alphafold.py's settings.
-//   omm-relax --pdb=<prediction.pdb> --out=<relaxed.pdb> [--max-outer=3] [--max-iterations=0] [--seed=0]
-// (--max-iterations: L-BFGS iterations a pass, 0 none - AlphaFold's run_alphafold.py 0, ColabFold 2000)
+//   omm-relax --pdb=<prediction.pdb> --out=<relaxed.pdb> [--max-outer=3] [--max-iterations=0] [--tolerance=9.99976] [--seed=0]
+// (--max-iterations: L-BFGS iterations a pass, 0 none - AlphaFold's run_alphafold.py 0, ColabFold 2000; --tolerance:
+// kJ/mol/nm, AlphaFold's 9.99976 = 2.39 kcal/mol/nm, ColabFold's fork 99.9976)
 #include "pipeline.h"
 #include <fstream>
 #include <iterator>
@@ -17,9 +18,10 @@ int main(int argc, char** argv) {
         else if (!val("--max-outer=").empty()) opt.maxOuter = std::stoi(val("--max-outer="));
         else if (!val("--seed=").empty()) opt.seed = std::stoul(val("--seed="));
         else if (!val("--max-iterations=").empty()) opt.maxIterations = std::stoi(val("--max-iterations="));
+        else if (!val("--tolerance=").empty()) opt.tolerance = std::stod(val("--tolerance="));
         else { fprintf(stderr, "omm-relax: unknown argument %s\n", argv[i]); return 1; }
     }
-    if (in.empty() || out.empty()) { fprintf(stderr, "omm-relax --pdb=<in.pdb> --out=<out.pdb> [--max-outer=3] [--max-iterations=0] [--seed=0]\n"); return 1; }
+    if (in.empty() || out.empty()) { fprintf(stderr, "omm-relax --pdb=<in.pdb> --out=<out.pdb> [--max-outer=3] [--max-iterations=0] [--tolerance=9.99976] [--seed=0]\n"); return 1; }
     std::ifstream f(in); if (!f) { fprintf(stderr, "omm-relax: cannot read %s\n", in.c_str()); return 1; }
     std::string text((std::istreambuf_iterator<char>(f)), {});
     auto t0 = std::chrono::steady_clock::now();

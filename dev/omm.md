@@ -526,3 +526,9 @@ The result lands inside AlphaFold's own spread (omm/relax/README.md: heavy atoms
 runs differ by 0.08-0.14; final energies among its runs'), 7-25x faster. Measured and left: the hydrogens' force field
 on the host (2 s of an 816-residue pass, from a neighbour list; was 3.6 s at 494 residues without one); the nonbonded
 kernel over a 2D grid (an evaluation 1.79 -> 0.57 ms at 3758 atoms; now launch-bound).
+
+The reference first used was ColabFold's fork of alphafold/relax, which converts the minimizer's tolerance per A - 2.39
+kcal/mol/A = 100 kJ/mol/nm. AlphaFold's own code minimizes at 2.39 kcal/mol = 10 in every release (OpenMM 7, an energy)
+and in its main since the 2025-09-02 unit fix (2.39 kcal/mol/nm): the default is AlphaFold's now. Against DeepMind's
+relax at that tolerance the agreement is tighter (heavy atoms 0.023-0.041 A from it, where its own runs differ by
+0.026-0.045), the minimization ~3x the evaluations.

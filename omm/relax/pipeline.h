@@ -1,7 +1,7 @@
 // omm's relax: AlphaFold2's amber relax as run_alphafold.py runs it (alphafold/relax/relax.py, amber_minimize.py's
 // run_pipeline): the prediction cleaned; then up to max_outer passes of a restrained minimization (heavy atoms
 // restrained to the cleaned positions at 10 kcal/mol/A^2, but those of residues with a violation so far; L-BFGS at
-// 2.39 kcal/mol/A, no iteration limit), each followed by AlphaFold's violation check on the minimized heavy atoms and
+// 2.39 kcal/mol/nm, no iteration limit), each followed by AlphaFold's violation check on the minimized heavy atoms and
 // a fresh cleaning of them (place_hydrogens_every_iteration), until a pass leaves no violation. The output is the
 // last pass's minimized structure, hydrogens included, every atom's B-factor its residue's CA B-factor in the
 // prediction (utils.overwrite_b_factors).
@@ -12,7 +12,9 @@
 
 namespace omm_relax {
 
-struct RelaxOptions { int maxOuter = 3; double stiffness = 10.0 /* kcal/mol/A^2 */, tolerance = 2.39 /* kcal/mol/A */; int maxIterations = 0; unsigned seed = 0; };
+// tolerance: the minimizer's, kJ/mol/nm - AlphaFold's 2.39 kcal/mol (every release, and its main since the 2025-09-02 unit
+// fix: 2.39 kcal/mol/nm); ColabFold's fork of the relax converts it per A, 10x looser (100)
+struct RelaxOptions { int maxOuter = 3; double stiffness = 10.0 /* kcal/mol/A^2 */, tolerance = 2.39 * 4.184 /* kJ/mol/nm */; int maxIterations = 0; unsigned seed = 0; };
 struct RelaxResult {
     Structure relaxed;                      // hydrogens included
     double einit = 0, efinal = 0, rmsd = 0; // kcal/mol (the last pass's), A (all atoms, its start to its end)
@@ -35,7 +37,7 @@ inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions&
     Structure clean = cleanProtein(prediction, opt.seed, ci);
     std::set<int> exclude;
     double violations = 1e30; unsigned seed = opt.seed;
-    const double kR = opt.stiffness * 4.184 * 100, tol = opt.tolerance * 4.184 * 10;   // kJ/mol/nm^2, kJ/mol/nm
+    const double kR = opt.stiffness * 4.184 * 100, tol = opt.tolerance;   // kJ/mol/nm^2, kJ/mol/nm
     for (int iter = 0; violations > 0 && iter < opt.maxOuter; iter++) {
         System S = buildSystem(clean);
         std::vector<char> rs(S.n); for (int i = 0; i < S.n; i++) rs[i] = S.heavy[i] && !exclude.count(S.resOf[i]);
