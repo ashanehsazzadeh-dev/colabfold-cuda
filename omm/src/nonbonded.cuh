@@ -219,11 +219,13 @@ struct Nonbonded {
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
-        tileW = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + p.P + 4;
+        tileW = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + p.P + 3;
         tileBytes = (size_t)tileW * tileW * (nm[2] | 1) * 4;
         if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB\n", tileBytes, nm[2], tileW); exit(1); }
-        CK(cudaFuncSetAttribute(spreadTile<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
-        CK(cudaFuncSetAttribute(spreadTile<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
+        for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
+            CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
+            CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
+        }
     }
 
     // the skins (heavy atoms, hydrogens): each atom's half skin and the searches' reach. Takes effect at the next rebuild;

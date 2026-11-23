@@ -48,7 +48,7 @@ __device__ __forceinline__ int wrapIndex(int m, int k) { int n = MC.n[k]; m += m
 // tile ~12 us less of the step); its P^3 products are added into the tile in shared memory, a thread a (atom, x-y
 // line); the tile is added into the mesh once, z contiguous (coalesced). Atoms are staged SPCH at a time. Groups of 2 x 2
 // columns (fewer, bigger tiles) were 2 us slower a step, 3 x 3 slower still.
-constexpr int SPCH = 256;
+constexpr int SPCH = 128;   // (256: 18 KB of staging a block, and two blocks an SM on STMV)
 constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
 template <int P>
 __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
@@ -109,12 +109,12 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         }
         __syncthreads();
     }
-    for (int i = threadIdx.x; i < cells; i += blockDim.x) {
-        const int vi = reinterpret_cast<const int*>(tile)[i]; if (vi == 0) continue;
-        const float v = vi * (1.f / TILE_FIX);
-        const int line = i / zs, lz = i - line * zs, lx = line / Wy, ly = line - lx * Wy;
-        if (lz >= n) continue;
-        atomicAdd(grid + ((size_t)wrapIndex(bx + lx, 0) * MC.n[1] + wrapIndex(by + ly, 1)) * n + lz, v);
+    // a warp a line (z along the lanes): the line's mesh row found once, not divided out of every cell's index
+    for (int line = threadIdx.x >> 5; line < Wx * Wy; line += blockDim.x >> 5) {
+        const int lx = line / Wy, ly = line - lx * Wy;
+        float* out = grid + ((size_t)wrapIndex(bx + lx, 0) * MC.n[1] + wrapIndex(by + ly, 1)) * n;
+        const int* in = reinterpret_cast<const int*>(tile) + line * zs;
+        for (int lz = threadIdx.x & 31; lz < n; lz += 32) { const int vi = in[lz]; if (vi != 0) atomicAdd(out + lz, vi * (1.f / TILE_FIX)); }
     }
 }
 
