@@ -29,16 +29,38 @@ namespace omm {
 constexpr int GS = OMM_GS;         // atoms a group (the exclusion byte holds up to 8)
 constexpr int LCAP = 1536;        // list entries a group (a fold past it fails loudly)
 
-// column key: column id in the high bits, z quantised in the low 32
-__global__ void columnKeys(int n, const float4* pos, int ncol, float colw, unsigned long long* key, int* idx, int* colCount) {
+// column key: column id in the high 12 bits, z quantised in the low 20 (one 32-bit radix sort: half the passes of 64)
+__global__ void columnKeys(int n, const float4* pos, int ncol, float colw, unsigned* key, int* idx, int* colCount) {
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
     float4 p = pos[i];
     float x = p.x - PC.L[0] * floorf(p.x * PC.invL[0]), y = p.y - PC.L[1] * floorf(p.y * PC.invL[1]), z = p.z - PC.L[2] * floorf(p.z * PC.invL[2]);
     int cx = min(ncol - 1, (int)(x / colw)), cy = min(ncol - 1, (int)(y / colw));
     int col = cx * ncol + cy;
-    unsigned zq = (unsigned)fminf(4294967040.f, z * PC.invL[2] * 4294967040.f);
-    key[i] = ((unsigned long long)col << 32) | zq; idx[i] = i;
+    unsigned zq = min(1048575u, (unsigned)(z * PC.invL[2] * 1048576.f));
+    key[i] = ((unsigned)col << 20) | zq; idx[i] = i;
     atomicAdd(&colCount[col], 1);
+}
+// the slot order without a radix sort: atoms counted into columns (columnKeys), scattered by column (an atomic cursor a
+// column), then each column sorted by z in shared memory by rank (a column holds ~150 atoms). cub's 32-bit radix sort
+// was 4 passes of ~14 us on 23,558 keys.
+__global__ void scatterByColumn(int n, const unsigned* key, const int* colStart, int* cursor, unsigned* bkey, int* border) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
+    unsigned k = key[i]; int col = (int)(k >> 20);
+    int at = colStart[col] + atomicAdd(&cursor[col], 1);
+    bkey[at] = k; border[at] = i;
+}
+constexpr int COLMAX = 1024;
+__global__ void sortColumns(const int* colStart, const int* colCount, const unsigned* bkey, const int* border, unsigned* skey, int* order, int* overflow) {
+    __shared__ unsigned k[COLMAX]; __shared__ int o[COLMAX];
+    const int col = blockIdx.x, s0 = colStart[col], m = colCount[col];
+    if (m > COLMAX) { if (threadIdx.x == 0) atomicMax(overflow, 200000 + m); return; }
+    for (int i = threadIdx.x; i < m; i += blockDim.x) { k[i] = bkey[s0 + i]; o[i] = border[s0 + i]; }
+    __syncthreads();
+    for (int i = threadIdx.x; i < m; i += blockDim.x) {
+        unsigned ki = k[i]; int oi = o[i], r = 0;
+        for (int j = 0; j < m; j++) { unsigned kj = k[j]; r += (kj < ki) || (kj == ki && o[j] < oi); }
+        skey[s0 + r] = ki; order[s0 + r] = oi;
+    }
 }
 __global__ void padColumns(int ncols, const int* count, int* padded) {
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < ncols) padded[i] = (count[i] + GS - 1) & ~(GS - 1);
@@ -47,10 +69,10 @@ __global__ void columnEnds(int ncols, const int* start, const int* padded, int* 
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < ncols) end[i] = start[i] + padded[i];
 }
 // slot of each sorted atom: its column's padded start + its rank in the column
-__global__ void placeSlots(int n, const unsigned long long* skey, const int* order, const int* colStart, const int* colPadStart,
+__global__ void placeSlots(int n, const unsigned* skey, const int* order, const int* colStart, const int* colPadStart,
                            const float4* pos, const float2* lj, float4* spos, float2* slj, int* inv, int* slotAtom) {
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= n) return;
-    int col = (int)(skey[s] >> 32), slot = colPadStart[col] + (s - colStart[col]);
+    int col = (int)(skey[s] >> 20), slot = colPadStart[col] + (s - colStart[col]);
     int i = order[s]; float4 p = pos[i];
     p.x -= PC.L[0] * floorf(p.x * PC.invL[0]); p.y -= PC.L[1] * floorf(p.y * PC.invL[1]); p.z -= PC.L[2] * floorf(p.z * PC.invL[2]);
     spos[slot] = p; slj[slot] = lj[i]; inv[i] = slot; slotAtom[slot] = i;
@@ -69,59 +91,100 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
     bc[g] = make_float4(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]), 1);
     bh[g] = make_float4(0.5f * (hi[0] - lo[0]), 0.5f * (hi[1] - lo[1]), 0.5f * (hi[2] - lo[2]), 0);
 }
-// one warp a group: walk the neighbouring columns, keep every real atom within reach of the group's box.
-// The exclusion byte comes from j's exception partners (excl CSR by ORIGINAL atom, partners as original atoms).
-__global__ void buildLists(int ngroups, int ncol, float colw, float reach, const float4* bc, const float4* bh,
+// one warp a group, two levels: (1) the neighbouring columns' GROUP boxes, a lane a group, against this group's box -
+// the groups in reach go to a shared-memory list; (2) those groups' atoms, 4 groups x 8 atoms a pass, each atom against
+// the group's 8 atoms: an entry, with its interact byte, for every atom within reach of one of them. (Walking every atom
+// of a 9x9 neighbourhood of columns, even with a binary search of each column's z range, was ~200-240 us on DHFR.)
+constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups a warp
+__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
-                           const int* exStart, const int* exList, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half) {
-    int g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, l = threadIdx.x & 31;
+                           const int* exStart, const int* exSlot, const int2* exRange, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half) {
+    __shared__ int cand[BW][GCAP];
+    __shared__ float4 gp[BW][GS];
+    const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
+    int g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (g >= ngroups) return;
     float4 c = bc[g], h = bh[g];
     if (c.w < 0) { if (l == 0) llen[g] = 0; return; }
+    if (l < GS) gp[wl][l] = slotAtom[g * GS + l] >= 0 ? spos[g * GS + l] : make_float4(1e30f, 1e30f, 1e30f, 0.f);
+    __syncwarp();
     const float r2max = reach * reach;
     int m = (int)ceilf((reach + fmaxf(h.x, h.y)) / colw) + 1;      // columns either side worth visiting
     m = min(m, (ncol - 1) / 2);
     int ccx = min(ncol - 1, max(0, (int)(c.x / colw))), ccy = min(ncol - 1, max(0, (int)(c.y / colw)));
-    int count = 0;
+    int nc = 0;
     for (int ox = -m; ox <= m; ox++) for (int oy = -m; oy <= m; oy++) {
-        int cx = (ccx + ox + ncol) % ncol, cy = (ccy + oy + ncol) % ncol, col = cx * ncol + cy;
-        // the column's xy rectangle against the box: skip whole columns out of reach
+        int cx = ccx + ox, cy = ccy + oy;
+        cx += cx < 0 ? ncol : (cx >= ncol ? -ncol : 0); cy += cy < 0 ? ncol : (cy >= ncol ? -ncol : 0);
+        const int col = cx * ncol + cy;
         float rx = (cx + 0.5f) * colw, ry = (cy + 0.5f) * colw;
         float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colw), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colw);
         if (dx * dx + dy * dy >= r2max) continue;
-        for (int s0 = colPadStart[col]; s0 < colPadEnd[col]; s0 += 32) {
-            int s = s0 + l; bool keep = false;
-            uint32_t im = 0;                                         // the group atoms within reach of this j
-            if (s < colPadEnd[col] && slotAtom[s] >= 0 && (!half || s / GS >= g)) {
-                float4 p = spos[s];
-                float ex = fmaxf(0.f, fabsf(wrap(p.x - c.x, 0)) - h.x), ey = fmaxf(0.f, fabsf(wrap(p.y - c.y, 1)) - h.y),
-                      ez = fmaxf(0.f, fabsf(wrap(p.z - c.z, 2)) - h.z);
-                if (ex * ex + ey * ey + ez * ez < r2max) {
-                    for (int a = 0; a < GS; a++) {
-                        int si = g * GS + a; if (slotAtom[si] < 0) continue;
-                        float4 q = spos[si];
-                        float dx = wrap(q.x - p.x, 0), dy = wrap(q.y - p.y, 1), dz = wrap(q.z - p.z, 2);
-                        if (dx * dx + dy * dy + dz * dz < r2max) im |= 1u << a;
-                    }
-                    uint8_t e = 0;
-                    if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
-                    int o = slotAtom[s];
-                    for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = inv[exList[k]]; if (ps / GS == g) e |= 1u << (ps % GS); }
-                    im &= ~(uint32_t)e;
-                    keep = im != 0;
+        const int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
+        for (int q0 = g0; q0 < g1; q0 += 32) {
+            int q = q0 + l; bool keep = false;
+            if (q < g1 && (!half || q >= g)) {
+                float4 d = bc[q], e = bh[q];
+                if (d.w >= 0) {
+                    float ex = fmaxf(0.f, fabsf(wrap(d.x - c.x, 0)) - h.x - e.x), ey = fmaxf(0.f, fabsf(wrap(d.y - c.y, 1)) - h.y - e.y),
+                          ez = fmaxf(0.f, fabsf(wrap(d.z - c.z, 2)) - h.z - e.z);
+                    keep = ex * ex + ey * ey + ez * ez < r2max;
                 }
             }
             unsigned b = __ballot_sync(0xffffffffu, keep);
-            if (keep) {
-                int at = count + __popc(b & ((1u << l) - 1));
-                float4 p = spos[s];
-                int sx = -(int)rintf((p.x - c.x) * PC.invL[0]), sy = -(int)rintf((p.y - c.y) * PC.invL[1]), sz = -(int)rintf((p.z - c.z) * PC.invL[2]);
-                if (at < LCAP) { list[(size_t)g * LCAP + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * LCAP + at] = (uint8_t)im; }
-            }
-            count += __popc(b);
+            if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) cand[wl][at] = q; }
+            nc += __popc(b);
         }
     }
+    if (nc > GCAP) { if (l == 0) atomicMax(overflow, 100000 + nc); nc = GCAP; }
+    __syncwarp();
+    int count = 0;
+    for (int k0 = 0; k0 < nc; k0 += 4) {
+        const int kq = k0 + (l >> 3);
+        int s = -1;
+        if (kq < nc) s = cand[wl][kq] * GS + (l & 7);
+        bool keep = false; uint32_t im = 0;
+        int sx = 0, sy = 0, sz = 0;
+        if (s >= 0 && slotAtom[s] >= 0) {
+            float4 p = spos[s];
+            // j's image near the group, once; then 8 plain distance tests
+            sx = -(int)rintf((p.x - c.x) * PC.invL[0]); sy = -(int)rintf((p.y - c.y) * PC.invL[1]); sz = -(int)rintf((p.z - c.z) * PC.invL[2]);
+            p.x += sx * PC.L[0]; p.y += sy * PC.L[1]; p.z += sz * PC.L[2];
+#pragma unroll
+            for (int a = 0; a < GS; a++) {
+                float4 q = gp[wl][a];
+                float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
+                if (dx * dx + dy * dy + dz * dz < r2max) im |= 1u << a;
+            }
+            if (im) {
+                uint8_t e = 0;
+                if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
+                int2 r = exRange[s];
+                if (r.y >= g * GS && r.x < (g + 1) * GS) {
+                    int o = slotAtom[s];
+                    for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = exSlot[k]; if (ps / GS == g) e |= 1u << (ps % GS); }
+                }
+                im &= ~(uint32_t)e;
+                keep = im != 0;
+            }
+        }
+        unsigned b = __ballot_sync(0xffffffffu, keep);
+        if (keep) {
+            int at = count + __popc(b & ((1u << l) - 1));
+            if (at < LCAP) { list[(size_t)g * LCAP + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * LCAP + at] = (uint8_t)im; }
+        }
+        count += __popc(b);
+    }
     if (l == 0) { llen[g] = min(count, LCAP); if (count > LCAP) atomicMax(overflow, count); }
+}
+
+// exception partners in slot numbers (per rebuild), and each slot's lowest and highest partner slot: a list build skips
+// the partner loop for a group no partner is in (it was a third of the build's stalls, in dependent loads)
+__global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot, int2* exRange) {
+    int o = blockIdx.x * blockDim.x + threadIdx.x; if (o >= n) return;
+    int lo = 0x7fffffff, hi = -1;
+    for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = inv[exList[k]]; exSlot[k] = ps; lo = min(lo, ps); hi = max(hi, ps); }
+    exRange[inv[o]] = make_int2(lo, hi);
 }
 
 // each group's entries ordered by their interact byte (a counting sort, a block a group)

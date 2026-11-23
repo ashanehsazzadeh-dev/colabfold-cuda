@@ -15,6 +15,14 @@ struct HostSystem {
     std::vector<int> ei, ej;
     std::vector<double> eqq, esig, eeps;
     std::vector<double> ref_force; double ref_energy = 0;
+    // the rest of the system (present in exports since 2026-11-23; nbtest does not need it)
+    bool full = false;
+    std::vector<double> mass;
+    std::vector<int> bi, bj; std::vector<double> br0, bk;
+    std::vector<int> ai, aj, ak; std::vector<double> at0, akk;
+    std::vector<int> ti, tj, tk, tl, tn; std::vector<double> tph, tkk;
+    std::vector<int> ci, cj; std::vector<double> cd;
+    std::vector<double> all_force; double all_energy = 0;
 
     static HostSystem load(const std::string& path) {
         FILE* f = fopen(path.c_str(), "rb");
@@ -31,6 +39,21 @@ struct HostSystem {
         s.ei.resize(s.nexc); s.ej.resize(s.nexc); rd(s.ei.data(), 4, s.nexc); rd(s.ej.data(), 4, s.nexc);
         vec(s.eqq, s.nexc); vec(s.esig, s.nexc); vec(s.eeps, s.nexc);
         vec(s.ref_force, 3 * (size_t)s.n); rd(&s.ref_energy, 8, 1);
+        s.mass.resize(s.n);
+        if (fread(s.mass.data(), 8, s.n, f) == (size_t)s.n) {
+            s.full = true;
+            int32_t m;
+            rd(&m, 4, 1);
+            for (int k = 0; k < m; k++) { int32_t ij[2]; double v[2]; rd(ij, 4, 2); rd(v, 8, 2); s.bi.push_back(ij[0]); s.bj.push_back(ij[1]); s.br0.push_back(v[0]); s.bk.push_back(v[1]); }
+            rd(&m, 4, 1);
+            for (int k = 0; k < m; k++) { int32_t ij[3]; double v[2]; rd(ij, 4, 3); rd(v, 8, 2); s.ai.push_back(ij[0]); s.aj.push_back(ij[1]); s.ak.push_back(ij[2]); s.at0.push_back(v[0]); s.akk.push_back(v[1]); }
+            rd(&m, 4, 1);
+            for (int k = 0; k < m; k++) { int32_t ij[5]; double v[2]; rd(ij, 4, 5); rd(v, 8, 2);
+                s.ti.push_back(ij[0]); s.tj.push_back(ij[1]); s.tk.push_back(ij[2]); s.tl.push_back(ij[3]); s.tn.push_back(ij[4]); s.tph.push_back(v[0]); s.tkk.push_back(v[1]); }
+            rd(&m, 4, 1);
+            for (int k = 0; k < m; k++) { int32_t ij[2]; double v; rd(ij, 4, 2); rd(&v, 8, 1); s.ci.push_back(ij[0]); s.cj.push_back(ij[1]); s.cd.push_back(v); }
+            vec(s.all_force, 3 * (size_t)s.n); rd(&s.all_energy, 8, 1);
+        }
         fclose(f);
         return s;
     }

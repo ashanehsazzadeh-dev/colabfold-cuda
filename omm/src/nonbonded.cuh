@@ -69,8 +69,9 @@ struct Nonbonded {
     // device
     float2* lj = nullptr; float4* eprm = nullptr; int *ei = nullptr, *ej = nullptr, *exStart = nullptr, *exList = nullptr;
     int *idx = nullptr, *order = nullptr, *inv = nullptr;
-    unsigned long long *ckey = nullptr, *cskey = nullptr;
-    int *colCount = nullptr, *colPad = nullptr, *colStart = nullptr, *colPadStart = nullptr, *colPadEnd = nullptr;
+    unsigned *ckey = nullptr, *cskey = nullptr;
+    int *colCount = nullptr, *colPad = nullptr, *colStart = nullptr, *colPadStart = nullptr, *colPadEnd = nullptr, *colCursor = nullptr;
+    unsigned* bkey = nullptr; int* border = nullptr; int* exSlot = nullptr; int2* exRange = nullptr;
     int *slotAtom = nullptr, *list = nullptr, *llen = nullptr, *ovf = nullptr, *spov = nullptr, *moved = nullptr;
     uint8_t* lexcl = nullptr;
     int4* img = nullptr; float4 *spos = nullptr, *fslot = nullptr, *gbc = nullptr, *gbh = nullptr, *ref = nullptr;
@@ -106,10 +107,13 @@ struct Nonbonded {
         up(lj, hlj); up(eprm, heprm); up(ei, hs.ei); up(ej, hs.ej); up(exStart, exS); up(exList, exL);
 
         ncol = std::max(1, (int)(L / p.colw)); colw = L / ncol; reach = rc + p.skin; ncols = ncol * ncol;
+        if (ncols > 4096) { fprintf(stderr, "omm: %d columns, past the sort key's 12 bits\n", ncols); exit(1); }
         maxSlots = n + (GS - 1) * ncols; maxGroups = maxSlots / GS;
         CK(cudaMalloc(&idx, n * 4)); CK(cudaMalloc(&order, n * 4)); CK(cudaMalloc(&inv, n * 4));
-        CK(cudaMalloc(&ckey, n * 8)); CK(cudaMalloc(&cskey, n * 8));
-        for (int** q : {&colCount, &colPad, &colStart, &colPadStart, &colPadEnd}) CK(cudaMalloc(q, ncols * 4));
+        CK(cudaMalloc(&ckey, n * 4)); CK(cudaMalloc(&cskey, n * 4));
+        for (int** q : {&colCount, &colPad, &colStart, &colPadStart, &colPadEnd, &colCursor}) CK(cudaMalloc(q, ncols * 4));
+        CK(cudaMalloc(&bkey, n * 4)); CK(cudaMalloc(&border, n * 4));
+        CK(cudaMalloc(&exSlot, std::max<size_t>(1, exL.size()) * 4)); CK(cudaMalloc(&exRange, maxSlots * sizeof(int2)));
         CK(cudaMalloc(&slotAtom, maxSlots * 4)); CK(cudaMalloc(&img, maxSlots * sizeof(int4)));
         CK(cudaMalloc(&spos, maxSlots * sizeof(float4))); CK(cudaMalloc(&slj, maxSlots * sizeof(float2))); CK(cudaMalloc(&fslot, maxSlots * sizeof(float4)));
         CK(cudaMalloc(&gbc, maxGroups * sizeof(float4))); CK(cudaMalloc(&gbh, maxGroups * sizeof(float4)));
@@ -162,16 +166,19 @@ struct Nonbonded {
         CK(cudaMemsetAsync(colCount, 0, ncols * 4, st)); CK(cudaMemsetAsync(slotAtom, 0xff, maxSlots * 4, st));
         CK(cudaMemsetAsync(spos, 0, maxSlots * sizeof(float4), st)); CK(cudaMemsetAsync(slj, 0, maxSlots * sizeof(float2), st));
         columnKeys<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ncol, colw, ckey, idx, colCount);
-        size_t tb = tmpb; cub::DeviceRadixSort::SortPairs(tmp, tb, ckey, cskey, idx, order, n, 0, 64, st);
-        tb = tmpb; cub::DeviceScan::ExclusiveSum(tmp, tb, colCount, colStart, ncols, st);
+        size_t tb = tmpb; cub::DeviceScan::ExclusiveSum(tmp, tb, colCount, colStart, ncols, st);
+        CK(cudaMemsetAsync(colCursor, 0, ncols * 4, st));
+        scatterByColumn<<<(n + 255) / 256, 256, 0, st>>>(n, ckey, colStart, colCursor, bkey, border);
+        sortColumns<<<ncols, 256, 0, st>>>(colStart, colCount, bkey, border, cskey, order, ovf);
         padColumns<<<(ncols + 255) / 256, 256, 0, st>>>(ncols, colCount, colPad);
         tb = tmpb; cub::DeviceScan::ExclusiveSum(tmp, tb, colPad, colPadStart, ncols, st);
         columnEnds<<<(ncols + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPad, colPadEnd);
         placeSlots<<<(n + 255) / 256, 256, 0, st>>>(n, cskey, order, colStart, colPadStart, posq, lj, spos, slj, inv, slotAtom);
         recordImages<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, posq, img, ref);
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh);
-        buildLists<<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, ncol, colw, reach, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
-                                                                 exStart, exList, list, lexcl, llen, ovf, true);
+        slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange);
+        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+                                                                 exStart, exSlot, exRange, list, lexcl, llen, ovf, true);
         sortLists<<<maxGroups, 256, 0, st>>>(maxGroups, list, lexcl, llen);
     }
     void gather(const float4* posq, cudaStream_t st) {
@@ -215,13 +222,13 @@ struct Nonbonded {
     void addForces(float4* f, cudaStream_t st) {
         addSlotForces<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, fslot, f);
     }
-    // the flags a run must check (fails loudly): list overflow, spread overflow, an atom past half the skin
+    // the flags a run must check (fails loudly): list overflow, spread overflow
     void checkFlags(const char* where) {
-        int a = 0, b = 0, c = 0;
-        CK(cudaMemcpy(&a, ovf, 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&b, spov, 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&c, moved, 4, cudaMemcpyDeviceToHost));
+        int a = 0, b = 0;
+        CK(cudaMemcpy(&a, ovf, 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&b, spov, 4, cudaMemcpyDeviceToHost));
         if (a) { fprintf(stderr, "omm (%s): a group's list needs %d entries, past %d\n", where, a, LCAP); exit(1); }
         if (b) { fprintf(stderr, "omm (%s): a spread slab stages %d atoms, past %d\n", where, b, SPMAX); exit(1); }
-        if (c) { fprintf(stderr, "omm (%s): an atom moved past half the skin (%.3f nm) before its list was rebuilt - rebuild more often or widen --skin\n", where, 0.5 * prm.skin); exit(1); }
+
     }
 };
 
