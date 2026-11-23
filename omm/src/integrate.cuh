@@ -371,25 +371,17 @@ __global__ void stepUnits(StepArgs A) {
         double3 x0[4], v0[4], xp[4], xu[4]; double w[4];
         const double cx = A.Pprev[0] * A.invM, cy = A.Pprev[1] * A.invM, cz = A.Pprev[2] * A.invM;
         const unsigned long long st = *A.step;
-        // every load of the step up front, independent of each other (the stores at the end may alias them, so the
-        // compiler cannot hoist the late ones itself: they were a third of the kernel's stalls)
-        float4 g4[4], ref4[4], sref4[4]; float q4[4], hs4[4]; double m4[4]; int slot4[4];
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0);
             if (a < C.na) {
                 const int i = C.atom[a];
-                x0[a] = A.x[i]; v0[a] = A.v[i]; w[a] = __ldg(A.invm + i); g4[a] = A.f[i]; slot4[a] = __ldg(A.slotOf + i);
-                q4[a] = (float)__ldg(A.q + i); m4[a] = __ldg(A.mass + i); ref4[a] = A.ref[i]; sref4[a] = A.sortRef[i]; hs4[a] = __ldg(A.halfSkin + i);
-            }
-        }
-#pragma unroll
-        for (int a = 0; a < 4; a++) {
-            if (a < C.na) {
-                const float4 g = g4[a], h = A.fslot[slot4[a]];
-                double3 vv = v0[a];
+                x0[a] = A.x[i]; double3 vv = A.v[i]; w[a] = A.invm[i];
                 vv.x -= cx; vv.y -= cy; vv.z -= cz;
-                if (w[a] != 0) { vv.x += IC.dt * (g.x + h.x) * w[a]; vv.y += IC.dt * (g.y + h.y) * w[a]; vv.z += IC.dt * (g.z + h.z) * w[a]; }
+                if (w[a] != 0) {
+                    float4 g = A.f[i], h = A.fslot[A.slotOf[i]];
+                    vv.x += IC.dt * (g.x + h.x) * w[a]; vv.y += IC.dt * (g.y + h.y) * w[a]; vv.z += IC.dt * (g.z + h.z) * w[a];
+                }
                 v0[a] = vv;
             }
         }
@@ -422,13 +414,13 @@ __global__ void stepUnits(StepArgs A) {
             double3 vv = v0[a];
             vv.x += (xp[a].x - xu[a].x) * IC.inv_dt; vv.y += (xp[a].y - xu[a].y) * IC.inv_dt; vv.z += (xp[a].z - xu[a].z) * IC.inv_dt;
             A.x[i] = xp[a]; A.v[i] = vv;
-            float4 pq = make_float4((float)xp[a].x, (float)xp[a].y, (float)xp[a].z, q4[a]);
+            float4 pq = make_float4((float)xp[a].x, (float)xp[a].y, (float)xp[a].z, (float)A.q[i]);
             A.posq[i] = pq;
-            const double m = m4[a]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
-            const float4 r0 = ref4[a]; float dx = pq.x - r0.x, dy = pq.y - r0.y, dz = pq.z - r0.z;
-            const float hs_ = hs4[a];
+            double m = A.mass[i]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
+            float4 r0 = A.ref[i]; float dx = pq.x - r0.x, dy = pq.y - r0.y, dz = pq.z - r0.z;
+            const float hs_ = A.halfSkin[i];
             mv |= dx * dx + dy * dy + dz * dz > hs_ * hs_;
-            const float4 r1 = sref4[a]; float ex = pq.x - r1.x, ey = pq.y - r1.y, ez = pq.z - r1.z;
+            float4 r1 = A.sortRef[i]; float ex = pq.x - r1.x, ey = pq.y - r1.y, ez = pq.z - r1.z;
             drift = fmaxf(drift, ex * ex + ey * ey + ez * ez);
         }
     }
