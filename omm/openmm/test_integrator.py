@@ -21,13 +21,13 @@ def report(name, ok, msg):
     if not ok: fails.append(name)
 def want(name): return not a.only or name in a.only.split(',')
 
-def build(barostat=False, cm=True):
+def build(barostat=False, cm=True, skin=None):
     s, pos, box = systems.make(a.system, 0.9, 5e-4, None, None)
     if not cm:
         for i in reversed(range(s.getNumForces())):
             if isinstance(s.getForce(i), mm.CMMotionRemover): s.removeForce(i)
     i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
-    s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
+    s.addForce(omm_openmm.NonbondedForce(nb, skin=skin, skin_h=skin)); s.removeForce(i)
     if barostat: s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
     return s, pos
 
@@ -116,6 +116,55 @@ if want('barostat'):
     v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); integ.step(2500)
     v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
     report('barostat', abs(v1 - v0) > 1e-3, f'MonteCarloBarostat every 25 steps: volume {v0:.3f} -> {v1:.3f} nm^3 over 2500 steps')
+
+if want('npt-forces'):
+    # under the barostat the force keeps its list across the box's moves (nonbonded.cuh's rescaleBox): at points along an
+    # NPT run, the running list's forces and energy against a list built at that box from the same positions (the same
+    # positions set again: a rebuild - one omm context a process); the control is that against a second rebuild
+    sb, _ = build(barostat=True)
+    c, integ = ctx(sb); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+    worst, wctl, edif = 0.0, 0.0, 0.0
+    rel = lambda x, y: np.sqrt(((x - y) ** 2).sum() / (y ** 2).sum())
+    fe = lambda st: (arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))
+    v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
+    for blk in range(12):
+        integ.step(250)
+        st = c.getState(getPositions=True, getVelocities=True, getForces=True, getEnergy=True); f, e = fe(st)
+        fr = []
+        for _ in range(2):
+            c.setPositions(st.getPositions()); fr.append(fe(c.getState(getForces=True, getEnergy=True)))
+        c.setVelocities(st.getVelocities())
+        worst = max(worst, rel(f, fr[0][0])); wctl = max(wctl, rel(fr[1][0], fr[0][0])); edif = max(edif, abs(e - fr[0][1]))
+    v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
+    report('npt-forces', worst < 3 * max(wctl, 1e-6) + 1e-6 and edif < 0.5 and abs(v1 - v0) > 1e-3,
+           f'12 points over 3000 NPT steps (volume {v0:.2f} -> {v1:.2f} nm^3): forces against a rebuilt list rel RMS <= {worst:.1e} '
+           f'(rebuilt against rebuilt {wctl:.1e}), energy within {edif:.3f} kJ/mol')
+
+if want('box-keep'):
+    # a new box with the list kept (nonbonded.cuh's rescaleBox, under its 2%): the first forces after (forces alone: the
+    # list as kept, the atoms past their half skins computed directly) against a list rebuilt there (the same positions
+    # set twice: one set reads as a step). The positions scaled with the box, as a barostat moves them - and left where
+    # they are, the box growing or shrinking by 1% at most (pairs across the box's faces move by the change with no atom
+    # moving in the slots' frame; shrinking further pushes them into each other: forces of 1e6, whose float rounding is
+    # the whole difference). A 0.02 nm
+    # skin, so what the references or the slack missed would be pairs missed. Measured per atom against the control,
+    # one rebuild against another; |f| over 1e4 left out (their rounding is the difference)
+    sk, _ = build(skin=0.02)
+    c, integ = ctx(sk); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
+    st = c.getState(getPositions=True); B = st.getPeriodicBoxVectors(); X = st.getPositions(asNumpy=True)
+    F = lambda: arr(c.getState(getForces=True).getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
+    def rebuilt(x): c.setPositions(x); c.setPositions(x); return F()
+    worst, wctl, msg = 0.0, 0.0, []
+    for sc, affine in ((1.005, 1), (0.995, 1), (1.019, 1), (0.981, 1), (1.003, 1), (0.997, 1), (1.005, 0), (1.019, 0), (0.995, 0), (0.99, 0)):
+        c.setPeriodicBoxVectors(*B); rebuilt(X)   # (the list built at the original box)
+        x = X * sc if affine else X
+        if affine: c.setPositions(x)   # (one set: read as a step - the list kept)
+        c.setPeriodicBoxVectors(*[v * sc for v in B]); fk = F()
+        f1 = rebuilt(x); f2 = rebuilt(x)
+        ok = np.linalg.norm(f1, axis=1) < 1e4
+        d = np.abs(fk - f1)[ok].max(); dc = np.abs(f2 - f1)[ok].max()
+        worst = max(worst, d); wctl = max(wctl, dc); msg.append(f'{sc}{"" if affine else " fixed"}: {d:.4f}')
+    report('box-keep', worst < 4 * wctl + 0.01, f'forces on the kept list after a box change against a rebuilt one, largest atom difference kJ/mol/nm {", ".join(msg)}; rebuilt against rebuilt {wctl:.4f}')
 
 if want('seed'):
     # seed 0 is OpenMM's "a fresh seed each context": two contexts must not take the same trajectory

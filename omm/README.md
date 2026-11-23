@@ -40,8 +40,11 @@ OpenMM's LangevinMiddle scheme with its update fused into one kernel a constrain
 for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation included - replayed as one CUDA
 graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
 beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
-bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; anything
-else (a barostat, another plugin's force) and it steps one at a time OpenMM's way, the forces' updates included.
+bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; with
+OpenMM's MonteCarloBarostat the step that moves the box is taken directly (OpenMM's barostat as ever) and the steps
+between are one graph; anything else (another barostat, another plugin's force) and it steps one at a time OpenMM's
+way, the forces' updates included. With omm's force in the System the barostat's move scales the molecules on the
+GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a protein's chain).
 Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
 step. Mixed or double precision; HBonds-style constraints (waters and X-H stars); seed 0 is a fresh seed, as OpenMM's.
 
@@ -90,14 +93,17 @@ under omm's integrator against cuPotential's force with its own:
 | ApoA1 | 242 | **439** | 390 | **528** | 526 |
 | Cellulose | 66.1 | **112.8** | 109.2 | 125.6 | **148.4** |
 | STMV | 23.1 | **45.9** | 41.8 | 53.9 | **57.9** |
-| DHFR, NPT (MonteCarloBarostat) | 543 | 721 | | | 1320 (its barostat) |
+| DHFR, NPT (MonteCarloBarostat) | 541 | 811 | | 1115 | 1310 (its barostat) |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
 
 omm is slower than cuPotential on the two largest systems: there the list's rebuilds (the fastest of a million
 atoms passes its half skin every few steps) and the charge spread (125 mesh points an atom at this accuracy, to
-cuPotential's 64) cost more than its other kernels save. Under a barostat omm's integrator steps one at a time, and
-cuPotential's own barostat is the fastest arm there.
+cuPotential's 64) cost more than its other kernels save. Under a barostat cuPotential's own barostat is still the
+fastest arm: each of omm's moves rebuilds the list for the trial box (and again for the old one when the move is
+rejected) - a list kept across the change was tried and missed pairs across the box's faces (dev/omm.md). Density
+over 120 ps of DHFR at 1 bar: 1023.9 kg/m^3 under omm's integrator, 1024.4 stock OpenMM, 1024.3 omm's force under
+OpenMM's integrator.
 
 ## Accuracy and validation
 
@@ -122,7 +128,7 @@ integrator to what a user does between steps (the box, positions, CMMotionRemove
 
 - `src/` - the engine: `nonbonded.cuh` (pair list, mesh, exceptions), `pairlist.cuh`, `mesh.cuh`, `bonded.cuh`,
   `integrate.cuh`, and the drivers `md.cu` (omm-md) and `nbtest.cu`
-- `openmm/` - the plugin (`OmmForce.h`, `OmmForce.cu`, `OmmIntegrator.h`, `OmmIntegrator.cuh`, `build.sh`, `omm_openmm.py`) and its tests
+- `openmm/` - the plugin (`OmmForce.h`, `OmmForce.cu`, `OmmIntegrator.h`, `OmmIntegrator.cuh`, `OmmBarostat.cuh`, `build.sh`, `omm_openmm.py`) and its tests
 - `ref/` - the numpy reference (the prolate split, ESP, exact Ewald) and the checkers holding the CUDA code to it
 - `tools/` - `systems.py` (the benchmark systems), `export_system.py`, `validate.py`
 - `bench_openmm.py` - stock OpenMM, cuPotential and the plugin on the same systems

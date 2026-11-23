@@ -1,5 +1,5 @@
 """NPT through OpenMM's MonteCarloBarostat with omm's force (or stock OpenMM's): the box volume over a run, and the speed.
-  run omm/openmm/test_npt.py --system=dhfr --arm=omm|stock [--steps=20000]"""
+  run omm/openmm/test_npt.py --system=dhfr --arm=omm|stock [--integrator=openmm|omm] [--steps=20000]"""
 import argparse, os, sys, time
 import numpy as np
 import openmm as mm, openmm.unit as u
@@ -7,7 +7,7 @@ here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here); sys
 import omm_openmm, systems
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None); ap.add_argument('--steps', type=int, default=20000)
-ap.add_argument('--arm', default='omm'); ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
+ap.add_argument('--arm', default='omm'); ap.add_argument('--integrator', default='openmm'); ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
 a = ap.parse_args()
 s, pos, box = systems.make(a.system, 0.9, 5e-4, a.hmass, a.amber_suite)
 for f in s.getForces():
@@ -16,7 +16,8 @@ if a.arm == 'omm':
     i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
     s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
 s.addForce(mm.MonteCarloBarostat(1*u.bar, 300*u.kelvin, 25))
-integ = mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
+integ = (omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3) if a.integrator == 'omm' else
+         mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds))
 c = mm.Context(s, integ, mm.Platform.getPlatformByName('CUDA'), {'Precision': 'mixed'}); c.setPositions(pos); c.setVelocitiesToTemperature(300*u.kelvin)
 mass = sum(s.getParticleMass(i).value_in_unit(u.dalton) for i in range(s.getNumParticles()))
 vols, pes, t = [], [], time.perf_counter()
@@ -27,5 +28,5 @@ for blk in range(a.steps // 500):
 dt = time.perf_counter() - t
 rho = lambda v: mass * 1.66054 / v   # g/L... (dalton/nm^3 -> kg/m^3 = 1.66054)
 h = len(vols) // 2
-print(f'{a.system} {a.arm} NPT: {a.steps} steps {dt:.1f} s -> {a.steps*a.dt*1e-6/dt*86400:.1f} ns/day; volume {vols[0]:.2f} -> {vols[-1]:.2f} nm^3, '
+print(f'{a.system} {a.arm} ({a.integrator}\'s integrator) NPT: {a.steps} steps {dt:.1f} s -> {a.steps*a.dt*1e-6/dt*86400:.1f} ns/day; volume {vols[0]:.2f} -> {vols[-1]:.2f} nm^3, '
       f'second half mean density {np.mean([rho(v) for v in vols[h:]]):.1f} kg/m^3, potential {np.mean(pes[h:]):.0f} kJ/mol', flush=True)

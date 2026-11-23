@@ -15,6 +15,7 @@
 #include "openmm/KernelImpl.h"
 #include "openmm/KernelFactory.h"
 #include "openmm/kernels.h"
+#include "openmm/common/CommonKernels.h"
 #include "openmm/internal/ForceImpl.h"
 #include "openmm/internal/ContextImpl.h"
 #include "openmm/internal/NonbondedForceImpl.h"
@@ -116,7 +117,11 @@ static cudaEvent_t ommForceDone = nullptr; static bool ommJoinPending = false;
 // the process's force (one a process), for omm's integrator to check its flags: its graphs replay the force's kernels
 // without calling the force, which checks them itself only when it is called
 static omm::Nonbonded* ommActive = nullptr;
-CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() { if (nb) { engines--; if (ommActive == nb.get()) ommActive = nullptr; } dropGraphs(); }
+// and the reorder count the force last saw, which its graphs' steps move on without calling it: omm's integrator sets it
+// after a graph's run as the force would have seen it on the run's last step, so the force's next evaluation does not
+// take the run for positions set from outside (and rebuild its list)
+static int* ommSeenReorder = nullptr;
+CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() { if (nb) { engines--; if (ommActive == nb.get()) ommActive = nullptr; } if (ommSeenReorder == &lastReorderCount) ommSeenReorder = nullptr; dropGraphs(); }
 
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
     force = &f; system = &sys; n = sys.getNumParticles();
@@ -197,7 +202,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
     cap = force->overflowCap >= 0 ? force->overflowCap : (small ? 0 : mid ? 1024 : omm::EXCAP);
     if (cap > omm::EXCAP) throw OpenMMException("OmmNonbondedForce: the overflow cap is at most " + std::to_string(omm::EXCAP));
-    nb = std::make_unique<omm::Nonbonded>(); nb->setup(hs, prm); nb->ovCap = cap; nb->exceptionsHere = true; engines++; ommActive = nb.get();
+    nb = std::make_unique<omm::Nonbonded>(); nb->setup(hs, prm); nb->ovCap = cap; nb->exceptionsHere = true; engines++; ommActive = nb.get(); ommSeenReorder = &lastReorderCount;
     std::vector<float> q(force->q.begin(), force->q.end());
     CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&qf, n * 4));
     CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
@@ -228,9 +233,10 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
     if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     double b[3]; boxOf(context, b);
-    // a new box (a barostat's move): its constants on OpenMM's stream, read at run time, so the graphs stay; the list stays
-    // too - the move's displacements count against the half skins like any other (isotropic moves are ~0.1% of the box)
-    // (and rebuilt: an atom's image in a slot is a box's multiple, so a new box moves the imaged atoms against the rest)
+    // a new box (a barostat's move): its constants on OpenMM's stream, read at run time, so the graphs stay; the list is
+    // rebuilt (an atom's slot is a box's multiple from it, so a new box moves the imaged atoms against the rest; a list
+    // kept across the change - its references moved with the images, the half skins and slack cut by the change - was
+    // tried and missed pairs across the box's faces once the atoms did not move with the box: test_integrator.py's box-keep)
     if (b[0] != box[0] || b[1] != box[1] || b[2] != box[2]) { nb->setBox(b, st); for (int k = 0; k < 3; k++) box[k] = b[k]; rebuildNext = true; }
     // positions set from outside (Context.setPositions, setState: a replica's swap, a far configuration) are invisible
     // to a force except as OpenMM's reorder counter, which a step moves by one and setPositions by one more: past one
@@ -309,10 +315,16 @@ ForceImpl* OmmNonbondedForce::createImpl() const { return new OmmNonbondedForceI
 
 // ---- the factory and the proxy
 KernelImpl* createIntegrator(std::string name, const Platform& platform, CudaContext& cu);   // (OmmIntegrator.cuh)
+KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu);     // (OmmBarostat.cuh)
 class OmmKernelFactory : public KernelFactory {
 public:
     KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
         auto& data = *static_cast<CudaPlatform::PlatformData*>(context.getPlatformData());
+        if (name == ApplyMonteCarloBarostatKernel::Name()) {   // (omm's, for a System with omm's force; OpenMM's own otherwise)
+            bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
+            if (!omm || data.contexts.size() != 1) return new CommonApplyMonteCarloBarostatKernel(name, platform, *data.contexts[0]);
+            return createBarostat(name, platform, *data.contexts[0]);
+        }
         if (data.contexts.size() != 1) throw OpenMMException("OmmNonbondedForce: one GPU a context");
         if (name == OmmNonbondedKernel::Name()) return new CalcOmmNonbondedKernel(name, platform, *data.contexts[0]);
         if (name == "IntegrateOmmLangevinMiddle") return createIntegrator(name, platform, *data.contexts[0]);
@@ -348,13 +360,16 @@ public:
 }  // namespace OmmPlugin
 
 #include "OmmIntegrator.cuh"
+#include "OmmBarostat.cuh"
+namespace OmmPlugin { KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu) { return new OmmApplyMonteCarloBarostatKernel(name, platform, cu); } }
 
 extern "C" OPENMM_EXPORT void registerPlatforms() {}
 extern "C" OPENMM_EXPORT void registerKernelFactories() {
     using namespace OmmPlugin;
     for (int i = 0; i < Platform::getNumPlatforms(); i++) {
         Platform& p = Platform::getPlatform(i);
-        if (p.getName() == "CUDA") { p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory()); }
+        if (p.getName() == "CUDA") { p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory());
+                                    p.registerKernelFactory(ApplyMonteCarloBarostatKernel::Name(), new OmmKernelFactory()); }   // (OmmBarostat.cuh)
         if (p.getName() == "Reference" || p.getName() == "CPU") p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmDelegateFactory());
     }
     SerializationProxy::registerProxy(typeid(OmmNonbondedForce), new OmmNonbondedForceProxy());

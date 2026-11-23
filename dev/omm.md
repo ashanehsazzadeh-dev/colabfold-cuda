@@ -579,3 +579,38 @@ into two basins here (-6083 at 0.023 A from DeepMind's relaxed, -6048 at 0.061, 
 binary alike); DeepMind's own eight spread -6059..-6092, 0.046-0.076 A - wider than the three runs the README had.
 af2_reference.py fell back to the installed ColabFold fork when --deepmind-relax named a directory without
 DeepMind's files (it produced -5800 and 0.11 A, a different relax); it refuses now.
+
+## NPT: the barostat inside the graphs (2026-11-23)
+
+DHFR at 1 bar, MonteCarloBarostat every 25 steps, omm's integrator: 835 -> 1115 ns/day (NVT 1501, cuPotential with
+its own barostat 1310); omm's force under OpenMM's integrator 725 -> 811. Density over 120 ps: 1023.9 kg/m^3 (omm's
+integrator), 1024.4 (stock OpenMM), 1024.3.
+- **Graphs between moves.** OpenMM's barostat counts its updateContextState calls and moves on every 25th. The
+  integrator takes that step directly (the barostat and omm's force see the move as on any direct step) and the 24
+  between as one graph (graphs cached by length: the first alignment's 22 too), then moves the barostat's counter on
+  with 24 calls that cannot fire. The graphs stay across a new box: omm's force reads its box from the device, and
+  the step kernel's box constants are rewritten when it changes (a periodic custom force beside a barostat takes the
+  box as a launch argument: then one at a time). 835 -> 888.
+- **The scale.** OpenMM's scalePositions takes a thread a molecule and walks its atoms serially - DHFR's chain is one
+  thread over 2489 atoms, twice: 540 us a move, more than the 24 steps' graph's half. OmmBarostat.cuh subclasses
+  OpenMM's CommonApplyMonteCarloBarostatKernel (its save, restore and kinetic energy kept) and scales in parallel
+  (each atom's position into its molecule's centre by atomics, then each atom moved): 19 us. Registered for the CUDA
+  platform's ApplyMonteCarloBarostat kernel, given to a context only when its System has omm's force.
+- **No rebuild after a graph.** The force took the run's two reorder-count steps (its graphs move the count without
+  calling it) for positions set from outside and rebuilt at the barostat's first energy; the integrator now sets the
+  count it last saw after each graph. With the scale: 888 -> 1040.
+- **setBox's host.** The PME window's transform at each mesh frequency was evaluated on the host every new box (190 us
+  a move): its argument has no box in it (2 pi |f| / L * P h / 2 = pi P |f| / n), so it is cached and only the factor
+  P h / 2 scaled. 1040 -> 1117.
+- **Measured and not taken: the list kept across a new box.** Each move still rebuilds the list twice when rejected
+  (the trial box, then the old) - ~350 us of GPU a move. Kept instead: each atom's references moved by its slot's
+  image times the change (the slot frame then measures displacement exactly), the groups' re-sort z scaled with the
+  box and the z bins rebuilt, the searches' slack raised by the change and the half skins cut by half of it (a pair
+  across the box's face is x_i - x_j + L apart: it moves by the change with neither atom moving). Under a barostat's
+  near-affine moves it matched a rebuilt list at the control's level (forces 1e-7; largest atom 0.001 kJ/mol/nm at
+  0.3-1.9%) and gained 5% (1117 -> 1172); with the atoms left where they are and the box shrunk 0.5-1% it missed pairs
+  (largest atom 0.017-0.09 kJ/mol/nm against 0.002), and a barostat's protein moves rigidly, a small case of that. The
+  cause was not found; reverted. test_integrator.py's box-keep (a 0.02 nm skin, affine and fixed-atom changes, per-atom
+  against the rebuilt-vs-rebuilt control) is the bar for another attempt. On the way, a lesson in the metric: shrinking
+  the box with the atoms fixed by 1.5% pushes atoms at opposite faces into each other - forces of 1e6, whose float
+  rounding (differences of exactly 0.5, 1, 16) read as missed pairs until the differences were seen to be powers of two.

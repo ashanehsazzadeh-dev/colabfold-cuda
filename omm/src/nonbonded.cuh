@@ -107,7 +107,7 @@ struct Nonbonded {
     std::unique_ptr<Prolate> winP, splitP;       // the window and the split (setBox recomputes the influence function from them)
     double* dQuad = nullptr; double* dW1 = nullptr; int nquad = 0; double qsum = 0;
     struct { float L[3], invL[3], colw[2]; } hostBox;   // what setBox copies to the device asynchronously (alive till it lands)
-    MeshConsts hostMesh{}; std::vector<double> hostW1;   // mesh points along each axis, and in all
+    MeshConsts hostMesh{}; std::vector<double> hostW1, chiW;   // mesh points along each axis, and in all
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
@@ -344,9 +344,11 @@ struct Nonbonded {
         CK(cudaMemcpyToSymbolAsync(MC, &mc, sizeof mc, 0, cudaMemcpyHostToDevice, st));
         const int tw = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + prm.P + 3;
         if (tw > tileW) { fprintf(stderr, "omm: the box changed shape too far for the spread tile (%d points across, room for %d)\n", tw, tileW); exit(1); }
-        std::vector<double> w1; w1.reserve(nm[0] + nm[1] + nm[2]);
-        for (int k = 0; k < 3; k++)
-            for (int m = 0; m < nm[k]; m++) { int f = m <= nm[k] / 2 ? m : m - nm[k]; w1.push_back((prm.P * hk[k] / 2) * winP->mass * winP->chihat(2 * M_PI * std::abs(f) / box[k] * prm.P * hk[k] / 2)); }
+        // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
+        // so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of host before)
+        if (chiW.empty()) for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const int f = m <= nm[k] / 2 ? m : m - nm[k]; chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k])); }
+        std::vector<double> w1; w1.reserve(chiW.size());
+        for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.P * hk[k] / 2) * chiW[q++]);
         hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
         const double V = box[0] * box[1] * box[2];
         influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], box[0], box[1], box[2], rc, std::pow(hk[0] * hk[1] * hk[2], 2) / V, dQuad, nquad, dW1, G);
