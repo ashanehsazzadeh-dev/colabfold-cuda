@@ -354,3 +354,8 @@ and the hydrogens' part reloads slj to find overflow atoms); the list build's 8 
 reaches (no change); the re-sort every 100 or 200 steps (flat); 4-point windows at larger split parameters (numpy against
 OpenMM on DHFR: 1.0-2.3e-3 at c 12-18, c1 9-11, against 4.2e-4 for P 5 - cuPotential's order-4 spread is a different
 window).
+
+Also not taken: the list rebuilt in the background on a low-priority stream, joined three steps later (a timing-only
+bound, the forces wrong on purpose: STMV 3196 -> 3256 us - the GPU has no idle capacity to hide 3 ms of build in); a water
+kernel by oxygen index beside the rest, no cluster record to load (STMV -25 us, DHFR +3.6); 4-point windows with the mesh
+oversampled (numpy against OpenMM on DHFR: best 5.1e-4 at oversampling 2, c1 10.7 - short of cuPotential's 3.9e-4).
