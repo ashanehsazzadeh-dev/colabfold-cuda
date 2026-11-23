@@ -338,3 +338,10 @@ the pair kernel is also 744 us against cuPotential's 654.
 Not taken: one graph conditional around the relist, now that rebuilds are rare (STMV -33 us, Cellulose +16, ApoA1 +27);
 the mesh stream at high priority, again (STMV -14, ApoA1 +6.5); waters and the rest in two integrator kernels (slower on
 all three: the second launch is serial); 4-atom groups (ApoA1 307 -> 436 us a step, STMV 3219 -> 4804).
+
+The list kernels take their groups from a counter on a grid the device holds at once, where the full grid would not fit
+(STMV -33 us a step, Cellulose -17; on DHFR, where it fits, the counter only cost 4 us, so it is used only past that).
+Re-timed against cuPotential: Cellulose 130.9 / 148.3, STMV 53.8 / 57.9 ns/day. Not taken: capped grids for recordRef and
+groupBoxes (no change: those launches overlap the spread). `--check` tries several graph lengths for a final step with
+overflow atoms: at fixed relist points (DHFR at cap 4096 relists every ~23 steps) a 50-step graph always ended just after
+one.
