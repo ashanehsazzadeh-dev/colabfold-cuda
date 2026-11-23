@@ -6,22 +6,23 @@
 namespace OmmPlugin {
 
 // ---- the kernel's device side
-// every atom's internal index (OpenMM reorders its arrays now and then), and the noise's step counter moved on
-__global__ void ommInternal(int n, const int* atomIndex, int* internal, unsigned long long* step) {
+// every atom's internal index: computed when OpenMM may have reordered its arrays (a run's start, a reorder), not a step
+__global__ void ommInternal(int n, const int* atomIndex, int* internal) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k < n) internal[atomIndex[k]] = k;
-    if (k == 0) *step += 1;
 }
+// the noise's step counter moved on past a run of steps (each step's own is the counter plus its place in the run)
+__global__ void ommAdvance(unsigned long long* step, int by) { *step += by; }
 // one LangevinMiddle step a unit (a water, a star, a lone atom) on OpenMM's arrays: positions posq + correction (mixed
 // precision; double: posq alone), velocities velm.xyz, forces in 64-bit fixed point. As omm-md's stepUnits, without its
 // list bookkeeping (the force does its own) or its momentum removal (OpenMM's CMMotionRemover does that).
 template <typename P>
 __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* internal, P* posq, float4* corr, double4* velm,
-                             const long long* force, int padded, const double* invm, const unsigned long long* stepPtr) {
+                             const long long* force, int padded, const double* invm, const unsigned long long* stepPtr, int stepOffset) {
     const int u = blockIdx.x * blockDim.x + threadIdx.x; if (u >= nunits) return;
     const omm::Cluster C = units[u];
     double3 x0[4], v0[4], xp[4], xu[4]; double w[4]; int k4[4];
-    const unsigned long long st = *stepPtr;
+    const unsigned long long st = *stepPtr + stepOffset + 1;
     const double scale = 1.0 / 4294967296.0;
 #pragma unroll
     for (int a = 0; a < 4; a++) {
@@ -96,7 +97,8 @@ public:
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
 private:
-    void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st);
+    void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset);
+    void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu;
     int n = 0, nunits = 0, warm = 0, K = 50; bool graphable = true;
     omm::Cluster* units = nullptr; double* invm = nullptr; int* internal = nullptr; unsigned long long* stepCount = nullptr; double* ke = nullptr;
@@ -178,22 +180,21 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     cu.popAsCurrent();
 }
 
-void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st) {
+void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset) {
     context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
-    const int G = (n + 255) / 256;
-    ommInternal<<<G, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal, stepCount);
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
     if (cu.getUseDoublePrecision())
-        ommIntegrate<double4><<<(nunits + 127) / 128, 128, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount);
+        ommIntegrate<double4><<<(nunits + 127) / 128, 128, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset);
     else
-        ommIntegrate<float4><<<(nunits + 127) / 128, 128, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount);
+        ommIntegrate<float4><<<(nunits + 127) / 128, 128, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset);
 }
 
 void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps) {
     cu.pushAsCurrent();
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();
+    relabel(st);   // (positions set, or the atoms reordered, since the last call)
     while (steps > 0) {
         const void* pos = (const void*)cu.getPosq().getDevicePointer(); const void* frc = (const void*)cu.getLongForceBuffer().getDevicePointer();
         if (graph && (pos != gPos || frc != gForce)) { CK(cudaGraphExecDestroy(graph)); graph = nullptr; }
@@ -207,7 +208,7 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
                 cu.setCurrentQueue(gq);
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
                 ommDynamicsOnly = true;   // (omm's force leaves out what the constraints take: OmmForce.cu)
-                try { for (int s = 0; s < K; s++) oneStep(context, integ, gs); } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
+                try { for (int s = 0; s < K; s++) oneStep(context, integ, gs, s); ommAdvance<<<1, 1, 0, gs>>>(stepCount, K); } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
                 ommDynamicsOnly = false;
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
@@ -221,10 +222,10 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
             CK(cudaGraphLaunch(graph, gs));
             context.setTime(context.getTime() + K * dt); context.setStepCount(context.getStepCount() + K); steps -= K;
         } else {
-            oneStep(context, integ, st);
+            oneStep(context, integ, st, 0); ommAdvance<<<1, 1, 0, st>>>(stepCount, 1);
             context.setTime(context.getTime() + dt); context.setStepCount(context.getStepCount() + 1); steps--; warm++;
         }
-        cu.reorderAtoms();
+        cu.reorderAtoms(); if (cu.getAtomsWereReordered()) relabel(st);
         if (cu.getAtomsWereReordered()) warm = 0;   // (a step taken directly next, so the force sees the reordering)
     }
     cu.popAsCurrent();

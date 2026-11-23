@@ -66,7 +66,7 @@ private:
     CudaContext& cu;
     const OmmNonbondedForce* force = nullptr; const System* system = nullptr;
     std::unique_ptr<omm::Nonbonded> nb;
-    float4* posq = nullptr; float* qf = nullptr; int *flags = nullptr, *internal = nullptr;
+    float4* posq = nullptr; float* qf = nullptr; int* flags = nullptr;
     double box[3] = {0, 0, 0}, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0, nexcFree = 0; bool rebuildNext = true;
     static constexpr int RESORT = 50;
     // an evaluation's kernels as CUDA graphs, replayed on OpenMM's stream (launched one by one, the host was a quarter of
@@ -90,12 +90,12 @@ void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedFor
     if (f.dispersionCorrection) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
 }
 
-// OpenMM's positions (internal order, P float4 or double4, mixed precision's correction) into system order with charges,
-// and each atom's internal index (for the forces' way back); given ref, the atoms past their half skin since the list was
+// OpenMM's positions (internal order, P float4 or double4, mixed precision's correction) into system order with charges;
+// given ref, the atoms past their half skin since the list was
 // built in the same pass - listed for the overflow path (flags[1] of them from flags[2]), past cap the relist flag
 // (flags[0]) - and the largest drift since the re-sort (driftBits, the searches' slack)
 template <typename P>
-__global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out, int* internal,
+__global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out,
                       const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     float drift = 0.f;
@@ -104,7 +104,7 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
         double x = p.x, y = p.y, z = p.z;
         if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
         const float4 pq = make_float4((float)x, (float)y, (float)z, q[a]);
-        out[a] = pq; internal[a] = k;
+        out[a] = pq;
         if (ref) {
             const float4 r = ref[a], s = sortRef[a];
             const float dx = pq.x - r.x, dy = pq.y - r.y, dz = pq.z - r.z, h = halfSkin[a];
@@ -119,12 +119,12 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 }
 // the slot forces straight into OpenMM's buffer: 64-bit fixed point (2^32), x then y then z each paddedNumAtoms long
 // (an atom has one slot, so no atomics)
-// (and the next evaluation's relist flag and overflow count zeroed: everything reading them has run - a memset node of
-// its own costs ~4 us of an A100 step in latency)
-__global__ void ommOut(int nslots, const int* slotAtom, const float4* fslot, const int* internal, int padded, long long* force, int* flags) {
-    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s == 0) flags[0] = flags[1] = 0; if (s >= nslots) return;
-    const int a = slotAtom[s]; if (a < 0) return;
-    const int k = internal[a]; const float4 v = fslot[s];
+// the slot forces into OpenMM's buffer, in its order (one gathered read an atom, its writes coalesced; in slot order the
+// three read-modify-writes were scattered, 4.4 us of a DHFR step to 2.x); and the next evaluation's relist flag and
+// overflow count zeroed - everything reading them has run (a memset node of its own costs ~4 us of a step in latency)
+__global__ void ommOut(int n, const int* atomIndex, const int* slotOf, const float4* fslot, int padded, long long* force, int* flags) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k == 0) flags[0] = flags[1] = 0; if (k >= n) return;
+    const float4 v = fslot[slotOf[atomIndex[k]]];
     force[k] += __double2ll_rn((double)v.x * 4294967296.0);
     force[k + padded] += __double2ll_rn((double)v.y * 4294967296.0);
     force[k + 2 * padded] += __double2ll_rn((double)v.z * 4294967296.0);
@@ -162,7 +162,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     if (cap > omm::EXCAP) throw OpenMMException("OmmNonbondedForce: the overflow cap is at most " + std::to_string(omm::EXCAP));
     nb = std::make_unique<omm::Nonbonded>(); nb->setup(hs, prm); nb->ovCap = cap; nb->exceptionsHere = true; engines++;
     std::vector<float> q(force->q.begin(), force->q.end());
-    CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&internal, n * 4)); CK(cudaMalloc(&qf, n * 4));
+    CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&qf, n * 4));
     CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
 }
 
@@ -171,8 +171,8 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
 void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow) {
     const int G = (n + 255) / 256;
     const float4* ref = rebuild ? nullptr : nb->ref;
-    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, internal, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
-    else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, internal, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
+    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
+    else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
     if (rebuild) { nb->rebuild(posq, st); nb->gatherAndClear(posq, nullptr, 0, st); }
     else {
@@ -182,7 +182,7 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     }
     nb->forces(energy, st, true);
     nb->beforePairs = nullptr; nb->overflow = nullptr;
-    ommOut<<<(nb->maxSlots + 255) / 256, 256, 0, st>>>(nb->maxSlots, nb->slotAtom, nb->fslot, internal, cu.getPaddedNumAtoms(), force, flags);
+    ommOut<<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
 }
 
 double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
