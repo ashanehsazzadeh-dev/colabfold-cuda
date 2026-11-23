@@ -345,3 +345,12 @@ Re-timed against cuPotential: Cellulose 130.9 / 148.3, STMV 53.8 / 57.9 ns/day. 
 groupBoxes (no change: those launches overlap the spread). `--check` tries several graph lengths for a final step with
 overflow atoms: at fixed relist points (DHFR at cap 4096 relists every ~23 steps) a 50-step graph always ended just after
 one.
+
+Measured and not taken on the large systems (Cellulose, STMV), each against the build before it at fixed settings:
+integrator reads trimmed (no sortRef, mass from 1/invm, float charges: within 0.5% either way); the polynomial at degree 6
+(1%, force error 2.87 -> 2.99e-4); slot-level z trimming of the overflow search (binary searches: +7 / +14 us); the pair
+list split into atoms with LJ and without, the second part with no LJ code (+8% on STMV: each part ends in a partial pass
+and the hydrogens' part reloads slj to find overflow atoms); the list build's 8 distance tests against precomputed squared
+reaches (no change); the re-sort every 100 or 200 steps (flat); 4-point windows at larger split parameters (numpy against
+OpenMM on DHFR: 1.0-2.3e-3 at c 12-18, c1 9-11, against 4.2e-4 for P 5 - cuPotential's order-4 spread is a different
+window).
