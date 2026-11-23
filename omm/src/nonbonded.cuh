@@ -109,6 +109,8 @@ struct Nonbonded {
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
+    int lcap = 0;   // a group's list room (PC.lcap): setSkins
+    void allocLists() { if (list) { CK(cudaFree(list)); CK(cudaFree(lexcl)); } CK(cudaMalloc(&list, (size_t)maxGroups * lcap * 4)); CK(cudaMalloc(&lexcl, (size_t)maxGroups * lcap * sizeof(Mask))); }
     float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr; float4* brec = nullptr;   // a half skin an atom; by slot; the slots' build records (groupBoxes)
     double box[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0;
@@ -197,7 +199,7 @@ struct Nonbonded {
         CK(cudaMalloc(&slotAtom, maxSlots * 4)); CK(cudaMalloc(&img, maxSlots * sizeof(int4)));
         CK(cudaMalloc(&spos, maxSlots * sizeof(float4))); CK(cudaMalloc(&slj, maxSlots * sizeof(float2))); CK(cudaMalloc(&fslot, maxSlots * sizeof(float4)));
         CK(cudaMalloc(&gbc, maxGroups * sizeof(float4))); CK(cudaMalloc(&gbh, maxGroups * sizeof(float4)));
-        CK(cudaMalloc(&list, (size_t)maxGroups * LCAP * 4)); CK(cudaMalloc(&lexcl, (size_t)maxGroups * LCAP * sizeof(Mask))); CK(cudaMalloc(&llen, maxGroups * 4));
+        CK(cudaMalloc(&llen, maxGroups * 4)); allocLists();
         CK(cudaMalloc(&ref, n * sizeof(float4))); CK(cudaMalloc(&sortRef, n * sizeof(float4))); CK(cudaMalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
         CK(cudaMalloc(&maxHz, 4)); CK(cudaMalloc(&sortZ, maxGroups * sizeof(float)));
         for (int** q : {&ovf, &spov, &moved}) { CK(cudaMalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
@@ -263,9 +265,15 @@ struct Nonbonded {
         prm.skin = skin; prm.skinH = skinH;
         for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(skin, skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
         reach = rc + std::max(skin, skinH);
+        // a group's list room from the density: the atoms within reach of a group (its 8 atoms span ~0.36 nm) at the
+        // system's mean density, with 35% for denser places (DHFR's lists peak near 1170 at 0.06 / 0.17 nm skins; a
+        // TIP4P-Ew box, four sites a water, at 1567 - past the 1536 every system had once)
+        const double rho = n / (box[0] * box[1] * box[2]), vol = 4.0 / 3 * M_PI * std::pow(reach + 0.36, 3);
+        const int want = std::max(LCAP, ((int)std::ceil(1.35 * rho * vol) + 31) / 32 * 32);
+        if (want != lcap) { lcap = want; CK(cudaMemcpyToSymbol(PC, &lcap, sizeof lcap, offsetof(PairConsts, lcap))); if (list) allocLists(); }
         // hydrogens (mass < 1.5, or every atom when the export has no masses) and the rest
         halfSkinH.resize(n);
-        for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * ((hs.full && hs.mass[i] >= 1.5) ? skin : skinH));
+        for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * ((hs.full && (hs.mass[i] >= 1.5 || hs.mass[i] == 0)) ? skin : skinH));   // (a massless site moves with its atoms)
         CK(cudaMemcpy(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice));
     }
     // a new box (rectangular; the mesh's point counts and the columns' counts stay, their spacings follow): the constants,
@@ -387,8 +395,8 @@ struct Nonbonded {
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
     void pairs(bool withEnergy, cudaStream_t st) {
-        if (withEnergy) groupForcesT<true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, LCAP, list, lexcl, llen, spos, slj, slotAtom, fslot, energy);
-        else groupForcesT<false><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, LCAP, list, lexcl, llen, spos, slj, slotAtom, fslot, energy);
+        if (withEnergy) groupForcesT<true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy);
+        else groupForcesT<false><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy);
     }
     void addForces(float4* f, cudaStream_t st) {
         addSlotForces<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, fslot, f);
@@ -407,7 +415,7 @@ struct Nonbonded {
         if (a >= 400000) { fprintf(stderr, "omm (%s): an atom's exception partners span more than %d groups\n", where, EXG); exit(1); }
         if (a >= 200000) { fprintf(stderr, "omm (%s): a column holds %d atoms, past %d\n", where, a - 200000, COLMAX); exit(1); }
         if (a >= 100000) { fprintf(stderr, "omm (%s): a group has %d candidate groups, past %d\n", where, a - 100000, GCAP); exit(1); }
-        if (a) { fprintf(stderr, "omm (%s): a group's list needs %d entries, past %d\n", where, a, LCAP); exit(1); }
+        if (a) { fprintf(stderr, "omm (%s): a group's list needs %d entries, past %d\n", where, a, lcap); exit(1); }
         if (b >= 300000) { fprintf(stderr, "omm (%s): a spread tile is %d mesh points wide, past %d (atoms drifted too far from their column: re-sort more often)\n", where, b - 300000, tileW); exit(1); }
 
     }

@@ -32,7 +32,8 @@ typedef uint16_t Mask;            // an entry's interact bits: one a group atom
 #else
 typedef uint8_t Mask;
 #endif
-constexpr int LCAP = 1536;        // list entries a group (a fold past it fails loudly)
+constexpr int LCAP = 1536;        // list entries a group at least (the room is set from the system's density: Nonbonded::setSkins;
+                                  // a fold past it fails loudly)
 constexpr int EXG = 16;           // (group, mask) pairs of exception partners a slot holds (slotExclusions)
 
 // column key: column id in the high 12 bits, z quantised in the low 20 (one 32-bit radix sort: half the passes of 64)
@@ -76,6 +77,7 @@ __global__ void sortColumns(const int* colStart, const int* colCount, const unsi
 // slotOff[s], each sorted atom's slot in its column, and padded[col], the column's slots (a multiple of GS).
 constexpr float ZGAP = 0.6f, ZSPAN = 1.5f;
 __global__ void layoutColumns(int ncols, const int* colStart, const int* count, const unsigned* skey, float zscale, int* padded, int* slotOff) {
+    zscale = PC.L[2] * (1.f / 1048576.f);   // (the argument is the box's at capture)
     int col = blockIdx.x * blockDim.x + threadIdx.x; if (col >= ncols) return;
     int off = 0, k = 0; float z0 = 0.f, zp = 0.f;
     for (int s = colStart[col], e = s + count[col]; s < e; s++) {
@@ -317,11 +319,11 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         unsigned b = __ballot_sync(0xffffffffu, keep);
         if (keep) {
             int at = count + __popc(b & ((1u << l) - 1));
-            if (at < LCAP) { list[(size_t)g * LCAP + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * LCAP + at] = (Mask)im; }
+            if (at < PC.lcap) { list[(size_t)g * PC.lcap + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * PC.lcap + at] = (Mask)im; }
         }
         count += __popc(b);
     }
-    if (l == 0) { llen[g] = min(count, LCAP); if (count > LCAP) atomicMax(overflow, count); }
+    if (l == 0) { llen[g] = min(count, PC.lcap); if (count > PC.lcap) atomicMax(overflow, count); }
     }
 }
 
@@ -473,7 +475,7 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
     if (g >= ngroups) return;
     const int len = min(llen[g], c0 + chunk);
     if (c0 >= len) return;
-    const int* L_ = list + (size_t)g * LCAP; const Mask* E_ = lexcl + (size_t)g * LCAP;
+    const int* L_ = list + (size_t)g * PC.lcap; const Mask* E_ = lexcl + (size_t)g * PC.lcap;
     float fi[GS][3];
 #pragma unroll
     for (int a = 0; a < GS; a++) fi[a][0] = fi[a][1] = fi[a][2] = 0;

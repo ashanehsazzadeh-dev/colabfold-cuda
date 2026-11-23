@@ -20,6 +20,12 @@ public:
     void step(int steps) override;
     double getVelocityTimeOffset() const override { return getStepSize() / 2; }
     double temperature, friction; int seed = 0, graphSteps = 50;
+    // what changed in the context since the last step() (set by OpenMM through stateChanged, read by the kernel)
+    mutable bool positionsChanged = false, parametersChanged = false;
+    void stateChanged(OpenMM::State::DataType changed) override {
+        if (changed == OpenMM::State::Positions) positionsChanged = true;
+        if (changed == OpenMM::State::Parameters || changed == OpenMM::State::ParameterDerivatives) parametersChanged = true;
+    }
 protected:
     void initialize(OpenMM::ContextImpl& context) override;
     void cleanup() override;

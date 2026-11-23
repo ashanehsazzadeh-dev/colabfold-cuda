@@ -1,0 +1,189 @@
+"""Correctness of OmmLangevinMiddleIntegrator inside OpenMM: what a user does between step() calls, and the forces OpenMM
+asks of the system beside the integrator's own.
+
+  run omm/openmm/test_integrator.py [--system=dhfr] [--only=name,...]
+
+Each check prints ok or FAIL with its numbers; the exit status is the number of failures. Deterministic comparisons run
+at zero friction (no noise) and measure how far two runs that should be the same dynamics drift apart in 100 steps,
+against the same distance for two runs that are the same by construction (the control: atomics' summation order alone).
+"""
+import argparse, os, sys
+import numpy as np
+import openmm as mm, openmm.unit as u
+here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here); sys.path.insert(0, os.path.join(here, '..', 'tools'))
+import omm_openmm, systems
+ap = argparse.ArgumentParser(); ap.add_argument('--system', default='dhfr'); ap.add_argument('--only', default='')
+a = ap.parse_args()
+CUDA = mm.Platform.getPlatformByName('CUDA')
+fails = []
+def report(name, ok, msg):
+    print(f'{name:<22} {"ok  " if ok else "FAIL"} {msg}', flush=True)
+    if not ok: fails.append(name)
+def want(name): return not a.only or name in a.only.split(',')
+
+def build(barostat=False, cm=True):
+    s, pos, box = systems.make(a.system, 0.9, 5e-4, None, None)
+    if not cm:
+        for i in reversed(range(s.getNumForces())):
+            if isinstance(s.getForce(i), mm.CMMotionRemover): s.removeForce(i)
+    i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
+    s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
+    if barostat: s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
+    return s, pos
+
+def ctx(s, friction=1.0, seed=1, prec='mixed'):
+    integ = omm_openmm.LangevinMiddleIntegrator(300, friction, 0.002, seed=seed)
+    return mm.Context(s, integ, CUDA, {'Precision': prec}), integ
+
+def arr(q, unit=u.nanometer): return np.array(q.value_in_unit(unit))
+def state(c): return c.getState(getPositions=True, getVelocities=True)
+
+S, POS = build()
+# an equilibrated starting state, shared
+c0, i0 = ctx(S); c0.setPositions(POS); c0.setVelocitiesToTemperature(300 * u.kelvin, 1); i0.step(1000)
+ST0 = state(c0); del c0, i0
+
+def run_from(st, steps, box=None, pos=None, prime=0):
+    """zero friction from st (or its positions replaced / box changed after `prime` steps there); positions after `steps`"""
+    c, integ = ctx(S, friction=0)
+    c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); c.setPeriodicBoxVectors(*st.getPeriodicBoxVectors())
+    if prime: integ.step(prime)   # (a graph captured and replayed before the change)
+    if box is not None or pos is not None:
+        if box is not None: c.setPeriodicBoxVectors(*box)
+        c.setPositions(pos if pos is not None else st.getPositions()); c.setVelocities(st.getVelocities())
+    integ.step(steps)
+    return arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+
+def fresh_from(pos, vel, box, steps):
+    c, integ = ctx(S, friction=0)
+    c.setPeriodicBoxVectors(*box); c.setPositions(pos); c.setVelocities(vel); integ.step(steps)
+    return arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+
+def rms(x, y): return float(np.sqrt(np.mean(np.sum((x - y) ** 2, axis=1))))
+
+if want('control'):
+    # the same run twice: the floor every deterministic comparison is read against
+    x1 = run_from(ST0, 100); x2 = run_from(ST0, 100)
+    CTRL = max(rms(x1, x2), 1e-7)
+    report('control', True, f'two identical 100-step runs differ by {CTRL:.2e} nm rms')
+else: CTRL = 1e-5
+
+if want('box'):
+    # the box changed between step() calls (graphs already replayed): the run must be the one a fresh context gives
+    b = [v * 1.01 for v in ST0.getPeriodicBoxVectors()]
+    p = arr(ST0.getPositions(asNumpy=True)) * 1.01
+    x1 = run_from(ST0, 100, box=b, pos=p, prime=100)
+    x2 = fresh_from(p, ST0.getVelocities(), b, 100)
+    d = rms(x1, x2); report('box', d < 20 * CTRL, f'box scaled 1% between step() calls: {d:.2e} nm from a fresh context (control {CTRL:.2e})')
+
+if want('positions'):
+    # positions set far from the ones the list was built for (another 20 ps on), after graphs replayed
+    c, integ = ctx(S); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(10000)
+    far = c.getState(getPositions=True).getPositions(asNumpy=True); del c, integ
+    x1 = run_from(ST0, 100, pos=far, prime=100)
+    x2 = fresh_from(far, ST0.getVelocities(), ST0.getPeriodicBoxVectors(), 100)
+    d = rms(x1, x2); report('positions', d < 20 * CTRL, f'positions set 20 ps away between step() calls: {d:.2e} nm from a fresh context (control {CTRL:.2e})')
+
+if want('forces'):
+    # forces OpenMM reports after omm's integrator has run against a fresh context's at the same positions (OpenMM's own
+    # integrator: omm's force alone, none of what omm's integrator leaves out or forks)
+    c, integ = ctx(S); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(500)
+    st = c.getState(getPositions=True, getForces=True, getEnergy=True); del c, integ   # (omm: one context a process)
+    c2 = mm.Context(S, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed'}); c2.setPositions(st.getPositions())
+    st2 = c2.getState(getForces=True, getEnergy=True)
+    f1, f2 = arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer), arr(st2.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
+    r = float(np.sqrt(np.mean((f1 - f2) ** 2) / np.mean(f2 ** 2)))
+    de = (st.getPotentialEnergy() - st2.getPotentialEnergy()).value_in_unit(u.kilojoule_per_mole); del c2
+    report('forces', r < 1e-5 and abs(de) < 0.05, f'after 500 steps: forces {r:.2e} rel RMS, energy {de:+.4f} kJ/mol from a fresh context')
+
+if want('cmmotion'):
+    # the System's CMMotionRemover (frequency 1): removed at each step's start, the centre of mass keeps only the one
+    # step's noise, sqrt(3 kT (1 - exp(-2 gamma dt)) / M); without it it is thermal, sqrt(3 kT / M) - 30x more
+    m = np.array([S.getParticleMass(i).value_in_unit(u.dalton) for i in range(S.getNumParticles())])
+    kT = 0.00831446261815324 * 300; step_noise = np.sqrt(3 * kT * (1 - np.exp(-2 * 1.0 * 0.002)) / m.sum())
+    vc = []
+    for cm in (True, False):
+        s2 = S if cm else build(cm=False)[0]
+        c, integ = ctx(s2); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(5000)
+        v = arr(c.getState(getVelocities=True).getVelocities(asNumpy=True), u.nanometer / u.picosecond); del c, integ
+        vc.append(np.linalg.norm((m[:, None] * v).sum(0) / m.sum()))
+    report('cmmotion', vc[0] < 3 * step_noise and vc[1] > 3 * step_noise,
+           f'centre-of-mass speed after 5000 steps {vc[0]:.2e} nm/ps (one step\'s noise {step_noise:.2e}; without the remover {vc[1]:.2e})')
+
+if want('barostat'):
+    sb, _ = build(barostat=True)
+    c, integ = ctx(sb); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+    v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); integ.step(2500)
+    v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
+    report('barostat', abs(v1 - v0) > 1e-3, f'MonteCarloBarostat every 25 steps: volume {v0:.3f} -> {v1:.3f} nm^3 over 2500 steps')
+
+if want('seed'):
+    # seed 0 is OpenMM's "a fresh seed each context": two contexts must not take the same trajectory
+    xs = []
+    for _ in range(2):
+        c, integ = ctx(S, seed=0); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(50)
+        xs.append(arr(c.getState(getPositions=True).getPositions(asNumpy=True))); del c, integ
+    d0 = rms(*xs)
+    xs = []
+    for _ in range(2):
+        c, integ = ctx(S, seed=7); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(50)
+        xs.append(arr(c.getState(getPositions=True).getPositions(asNumpy=True))); del c, integ
+    d7 = rms(*xs)
+    report('seed', d0 > 100 * max(d7, 1e-7), f'seed 0 twice {d0:.2e} nm apart after 50 steps, seed 7 twice {d7:.2e}')
+
+if want('double'):
+    c, integ = ctx(S, prec='double'); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(500)
+    st = c.getState(getEnergy=True)
+    T = 2 * st.getKineticEnergy().value_in_unit(u.kilojoule_per_mole) / ((3 * S.getNumParticles() - S.getNumConstraints() - 3) * 0.00831446261815324)
+    pe = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    report('double', np.isfinite(pe) and 270 < T < 330, f'double precision 500 steps: potential {pe:.0f} kJ/mol, temperature {T:.1f} K')
+
+if want('nograph'):
+    # graph_steps longer than the run: every step taken directly - the same dynamics as the graph
+    xs = []
+    for k in (50, 100000):
+        ig = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, graph_steps=k, seed=1)
+        c = mm.Context(S, ig, CUDA, {'Precision': 'mixed'}); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); ig.step(100)
+        xs.append(arr(c.getState(getPositions=True).getPositions(asNumpy=True))); del c, ig
+    d = rms(*xs)
+    report('nograph', d < 20 * CTRL, f'graphs against direct steps, 100 steps: {d:.2e} nm (control {CTRL:.2e})')
+
+if want('vsites'):
+    # a TIP4P-Ew box: each M site is a massless virtual site the integrator must place after every step from its water
+    import openmm.app as app
+    ff = app.ForceField('tip4pew.xml'); mod = app.Modeller(app.Topology(), [])
+    mod.addSolvent(ff, model='tip4pew', boxSize=mm.Vec3(4, 4, 4) * u.nanometer)
+    sv = ff.createSystem(mod.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds, rigidWater=True, ewaldErrorTolerance=5e-4)
+    i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce))
+    sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i)
+    integ = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=1)
+    c = mm.Context(sv, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(mod.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 200)
+    c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(5000)   # (the clashing box's minimum heats it a while)
+    ke = []
+    for _ in range(10): integ.step(100); ke.append(c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole))
+    st = c.getState(getPositions=True); x = arr(st.getPositions(asNumpy=True)); del c, integ
+    worst = 0.0; nv = 0
+    for k in range(sv.getNumParticles()):
+        if not sv.isVirtualSite(k): continue
+        vs = sv.getVirtualSite(k); nv += 1
+        want_x = sum(vs.getWeight(j) * x[vs.getParticle(j)] for j in range(vs.getNumParticles()))
+        worst = max(worst, float(np.linalg.norm(x[k] - want_x)))
+    T = 2 * np.mean(ke) / ((3 * (sv.getNumParticles() - nv) - sv.getNumConstraints() - 3) * 0.00831446261815324)
+    report('vsites', nv > 0 and worst < 1e-5 and 285 < T < 315, f'{nv} TIP4P-Ew M sites after 6000 steps: furthest {worst:.1e} nm from where their water puts them, temperature {T:.1f} K')
+
+if want('reference'):
+    # the force on the Reference platform (where OpenMM's minimizer goes when forces are too large for mixed precision):
+    # OpenMM's own NonbondedForce for the same parameters, to the last digit
+    s1, pos = systems.make(a.system, 0.9, 5e-4, None, None)[:2]
+    s2 = build()[0]
+    REF = mm.Platform.getPlatformByName('Reference')
+    e = []
+    for sy in (s1, s2):
+        for f in sy.getForces():
+            if isinstance(f, mm.NonbondedForce): f.setUseDispersionCorrection(True)
+        c = mm.Context(sy, mm.VerletIntegrator(0.001), REF); c.setPositions(pos)
+        e.append(c.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); del c
+    report('reference', abs(e[0] - e[1]) < 1e-6 * abs(e[0]), f'Reference platform: {e[1]:.4f} against NonbondedForce {e[0]:.4f} kJ/mol')
+
+print(f'{len(fails)} failed' + (': ' + ', '.join(fails) if fails else ''))
+sys.exit(len(fails))

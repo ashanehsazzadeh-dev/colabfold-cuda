@@ -18,7 +18,7 @@ public:
     // directly before the list is rebuilt); negative: chosen from the system's size
     double skin = -1, skinH = -1; int overflowCap = -1;
     // the parameters (as NonbondedForce holds them)
-    double cutoff = 1.0; bool dispersionCorrection = true;
+    double cutoff = 1.0, ewaldTolerance = 5e-4; bool dispersionCorrection = true; int method = OpenMM::NonbondedForce::PME;
     std::vector<double> q, sig, eps;
     std::vector<int> ei, ej; std::vector<double> eqq, esig, eeps;
 protected:

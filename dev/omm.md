@@ -402,3 +402,49 @@ step kernel in blocks of 32 kept, 1695 -> 1704). Validation after the last: DHFR
 -298290 +- 23 against stock -298237 +- 24 (300.40 / 300.22 K), forces 3.12e-4. Against cuPotential with its own
 integrator, in one sitting: DHFR 1560 / 1449, JAC 1479 / 1386, ApoA1 541 / 526, Cellulose 128.1 / 148.4, STMV
 54.4 / 57.9.
+
+## The plugin's correctness pass (2026-11-23)
+
+`openmm/test_integrator.py`, new: what a user does between `step()` calls and what OpenMM asks of the system beside
+omm's integrator, each against a control. What it found, all fixed:
+
+- **omm's integrator never called `updateContextState()`**: the System's CMMotionRemover (every benchmark system has one,
+  frequency 1) and a MonteCarloBarostat were silently ignored. The omm+int speeds of the two passes before were taken
+  without the momentum removal every other arm pays (cuPotential's integrator does remove it: 1.5e-4 nm/ps). Now: one
+  step at a time it calls OpenMM's, and inside a graph it removes the momentum itself (summed by a block-reduced kernel,
+  taken out in ommIntegrate - before the forces in OpenMM, which do not read velocities). A graph only when every force
+  is known to be safe in one (a whitelist: the bonded, custom bonded and external forces, omm's, the CMMotionRemover),
+  where it was every force but a barostat. Density under omm's integrator 1022.9 against stock 1022.7; the graph and
+  direct steps agree to the control (6e-7 nm over 100 steps).
+- **A box set between `step()` calls was ignored by the graphs** (0.12 nm from a fresh context in 100 steps, control
+  6e-7): the integrator compares the box and captures again; the force rebuilds its list on any box change (an imaged
+  atom's slot moves with the box), which costs the plugin's NPT 786 -> 721 ns/day.
+- **Positions set far away (setPositions, setState: a replica swap) relisted from atoms that could be anywhere**: under
+  omm's integrator silently wrong (-297670 against -298423 kJ/mol 100 steps on) or a group's candidates past their cap;
+  under OpenMM's integrator right only because the scheduled rebuild happened to fall on the next step. The force now
+  rebuilds when OpenMM's reorder counter moved by more than one step since its last evaluation (setPositions calls
+  reorderAtoms; a step moves it by one), and omm's integrator takes its first steps directly after a stateChanged.
+- **Nobody checked the force's flags under omm's integrator** (its graphs replay the force without calling it): now every
+  4 graphs and at the end of a `step()`, through the process's force.
+- **The forked force raced OpenMM's virtual-site force distribution** (finishComputation moves a site's force onto its
+  atoms on OpenMM's stream while omm's were still being added): no fork for a System with virtual sites; and the
+  integrator now calls computeVirtualSites after each step (it never placed them). A TIP4P-Ew box's M sites stay within
+  6e-8 nm of where their waters put them.
+- **A group's list room was a constant 1536**, and a TIP4P-Ew box (four sites a water) needs 1567: now from the density
+  (1.35 x the atoms within reach of a group, at least 1536), PC.lcap. Massless sites take the heavy atoms' skin.
+- **Seed 0 was always 12345**; it is a fresh seed now, as OpenMM's.
+- **The force silently ignored** an Ewald tolerance tighter than it delivers, a separate reciprocal-space force group,
+  and no direct space: refused now (tolerance below 4e-4).
+- **No kernel off CUDA**, so OpenMM's minimizer - which moves to Reference when a clashing start's forces are too large
+  for mixed precision - failed on any such start: Reference and CPU now compute the force with OpenMM's NonbondedForce
+  for the same parameters (equal to the digit).
+- Found by the speed check on the fixes themselves: an edit had folded `ic.tol = ...` into a comment, so SHAKE ran to its
+  iteration limit (ommIntegrate 13 -> 292 us). And the integrator's step kernel had shipped in blocks of 64, not the 32
+  the last pass's log and commit say (the sweep's last arm): 32 now.
+
+After: DHFR omm+int 1503 ns/day (cuPotential with its own integrator 1449), JAC 1430 (1386), ApoA1 528 (526), Cellulose
+124.7 (148.4), STMV 53.3 (57.9); the plugin under OpenMM's integrator 1104 / 1056 / 439 / 112.2 / 45.5. DHFR NVE 500 ps
++42 kJ/mol/ns (stock -158), NVT -298325 +- 23 (the plugin under OpenMM's -298355; stock -298237 +- 24). TIP4P-Ew NVT
+50 ps, four seeds: stock -96072, plugin -96071, omm+int -96100 (stock's seeds span 221). Not covered: exceptions are
+taken at the minimum image whatever `exceptionsUsePeriodicBoundaryConditions` says (the same for any molecule shorter
+than half the box); one context with the force a process.

@@ -39,8 +39,16 @@ integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps;
 OpenMM's LangevinMiddle scheme with its update fused into one kernel a constraint cluster (SETTLE for waters, SHAKE
 for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation included - replayed as one CUDA
 graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
-beside OpenMM's bonded terms. Mixed or double precision; HBonds-style constraints; a barostat in the system takes it
-back to one step at a time.
+beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
+bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; anything
+else (a barostat, another plugin's force) and it steps one at a time OpenMM's way, the forces' updates included.
+Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
+step. Mixed or double precision; HBonds-style constraints (waters and X-H stars); seed 0 is a fresh seed, as OpenMM's.
+
+On a platform other than CUDA (OpenMM's minimizer moves to Reference when a clashing start's forces are too large for
+mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. It refuses a
+NonbondedForce asking for an Ewald tolerance below 4e-4 (omm's forces are good to ~3.5e-4; OpenMM's default 5e-4 gives
+~5.7e-4), a separate reciprocal-space force group, or no direct space.
 
 ## omm-md
 
@@ -77,12 +85,14 @@ under omm's integrator against cuPotential's force with its own:
 
 | system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|---:|---:|---:|
-| DHFR | 655 | **1106** | 1101 | **1560** | 1449 |
-| JAC | 684 | 1060 | **1095** | **1479** | 1386 |
-| ApoA1 | 242 | **438** | 390 | **541** | 526 |
-| Cellulose | 66.1 | **112.4** | 109.2 | 128.1 | **148.4** |
-| STMV | 23.1 | **45.6** | 41.8 | 54.4 | **57.9** |
-| DHFR, NPT (MonteCarloBarostat) | 543 | 786 | | | 1320 (its barostat) |
+| DHFR | 655 | **1104** | 1101 | **1503** | 1449 |
+| JAC | 684 | 1056 | **1095** | **1430** | 1386 |
+| ApoA1 | 242 | **439** | 390 | **528** | 526 |
+| Cellulose | 66.1 | **112.2** | 109.2 | 124.7 | **148.4** |
+| STMV | 23.1 | **45.5** | 41.8 | 53.3 | **57.9** |
+| DHFR, NPT (MonteCarloBarostat) | 543 | 721 | | | 1320 (its barostat) |
+
+(Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
 
 omm is slower than cuPotential on the two largest systems: there the list's rebuilds (the fastest of a million
 atoms passes its half skin every few steps) and the charge spread (125 mesh points an atom at this accuracy, to
@@ -101,9 +111,12 @@ Forces against OpenMM's PME at a 1e-6 tolerance in double precision (relative RM
 
 (Cellulose's reference is at 1e-5 and STMV's at 3e-5: OpenMM's PME in double breaks below those.) Dynamics on DHFR at
 2 fs against stock OpenMM (`tools/validate.py`): energy drift without a thermostat over 500 ps omm-md +50, the plugin
--152, stock -137 kJ/mol/ns (the plugin under omm's integrator +7); mean potential energy over 200 ps at 300 K -298385,
--298290, -298250 (+-35) (over 500 ps: the plugin under omm's integrator -298290 +- 23, stock -298237 +- 24); density
-over 1 ns at 1 bar (the plugin under OpenMM's barostat) 1023.0 against 1022.7 kg/m^3.
+-152, stock -137 to -158 kJ/mol/ns (the plugin under omm's integrator +42); mean potential energy over 200 ps at 300 K
+-298385, -298290, -298250 (+-35) (over 500 ps: the plugin under omm's integrator -298325 +- 23, under OpenMM's -298355,
+stock -298237 +- 24); density over 1 ns at 1 bar 1023.0 (the plugin, OpenMM's integrator) and 1022.9 (omm's) against
+1022.7 kg/m^3. A TIP4P-Ew box (2078 waters, virtual sites) over 50 ps, four seeds each: stock -96072, the plugin -96071,
+with omm's integrator -96100 kJ/mol (stock's own seeds span -95945 to -96166). `openmm/test_integrator.py` holds omm's
+integrator to what a user does between steps (the box, positions, CMMotionRemover, barostat, seeds, virtual sites).
 
 ## Layout
 
