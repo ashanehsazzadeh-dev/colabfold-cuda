@@ -141,8 +141,9 @@ if want('npt-forces'):
            f'(rebuilt against rebuilt {wctl:.1e}), energy within {edif:.3f} kJ/mol')
 
 if want('box-keep'):
-    # a new box with the list kept (nonbonded.cuh's rescaleBox, under its 2%): the first forces after (forces alone: the
-    # list as kept, the atoms past their half skins computed directly) against a list rebuilt there (the same positions
+    # a new box: the first forces after (forces alone - the list as the force left it after the change: rebuilt today;
+    # kept, when a kept list is tried again: dev/omm.md, 'NPT: the barostat inside the graphs') against a list rebuilt
+    # there (the same positions
     # set twice: one set reads as a step). The positions scaled with the box, as a barostat moves them - and left where
     # they are, the box growing or shrinking by 1% at most (pairs across the box's faces move by the change with no atom
     # moving in the slots' frame; shrinking further pushes them into each other: forces of 1e6, whose float rounding is

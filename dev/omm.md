@@ -614,3 +614,12 @@ integrator), 1024.4 (stock OpenMM), 1024.3.
   against the rebuilt-vs-rebuilt control) is the bar for another attempt. On the way, a lesson in the metric: shrinking
   the box with the atoms fixed by 1.5% pushes atoms at opposite faces into each other - forces of 1e6, whose float
   rounding (differences of exactly 0.5, 1, 16) read as missed pairs until the differences were seen to be powers of two.
+
+**The order-4 spread, measured and not taken.** omm's mesh window is a prolate spheroidal function over P points an
+axis (P = 5: 125 an atom; cuPotential's B-splines take 64). P = 4 at the mesh the split asks for reaches only 7e-4
+(DHFR forces against OpenMM at 1e-6; P = 5 3.1e-4, cuPotential 3.9e-4) whatever the window's shape (c1 6-12) or the
+split's (c 8-11). With the mesh oversampled and the shape retuned the error falls - c1 = 11, 1.875x the mesh's points
+an axis: 4.1e-4; 2.25x: 3.6e-4; 2.5x, c1 = 11.5: 3.3e-4, never under P = 5's - and the FFT and the spread's tiles grow
+with the mesh's cube: DHFR 102.8 -> 107.8 / 112.0 us a step, Cellulose 1308 -> 1358 / 1403, STMV 3160 -> 3410 (at 2.25x
+its tile passes the 160 KB the spread takes). Halving the points an atom costs more than it saves once the mesh must
+grow to hold the accuracy; P stays 5.
