@@ -173,6 +173,32 @@ __global__ void sumSlotsWarp(int n, const int* start, const int* owner, const fl
     }
     if (a0 + l < n) f[a0 + l] = make_float4(acc[wl][l][0], acc[wl][l][1], acc[wl][l][2], 0.f);
 }
+// balanced: a warp a fixed chunk of SCH slots (whatever atoms they belong to), every load issued before the sums; the
+// last lane of each atom's run in a pass adds it into f atomically (f zeroed beforehand) - about an atomic triple an atom,
+// not a term. (32 atoms a warp left warps with protein atoms looping long after the rest: 42 us on ApoA1.)
+constexpr int SCH = 256;
+__global__ void sumSlotsChunk(int nslots, const int* owner, const float4* slot, float4* f) {
+    const int l = threadIdx.x & 31, b0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * SCH;
+    if (b0 >= nslots) return;
+    float4 g[SCH / 32]; int o[SCH / 32];
+#pragma unroll
+    for (int it = 0; it < SCH / 32; it++) {
+        int k = b0 + it * 32 + l; bool in = k < nslots;
+        g[it] = in ? __ldg(slot + k) : make_float4(0.f, 0.f, 0.f, 0.f); o[it] = in ? __ldg(owner + k) : -1 - l;
+    }
+#pragma unroll
+    for (int it = 0; it < SCH / 32; it++) {
+        float x = g[it].x, y = g[it].y, z = g[it].z; const int ow = o[it];
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float xs = __shfl_up_sync(0xffffffffu, x, d), ys = __shfl_up_sync(0xffffffffu, y, d), zs = __shfl_up_sync(0xffffffffu, z, d);
+            int os = __shfl_up_sync(0xffffffffu, ow, d);
+            if (l >= d && os == ow) { x += xs; y += ys; z += zs; }
+        }
+        int on = __shfl_down_sync(0xffffffffu, ow, 1);
+        if (ow >= 0 && (l == 31 || on != ow)) { atomicAdd(&f[ow].x, x); atomicAdd(&f[ow].y, y); atomicAdd(&f[ow].z, z); }
+    }
+}
 __global__ void sumSlots(int n, const int* start, const float4* slot, float4* f) {
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
     float x = 0.f, y = 0.f, z = 0.f;

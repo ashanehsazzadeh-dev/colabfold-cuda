@@ -39,9 +39,10 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
     float4 p = posq[a]; int4 m = img[s];
     spos[s] = make_float4(p.x - m.x * PC.L[0], p.y - m.y * PC.L[1], p.z - m.z * PC.L[2], p.w);
 }
-__global__ void recordRef(int n, const float4* posq, float4* ref, const int* when) {
+__global__ void recordRef(int n, const float4* posq, float4* ref, const int* when, unsigned* zero) {
     if (when && !*when) return;
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) ref[a] = posq[a];
+    if (a == 0 && zero) *zero = 0;
 }
 __global__ void recordImages(int nslots, const int* slotAtom, const float4* posq, int4* img, float4* ref) {
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
@@ -86,7 +87,7 @@ struct Nonbonded {
     unsigned *ckey = nullptr, *cskey = nullptr;
     int *colCount = nullptr, *colPad = nullptr, *colStart = nullptr, *colPadStart = nullptr, *colPadEnd = nullptr, *colCursor = nullptr;
     unsigned* bkey = nullptr; int* border = nullptr; int* exSlot = nullptr; int2* exRange = nullptr;
-    float4* sortRef = nullptr; unsigned* driftBits = nullptr;   // positions at the last re-sort; the largest drift since (float bits)
+    float4* sortRef = nullptr; unsigned* driftBits = nullptr; unsigned* maxHz = nullptr; float* sortZ = nullptr;   // positions at the last re-sort; the largest drift since (float bits)
     int *slotAtom = nullptr, *list = nullptr, *llen = nullptr, *ovf = nullptr, *spov = nullptr, *moved = nullptr;
     uint8_t* lexcl = nullptr;
     int4* img = nullptr; float4 *spos = nullptr, *fslot = nullptr, *gbc = nullptr, *gbh = nullptr, *ref = nullptr;
@@ -136,6 +137,7 @@ struct Nonbonded {
         CK(cudaMalloc(&gbc, maxGroups * sizeof(float4))); CK(cudaMalloc(&gbh, maxGroups * sizeof(float4)));
         CK(cudaMalloc(&list, (size_t)maxGroups * LCAP * 4)); CK(cudaMalloc(&lexcl, (size_t)maxGroups * LCAP)); CK(cudaMalloc(&llen, maxGroups * 4));
         CK(cudaMalloc(&ref, n * sizeof(float4))); CK(cudaMalloc(&sortRef, n * sizeof(float4))); CK(cudaMalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
+        CK(cudaMalloc(&maxHz, 4)); CK(cudaMalloc(&sortZ, maxGroups * sizeof(float)));
         for (int** q : {&ovf, &spov, &moved}) { CK(cudaMalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
         CK(cudaMalloc(&energy, 8));
         CK(cudaStreamCreateWithFlags(&sMesh, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking));
@@ -188,19 +190,20 @@ struct Nonbonded {
         columnEnds<<<(ncols + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPad, colPadEnd);
         placeSlots<<<(n + 255) / 256, 256, 0, st>>>(n, cskey, order, colStart, colPadStart, posq, lj, spos, slj, inv, slotAtom);
         recordImages<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, posq, img, ref);
-        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, nullptr);
-        CK(cudaMemsetAsync(driftBits, 0, 4, st)); recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, nullptr);
+        CK(cudaMemsetAsync(maxHz, 0, 4, st));
+        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, nullptr, maxHz, sortZ);
+        CK(cudaMemsetAsync(driftBits, 0, 4, st)); recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, nullptr, nullptr);
         slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange);
-        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, maxHz, sortZ, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
                                                                  exStart, exSlot, exRange, list, lexcl, llen, ovf, true, nullptr, nullptr);
     }
     // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now (spos must be
     // current: after gather). `when`: a device flag - each kernel returns at once unless it is set (a graph conditional
     // node cost ~11 us a step on an A100 whether it ran its body or not; three early exits cost a few)
     void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
-        recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when);
-        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, when);
-        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz);
+        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, when, maxHz, nullptr);
+        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, maxHz, sortZ, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
                                                                  exStart, exSlot, exRange, list, lexcl, llen, ovf, true, when, counter);
     }
     void gather(const float4* posq, cudaStream_t st, float4* fsys = nullptr, int nsys = 0) {

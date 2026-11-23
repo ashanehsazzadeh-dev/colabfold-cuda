@@ -137,6 +137,18 @@ int main(int argc, char** argv) {
         C.atom[0] = at[0]; C.atom[1] = at[1]; C.atom[2] = at[2];
         C.water = 1; C.dOH = dOH; C.dHH = dHH;
     }
+    // every other cluster must be a STAR: one atom in all its bonds, local 0, bond k = (0, k+1) - the integrator's shapes
+    for (Cluster& C : hc) {
+        if (C.water) continue;
+        int centre = -1;
+        for (int t = 0; t < C.na && centre < 0; t++) { bool all = true; for (int k = 0; k < C.nc; k++) all &= (C.ca[k] == t || C.cb[k] == t); if (all) centre = t; }
+        if (centre < 0 || C.na != C.nc + 1) { fprintf(stderr, "a constraint cluster that is neither a water nor a star (atom %d): omm-md's integrator takes those two shapes\n", C.atom[0]); return 1; }
+        Cluster S = C; int at[4]; float d2[3]; at[0] = C.atom[centre];
+        for (int k = 0; k < C.nc; k++) { int other = C.ca[k] == centre ? C.cb[k] : C.ca[k]; at[k + 1] = C.atom[other]; d2[k] = C.d2[k]; }
+        for (int t = 0; t < C.na; t++) S.atom[t] = at[t];
+        for (int k = 0; k < C.nc; k++) { S.ca[k] = 0; S.cb[k] = k + 1; S.d2[k] = d2[k]; }
+        C = S;
+    }
     const int nCl = hc.size();
     int nWater = 0; for (auto& C : hc) nWater += C.water;
     // units for the fused step: every cluster, then every atom in none
@@ -182,7 +194,7 @@ int main(int argc, char** argv) {
         nb.forces(withEnergy, st);
         if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); termForces<true><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, bondedE); }
         else termForces<false><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
-        sumSlotsWarp<<<(n + 127) / 128, 128, 0, st>>>(n, dTS, dOwn, dSlot, f);
+        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st)); sumSlotsChunk<<<((nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, st>>>(nSlots, dOwn, dSlot, f);
         nb.addForces(f, st);
     };
     double* bondedE; CK(cudaMalloc(&bondedE, 8));
@@ -228,7 +240,7 @@ int main(int argc, char** argv) {
         nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
         if (s > 0) nb.relist(posq, st, seen, nrebuild);
         nb.extra = [&](cudaStream_t s2) { termForces<false><<<gTm, 256, 0, s2>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
-                                          sumSlotsWarp<<<(n + 127) / 128, 128, 0, s2>>>(n, dTS, dOwn, dSlot, f); };
+                                          sumSlotsChunk<<<((nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(nSlots, dOwn, dSlot, f); };
         nb.forces(false, st, true);
         nb.extra = nullptr;
         StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,

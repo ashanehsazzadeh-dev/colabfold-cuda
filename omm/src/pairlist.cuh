@@ -78,7 +78,10 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
     spos[slot] = p; slj[slot] = lj[i]; inv[i] = slot; slotAtom[slot] = i;
 }
 // group boxes over the real atoms (centre, half extent); a group straddling the box edge is unwrapped against its first
-__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, float4* bc, float4* bh, const int* when) {
+// (and the largest half-extent in z into *maxHz, for buildLists' z window; with sortZ, the centres' z at the re-sort -
+// wrapped, and monotonic along a column, which is what buildLists searches)
+__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, float4* bc, float4* bh, const int* when,
+                           unsigned* maxHz, float* sortZ) {
     if (when && !*when) return;
     int g = blockIdx.x * blockDim.x + threadIdx.x; if (g >= ngroups) return;
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, x0[3]; bool first = true;
@@ -88,16 +91,19 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
         if (first) { x0[0] = x[0]; x0[1] = x[1]; x0[2] = x[2]; first = false; }
         for (int k = 0; k < 3; k++) { float v = x0[k] + wrap(x[k] - x0[k], k); lo[k] = fminf(lo[k], v); hi[k] = fmaxf(hi[k], v); }
     }
-    if (first) { bc[g] = make_float4(0, 0, 0, -1); bh[g] = make_float4(0, 0, 0, 0); return; }   // an empty group
+    if (first) { bc[g] = make_float4(0, 0, 0, -1); bh[g] = make_float4(0, 0, 0, 0); if (sortZ) sortZ[g] = 3.4e38f; return; }   // an empty group
     bc[g] = make_float4(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]), 1);
     bh[g] = make_float4(0.5f * (hi[0] - lo[0]), 0.5f * (hi[1] - lo[1]), 0.5f * (hi[2] - lo[2]), 0);
+    atomicMax(maxHz, __float_as_uint(0.5f * (hi[2] - lo[2])));
+    if (sortZ) { float z = 0.5f * (lo[2] + hi[2]); sortZ[g] = z - PC.L[2] * floorf(z * PC.invL[2]); }
 }
 // one warp a group, two levels: (1) the neighbouring columns' GROUP boxes, a lane a group, against this group's box -
 // the groups in reach go to a shared-memory list; (2) those groups' atoms, 4 groups x 8 atoms a pass, each atom against
 // the group's 8 atoms: an entry, with its interact byte, for every atom within reach of one of them. (Walking every atom
 // of a 9x9 neighbourhood of columns, even with a binary search of each column's z range, was ~200-240 us on DHFR.)
 constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups a warp
-__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const unsigned* driftBits, const float4* bc, const float4* bh,
+__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const unsigned* driftBits, const unsigned* maxHz,
+                           const float* sortZ, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
                            const int* exStart, const int* exSlot, const int2* exRange, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half,
                            const int* when, unsigned long long* counter) {
@@ -118,29 +124,56 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
     int m = (int)ceilf((reach + slack + fmaxf(h.x, h.y)) / colw) + 1;      // columns either side worth visiting
     m = min(m, (ncol - 1) / 2);
     int ccx = min(ncol - 1, max(0, (int)(c.x / colw))), ccy = min(ncol - 1, max(0, (int)(c.y / colw)));
+    // phase 1, a lane a neighbouring column: its groups run in z order (slots are z-sorted in a column at the re-sort,
+    // and groups are 8 consecutive slots), so the groups whose z can reach this box are one or two runs - found by binary
+    // search on the group centres (padded by the largest half-extent and the drift) - and only those are box-tested.
+    // (A warp walking 81 columns one by one, testing every group of each, was most of the build.)
+    const int side = 2 * m + 1, ncand = side * side;
     int nc = 0;
-    for (int ox = -m; ox <= m; ox++) for (int oy = -m; oy <= m; oy++) {
-        int cx = ccx + ox, cy = ccy + oy;
-        cx += cx < 0 ? ncol : (cx >= ncol ? -ncol : 0); cy += cy < 0 ? ncol : (cy >= ncol ? -ncol : 0);
-        const int col = cx * ncol + cy;
-        float rx = (cx + 0.5f) * colw, ry = (cy + 0.5f) * colw;
-        // (the column's rectangle widened by how far its atoms can have drifted since the last re-sort)
-        float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colw - slack), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colw - slack);
-        if (dx * dx + dy * dy >= r2max) continue;
-        const int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
-        for (int q0 = g0; q0 < g1; q0 += 32) {
-            int q = q0 + l; bool keep = false;
-            if (q < g1 && (!half || q >= g)) {
-                float4 d = bc[q], e = bh[q];
-                if (d.w >= 0) {
-                    float ex = fmaxf(0.f, fabsf(wrap(d.x - c.x, 0)) - h.x - e.x), ey = fmaxf(0.f, fabsf(wrap(d.y - c.y, 1)) - h.y - e.y),
-                          ez = fmaxf(0.f, fabsf(wrap(d.z - c.z, 2)) - h.z - e.z);
-                    keep = ex * ex + ey * ey + ez * ez < r2max;
+    // a group within reach now has its centre within reach + both half-heights of ours, and its centre at the re-sort
+    // within that plus its drift since (sortZ is the re-sort's: monotonic along the column, unlike the centres now)
+    const float zreach = reach + h.z + __uint_as_float(*maxHz) + slack;
+    for (int c0 = 0; c0 < ncand; c0 += 32) {
+        int ci = c0 + l, found = 0, qs[2] = {0, 0}, qe[2] = {0, 0};
+        int col = -1;
+        if (ci < ncand) {
+            int cx = ccx + ci / side - m, cy = ccy + ci % side - m;
+            cx += cx < 0 ? ncol : (cx >= ncol ? -ncol : 0); cy += cy < 0 ? ncol : (cy >= ncol ? -ncol : 0);
+            float rx = (cx + 0.5f) * colw, ry = (cy + 0.5f) * colw;
+            float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colw - slack), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colw - slack);
+            if (dx * dx + dy * dy < r2max) {
+                col = cx * ncol + cy;
+                int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
+                auto lower = [&](float z) { int a = g0, b = g1; while (a < b) { int mid = (a + b) >> 1; if (sortZ[mid] >= z) b = mid; else a = mid + 1; } return a; };
+                float lo = c.z - zreach, hi = c.z + zreach;
+                if (hi - lo >= PC.L[2]) { qs[0] = g0; qe[0] = g1; found = 1; }
+                else {
+                    float a_ = lo - PC.L[2] * floorf(lo * PC.invL[2]), b_ = hi - PC.L[2] * floorf(hi * PC.invL[2]);
+                    if (a_ <= b_) { qs[0] = lower(a_); qe[0] = lower(b_); found = 1; }
+                    else { qs[0] = g0; qe[0] = lower(b_); qs[1] = lower(a_); qe[1] = g1; found = 2; }
                 }
             }
-            unsigned b = __ballot_sync(0xffffffffu, keep);
-            if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) cand[wl][at] = q; }
-            nc += __popc(b);
+        }
+        // each lane box-tests its runs and appends what passes (one append at a time, the warp in step)
+        for (int rr = 0; rr < 2; rr++) {
+            int q = rr < found ? qs[rr] : 0, qend = rr < found ? qe[rr] : 0;
+            while (__any_sync(0xffffffffu, q < qend)) {
+                bool keep = false; int qq = q;
+                if (q < qend) {
+                    if (!half || q >= g) {
+                        float4 d = bc[q], e = bh[q];
+                        if (d.w >= 0) {
+                            float ex = fmaxf(0.f, fabsf(wrap(d.x - c.x, 0)) - h.x - e.x), ey = fmaxf(0.f, fabsf(wrap(d.y - c.y, 1)) - h.y - e.y),
+                                  ez = fmaxf(0.f, fabsf(wrap(d.z - c.z, 2)) - h.z - e.z);
+                            keep = ex * ex + ey * ey + ez * ez < r2max;
+                        }
+                    }
+                    q++;
+                }
+                unsigned b = __ballot_sync(0xffffffffu, keep);
+                if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) cand[wl][at] = qq; }
+                nc += __popc(b);
+            }
         }
     }
     if (nc > GCAP) { if (l == 0) atomicMax(overflow, 100000 + nc); nc = GCAP; }

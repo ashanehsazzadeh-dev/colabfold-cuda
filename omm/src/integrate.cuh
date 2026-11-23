@@ -248,64 +248,112 @@ __global__ void kinetic(int n, const double3* v, const double* mass, double* ke)
     if ((threadIdx.x & 31) == 0) atomicAdd(ke, e);
 }
 
-// The whole integration step in one kernel, a thread a UNIT - a constraint cluster, or an atom on its own (nc = 0):
-//   v -= P_prev / M (the centre-of-mass removal of the step before);  v += dt (f + f_slot)/m  (the bonded and slot forces
-//   read where they are: no separate sum);  the velocity constraints;  the drift with the thermostat;  SETTLE or SHAKE;
-//   v += (x'_c - x'_u)/dt;  x = x';  the float copy;  this step's momentum into P_next;  a flag if an atom has moved half
-//   the skin since the list was built (the next step's rebuild condition).
-// (Seven kernels a step before: kick, velocity constraints, drift, position constraints, momentum zero, finish, removal.)
+// The whole integration step in one kernel, a thread a UNIT - a water (O, H, H: SETTLE), a STAR (a centre atom, local 0,
+// and up to three atoms bonded to it, locals 1..3: SHAKE), or an atom on its own:
+//   v -= P_prev / M (the centre-of-mass removal of the step before);  v += dt (f + f_slot)/m;  the velocity constraints
+//   (exactly: a linear system of at most 3);  the drift with the thermostat;  SETTLE or SHAKE;  v += (x'_c - x'_u)/dt;
+//   x = x';  the float copy;  this step's momentum into P_next;  the flags for the next step's relist and the drift.
+// Every array index is a compile-time constant (the bond pairs of each shape are fixed; loops unrolled to 4 under a
+// predicate): indexed by values read from memory, the arrays were 704 bytes of local memory a thread and the kernel
+// 66 us on ApoA1.
 struct StepArgs {
     int nunits; const Cluster* units; double3 *x, *v; const double *invm, *mass, *q; const float4 *f, *fslot; const int* slotOf;
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
 };
+// the bond pairs of a shape: water (0,1) (0,2) (1,2); star (0,1) (0,2) (0,3)
+template <bool WATER> __device__ __forceinline__ int pa(int c) { return WATER ? (c == 2 ? 1 : 0) : 0; }
+template <bool WATER> __device__ __forceinline__ int pb(int c) { return WATER ? (c == 2 ? 2 : c + 1) : c + 1; }
+template <bool WATER, int NC>
+__device__ __forceinline__ void velocityConstraints(const double3* x0, double3* v0, const double* w) {
+    double3 r[NC]; double rhs[NC], M_[NC][NC];
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+        const int p = pa<WATER>(c), q = pb<WATER>(c);
+        r[c] = make_double3(wrapd(x0[p].x - x0[q].x, 0), wrapd(x0[p].y - x0[q].y, 1), wrapd(x0[p].z - x0[q].z, 2));
+        rhs[c] = -(r[c].x * (v0[p].x - v0[q].x) + r[c].y * (v0[p].y - v0[q].y) + r[c].z * (v0[p].z - v0[q].z));
+    }
+#pragma unroll
+    for (int a = 0; a < NC; a++)
+#pragma unroll
+        for (int b = 0; b < NC; b++) {
+            const int pk = pa<WATER>(a), qk = pb<WATER>(a), pl = pa<WATER>(b), ql = pb<WATER>(b);
+            const double spk = (pk == pl ? 1 : 0) - (pk == ql ? 1 : 0), sqk = (qk == pl ? 1 : 0) - (qk == ql ? 1 : 0);
+            M_[a][b] = (r[a].x * r[b].x + r[a].y * r[b].y + r[a].z * r[b].z) * (w[pk] * spk - w[qk] * sqk);
+        }
+    double g[NC];
+    if (NC == 1) g[0] = rhs[0] / M_[0][0];
+    else if (NC == 2) { double d = M_[0][0] * M_[1][1] - M_[0][1] * M_[1][0];
+        g[0] = (rhs[0] * M_[1][1] - M_[0][1] * rhs[NC - 1]) / d; g[NC - 1] = (M_[0][0] * rhs[NC - 1] - rhs[0] * M_[NC - 1][0]) / d; }
+    else {
+        const double (*m)[NC] = M_;
+        auto det3 = [&](int k) {      // the determinant with column k replaced by rhs
+            double a00 = k == 0 ? rhs[0] : m[0][0], a01 = k == 1 ? rhs[0] : m[0][NC > 1 ? 1 : 0], a02 = k == 2 ? rhs[0] : m[0][NC > 2 ? 2 : 0];
+            double a10 = k == 0 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][0], a11 = k == 1 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][NC > 1 ? 1 : 0], a12 = k == 2 ? rhs[NC > 1 ? 1 : 0] : m[NC > 1 ? 1 : 0][NC > 2 ? 2 : 0];
+            double a20 = k == 0 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][0], a21 = k == 1 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][NC > 1 ? 1 : 0], a22 = k == 2 ? rhs[NC > 2 ? 2 : 0] : m[NC > 2 ? 2 : 0][NC > 2 ? 2 : 0];
+            return a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+        };
+        double d = det3(-1);
+#pragma unroll
+        for (int k = 0; k < NC; k++) g[k] = det3(k) / d;
+    }
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+        const int p = pa<WATER>(c), q = pb<WATER>(c);
+        v0[p].x += w[p] * g[c] * r[c].x; v0[p].y += w[p] * g[c] * r[c].y; v0[p].z += w[p] * g[c] * r[c].z;
+        v0[q].x -= w[q] * g[c] * r[c].x; v0[q].y -= w[q] * g[c] * r[c].y; v0[q].z -= w[q] * g[c] * r[c].z;
+    }
+}
+// SHAKE on a star of NC bonds (0, k+1), static indices
+template <int NC>
+__device__ __forceinline__ void shakeStar(const Cluster& C, const double3* x0, const double* w, double3* pr) {
+    double3 r0[NC];
+#pragma unroll
+    for (int k = 0; k < NC; k++) r0[k] = make_double3(wrapd(x0[0].x - x0[k + 1].x, 0), wrapd(x0[0].y - x0[k + 1].y, 1), wrapd(x0[0].z - x0[k + 1].z, 2));
+    for (int it = 0; it < 200; it++) {
+        bool done = true;
+#pragma unroll
+        for (int k = 0; k < NC; k++) {
+            double rx = wrapd(pr[0].x - pr[k + 1].x, 0), ry = wrapd(pr[0].y - pr[k + 1].y, 1), rz = wrapd(pr[0].z - pr[k + 1].z, 2);
+            double diff = C.d2[k] - (rx * rx + ry * ry + rz * rz);
+            if (fabs(diff) > 2.0 * IC.tol * C.d2[k]) done = false;
+            double g = diff / (2.0 * (rx * r0[k].x + ry * r0[k].y + rz * r0[k].z) * (w[0] + w[k + 1]));
+            pr[0].x += g * w[0] * r0[k].x; pr[0].y += g * w[0] * r0[k].y; pr[0].z += g * w[0] * r0[k].z;
+            pr[k + 1].x -= g * w[k + 1] * r0[k].x; pr[k + 1].y -= g * w[k + 1] * r0[k].y; pr[k + 1].z -= g * w[k + 1] * r0[k].z;
+        }
+        if (done) break;
+    }
+}
 __global__ void stepUnits(StepArgs A) {
     int u = blockIdx.x * blockDim.x + threadIdx.x;
     double px = 0, py = 0, pz = 0; bool mv = false; float drift = 0.f;
     if (u < A.nunits) {
-        Cluster C = A.units[u];
+        const Cluster C = A.units[u];
         double3 x0[4], v0[4], xp[4], xu[4]; double w[4];
         const double cx = A.Pprev[0] * A.invM, cy = A.Pprev[1] * A.invM, cz = A.Pprev[2] * A.invM;
         const unsigned long long st = *A.step;
-        for (int a = 0; a < C.na; a++) {
-            int i = C.atom[a];
-            x0[a] = A.x[i]; double3 vv = A.v[i]; w[a] = A.invm[i];
-            vv.x -= cx; vv.y -= cy; vv.z -= cz;
-            if (w[a] != 0) {
-                float4 g = A.f[i], h = A.fslot[A.slotOf[i]];
-                vv.x += IC.dt * (g.x + h.x) * w[a]; vv.y += IC.dt * (g.y + h.y) * w[a]; vv.z += IC.dt * (g.z + h.z) * w[a];
-            }
-            v0[a] = vv;
-        }
-        if (C.nc) {   // velocity constraints, exactly (as constrainVelocities)
-            double3 r[3]; double rhs[3], M_[3][3];
-            for (int k = 0; k < C.nc; k++) {
-                int p = C.ca[k], q = C.cb[k];
-                r[k] = make_double3(wrapd(x0[p].x - x0[q].x, 0), wrapd(x0[p].y - x0[q].y, 1), wrapd(x0[p].z - x0[q].z, 2));
-                rhs[k] = -(r[k].x * (v0[p].x - v0[q].x) + r[k].y * (v0[p].y - v0[q].y) + r[k].z * (v0[p].z - v0[q].z));
-            }
-            for (int k = 0; k < C.nc; k++) for (int l = 0; l < C.nc; l++) {
-                int pk = C.ca[k], qk = C.cb[k], pl = C.ca[l], ql = C.cb[l];
-                double spk = (pk == pl ? 1 : 0) - (pk == ql ? 1 : 0), sqk = (qk == pl ? 1 : 0) - (qk == ql ? 1 : 0);
-                M_[k][l] = (r[k].x * r[l].x + r[k].y * r[l].y + r[k].z * r[l].z) * (w[pk] * spk - w[qk] * sqk);
-            }
-            double g[3] = {0, 0, 0};
-            if (C.nc == 1) g[0] = rhs[0] / M_[0][0];
-            else if (C.nc == 2) { double d = M_[0][0] * M_[1][1] - M_[0][1] * M_[1][0];
-                g[0] = (rhs[0] * M_[1][1] - M_[0][1] * rhs[1]) / d; g[1] = (M_[0][0] * rhs[1] - rhs[0] * M_[1][0]) / d; }
-            else {
-                auto det = [](double a[3][3]) { return a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]); };
-                double d = det(M_);
-                for (int k = 0; k < 3; k++) { double Mk[3][3]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Mk[i][j] = j == k ? rhs[i] : M_[i][j]; g[k] = det(Mk) / d; }
-            }
-            for (int l = 0; l < C.nc; l++) {
-                int p = C.ca[l], q = C.cb[l];
-                v0[p].x += w[p] * g[l] * r[l].x; v0[p].y += w[p] * g[l] * r[l].y; v0[p].z += w[p] * g[l] * r[l].z;
-                v0[q].x -= w[q] * g[l] * r[l].x; v0[q].y -= w[q] * g[l] * r[l].y; v0[q].z -= w[q] * g[l] * r[l].z;
+#pragma unroll
+        for (int a = 0; a < 4; a++) {
+            w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0);
+            if (a < C.na) {
+                const int i = C.atom[a];
+                x0[a] = A.x[i]; double3 vv = A.v[i]; w[a] = A.invm[i];
+                vv.x -= cx; vv.y -= cy; vv.z -= cz;
+                if (w[a] != 0) {
+                    float4 g = A.f[i], h = A.fslot[A.slotOf[i]];
+                    vv.x += IC.dt * (g.x + h.x) * w[a]; vv.y += IC.dt * (g.y + h.y) * w[a]; vv.z += IC.dt * (g.z + h.z) * w[a];
+                }
+                v0[a] = vv;
             }
         }
+        if (C.water) velocityConstraints<true, 3>(x0, v0, w);
+        else if (C.nc == 1) velocityConstraints<false, 1>(x0, v0, w);
+        else if (C.nc == 2) velocityConstraints<false, 2>(x0, v0, w);
+        else if (C.nc == 3) velocityConstraints<false, 3>(x0, v0, w);
         const double hdt = 0.5 * IC.dt;
-        for (int a = 0; a < C.na; a++) {   // the drift and the thermostat
+#pragma unroll
+        for (int a = 0; a < 4; a++) {   // the drift and the thermostat
+            if (a >= C.na) continue;
             double3 p = x0[a], vv = v0[a];
             if (w[a] != 0) {
                 p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
@@ -317,9 +365,13 @@ __global__ void stepUnits(StepArgs A) {
             xp[a] = p; xu[a] = p; v0[a] = vv;
         }
         if (C.water) settleLocal(C, x0, w, xp);
-        else if (C.nc) shakeLocal(C, x0, w, xp);
-        for (int a = 0; a < C.na; a++) {
-            int i = C.atom[a];
+        else if (C.nc == 1) shakeStar<1>(C, x0, w, xp);
+        else if (C.nc == 2) shakeStar<2>(C, x0, w, xp);
+        else if (C.nc == 3) shakeStar<3>(C, x0, w, xp);
+#pragma unroll
+        for (int a = 0; a < 4; a++) {
+            if (a >= C.na) continue;
+            const int i = C.atom[a];
             double3 vv = v0[a];
             vv.x += (xp[a].x - xu[a].x) / IC.dt; vv.y += (xp[a].y - xu[a].y) / IC.dt; vv.z += (xp[a].z - xu[a].z) / IC.dt;
             A.x[i] = xp[a]; A.v[i] = vv;
