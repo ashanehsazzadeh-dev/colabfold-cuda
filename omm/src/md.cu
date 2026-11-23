@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 #include <numeric>
+#include <set>
 
 using namespace omm;
 
@@ -68,36 +69,48 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(dT, ht.data(), nT * sizeof(TorsionTerm), cudaMemcpyHostToDevice));
 
     // the bonded terms and the exceptions in two passes (termForces, then sumSlots): each term's per-atom forces in slots
-    // of their own, and every atom's slot numbers
-    std::vector<ExceptionTerm> hx_;
-    for (int e = 0; e < hs.nexc; e++) hx_.push_back({hs.ei[e], hs.ej[e], (float)hs.eqq[e], (float)hs.esig[e], (float)hs.eeps[e]});
-    TermBases TB{nB, nA, nT, hs.nexc};
-    const int nTerms = nB + nA + nT + hs.nexc;
-    // slots numbered atom by atom (an atom's are contiguous); each term remembers its own
-    std::vector<int> tStart(n + 1, 0);
-    auto bump = [&](int a) { tStart[a + 1]++; };
-    for (auto& t : hb) { bump(t.i); bump(t.j); }
-    for (auto& t : ha) { bump(t.i); bump(t.j); bump(t.k); }
-    for (auto& t : ht) { bump(t.i); bump(t.j); bump(t.k); bump(t.l); }
-    for (auto& t : hx_) { bump(t.i); bump(t.j); }
-    for (int i = 0; i < n; i++) tStart[i + 1] += tStart[i];
-    const int nSlots = tStart[n];
-    std::vector<int> fillAt(tStart.begin(), tStart.end() - 1);
-    std::vector<int4> tslot(nTerms);
-    auto take = [&](int a) { return fillAt[a]++; };
-    int ti = 0;
-    for (auto& t : hb) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
-    for (auto& t : ha) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), 0);
-    for (auto& t : ht) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), take(t.l));
-    for (auto& t : hx_) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
-    std::vector<int> owner(nSlots); for (int i = 0; i < n; i++) for (int k = tStart[i]; k < tStart[i + 1]; k++) owner[k] = i;
-    int* dOwn; CK(cudaMalloc(&dOwn, std::max(1, nSlots) * 4)); CK(cudaMemcpy(dOwn, owner.data(), nSlots * 4, cudaMemcpyHostToDevice));
-    int* dTS; int4* dTL; ExceptionTerm* dX; float4* dSlot;
-    CK(cudaMalloc(&dTS, (n + 1) * 4)); CK(cudaMalloc(&dTL, std::max(1, nTerms) * sizeof(int4))); CK(cudaMalloc(&dX, std::max(1, hs.nexc) * sizeof(ExceptionTerm)));
-    CK(cudaMalloc(&dSlot, std::max(1, nSlots) * sizeof(float4)));
-    CK(cudaMemcpy(dTS, tStart.data(), (n + 1) * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dTL, tslot.data(), nTerms * sizeof(int4), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dX, hx_.data(), hs.nexc * sizeof(ExceptionTerm), cudaMemcpyHostToDevice));
-    const int gTm = (nTerms + 255) / 256;
+    // of their own, numbered atom by atom, and every slot's atom
+    struct TermSet {
+        TermBases TB{}; int nTerms = 0, nSlots = 0;
+        int* own = nullptr; int4* tl = nullptr; ExceptionTerm* x = nullptr; float4* slot = nullptr;
+        void build(int n, const std::vector<BondTerm>& hb, const std::vector<AngleTerm>& ha, const std::vector<TorsionTerm>& ht,
+                   const std::vector<ExceptionTerm>& hx) {
+            TB = TermBases{(int)hb.size(), (int)ha.size(), (int)ht.size(), (int)hx.size()};
+            nTerms = TB.nb + TB.na + TB.nt + TB.nx;
+            std::vector<int> start(n + 1, 0);
+            auto bump = [&](int a) { start[a + 1]++; };
+            for (auto& t : hb) { bump(t.i); bump(t.j); }
+            for (auto& t : ha) { bump(t.i); bump(t.j); bump(t.k); }
+            for (auto& t : ht) { bump(t.i); bump(t.j); bump(t.k); bump(t.l); }
+            for (auto& t : hx) { bump(t.i); bump(t.j); }
+            for (int i = 0; i < n; i++) start[i + 1] += start[i];
+            nSlots = start[n];
+            std::vector<int> fill(start.begin(), start.end() - 1), owner(nSlots);
+            for (int i = 0; i < n; i++) for (int k = start[i]; k < start[i + 1]; k++) owner[k] = i;
+            std::vector<int4> tslot(nTerms);
+            auto take = [&](int a) { return fill[a]++; };
+            int ti = 0;
+            for (auto& t : hb) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
+            for (auto& t : ha) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), 0);
+            for (auto& t : ht) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), take(t.l));
+            for (auto& t : hx) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
+            CK(cudaMalloc(&own, std::max(1, nSlots) * 4)); CK(cudaMemcpy(own, owner.data(), nSlots * 4, cudaMemcpyHostToDevice));
+            CK(cudaMalloc(&tl, std::max(1, nTerms) * sizeof(int4))); CK(cudaMemcpy(tl, tslot.data(), nTerms * sizeof(int4), cudaMemcpyHostToDevice));
+            CK(cudaMalloc(&x, std::max<size_t>(1, hx.size()) * sizeof(ExceptionTerm))); CK(cudaMemcpy(x, hx.data(), hx.size() * sizeof(ExceptionTerm), cudaMemcpyHostToDevice));
+            CK(cudaMalloc(&slot, std::max(1, nSlots) * sizeof(float4)));
+        }
+    };
+    std::vector<ExceptionTerm> hxAll, hxFree;
+    { std::set<std::pair<int, int>> constrained;
+      for (size_t k = 0; k < hs.ci.size(); k++) constrained.insert({std::min(hs.ci[k], hs.cj[k]), std::max(hs.ci[k], hs.cj[k])});
+      for (int e = 0; e < hs.nexc; e++) {
+          ExceptionTerm t{hs.ei[e], hs.ej[e], (float)hs.eqq[e], (float)hs.esig[e], (float)hs.eeps[e]};
+          hxAll.push_back(t);
+          // an exception between two atoms a constraint joins acts along the constrained bond, and the constraint takes
+          // that component out of the motion exactly: dynamics skips it (energy reports and --check keep it)
+          if (!constrained.count({std::min(t.i, t.j), std::max(t.i, t.j)})) hxFree.push_back(t);
+      } }
+    TermSet tsAll, tsDyn; tsAll.build(n, hb, ha, ht, hxAll); tsDyn.build(n, hb, ha, ht, hxFree);
     nb.exceptionsHere = false;
 
     // constraint clusters: connected components of the constraint graph
@@ -182,6 +195,7 @@ int main(int argc, char** argv) {
     for (int k = 0; k < 3; k++) ic.L[k] = hs.box[k];
     CK(cudaMemcpyToSymbol(IC, &ic, sizeof ic));
     const int dof = 3 * n - (int)hs.ci.size() - 3;
+    printf("%zu of %d exceptions along constraints (left out of the dynamics)\n", hxAll.size() - hxFree.size(), hs.nexc);
     printf("%d atoms, %d bonds, %d angles, %d torsions, %zu constraints in %d clusters (%d waters by SETTLE), %d degrees of freedom; mesh %d^3, skin %.2f nm\n",
            n, nB, nA, nT, hs.ci.size(), nCl, nWater, dof, nb.nf, prm.skin);
 
@@ -192,9 +206,10 @@ int main(int argc, char** argv) {
     auto forcesAll = [&](bool withEnergy, double* bondedE) {
         nb.gather(posq, st);
         nb.forces(withEnergy, st);
-        if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); termForces<true><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, bondedE); }
-        else termForces<false><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
-        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st)); sumSlotsChunk<<<((nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, st>>>(nSlots, dOwn, dSlot, f);
+        const TermSet& T = tsAll;
+        if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); termForces<true><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, bondedE); }
+        else termForces<false><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
+        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st)); sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, st>>>(T.nSlots, T.own, T.slot, f);
         nb.addForces(f, st);
     };
     double* bondedE; CK(cudaMalloc(&bondedE, 8));
@@ -239,8 +254,9 @@ int main(int argc, char** argv) {
         int* mine = flags + s % 2;            // this step's integration sets it; cleared here first
         nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
         if (s > 0) nb.relist(posq, st, seen, nrebuild);
-        nb.extra = [&](cudaStream_t s2) { termForces<false><<<gTm, 256, 0, s2>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
-                                          sumSlotsChunk<<<((nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(nSlots, dOwn, dSlot, f); };
+        nb.extra = [&](cudaStream_t s2) { const TermSet& T = tsDyn;
+                                          termForces<false><<<(T.nTerms + 255) / 256, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
+                                          sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.own, T.slot, f); };
         nb.forces(false, st, true);
         nb.extra = nullptr;
         StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,

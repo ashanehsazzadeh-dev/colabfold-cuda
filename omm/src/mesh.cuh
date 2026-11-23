@@ -12,7 +12,7 @@
 
 namespace omm {
 
-constexpr int NWIN = 12;          // the window's polynomial terms (degree 11 in u)
+constexpr int NWIN = 9;           // the window's polynomial terms (degree 8 in u: the fp32 floor - 9.2e-6 against numpy on DHFR, 8.1e-6 at degree 11)
 
 struct MeshConsts {
     int n, P;                     // mesh points a dimension; window points a dimension
@@ -37,7 +37,8 @@ __device__ __forceinline__ void windowAxis(float x, int& m0, float* w, float* dw
         dw[a] = in ? 2.f * s * dp * MC.two_over_Ph : 0.f;                  // d psi(s(x))/dx
     }
 }
-__device__ __forceinline__ int wrapIndex(int m) { int n = MC.n; m %= n; return m < 0 ? m + n : m; }
+// m within a mesh's width of the box (a window start, a drifted atom's): two compares, no division
+__device__ __forceinline__ int wrapIndex(int m) { int n = MC.n; m += m < 0 ? n : 0; m -= m >= n ? n : 0; return m; }
 
 
 
@@ -61,7 +62,7 @@ __global__ void __launch_bounds__(256) spreadDense(const int* colPadStart, const
         float4 p = spos[s]; if (p.w == 0.f) continue;
         int mz; float wz[P], d[P];
         windowAxis<P>(p.z, mz, wz, d);
-        int off = (z0 - mz) % n; if (off < 0) off += n;
+        int off = z0 - mz; off += off < 0 ? n : 0; off -= off >= n ? n : 0;
         if (off >= P && off + ZS <= n) continue;
         int k = atomicAdd(&cnt, 1); if (k >= SPMAX) { atomicMax(overflow, k + 1); continue; }
         int mx, my; float wx[P], wy[P];
@@ -72,7 +73,7 @@ __global__ void __launch_bounds__(256) spreadDense(const int* colPadStart, const
         for (int a = 0; a < P; a++) { swx[k][a] = p.w * wx[a]; swy[k][a] = wy[a]; }
 #pragma unroll
         for (int t = 0; t < ZS; t++) {
-            int c = z0 + t - mz; c %= n; if (c < 0) c += n;           // window index of slab point t
+            int c = z0 + t - mz; c += c < 0 ? n : 0; c -= c >= n ? n : 0;   // window index of slab point t
             szr[k][t] = (c < P && z0 + t < n) ? wz[c] : 0.f;
         }
     }
@@ -103,9 +104,9 @@ __global__ void __launch_bounds__(256) spreadDense(const int* colPadStart, const
     }
     __syncthreads();
     for (int i = threadIdx.x; i < lines * ZS; i += blockDim.x) {
-        float v = tile[0][i] + tile[1][i] + tile[2][i] + tile[3][i]; int lz = i % ZS;
+        float v = tile[0][i] + tile[1][i] + tile[2][i] + tile[3][i]; const int lz = i & (ZS - 1), line = i >> 3;   // ZS = 8
         if (v == 0.f || z0 + lz >= n) continue;
-        int ly = (i / ZS) % W, lx = i / (ZS * W);
+        const int lx = line / W, ly = line - lx * W;
         atomicAdd(grid + ((size_t)wrapIndex(bx + lx) * n + wrapIndex(by + ly)) * n + z0 + lz, v);
     }
 }
