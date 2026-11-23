@@ -385,6 +385,7 @@ __global__ void stepUnits(StepArgs A) {
             float4 pq = make_float4((float)xp[a].x, (float)xp[a].y, (float)xp[a].z, (float)A.q[i]);
             A.posq[i] = pq;
             double m = A.mass[i]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
+            if (A.ref) {   // (a pair list's bookkeeping; none in the sorted layout)
             float4 r0 = A.ref[i]; float dx = pq.x - r0.x, dy = pq.y - r0.y, dz = pq.z - r0.z;
             const float hs_ = A.halfSkin[i];
             if (dx * dx + dy * dy + dz * dz > hs_ * hs_) {      // past its half skin: an overflow atom next step (moved[1] the
@@ -393,6 +394,7 @@ __global__ void stepUnits(StepArgs A) {
             }
             float4 r1 = A.sortRef[i]; float ex = pq.x - r1.x, ey = pq.y - r1.y, ez = pq.z - r1.z;
             drift = fmaxf(drift, ex * ex + ey * ey + ez * ez);
+            }
         }
     }
     for (int o = 16; o; o >>= 1) { px += __shfl_xor_sync(0xffffffffu, px, o); py += __shfl_xor_sync(0xffffffffu, py, o); pz += __shfl_xor_sync(0xffffffffu, pz, o); }

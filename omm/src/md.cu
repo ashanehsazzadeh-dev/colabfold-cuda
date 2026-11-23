@@ -52,8 +52,10 @@ int main(int argc, char** argv) {
         else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));
         else if (!val("--col=").empty()) prm.colw = std::stod(val("--col="));
         else if (!val("--nf=").empty()) prm.nf = std::stoi(val("--nf="));
+        else if (a == "--sorted") prm.sorted = true;
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
+    if (prm.sorted) { autoSkin = autoCap = false; ovCap = 0; }   // (no list: no skins, no overflow atoms)
     if (sys_path.empty()) { fprintf(stderr, "--system=<file.ommsys> is required\n"); return 1; }
     if (report % K) { fprintf(stderr, "--report must be a multiple of --graph\n"); return 1; }
     if (K < 2 || K % 2) { fprintf(stderr, "--graph must be even and at least 2 (the momentum sums alternate)\n"); return 1; }
@@ -266,14 +268,14 @@ int main(int argc, char** argv) {
         int* seen = flags + (s + 1) % 2 * FL;     // set by the step before
         int* mine = flags + s % 2 * FL;           // this step's integration sets it; cleared here first
         nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
-        if (s > 0) nb.beforePairs = [&](cudaStream_t s1) { nb.relist(posq, s1, seen, nrebuild); };
+        if (s > 0 && !nb.sorted) nb.beforePairs = [&](cudaStream_t s1) { nb.relist(posq, s1, seen, nrebuild); };
         nb.extra = [&](cudaStream_t s2) { const TermSet& T = tsDyn;
                                           termForces<false><<<(T.nTerms + 255) / 256, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
                                           sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.own, T.slot, f); };
         nb.overflow = s > 0 && nb.ovCap > 0 ? seen : nullptr;     // (a graph starts with a rebuild: nothing overflows)
         nb.forces(false, st, true);
         nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
-        StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
+        StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
                     nb.sortRef, nb.driftBits, nb.halfSkin, nb.ovCap};
         stepUnits<<<(nU + 31) / 32, 32, 0, st>>>(sa);
     }
@@ -283,6 +285,7 @@ int main(int argc, char** argv) {
     // --check, the dynamics' half: run until a step hands the next overflow atoms (atoms past their half skin, with no
     // relist), then the nonbonded forces that step would compute - the list as it stands, the overflow atoms by
     // overflowForces - against a fresh list's
+    if (checkDynamics && nb.sorted) { printf("(the sorted layout: no list, no overflow atoms to check)\n"); return 0; }
     if (checkDynamics) {
         if (autoCap) nb.ovCap = EXCAP;   // (the check needs overflow atoms; a given --overflow is kept)
         capture();

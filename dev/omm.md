@@ -469,3 +469,31 @@ block-reduced with one final block instead of every block's atomics on one addre
 step - kept, as it is no slower). The relist's phase 2 (2.35 ms on STMV, SM-bound at 76%, 50% occupancy) stalls first on
 the candidate atoms' dependent gathers (36% of samples) and spends 37% of its instructions on the 8 distance tests: what
 is left there is a different list (cuPotential sorts and migrates every step and never rebuilds), not a tuning.
+
+## The sorted layout: sort and migrate every step, no list (2026-11-23) - measured, not the default
+
+cuPotential's profile (ApoA1, from the first rounds) has no list build at all: a `matrix_rowsort` (~10 us) and a
+`matrix_migrate` (~7 us) a step, and a pair kernel of 174 us against omm's list kernel's 165. omm's columns are already
+rows sorted by z, so `--sorted` (omm-md; `NonbondedParams::sorted`, src/sorted.cuh) tries the same shape: every step each
+atom is put back in the column it is in (`sortOut`: the leavers into the destination's inbox) and each column re-sorted
+by z in shared memory with a z index rebuilt (`sortIn`, a block a column, bitonic), and `columnPairs` finds each group's
+partners from the columns: every column of the half-plane within the cutoff of the group's box, the z run that can reach
+it (two loads from the index), each candidate against the group's box, the survivors through a 64-entry ring to the 8
+pairs with every lane busy. Exclusions by atom index: bit d - 1 of a 64-bit mask per atom for the exception (a, a + d)
+(the five systems' widest is 56, ApoA1's lipids; wider is refused). No skins, no relists, no overflow atoms.
+
+It is right: DHFR's forces against OpenMM 3.12e-4 as the list's, and the same 3,473,714 pairs in the cutoff a step as
+the list kernel computes (counted on both). The sort and migrate are cheap - STMV sortIn 163 + sortOut 37 us a step,
+against the list's ~400 (relists, overflow atoms, re-sorts). It is slower: DHFR 134 / 102 us a step, ApoA1 407 / 306,
+Cellulose 1763 / 1328, STMV 4402 / 3182. The pair kernel is the whole of it: it keeps fewer j than the list holds (950k
+against 1105k on DHFR, the list's skin gone) but filters 1.56M candidates a step to get them, and the filter alone - the
+pairs skipped, timed - is 101 us on DHFR and 2.09 ms on STMV, more than the list kernel's whole step (72 us, 1.72 ms).
+The list pays that filtering once every ~12 steps. Tried on the filter: walking the runs one at a time instead of packed
+end to end (DHFR 166, STMV 4925 - the loads serialise), each kept candidate's exclusion and own-column mask computed
+before the ring (146 / 4465), columns 0.35 nm (STMV 4820). So cuPotential's pieces must avoid per-atom filtering
+altogether - a list over cells that does not change - which this layout's sort and migrate could feed; it is kept behind
+the flag for that.
+
+Also: the previous round's block-reduced centre-of-mass sum is reverted - neutral on the large systems, it cost DHFR's
+plugin 2% (1503 -> 1472 ns/day, A/B against the commit before it): its last block's serial reduction is a tail on a
+110 us step.
