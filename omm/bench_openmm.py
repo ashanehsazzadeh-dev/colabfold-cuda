@@ -10,7 +10,7 @@ import openmm as mm, openmm.app as app, openmm.unit as u
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--arm', default='stock')
 ap.add_argument('--steps', type=int, default=0); ap.add_argument('--check', action='store_true')
-ap.add_argument('--npt', action='store_true'); ap.add_argument('--cutoff', type=float, default=0.9)
+ap.add_argument('--npt', action='store_true'); ap.add_argument('--profile', action='store_true'); ap.add_argument('--cutoff', type=float, default=0.9)
 a = ap.parse_args()
 
 D = os.path.join(sys.prefix, 'share/openmm/examples/benchmarks')
@@ -60,5 +60,8 @@ if a.check:
 if a.steps:
     integ.step(200)   # warm (graph capture, tuning)
     c.getState(getEnergy=True)
+    if a.profile:   # nsys --capture-range=cudaProfilerApi: the timed steps only, not setup or autotuning
+        import ctypes; rt = ctypes.CDLL('libcudart.so.13'); rt.cudaProfilerStart()
     t = time.perf_counter(); integ.step(a.steps); c.getState(getEnergy=True); dt = time.perf_counter() - t
+    if a.profile: rt.cudaProfilerStop()
     print(f'  {a.steps} steps {dt:.2f} s  ->  {a.steps*0.002e-3/dt*86400:.1f} ns/day')

@@ -35,7 +35,35 @@ cuPotential's log says how: a **35^3** mesh on DHFR with the prolate split again
 (60^3 on ApoA1), and a **direct "compact" convolution on the mesh** (support 11^3 to 22^3) that it times against
 cuFFT at setup and picks over it on both systems.
 
-Not yet timed: the GPU was busy with another agent's folds. `bench_openmm.py --steps=` is ready.
+### Speed (2026-11-23, A100-SXM4-40GB, idle; amber14/TIP3P, 0.9 nm, 2 fs, HBonds, mixed, Langevin middle)
+
+| system | ensemble | stock | cuPotential | cuPotential, its Ewald split |
+|---|---|---:|---:|---:|
+| DHFR | NVT | 660 ns/day | **1430** (2.17x) | 1225 |
+| DHFR | NPT | 542 | **1319** (2.43x) | 1116 |
+| ApoA1 | NVT | 243 | **525** (2.16x) | 421 |
+| ApoA1 | NPT | 194 | **464** (2.39x) | 383 |
+
+So the prolate split is worth only 1.17-1.25x of cuPotential's gain; its Ewald arm is already 1.7-2.0x stock.
+The rest is the pair kernel, the neighbour list and the fused integrator.
+
+Kernel time a step (nsys, `--capture-range=cudaProfilerApi` with `bench_openmm.py --profile`, so the timed steps
+only - cuPotential autotunes dozens of pair-kernel variants at setup and a whole-run trace is mostly that). Sums of
+kernel times; both run several streams, so wall time is less (DHFR stock 262 us, cuPotential 121 us):
+
+| DHFR, us/step | stock | cuPotential |
+|---|---:|---:|
+| pair forces | 75 (`computeNonbonded`) | 48 (`ca_piece_416_force`, prolate) |
+| neighbour list | ~95 (`findBlocksWithInteractions`, sorts, buckets, every step) | ~10 (`cuda_matrix_rowsort` + `migrate`) |
+| long range | ~97 (spread 32, 56^3 FFTs ~53, interpolate 12) | ~37 (spread 14, compact transforms ~13, interpolate 9) |
+| exclusion correction | in the pair kernel | 8 (`cuda_exclusion_cancel_windows`) |
+| integrator, constraints, COM, bonded | ~45 | ~33 (`fusedLangevinMiddleStep` 14, `grouped_bonded` 10) |
+| total | 364 | 144 |
+
+ApoA1: stock 1107 us (pair 260, `sortShortList2` 131, FFTs ~100), cuPotential 378 us of which the **pair kernel is
+175 (46%)**, bonded 35, interpolate 28, spread 27, fused step 24. The pair kernel is where to beat it: ~14 M pairs
+inside 0.9 nm at ~150 neighbours an atom, so 175 us is ~80 G pairs/s - roughly a quarter of the A100's FP32 peak
+at ~60 flops a pair.
 
 ## The numpy reference
 
