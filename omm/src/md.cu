@@ -4,13 +4,14 @@
 //
 //   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft        (CUDA 12.4 or later: graph conditionals)
 //   omm/omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]
-//              [--graph=10] [--report=1000] [--tolerance=1e-5] [--check]
-//              [nonbonded: --skin=0.1 --resort=4 --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
+//              [--graph=50] [--report=1000] [--tolerance=1e-5] [--check]
+//              [nonbonded: --skin=0.1 --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
 //
 // --check: forces at the starting positions against OpenMM's (the export's references), and nothing else.
 // The list is rebuilt when an atom has moved past half the skin since the last rebuild (OpenMM's criterion: no pair
-// outside cutoff + skin at the rebuild can be inside the cutoff before the next), decided on the device every step: a
-// graph conditional runs the rebuild or skips it, with no trip to the host. --graph steps are one CUDA graph, replayed.
+// outside cutoff + skin at the rebuild can be inside the cutoff before the next), decided on the device every step
+// (kernels that return at once unless the step before flagged it). The atoms are re-sorted into their columns every
+// --graph steps, the length of the CUDA graph that is replayed.
 #include "nonbonded.cuh"
 #include "bonded.cuh"
 #include "integrate.cuh"
@@ -22,22 +23,9 @@
 
 using namespace omm;
 
-// the rebuild's condition: an atom has moved past half the skin since the last rebuild
-// (it also starts the step: the step counter the noise is keyed on, the flag cleared, the next momentum sum zeroed)
-// a rebuild is full (atoms re-sorted into columns) every `resort`-th time, a relist otherwise
-__global__ void setCondition(cudaGraphConditionalHandle hFull, cudaGraphConditionalHandle hList, int resort, int* moved,
-                             unsigned long long* count, unsigned long long* step, double* Pnext) {
-    unsigned v = *moved ? 1u : 0u;
-    bool full = v && (*count % resort == resort - 1);
-    cudaGraphSetConditional(hFull, full ? 1u : 0u);
-    cudaGraphSetConditional(hList, v && !full ? 1u : 0u);
-    if (v) *count += 1;
-    *moved = 0; *step += 1; Pnext[0] = Pnext[1] = Pnext[2] = 0;
-}
-
 int main(int argc, char** argv) {
     std::string sys_path; NonbondedParams prm;
-    long long steps = 10000; int K = 10, report = 1000; double dt = 0.002, T = 300, gamma = 1.0, tol = 1e-5; unsigned seed = 1; bool check = false;
+    long long steps = 10000; int K = 50, report = 1000; double dt = 0.002, T = 300, gamma = 1.0, tol = 1e-5; unsigned seed = 1; bool check = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&](const char* k) { size_t m = strlen(k); return a.compare(0, m, k) == 0 ? a.substr(m) : std::string(); };
@@ -52,7 +40,6 @@ int main(int argc, char** argv) {
         else if (!val("--tolerance=").empty()) tol = std::stod(val("--tolerance="));
         else if (a == "--check") check = true;
         else if (!val("--skin=").empty()) prm.skin = std::stod(val("--skin="));
-        else if (!val("--resort=").empty()) prm.resort = std::stoi(val("--resort="));
         else if (!val("--c=").empty()) prm.c = std::stod(val("--c="));
         else if (!val("--P=").empty()) prm.P = std::stoi(val("--P="));
         else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));
@@ -79,6 +66,37 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(dB, hb.data(), nB * sizeof(BondTerm), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dA, ha.data(), nA * sizeof(AngleTerm), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dT, ht.data(), nT * sizeof(TorsionTerm), cudaMemcpyHostToDevice));
+
+    // the bonded terms and the exceptions in two passes (termForces, then sumSlots): each term's per-atom forces in slots
+    // of their own, and every atom's slot numbers
+    std::vector<ExceptionTerm> hx_;
+    for (int e = 0; e < hs.nexc; e++) hx_.push_back({hs.ei[e], hs.ej[e], (float)hs.eqq[e], (float)hs.esig[e], (float)hs.eeps[e]});
+    TermBases TB{nB, nA, nT, hs.nexc};
+    const int nTerms = nB + nA + nT + hs.nexc;
+    // slots numbered atom by atom (an atom's are contiguous); each term remembers its own
+    std::vector<int> tStart(n + 1, 0);
+    auto bump = [&](int a) { tStart[a + 1]++; };
+    for (auto& t : hb) { bump(t.i); bump(t.j); }
+    for (auto& t : ha) { bump(t.i); bump(t.j); bump(t.k); }
+    for (auto& t : ht) { bump(t.i); bump(t.j); bump(t.k); bump(t.l); }
+    for (auto& t : hx_) { bump(t.i); bump(t.j); }
+    for (int i = 0; i < n; i++) tStart[i + 1] += tStart[i];
+    const int nSlots = tStart[n];
+    std::vector<int> fillAt(tStart.begin(), tStart.end() - 1);
+    std::vector<int4> tslot(nTerms);
+    auto take = [&](int a) { return fillAt[a]++; };
+    int ti = 0;
+    for (auto& t : hb) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
+    for (auto& t : ha) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), 0);
+    for (auto& t : ht) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), take(t.l));
+    for (auto& t : hx_) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
+    int* dTS; int4* dTL; ExceptionTerm* dX; float4* dSlot;
+    CK(cudaMalloc(&dTS, (n + 1) * 4)); CK(cudaMalloc(&dTL, std::max(1, nTerms) * sizeof(int4))); CK(cudaMalloc(&dX, std::max(1, hs.nexc) * sizeof(ExceptionTerm)));
+    CK(cudaMalloc(&dSlot, std::max(1, nSlots) * sizeof(float4)));
+    CK(cudaMemcpy(dTS, tStart.data(), (n + 1) * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dTL, tslot.data(), nTerms * sizeof(int4), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dX, hx_.data(), hs.nexc * sizeof(ExceptionTerm), cudaMemcpyHostToDevice));
+    const int gTm = (nTerms + 255) / 256;
+    nb.exceptionsHere = false;
 
     // constraint clusters: connected components of the constraint graph
     std::vector<int> parent(n); std::iota(parent.begin(), parent.end(), 0);
@@ -155,12 +173,14 @@ int main(int argc, char** argv) {
 
     cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int B = 256, gN = (n + B - 1) / B, gC = (nCl + B - 1) / B, gBd = (nBonded + B - 1) / B;
+    // every force once, with energy if asked (reports, --check): system-order f gets the bonded terms, the exceptions and
+    // the slot forces. bondedE gets the bonded terms' and the exceptions' energy.
     auto forcesAll = [&](bool withEnergy, double* bondedE) {
-        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st));
         nb.gather(posq, st);
         nb.forces(withEnergy, st);
-        if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); bondedForces<true><<<gBd, B, 0, st>>>(nB, dB, nA, dA, nT, dT, posq, f, bondedE); }
-        else bondedForces<false><<<gBd, B, 0, st>>>(nB, dB, nA, dA, nT, dT, posq, f, nullptr);
+        if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); termForces<true><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, bondedE); }
+        else termForces<false><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
+        sumSlots<<<gN, B, 0, st>>>(n, dTS, dSlot, f);
         nb.addForces(f, st);
     };
     double* bondedE; CK(cudaMalloc(&bondedE, 8));
@@ -173,7 +193,7 @@ int main(int argc, char** argv) {
         std::vector<float4> hf(n); CK(cudaMemcpy(hf.data(), f, n * sizeof(float4), cudaMemcpyDeviceToHost));
         double en, eb; CK(cudaMemcpy(&en, nb.energy, 8, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&eb, bondedE, 8, cudaMemcpyDeviceToHost));
         en += nb.eSelf + nb.eBg;
-        // bonded alone, against OpenMM's all-force minus its nonbonded
+        // the bonded terms alone (the old by-term kernel), against OpenMM's all-force minus its nonbonded
         CK(cudaMemset(f, 0, n * sizeof(float4)));
         bondedForces<false><<<gBd, B>>>(nB, dB, nA, dA, nT, dT, posq, f, nullptr);
         std::vector<float4> hfb(n); CK(cudaMemcpy(hfb.data(), f, n * sizeof(float4), cudaMemcpyDeviceToHost));
@@ -186,40 +206,31 @@ int main(int argc, char** argv) {
                 double rb = r[k] - hs.ref_force[3 * i + k]; b1 += (gb[k] - rb) * (gb[k] - rb); b2 += rb * rb;
             }
         }
-        printf("bonded vs OpenMM: energy %.3f vs %.3f kJ/mol, force rel RMS %.2e\n", eb, hs.all_energy - hs.ref_energy, std::sqrt(b1 / b2));
+        printf("bonded (by term) vs OpenMM: force rel RMS %.2e\n", std::sqrt(b1 / b2));
         printf("all forces vs OpenMM: energy %.3f vs %.3f kJ/mol (diff %+.3f), force rel RMS %.2e\n", en + eb, hs.all_energy, en + eb - hs.all_energy, std::sqrt(s1 / s2));
         return 0;
     }
 
-    // K steps as one graph; each step asks the device whether the list is still good and rebuilds through a conditional
-    cudaStream_t sb; CK(cudaStreamCreateWithFlags(&sb, cudaStreamNonBlocking));
+    // K steps as one graph: the atoms re-sorted into columns at its start, then each step relists if an atom moved half
+    // the skin the step before (early-exit kernels on a flag; the flags alternate with the step's parity, and the gather
+    // clears the one the next step's integration will set)
     unsigned long long* nrebuild; CK(cudaMalloc(&nrebuild, 8)); CK(cudaMemset(nrebuild, 0, 8));
+    int* flags; CK(cudaMalloc(&flags, 8)); CK(cudaMemset(flags, 0, 8));
     cudaGraph_t g; cudaGraphExec_t ge;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    nb.rebuild(posq, st);
     for (int s = 0; s < K; s++) {
         double* Pprev = P + 3 * (s % 2); double* Pnext = P + 3 * ((s + 1) % 2);
-        cudaStreamCaptureStatus cs; cudaGraph_t cg; const cudaGraphNode_t* deps; size_t ndeps;
-        CK(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, nullptr, &ndeps));
-        cudaGraphConditionalHandle hF, hL;
-        CK(cudaGraphConditionalHandleCreate(&hF, cg, 0, cudaGraphCondAssignDefault));
-        CK(cudaGraphConditionalHandleCreate(&hL, cg, 0, cudaGraphCondAssignDefault));
-        setCondition<<<1, 1, 0, st>>>(hF, hL, prm.resort, nb.moved, nrebuild, step, Pnext);
-        for (int which = 0; which < 2; which++) {
-            CK(cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, nullptr, &ndeps));
-            cudaGraphNodeParams cp = {}; cp.type = cudaGraphNodeTypeConditional;
-            cp.conditional.handle = which ? hL : hF; cp.conditional.type = cudaGraphCondTypeIf; cp.conditional.size = 1;
-            cudaGraphNode_t cn; CK(cudaGraphAddNode(&cn, cg, deps, nullptr, ndeps, &cp));
-            CK(cudaStreamUpdateCaptureDependencies(st, &cn, nullptr, 1, cudaStreamSetCaptureDependencies));
-            CK(cudaStreamBeginCaptureToGraph(sb, cp.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed));
-            if (which) nb.relist(posq, sb); else nb.rebuild(posq, sb);
-            CK(cudaStreamEndCapture(sb, nullptr));
-        }
-        // the forces (the slot forces are read where they are by the step), then the step
-        nb.gatherAndClear(posq, f, n, st);
-        nb.extra = [&](cudaStream_t s2) { bondedForces<false><<<gBd, B, 0, s2>>>(nB, dB, nA, dA, nT, dT, posq, f, nullptr); };
+        int* seen = flags + (s + 1) % 2;      // set by the step before
+        int* mine = flags + s % 2;            // this step's integration sets it; cleared here first
+        nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
+        if (s > 0) nb.relist(posq, st, seen, nrebuild);
+        nb.extra = [&](cudaStream_t s2) { termForces<false><<<gTm, 256, 0, s2>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
+                                          sumSlots<<<gN, B, 0, s2>>>(n, dTS, dSlot, f); };
         nb.forces(false, st, true);
         nb.extra = nullptr;
-        StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), nb.moved, Pprev, Pnext, 1.0 / totalMass[0], step};
+        StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
+                    nb.sortRef, nb.driftBits};
         stepUnits<<<(nU + 127) / 128, 128, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0));

@@ -78,7 +78,8 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
     spos[slot] = p; slj[slot] = lj[i]; inv[i] = slot; slotAtom[slot] = i;
 }
 // group boxes over the real atoms (centre, half extent); a group straddling the box edge is unwrapped against its first
-__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, float4* bc, float4* bh) {
+__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, float4* bc, float4* bh, const int* when) {
+    if (when && !*when) return;
     int g = blockIdx.x * blockDim.x + threadIdx.x; if (g >= ngroups) return;
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, x0[3]; bool first = true;
     for (int a = 0; a < GS; a++) {
@@ -96,9 +97,14 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
 // the group's 8 atoms: an entry, with its interact byte, for every atom within reach of one of them. (Walking every atom
 // of a 9x9 neighbourhood of columns, even with a binary search of each column's z range, was ~200-240 us on DHFR.)
 constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups a warp
-__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, float slack, const float4* bc, const float4* bh,
+__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const unsigned* driftBits, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
-                           const int* exStart, const int* exSlot, const int2* exRange, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half) {
+                           const int* exStart, const int* exSlot, const int2* exRange, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half,
+                           const int* when, unsigned long long* counter) {
+    if (when && !*when) return;
+    if (counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
+    // the column search widened by the largest drift of any atom since the atoms were sorted into columns
+    const float slack = __uint_as_float(*driftBits);
     __shared__ int cand[BW][GCAP];
     __shared__ float4 gp[BW][GS];
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;

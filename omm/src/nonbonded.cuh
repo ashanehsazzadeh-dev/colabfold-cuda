@@ -26,9 +26,11 @@ namespace omm {
 
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
+struct StepStart { int* clear; unsigned long long* step; double* Pnext; };   // the step's bookkeeping, done by thread 0
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
-                            float4* fslot, int n, float4* f, int ngrid, float* grid) {
+                            float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s == 0 && ss.step) { *ss.clear = 0; *ss.step += 1; ss.Pnext[0] = ss.Pnext[1] = ss.Pnext[2] = 0; }
     if (s < n && f) f[s] = make_float4(0.f, 0.f, 0.f, 0.f);
     if (s < ngrid && grid) grid[s] = 0.f;
     if (s >= nslots) return;
@@ -37,7 +39,8 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
     float4 p = posq[a]; int4 m = img[s];
     spos[s] = make_float4(p.x - m.x * PC.L[0], p.y - m.y * PC.L[1], p.z - m.z * PC.L[2], p.w);
 }
-__global__ void recordRef(int n, const float4* posq, float4* ref) {
+__global__ void recordRef(int n, const float4* posq, float4* ref, const int* when) {
+    if (when && !*when) return;
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) ref[a] = posq[a];
 }
 __global__ void recordImages(int nslots, const int* slotAtom, const float4* posq, int4* img, float4* ref) {
@@ -65,7 +68,7 @@ struct NonbondedParams {
     double c = 9.99;      // the split's shape
     int degree = 7;       // Pg's degree (must be NPG - 1)
     double skin = 0.1;    // nm past the cutoff a list holds
-    int resort = 4;       // a full rebuild (atoms re-sorted into columns) every this many list rebuilds; the others relist
+
     double colw = 0.45;   // column width, nm
     int P = 5;            // window points a dimension (5 or 6)
     double c1 = 12.0;     // the window's shape
@@ -83,6 +86,7 @@ struct Nonbonded {
     unsigned *ckey = nullptr, *cskey = nullptr;
     int *colCount = nullptr, *colPad = nullptr, *colStart = nullptr, *colPadStart = nullptr, *colPadEnd = nullptr, *colCursor = nullptr;
     unsigned* bkey = nullptr; int* border = nullptr; int* exSlot = nullptr; int2* exRange = nullptr;
+    float4* sortRef = nullptr; unsigned* driftBits = nullptr;   // positions at the last re-sort; the largest drift since (float bits)
     int *slotAtom = nullptr, *list = nullptr, *llen = nullptr, *ovf = nullptr, *spov = nullptr, *moved = nullptr;
     uint8_t* lexcl = nullptr;
     int4* img = nullptr; float4 *spos = nullptr, *fslot = nullptr, *gbc = nullptr, *gbh = nullptr, *ref = nullptr;
@@ -92,6 +96,7 @@ struct Nonbonded {
     void* tmp = nullptr; size_t tmpb = 0;
     cudaStream_t sMesh = nullptr, sExc = nullptr; cudaEvent_t evFork = nullptr, evMesh = nullptr, evExc = nullptr;
     std::function<void(cudaStream_t)> extra;     // more work for the exception stream (omm-md: the bonded forces)
+    bool exceptionsHere = true;                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
 
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; L = hs.box[0]; rc = hs.cutoff;
@@ -130,7 +135,7 @@ struct Nonbonded {
         CK(cudaMalloc(&spos, maxSlots * sizeof(float4))); CK(cudaMalloc(&slj, maxSlots * sizeof(float2))); CK(cudaMalloc(&fslot, maxSlots * sizeof(float4)));
         CK(cudaMalloc(&gbc, maxGroups * sizeof(float4))); CK(cudaMalloc(&gbh, maxGroups * sizeof(float4)));
         CK(cudaMalloc(&list, (size_t)maxGroups * LCAP * 4)); CK(cudaMalloc(&lexcl, (size_t)maxGroups * LCAP)); CK(cudaMalloc(&llen, maxGroups * 4));
-        CK(cudaMalloc(&ref, n * sizeof(float4)));
+        CK(cudaMalloc(&ref, n * sizeof(float4))); CK(cudaMalloc(&sortRef, n * sizeof(float4))); CK(cudaMalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
         for (int** q : {&ovf, &spov, &moved}) { CK(cudaMalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
         CK(cudaMalloc(&energy, 8));
         CK(cudaStreamCreateWithFlags(&sMesh, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking));
@@ -183,29 +188,29 @@ struct Nonbonded {
         columnEnds<<<(ncols + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPad, colPadEnd);
         placeSlots<<<(n + 255) / 256, 256, 0, st>>>(n, cskey, order, colStart, colPadStart, posq, lj, spos, slj, inv, slotAtom);
         recordImages<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, posq, img, ref);
-        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh);
+        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, nullptr);
+        CK(cudaMemsetAsync(driftBits, 0, 4, st)); recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, nullptr);
         slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange);
-        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, slack(), gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, list, lexcl, llen, ovf, true);
+        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+                                                                 exStart, exSlot, exRange, list, lexcl, llen, ovf, true, nullptr, nullptr);
     }
-    // how far an atom can have drifted from its column since the last re-sort: half a skin a list, resort lists
-    float slack() const { return (float)(0.5 * prm.skin * prm.resort); }
-    // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now
-    void relist(const float4* posq, cudaStream_t st) {
-        gather(posq, st);
-        recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref);
-        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh);
-        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, slack(), gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, list, lexcl, llen, ovf, true);
+    // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now (spos must be
+    // current: after gather). `when`: a device flag - each kernel returns at once unless it is set (a graph conditional
+    // node cost ~11 us a step on an A100 whether it ran its body or not; three early exits cost a few)
+    void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
+        recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when);
+        groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, when);
+        buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+                                                                 exStart, exSlot, exRange, list, lexcl, llen, ovf, true, when, counter);
     }
     void gather(const float4* posq, cudaStream_t st, float4* fsys = nullptr, int nsys = 0) {
         int m = std::max(std::max(maxSlots, nsys), nf * nf * nf);
-        gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, nullptr, nsys, fsys, 0, nullptr);
+        gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, nullptr, nsys, fsys, 0, nullptr, StepStart{});
     }
     // the step's start in one kernel: slot positions, slot forces and mesh zeroed, fsys (system order) zeroed
-    void gatherAndClear(const float4* posq, float4* fsys, int nsys, cudaStream_t st) {
+    void gatherAndClear(const float4* posq, float4* fsys, int nsys, cudaStream_t st, StepStart ss = StepStart{}) {
         int m = std::max(std::max(maxSlots, nsys), nf * nf * nf);
-        gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, fslot, nsys, fsys, nf * nf * nf, grid);
+        gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, fslot, nsys, fsys, nf * nf * nf, grid, ss);
     }
     void checkDisplacement(const float4* posq, cudaStream_t st) {
         float lim = 0.5f * prm.skin;
@@ -232,7 +237,7 @@ struct Nonbonded {
         else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
         CK(cudaEventRecord(evMesh, sMesh));
         // the exceptions, and whatever the caller hangs on that stream (extra)
-        exceptionForces<<<(nexc + 255) / 256, 256, 0, sExc>>>(nexc, ei, ej, eprm, inv, spos, fslot, withEnergy ? energy : nullptr);
+        if (exceptionsHere) exceptionForces<<<(nexc + 255) / 256, 256, 0, sExc>>>(nexc, ei, ej, eprm, inv, spos, fslot, withEnergy ? energy : nullptr);
         if (extra) extra(sExc);
         CK(cudaEventRecord(evExc, sExc));
         // the pairs

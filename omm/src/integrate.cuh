@@ -257,10 +257,11 @@ __global__ void kinetic(int n, const double3* v, const double* mass, double* ke)
 struct StepArgs {
     int nunits; const Cluster* units; double3 *x, *v; const double *invm, *mass, *q; const float4 *f, *fslot; const int* slotOf;
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
+    const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
 };
 __global__ void stepUnits(StepArgs A) {
     int u = blockIdx.x * blockDim.x + threadIdx.x;
-    double px = 0, py = 0, pz = 0; bool mv = false;
+    double px = 0, py = 0, pz = 0; bool mv = false; float drift = 0.f;
     if (u < A.nunits) {
         Cluster C = A.units[u];
         double3 x0[4], v0[4], xp[4], xu[4]; double w[4];
@@ -327,11 +328,15 @@ __global__ void stepUnits(StepArgs A) {
             double m = A.mass[i]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
             float4 r0 = A.ref[i]; float dx = pq.x - r0.x, dy = pq.y - r0.y, dz = pq.z - r0.z;
             mv |= dx * dx + dy * dy + dz * dz > A.limit2;
+            float4 r1 = A.sortRef[i]; float ex = pq.x - r1.x, ey = pq.y - r1.y, ez = pq.z - r1.z;
+            drift = fmaxf(drift, ex * ex + ey * ey + ez * ez);
         }
     }
     for (int o = 16; o; o >>= 1) { px += __shfl_xor_sync(0xffffffffu, px, o); py += __shfl_xor_sync(0xffffffffu, py, o); pz += __shfl_xor_sync(0xffffffffu, pz, o); }
     if ((threadIdx.x & 31) == 0) { atomicAdd(&A.Pnext[0], px); atomicAdd(&A.Pnext[1], py); atomicAdd(&A.Pnext[2], pz); }
     if (__any_sync(0xffffffffu, mv) && (threadIdx.x & 31) == 0) atomicOr(A.moved, 1);
+    for (int o = 16; o; o >>= 1) drift = fmaxf(drift, __shfl_xor_sync(0xffffffffu, drift, o));
+    if ((threadIdx.x & 31) == 0 && drift > 0.f) atomicMax(A.driftBits, __float_as_uint(sqrtf(drift)));
 }
 
 // the largest relative constraint violation, |r^2 - d^2| / d^2, into *err (float bits, atomicMax on non-negatives)

@@ -67,4 +67,89 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
     }
 }
 
+// The bonded terms and the exceptions without atomics, in two passes. termForces: a thread a term (bonds, then angles,
+// torsions, exceptions - contiguous ranges, so a warp rarely mixes kinds) writes the force on each of its atoms into a
+// slot of its own. sumSlots: a thread an atom adds its slots and stores the atom's force. (A thread a term adding into its atoms was ~1.8M float atomics a
+// step on ApoA1: bonded 57 us and exceptions 41. A thread an atom computing every term it is in was 180 us on DHFR:
+// a few protein atoms carry ~100 terms and their warps ran long after the rest.) Exceptions here are the nonbonded
+// force's: their own Coulomb and LJ at full range, minus the mesh's share qi qj g(s)/r (PC holds the split).
+struct ExceptionTerm { int i, j; float qq, sig, eps; };
+struct TermBases { int nb, na, nt, nx; };   // counts of each kind
+
+template <bool ENERGY>
+// tslot: each term's slots, one an atom of it (int4; bonds and exceptions use .x .y, angles .x .y .z) - numbered in the
+// per-atom order, so an atom's slots are contiguous and sumSlots streams them (numbered by term, the sum gathered from
+// all over memory: 76 us on ApoA1)
+__global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* angles, const TorsionTerm* tors,
+                           const ExceptionTerm* exc, const int4* tslot, const float4* x, float4* slot, double* energy) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    float e = 0.f;
+    if (t < T.nb) {
+        BondTerm b = bonds[t];
+        float3 d = dvec(x, b.i, b.j); float r = sqrtf(dot3(d, d)), dr = r - b.r0;
+        if (ENERGY) e = 0.5f * b.k * dr * dr;
+        float s = -b.k * dr / r;
+        int4 o = tslot[t];
+        slot[o.x] = make_float4(s * d.x, s * d.y, s * d.z, 0.f); slot[o.y] = make_float4(-s * d.x, -s * d.y, -s * d.z, 0.f);
+    } else if ((t -= T.nb) < T.na) {
+        AngleTerm a = angles[t];
+        float3 v1 = dvec(x, a.i, a.j), v2 = dvec(x, a.k, a.j);
+        float l1 = sqrtf(dot3(v1, v1)), l2 = sqrtf(dot3(v2, v2));
+        float c = fminf(1.f, fmaxf(-1.f, dot3(v1, v2) / (l1 * l2)));
+        float th = acosf(c), sn = sqrtf(fmaxf(1e-12f, 1.f - c * c)), dE = a.kk * (th - a.t0);
+        if (ENERGY) e = 0.5f * a.kk * (th - a.t0) * (th - a.t0);
+        float gi = dE / (l1 * sn), gk = dE / (l2 * sn);
+        float3 fi = make_float3(gi * (v2.x / l2 - c * v1.x / l1), gi * (v2.y / l2 - c * v1.y / l1), gi * (v2.z / l2 - c * v1.z / l1));
+        float3 fk = make_float3(gk * (v1.x / l1 - c * v2.x / l2), gk * (v1.y / l1 - c * v2.y / l2), gk * (v1.z / l1 - c * v2.z / l2));
+        int4 o = tslot[T.nb + t];
+        slot[o.x] = make_float4(fi.x, fi.y, fi.z, 0.f); slot[o.y] = make_float4(-fi.x - fk.x, -fi.y - fk.y, -fi.z - fk.z, 0.f); slot[o.z] = make_float4(fk.x, fk.y, fk.z, 0.f);
+    } else if ((t -= T.na) < T.nt) {
+        TorsionTerm q = tors[t];
+        float3 rij = dvec(x, q.i, q.j), rkj = dvec(x, q.k, q.j), rkl = dvec(x, q.k, q.l);
+        float3 m = cross3(rij, rkj), nn = cross3(rkj, rkl);
+        float lkj2 = dot3(rkj, rkj), lkj = sqrtf(lkj2);
+        float phi = atan2f(lkj * dot3(rij, nn), dot3(m, nn));
+        float arg = q.n * phi - q.phase;
+        if (ENERGY) e = q.kk * (1.f + cosf(arg));
+        float dE = -q.kk * q.n * sinf(arg);
+        float im = dE * lkj / dot3(m, m), in_ = dE * lkj / dot3(nn, nn);
+        float3 fi = make_float3(-im * m.x, -im * m.y, -im * m.z), fl = make_float3(in_ * nn.x, in_ * nn.y, in_ * nn.z);
+        float p = dot3(rij, rkj) / lkj2, rr = dot3(rkl, rkj) / lkj2;
+        float3 sv = make_float3(p * fi.x - rr * fl.x, p * fi.y - rr * fl.y, p * fi.z - rr * fl.z);
+        int4 o = tslot[T.nb + T.na + t];
+        slot[o.x] = make_float4(fi.x, fi.y, fi.z, 0.f);
+        slot[o.y] = make_float4(-(fi.x - sv.x), -(fi.y - sv.y), -(fi.z - sv.z), 0.f);
+        slot[o.z] = make_float4(-(fl.x + sv.x), -(fl.y + sv.y), -(fl.z + sv.z), 0.f);
+        slot[o.w] = make_float4(fl.x, fl.y, fl.z, 0.f);
+    } else if ((t -= T.nt) < T.nx) {
+        ExceptionTerm q = exc[t];
+        float3 d = dvec(x, q.i, q.j);
+        float r2 = dot3(d, d), ir = rsqrtf(r2), ir2 = ir * ir;
+        float qm = PC.k_coul * x[q.i].w * x[q.j].w, qe = PC.k_coul * q.qq;
+        float fr = qe * ir * ir2, ee = qe * ir;
+        if (r2 < PC.rc2) {
+            float u = r2 * PC.inv_rc * PC.inv_rc;
+            float pg = horner<NPG>(PC.pg, u), dpg = horner<NPG - 1>(PC.dpg, u);
+            ee -= qm * pg * PC.inv_rc; fr += qm * dpg * PC.two_inv_rc3;
+        } else { ee -= qm * ir; fr -= qm * ir * ir2; }
+        if (q.eps != 0.f) {
+            float sr2 = q.sig * q.sig * ir2, sr6 = sr2 * sr2 * sr2;
+            ee += 4.f * q.eps * (sr6 * sr6 - sr6); fr += 24.f * q.eps * (2.f * sr6 * sr6 - sr6) * ir2;
+        }
+        if (ENERGY) e = ee;
+        int4 o = tslot[T.nb + T.na + T.nt + t];
+        slot[o.x] = make_float4(fr * d.x, fr * d.y, fr * d.z, 0.f); slot[o.y] = make_float4(-fr * d.x, -fr * d.y, -fr * d.z, 0.f);
+    }
+    if (ENERGY) {
+        for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(energy, (double)e);
+    }
+}
+__global__ void sumSlots(int n, const int* start, const float4* slot, float4* f) {
+    int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
+    float x = 0.f, y = 0.f, z = 0.f;
+    for (int k = start[a]; k < start[a + 1]; k++) { float4 g = slot[k]; x += g.x; y += g.y; z += g.z; }
+    f[a] = make_float4(x, y, z, 0.f);
+}
+
 }  // namespace omm
