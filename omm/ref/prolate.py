@@ -10,12 +10,27 @@ import numpy as np
 from scipy.special import pro_ang1
 from numpy.polynomial.legendre import leggauss
 
-def psi0(c, x):
+def psi0_exact(c, x):
     x = np.asarray(x, float)
     out = np.zeros_like(x)
     m = np.abs(x) < 1
     out[m] = pro_ang1(0, 0, c, x[m])[0]
     return out
+
+_fits = {}
+def psi0_poly(c, deg=22):
+    """psi_0^c on [-1,1] as a polynomial in u = x^2 (it is even): coefficients, lowest first, fitted on Chebyshev
+    nodes in u. The form the CUDA kernels evaluate (Horner in u)."""
+    if c not in _fits:
+        u = 0.5*(1 - np.cos(np.pi*(np.arange(400) + 0.5)/400))
+        y = psi0_exact(c, np.sqrt(u)*0.9999999999)
+        _fits[c] = np.polynomial.chebyshev.Chebyshev.fit(u, y, deg, domain=[0, 1]).convert(kind=np.polynomial.Polynomial).coef
+    return _fits[c]
+
+def psi0(c, x):
+    x = np.asarray(x, float)
+    u = x*x
+    return np.where(u < 1, np.polynomial.polynomial.polyval(np.minimum(u, 1), psi0_poly(c)), 0.0)
 
 class Prolate:
     """chi, g, and chihat for shape parameter c, by Gauss-Legendre quadrature on [-1,1]."""
@@ -29,12 +44,14 @@ class Prolate:
     def chi(self, x):
         return psi0(self.c, x) / self.mass
     def g(self, s):
-        """int_{-s}^{s} chi, s >= 0 (by quadrature on [0, min(s,1)])"""
+        """int_{-s}^{s} chi, s >= 0: the fit integrated term by term (2 sum a_k s^(2k+1)/(2k+1) / mass)"""
         s = np.minimum(np.abs(np.asarray(s, float)), 1.0)
-        # map nodes to [0, s]: 2 * int_0^s chi
-        tt = 0.5 * (self.t[None, :] + 1) * s[..., None]
-        return (self.w[None, :] * psi0(self.c, tt)).sum(-1) * s / self.mass if s.ndim else \
-               float((self.w * psi0(self.c, 0.5*(self.t+1)*s)).sum() * s / self.mass)
+        a = psi0_poly(self.c); k = np.arange(len(a))
+        return 2*s*np.polynomial.polynomial.polyval(s*s, a/(2*k + 1))/self.mass
+    def dpsi(self, x):
+        """d psi_0^c / dx = 2x sum k a_k x^(2k-2), zero outside [-1,1]"""
+        x = np.asarray(x, float); u = x*x; a = psi0_poly(self.c); k = np.arange(1, len(a))
+        return np.where(u < 1, 2*x*np.polynomial.polynomial.polyval(np.minimum(u, 1), k*a[1:]), 0.0)
     def chihat(self, k):
         """int chi(x) e^{-ikx} dx (real, even)"""
         k = np.asarray(k, float)

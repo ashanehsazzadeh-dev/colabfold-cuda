@@ -54,10 +54,7 @@ class ESP:
     def window(self, t):
         """phi and dphi/dt for 1D offsets t (any shape)"""
         s = 2*t/(self.P*self.h)
-        f = psi0(self.win.c, s)
-        ds = 1e-6
-        df = (psi0(self.win.c, s+ds) - psi0(self.win.c, s-ds)) / (2*ds) * 2/(self.P*self.h)
-        return f, df
+        return psi0(self.win.c, s), self.win.dpsi(s) * 2/(self.P*self.h)
 
     def stencil(self, x):
         n, h, P = self.nf, self.h, self.P
