@@ -123,6 +123,31 @@ whenever any lane needs it, and ~35% of entry-atom slots are in range), 35% of w
 ~3,000 groups). The rebuild (338 us DHFR, 784 us ApoA1 at skin 0.1) is not yet amortised or tuned: cuPotential's
 list upkeep is ~10 us a step.
 
+## The mesh on the GPU (2026-11-23)
+
+`src/mesh.cuh`, driven by `nbtest --mesh` and held by `ref/check_nonbonded_gpu.py` to the numpy reference (8.1e-6 DHFR,
+9.8e-6 ApoA1 at the same parameters) and to OpenMM's PME at 1e-6: **3.3e-4 (DHFR) and 2.9e-4 (ApoA1), cuPotential
+3.9e-4 and 3.6e-4**. Parameters: split c 9.99, window P = 5 with c1 = 12, the mesh ceil(c L / (pi rc)) rounded up to
+2,3,5,7-smooth (24^3 DHFR, 40^3 ApoA1; cuPotential 35^3 and 60^3, stock 56^3). From a numpy sweep on DHFR: P = 6
+reaches 2.95e-4 but costs 216 points an atom against 125; P = 4 cannot beat 4e-4 below a 45^3 mesh; oversampling the
+mesh does not help at a fixed window (the window's c1 sets the error: P 5 best at c1 12, P 6 at 12, P 4 at 10-11).
+
+Spreading, DHFR / ApoA1 (cudaEvent, launch gaps included):
+
+| spread | DHFR | ApoA1 |
+|---|---:|---:|
+| a thread an atom, P^3 global atomics (P = 6) | 136 us | 406 |
+| a block a column into a shared-memory sub-mesh (smem atomics) | 138 | 254 |
+| gather, a thread a point over the staged atoms (P = 5 from here) | 86 | 235 |
+| gather, a thread an (x, y) line of an 8-deep z slab | 62 | 156 |
+| scatter, P^2 threads an atom, strided order | 133 | 404 |
+| tiles: staged atoms scattered into a shared slab | 113 | 277 |
+| **dense: (q wx wy) x (wz over the slab), branch-free, a thread a (line, quarter of the atoms)** | **30** | **87** |
+
+Global float atomics are the wall (2.9M on DHFR take ~130 us whatever the order): a 24^3 mesh puts ~200 atoms' windows
+on every point, so the smaller mesh that makes the prolate split cheap makes scattering into it contended - gather it.
+FFT + influence + inverse: 22 us of GPU time on DHFR (cuFFT, 24^3); interpolation 10-12 us.
+
 ## Next
 
 1. Time stock and cuPotential (NVT and NPT, DHFR and ApoA1) and profile where each spends a step.
