@@ -103,30 +103,54 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
     atomicMax(maxHz, __float_as_uint(0.5f * (hi[2] - lo[2])));
     if (sortZ) { float z = 0.5f * (lo[2] + hi[2]); sortZ[g] = z - PC.L[2] * floorf(z * PC.invL[2]); }
 }
+__global__ void slotHalfSkin(int n, const int* inv, const float* halfSkin, float* shalf) {
+    int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) shalf[inv[a]] = halfSkin[a];
+}
+// at the re-sort, each column's z bins: zbin[col * NZB + b] = the first group of the column whose sortZ >= b L / NZB, so
+// a search for a z is one lookup and a step or two, not a binary search of dependent loads
+constexpr int NZB = 32;
+__global__ void columnZBins(int ncols, const int* colPadStart, const int* colPadEnd, const float* sortZ, int* zbin) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ncols * NZB) return;
+    const int col = i / NZB, b = i % NZB, g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
+    const float z = b * PC.L[2] / NZB;
+    int a = g0, e = g1; while (a < e) { int mid = (a + e) >> 1; if (sortZ[mid] >= z) e = mid; else a = mid + 1; }
+    zbin[i] = a;
+}
+
 // one warp a group, two levels: (1) the neighbouring columns' GROUP boxes, a lane a group, against this group's box -
 // the groups in reach go to a shared-memory list; (2) those groups' atoms, 4 groups x 8 atoms a pass, each atom against
 // the group's 8 atoms: an entry, with its interact byte, for every atom within reach of one of them. (Walking every atom
 // of a 9x9 neighbourhood of columns, even with a binary search of each column's z range, was ~200-240 us on DHFR.)
 constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups a warp
-__global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const unsigned* driftBits, const unsigned* maxHz,
-                           const float* sortZ, const float4* bc, const float4* bh,
+// PH: 1 the candidate groups only (into gcand / gnc), 2 the atoms only (from them). Two kernels, not one: in one, each
+// warp's phase-1 latency (binary searches, box loads) and phase-2 latency (the candidates' atoms) were served in series at
+// half occupancy (~245 us on ApoA1, where phase 1 alone is ~34).
+template <int PH>
+__global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int ngroups, int ncol, float colw, float reach, float rc,
+                           const float* shalf, const unsigned* driftBits, const unsigned* maxHz,
+                           const float* sortZ, const int* zbin, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
-                           const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, int* list, Mask* lexcl, int* llen, int* overflow, bool half,
+                           const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, const unsigned long long* exBloom,
+                           int* list, Mask* lexcl, int* llen, int* overflow, bool half,
                            const int* when, unsigned long long* counter) {
     if (when && !*when) return;
-    if (counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
+    if (PH == 2 && counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
     const float slack = __uint_as_float(*driftBits);
-    __shared__ int cand[BW][GCAP];
-    __shared__ float4 gp[BW][GS];
+    __shared__ float4 gp[BW][GS]; __shared__ float gh[BW][GS];   // the group's atoms, and their half skins
+    // the candidate groups live in global memory (gcand), written by phase 1 and read by phase 2: in shared memory they
+    // were 16 KB a block and held the build's occupancy down
+    int* candG = gcand + (size_t)((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * GCAP;
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
     int g = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (g >= ngroups) return;
     float4 c = bc[g], h = bh[g];
-    if (c.w < 0) { if (l == 0) llen[g] = 0; return; }
-    if (l < GS) gp[wl][l] = slotAtom[g * GS + l] >= 0 ? spos[g * GS + l] : make_float4(1e30f, 1e30f, 1e30f, 0.f);
+    if (c.w < 0) { if (l == 0) { llen[g] = 0; gnc[g] = 0; } return; }
+    if (l < GS) { gp[wl][l] = slotAtom[g * GS + l] >= 0 ? spos[g * GS + l] : make_float4(1e30f, 1e30f, 1e30f, 0.f); gh[wl][l] = shalf[g * GS + l]; }
     __syncwarp();
     const float r2max = reach * reach;
+    int nc = 0;
+    if (PH == 1) {
     int m = (int)ceilf((reach + slack + fmaxf(h.x, h.y)) / colw) + 1;      // columns either side worth visiting
     m = min(m, (ncol - 1) / 2);
     int ccx = min(ncol - 1, max(0, (int)(c.x / colw))), ccy = min(ncol - 1, max(0, (int)(c.y / colw)));
@@ -135,7 +159,6 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
     // search on the group centres (padded by the largest half-extent and the drift) - and only those are box-tested.
     // (A warp walking 81 columns one by one, testing every group of each, was most of the build.)
     const int side = 2 * m + 1, ncand = side * side;
-    int nc = 0;
     // a group within reach now has its centre within reach + both half-heights of ours, and its centre at the re-sort
     // within that plus its drift since (sortZ is the re-sort's: monotonic along the column, unlike the centres now)
     const float zreach = reach + h.z + __uint_as_float(*maxHz) + slack;
@@ -150,7 +173,12 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
             if (dx * dx + dy * dy < r2max) {
                 col = cx * ncol + cy;
                 int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
-                auto lower = [&](float z) { int a = g0, b = g1; while (a < b) { int mid = (a + b) >> 1; if (sortZ[mid] >= z) b = mid; else a = mid + 1; } return a; };
+                auto lower = [&](float z) {       // the bin's first group, then forward to the first at or past z
+                    int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB)));
+                    int a = zbin[col * NZB + bb];
+                    while (a < g1 && sortZ[a] < z) a++;
+                    return a;
+                };
                 float lo = c.z - zreach, hi = c.z + zreach;
                 if (hi - lo >= PC.L[2]) { qs[0] = g0; qe[0] = g1; found = 1; }
                 else {
@@ -177,30 +205,37 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
                     q++;
                 }
                 unsigned b = __ballot_sync(0xffffffffu, keep);
-                if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) cand[wl][at] = qq; }
+                if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) candG[at] = qq; }
                 nc += __popc(b);
             }
         }
     }
     if (nc > GCAP) { if (l == 0) atomicMax(overflow, 100000 + nc); nc = GCAP; }
     __syncwarp();
+    if (l == 0) gnc[g] = nc;
+    return;
+    } else {
+        nc = gnc[g];
+    }
     // phase 2, software-pipelined: the next pass's atom (its slot, validity, position, exception range) is loaded before
     // this pass is tested - the gathers were the build's latency (phase 2 was ~230 of ~260 us on ApoA1)
     int count = 0;
-    auto fetch = [&](int k0, int& s_, bool& ok_, float4& p_, int2& r_) {
+    auto fetch = [&](int k0, int& s_, bool& ok_, float4& p_, int2& r_, float& hj_) {
         const int kq = k0 + l / GS;
-        s_ = kq < nc ? cand[wl][kq] * GS + (l & (GS - 1)) : -1;
+        s_ = kq < nc ? __ldg(candG + kq) * GS + (l & (GS - 1)) : -1;
         // three independent loads (not a chain: validity, then position, then range)
         const int sc = s_ >= 0 ? s_ : 0;
-        const int at_ = __ldg(slotAtom + sc); p_ = __ldg(spos + sc); r_ = __ldg(exRange + sc);
+        const int at_ = __ldg(slotAtom + sc); p_ = __ldg(spos + sc); hj_ = __ldg(shalf + sc);
+        const unsigned long long bl = __ldg(exBloom + sc);
+        r_ = ((bl >> (g & 63)) & 1ull) ? make_int2(0, 0x7fffffff) : make_int2(0x7fffffff, -1);   // (x, y): might / cannot
         ok_ = s_ >= 0 && at_ >= 0;
     };
-    int sN; bool okN; float4 pN; int2 rN;
+    int sN; bool okN; float4 pN; int2 rN; float hN;
     constexpr int GPP = 32 / GS;       // candidate groups a pass (a lane an atom)
-    fetch(0, sN, okN, pN, rN);
+    fetch(0, sN, okN, pN, rN, hN);
     for (int k0 = 0; k0 < nc; k0 += GPP) {
-        const int s = sN; const bool ok = okN; float4 p = pN; const int2 r = rN;
-        if (k0 + GPP < nc) fetch(k0 + GPP, sN, okN, pN, rN);
+        const int s = sN; const bool ok = okN; float4 p = pN; const int2 r = rN; const float hj = hN;
+        if (k0 + GPP < nc) fetch(k0 + GPP, sN, okN, pN, rN, hN);
         bool keep = false; uint32_t im = 0;
         int sx = 0, sy = 0, sz = 0;
         if (ok) {
@@ -214,7 +249,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
                 for (int a = 0; a < GS; a++) {
                     float4 q = gp[wl][a];
                     float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
-                    if (dx * dx + dy * dy + dz * dz < r2max) im |= 1u << a;
+                    const float rr = rc + gh[wl][a] + hj;     // the pair's reach: the cutoff and both half skins
+                    if (dx * dx + dy * dy + dz * dz < rr * rr) im |= 1u << a;
                 }
             }
             if (im) {
@@ -250,8 +286,10 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
 // of them: a list build asks "is j excluded with any of group g's atoms" with one look at j's few pairs instead of a
 // walk over its partners (the walk was 17% of the build's instructions, in dependent loads, on ApoA1's lipids)
 
+// (exBloom: bit (group % 64) set for each partner's group - one load says "certainly no partner in this group" for
+// nearly every candidate, where the slot range of the partners, wide for a lipid or a protein atom, let most through)
 __global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot, int2* exRange,
-                               int2* exGroup, int* overflow) {
+                               int2* exGroup, unsigned long long* exBloom, int* overflow) {
     int o = blockIdx.x * blockDim.x + threadIdx.x; if (o >= n) return;
     int lo = 0x7fffffff, hi = -1, ng = 0;
     int2 grp[EXG];
@@ -263,6 +301,9 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
     }
     const int s = inv[o];
     exRange[s] = make_int2(lo, hi);
+    unsigned long long bloom = 0;
+    for (int t = 0; t < ng; t++) bloom |= 1ull << (grp[t].x & 63);
+    exBloom[s] = bloom;
     for (int t = 0; t < EXG; t++) exGroup[(size_t)s * EXG + t] = t < ng ? grp[t] : make_int2(-1, 0);
 }
 

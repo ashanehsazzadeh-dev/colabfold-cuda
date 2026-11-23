@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
         else if (!val("--c=").empty()) prm.c = std::stod(val("--c="));
         else if (!val("--degree=").empty()) prm.degree = std::stoi(val("--degree="));
         else if (!val("--skin=").empty()) prm.skin = std::stod(val("--skin="));
+        else if (!val("--skin-h=").empty()) prm.skinH = std::stod(val("--skin-h="));
         else if (!val("--col=").empty()) prm.colw = std::stod(val("--col="));
         else if (!val("--P=").empty()) prm.P = std::stoi(val("--P="));
         else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));

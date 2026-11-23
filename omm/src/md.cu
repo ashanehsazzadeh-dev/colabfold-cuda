@@ -5,7 +5,7 @@
 //   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft        (CUDA 12.4 or later: graph conditionals)
 //   omm/omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]
 //              [--graph=50] [--report=1000] [--tolerance=1e-5] [--check]
-//              [nonbonded: --skin=0.1 --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
+//              [nonbonded: --skin=0.05 --skin-h=0.15 --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
 //
 // --check: forces at the starting positions against OpenMM's (the export's references), and nothing else.
 // The list is rebuilt when an atom has moved past half the skin since the last rebuild (OpenMM's criterion: no pair
@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
         else if (!val("--tolerance=").empty()) tol = std::stod(val("--tolerance="));
         else if (a == "--check") check = true;
         else if (!val("--skin=").empty()) prm.skin = std::stod(val("--skin="));
+        else if (!val("--skin-h=").empty()) prm.skinH = std::stod(val("--skin-h="));
         else if (!val("--c=").empty()) prm.c = std::stod(val("--c="));
         else if (!val("--P=").empty()) prm.P = std::stoi(val("--P="));
         else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));
@@ -196,8 +197,8 @@ int main(int argc, char** argv) {
     CK(cudaMemcpyToSymbol(IC, &ic, sizeof ic));
     const int dof = 3 * n - (int)hs.ci.size() - 3;
     printf("%zu of %d exceptions along constraints (left out of the dynamics)\n", hxAll.size() - hxFree.size(), hs.nexc);
-    printf("%d atoms, %d bonds, %d angles, %d torsions, %zu constraints in %d clusters (%d waters by SETTLE), %d degrees of freedom; mesh %d^3, skin %.2f nm\n",
-           n, nB, nA, nT, hs.ci.size(), nCl, nWater, dof, nb.nf, prm.skin);
+    printf("%d atoms, %d bonds, %d angles, %d torsions, %zu constraints in %d clusters (%d waters by SETTLE), %d degrees of freedom; mesh %d^3, skin %.2f nm (hydrogens %.2f)\n",
+           n, nB, nA, nT, hs.ci.size(), nCl, nWater, dof, nb.nf, prm.skin, prm.skinH);
 
     cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int B = 256, gN = (n + B - 1) / B, gC = (nCl + B - 1) / B, gBd = (nBonded + B - 1) / B;
@@ -260,7 +261,7 @@ int main(int argc, char** argv) {
         nb.forces(false, st, true);
         nb.extra = nullptr;
         StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
-                    nb.sortRef, nb.driftBits};
+                    nb.sortRef, nb.driftBits, nb.halfSkin};
         stepUnits<<<(nU + 127) / 128, 128, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0));
