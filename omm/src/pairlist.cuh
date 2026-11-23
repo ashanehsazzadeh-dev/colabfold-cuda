@@ -28,6 +28,7 @@ namespace omm {
 
 constexpr int GS = OMM_GS;         // atoms a group (the exclusion byte holds up to 8)
 constexpr int LCAP = 1536;        // list entries a group (a fold past it fails loudly)
+constexpr int EXG = 16;           // (group, mask) pairs of exception partners a slot holds (slotExclusions)
 
 // column key: column id in the high 12 bits, z quantised in the low 20 (one 32-bit radix sort: half the passes of 64)
 __global__ void columnKeys(int n, const float4* pos, int ncol, float colw, unsigned* key, int* idx, int* colCount) {
@@ -105,7 +106,7 @@ constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups 
 __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const unsigned* driftBits, const unsigned* maxHz,
                            const float* sortZ, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
-                           const int* exStart, const int* exSlot, const int2* exRange, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half,
+                           const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half,
                            const int* when, unsigned long long* counter) {
     if (when && !*when) return;
     if (counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
@@ -201,8 +202,14 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
                 if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
                 int2 r = exRange[s];
                 if (r.y >= g * GS && r.x < (g + 1) * GS) {
-                    int o = slotAtom[s];
-                    for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = exSlot[k]; if (ps / GS == g) e |= 1u << (ps % GS); }
+                    const int4* eg = reinterpret_cast<const int4*>(exGroup + (size_t)s * EXG);
+#pragma unroll
+                    for (int t = 0; t < EXG / 2; t++) {
+                        int4 v = __ldg(eg + t);
+                        if (v.x == g) e |= (uint8_t)v.y;
+                        if (v.z == g) e |= (uint8_t)v.w;
+                        if (v.z < 0) break;
+                    }
                 }
                 im &= ~(uint32_t)e;
                 keep = im != 0;
@@ -220,11 +227,24 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
 
 // exception partners in slot numbers (per rebuild), and each slot's lowest and highest partner slot: a list build skips
 // the partner loop for a group no partner is in (it was a third of the build's stalls, in dependent loads)
-__global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot, int2* exRange) {
+// ...and each slot's partners as (group, mask) pairs - the group, and which of its 8 atoms are partners - at most EXG
+// of them: a list build asks "is j excluded with any of group g's atoms" with one look at j's few pairs instead of a
+// walk over its partners (the walk was 17% of the build's instructions, in dependent loads, on ApoA1's lipids)
+
+__global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot, int2* exRange,
+                               int2* exGroup, int* overflow) {
     int o = blockIdx.x * blockDim.x + threadIdx.x; if (o >= n) return;
-    int lo = 0x7fffffff, hi = -1;
-    for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = inv[exList[k]]; exSlot[k] = ps; lo = min(lo, ps); hi = max(hi, ps); }
-    exRange[inv[o]] = make_int2(lo, hi);
+    int lo = 0x7fffffff, hi = -1, ng = 0;
+    int2 grp[EXG];
+    for (int k = exStart[o]; k < exStart[o + 1]; k++) {
+        int ps = inv[exList[k]]; exSlot[k] = ps; lo = min(lo, ps); hi = max(hi, ps);
+        int gq = ps / GS, bit = 1 << (ps % GS), t = 0;
+        for (; t < ng; t++) if (grp[t].x == gq) { grp[t].y |= bit; break; }
+        if (t == ng) { if (ng == EXG) { atomicMax(overflow, 400000 + ng + 1); continue; } grp[ng++] = make_int2(gq, bit); }
+    }
+    const int s = inv[o];
+    exRange[s] = make_int2(lo, hi);
+    for (int t = 0; t < EXG; t++) exGroup[(size_t)s * EXG + t] = t < ng ? grp[t] : make_int2(-1, 0);
 }
 
 // The half list, transposed: lane l takes list entry l of each 32 and walks the group's 8 i atoms (read from shared

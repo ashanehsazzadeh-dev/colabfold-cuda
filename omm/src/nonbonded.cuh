@@ -86,7 +86,7 @@ struct Nonbonded {
     int *idx = nullptr, *order = nullptr, *inv = nullptr;
     unsigned *ckey = nullptr, *cskey = nullptr;
     int *colCount = nullptr, *colPad = nullptr, *colStart = nullptr, *colPadStart = nullptr, *colPadEnd = nullptr, *colCursor = nullptr;
-    unsigned* bkey = nullptr; int* border = nullptr; int* exSlot = nullptr; int2* exRange = nullptr;
+    unsigned* bkey = nullptr; int* border = nullptr; int* exSlot = nullptr; int2* exRange = nullptr; int2* exGroup = nullptr;
     float4* sortRef = nullptr; unsigned* driftBits = nullptr; unsigned* maxHz = nullptr; float* sortZ = nullptr;   // positions at the last re-sort; the largest drift since (float bits)
     int *slotAtom = nullptr, *list = nullptr, *llen = nullptr, *ovf = nullptr, *spov = nullptr, *moved = nullptr;
     uint8_t* lexcl = nullptr;
@@ -132,6 +132,7 @@ struct Nonbonded {
         for (int** q : {&colCount, &colPad, &colStart, &colPadStart, &colPadEnd, &colCursor}) CK(cudaMalloc(q, ncols * 4));
         CK(cudaMalloc(&bkey, n * 4)); CK(cudaMalloc(&border, n * 4));
         CK(cudaMalloc(&exSlot, std::max<size_t>(1, exL.size()) * 4)); CK(cudaMalloc(&exRange, maxSlots * sizeof(int2)));
+        CK(cudaMalloc(&exGroup, (size_t)maxSlots * EXG * sizeof(int2)));
         CK(cudaMalloc(&slotAtom, maxSlots * 4)); CK(cudaMalloc(&img, maxSlots * sizeof(int4)));
         CK(cudaMalloc(&spos, maxSlots * sizeof(float4))); CK(cudaMalloc(&slj, maxSlots * sizeof(float2))); CK(cudaMalloc(&fslot, maxSlots * sizeof(float4)));
         CK(cudaMalloc(&gbc, maxGroups * sizeof(float4))); CK(cudaMalloc(&gbh, maxGroups * sizeof(float4)));
@@ -193,9 +194,9 @@ struct Nonbonded {
         CK(cudaMemsetAsync(maxHz, 0, 4, st));
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, nullptr, maxHz, sortZ);
         CK(cudaMemsetAsync(driftBits, 0, 4, st)); recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, nullptr, nullptr);
-        slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange);
+        slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange, exGroup, ovf);
         buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, maxHz, sortZ, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, list, lexcl, llen, ovf, true, nullptr, nullptr);
+                                                                 exStart, exSlot, exRange, exGroup, list, lexcl, llen, ovf, true, nullptr, nullptr);
     }
     // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now (spos must be
     // current: after gather). `when`: a device flag - each kernel returns at once unless it is set (a graph conditional
@@ -204,7 +205,7 @@ struct Nonbonded {
         recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz);
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, when, maxHz, nullptr);
         buildLists<<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(maxGroups, ncol, colw, reach, driftBits, maxHz, sortZ, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
-                                                                 exStart, exSlot, exRange, list, lexcl, llen, ovf, true, when, counter);
+                                                                 exStart, exSlot, exRange, exGroup, list, lexcl, llen, ovf, true, when, counter);
     }
     void gather(const float4* posq, cudaStream_t st, float4* fsys = nullptr, int nsys = 0) {
         int m = std::max(std::max(maxSlots, nsys), nf * nf * nf);
@@ -258,6 +259,7 @@ struct Nonbonded {
     void checkFlags(const char* where) {
         int a = 0, b = 0;
         CK(cudaMemcpy(&a, ovf, 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&b, spov, 4, cudaMemcpyDeviceToHost));
+        if (a >= 400000) { fprintf(stderr, "omm (%s): an atom's exception partners span more than %d groups\n", where, EXG); exit(1); }
         if (a >= 200000) { fprintf(stderr, "omm (%s): a column holds %d atoms, past %d\n", where, a - 200000, COLMAX); exit(1); }
         if (a >= 100000) { fprintf(stderr, "omm (%s): a group has %d candidate groups, past %d\n", where, a - 100000, GCAP); exit(1); }
         if (a) { fprintf(stderr, "omm (%s): a group's list needs %d entries, past %d\n", where, a, LCAP); exit(1); }
