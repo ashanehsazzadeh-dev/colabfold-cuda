@@ -202,6 +202,39 @@ Speed, DHFR (A100, wall):
 ApoA1: **346 ns/day** (499 us a step). cuPotential: 1430 / 525. Under nsys the GPU is busy 79% of a DHFR step: ~40 us
 of launch and dependency gaps between ~25 graph nodes. Skin 0.08-0.2 nm: 760-846 ns/day before the last rows.
 
+## Toward cuPotential (2026-11-23, later)
+
+Same protocol (A100, NVT, 2 fs, HBonds, amber14/TIP3P, 0.9 nm), cuPotential re-measured in the same sitting:
+**DHFR 1461-1481 ns/day, ApoA1 521-523**; stock OpenMM 660 / 243.
+
+| change | DHFR ns/day | ApoA1 ns/day |
+|---|---:|---:|
+| (before this section) | 1021 | 346 |
+| early-exit relist kernels instead of CUDA graph conditionals (a conditional node cost ~11 us a step on the A100 whether its body ran or not: the frozen-position step with nothing but the two conditionals in it went 46 -> 24 us when they were removed) | 1318 | 366 |
+| bonded terms and exceptions: a thread a term writing slots numbered atom by atom, summed a warp at a time - no float atomics | 1355 | 388 |
+| the integration kernel without local memory: clusters are waters or stars, so every index is a compile-time constant (704 bytes of stack a thread before; 67 -> 40 us on ApoA1) | 1369 | 406 |
+| list search: a neighbouring column a lane, groups found by binary search on their z at the re-sort; exception partners as (group, mask) pairs | 1374 | 411 |
+| exceptions between constrained atoms left out of the dynamics (the constraint removes their force exactly; energy reports keep them) | 1374 | 420 |
+| window polynomial at degree 8; no integer division in the mesh's wraps | 1393 | 430 |
+| the pair kernel skips LJ where epsilon is zero (water hydrogens); single-precision SETTLE | 1424 | 442 |
+| **branch-free pair inner loop** (58 -> 50 us DHFR, 166 -> 155 ApoA1 alone) | **1465** | **446** |
+| list build: box pre-test, independent loads | **1485** | **448** |
+
+**DHFR is level with cuPotential (1485 against 1461-1481); ApoA1 is not (448 against 521).** On ApoA1 the GPU is
+~99% busy, so only less work counts. Summed kernel time a step: pair 155, list building ~73 (a relist ~250 us every
+~4.4 steps - phase 2, testing the candidates' atoms, is ~230 of it; 7.9M candidate atoms for 3.9M entries), spread 45,
+integration 40, bonded slots 27 + sums 27, FFT ~22, interpolation 16. Against cuPotential's (from its own profile):
+pair 175, list upkeep ~17, spread 27, integration ~36, bonded 35 + exceptions 18, transforms ~25, interpolation 28.
+The list upkeep is the gap.
+
+Measured and not taken: dynamic pruning (outer list at +0.3 nm, inner cut from it: a prune over the outer list costs
+about a pair-kernel pass - 56 us on DHFR - and at inner skins small enough to pay it runs every ~2 steps: 1054-1110
+ns/day); 16-atom groups (pair kernel 50 -> 75 us DHFR); a direct-DFT replacement for cuFFT (correct; 17 / 39 us against
+cuFFT's 18 / 22 - launch-bound either way); per-atom window records shared by spread and interpolation (the record
+kernel alone was 32 / 115 us); four lanes a constraint cluster in the integrator (139 us on ApoA1); the skin, 0.1-0.2 nm
+(flat: the rebuild cost grows as fast as its frequency falls); a smaller mesh (DHFR 22^3 is 4.15e-4, past cuPotential's
+3.9e-4, so 24^3 stays; ApoA1 36^3 is 4.3e-4 against its 3.6e-4).
+
 ## Next
 
 1. Time stock and cuPotential (NVT and NPT, DHFR and ApoA1) and profile where each spends a step.
