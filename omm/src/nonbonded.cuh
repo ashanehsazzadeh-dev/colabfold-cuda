@@ -12,6 +12,7 @@
 #include "shortrange.cuh"
 #include "pairlist.cuh"
 #include "mesh.cuh"
+constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
 #include <cub/cub.cuh>
 #include <cufft.h>
 #include <vector>
@@ -81,7 +82,8 @@ struct NonbondedParams {
 
 struct Nonbonded {
     NonbondedParams prm;
-    int n = 0, nexc = 0, ncol = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nf = 0, nspec = 0, Wsub = 0, margin = 0, nzs = 0;
+    int n = 0, nexc = 0, ncol = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nf = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
+    size_t tileBytes = 0;
     float colw = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr;   // a half skin an atom; by slot
     double L = 0, rc = 0, eSelf = 0, eBg = 0;
@@ -191,7 +193,13 @@ struct Nonbonded {
         CK(cudaMalloc(&grid, (size_t)nf * nf * nf * 4)); CK(cudaMalloc(&G, nspec * 4)); CK(cudaMalloc(&spec, nspec * sizeof(cufftComplex)));
         CK(cudaMemcpy(G, Gh.data(), nspec * 4, cudaMemcpyHostToDevice));
         if (cufftPlan3d(&fwd, nf, nf, nf, CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nf, nf, nf, CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
-        nzs = (nf + ZS - 1) / ZS;
+        // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
+        ngc = (ncol + SPREAD_CG - 1) / SPREAD_CG;
+        tileW = (int)std::ceil(SPREAD_CG * colw / (L / nf)) + p.P + 4;
+        tileBytes = (size_t)tileW * tileW * nf * 4;
+        if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (mesh %d, %d points across), past 160 KB\n", tileBytes, nf, tileW); exit(1); }
+        CK(cudaFuncSetAttribute(spreadTile<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
+        CK(cudaFuncSetAttribute(spreadTile<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
     }
 
     void rebuild(const float4* posq, cudaStream_t st) {
@@ -252,8 +260,8 @@ struct Nonbonded {
         CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
         // the mesh
         if (!cleared) CK(cudaMemsetAsync(grid, 0, (size_t)nf * nf * nf * 4, sMesh));
-        if (prm.P == 5) spreadDense<5><<<ncols * nzs, 256, 0, sMesh>>>(colPadStart, colPadEnd, spos, slotAtom, grid, spov);
-        else spreadDense<6><<<ncols * nzs, 256, 0, sMesh>>>(colPadStart, colPadEnd, spos, slotAtom, grid, spov);
+        if (prm.P == 5) spreadTile<5><<<ngc * ngc, 256, tileBytes, sMesh>>>(ncol, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
+        else spreadTile<6><<<ngc * ngc, 256, tileBytes, sMesh>>>(ncol, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
         cufftSetStream(fwd, sMesh); cufftSetStream(inv_, sMesh);
         cufftExecR2C(fwd, grid, spec);
         if (withEnergy) applyInfluence<true><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G, spec, energy);
@@ -286,8 +294,7 @@ struct Nonbonded {
         if (a >= 200000) { fprintf(stderr, "omm (%s): a column holds %d atoms, past %d\n", where, a - 200000, COLMAX); exit(1); }
         if (a >= 100000) { fprintf(stderr, "omm (%s): a group has %d candidate groups, past %d\n", where, a - 100000, GCAP); exit(1); }
         if (a) { fprintf(stderr, "omm (%s): a group's list needs %d entries, past %d\n", where, a, LCAP); exit(1); }
-        if (b >= 300000) { fprintf(stderr, "omm (%s): a spread slab is %d mesh points wide, past %d (atoms drifted too far from their column: re-sort more often)\n", where, b - 300000, WMAX); exit(1); }
-        if (b) { fprintf(stderr, "omm (%s): a spread slab stages %d atoms, past %d\n", where, b, SPMAX); exit(1); }
+        if (b >= 300000) { fprintf(stderr, "omm (%s): a spread tile is %d mesh points wide, past %d (atoms drifted too far from their column: re-sort more often)\n", where, b - 300000, tileW); exit(1); }
 
     }
 };
