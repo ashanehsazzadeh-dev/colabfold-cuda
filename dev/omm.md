@@ -448,3 +448,24 @@ After: DHFR omm+int 1503 ns/day (cuPotential with its own integrator 1449), JAC 
 50 ps, four seeds: stock -96072, plugin -96071, omm+int -96100 (stock's seeds span 221). Not covered: exceptions are
 taken at the minimum image whatever `exceptionsUsePeriodicBoundaryConditions` says (the same for any molecule shorter
 than half the box); one context with the force a process.
+
+## Cellulose and STMV, another pass (2026-11-23)
+
+Profiled under omm's integrator (GPU 99.6% busy on both) and omm-md: on STMV the plugin's step is omm-md's (3268 / 3258
+us), so the gap to cuPotential (~2984 us) is the engine's: the spread (~420 us in the step against its 140), the list
+(relists ~3.2 ms every ~12 steps, ~264 us a step, against its ~150) and the pair kernel (1724 / 1666).
+
+Taken: **the spread at four blocks an SM.** Nsight Compute on STMV: 324 us alone, 37.5% occupancy (three blocks: a
+32 KB tile and 9.2 KB of staging for 128 atoms). Not issue-bound after all - its main loop rewritten without the
+per-item divisions or the z-wrap test (90.6M -> 71.7M warp instructions) ran 322.8 us - and not atomic-bound either (the
+atomics replaced by plain read-modify-writes, wrong on purpose: 354 us). Staging 96 atoms a pass fits a fourth block:
+288 us (64 312, 80 300, 88 293, 104-112 288; the old loop at 96: 299). The step: STMV 3213 -> 3180 us, Cellulose
+1332 -> 1327, ApoA1 and DHFR unchanged; omm+int Cellulose 124.7 -> 125.6, STMV 53.3 -> 53.9 ns/day.
+
+Measured and not taken: the list's skins and cap re-swept under omm's integrator on Cellulose (0.07-0.11 / 0.12-0.18,
+cap 2048-4096: 124.1-125.2 ns/day, flat); overflow caps past 4096 (EXCAP raised to 32768: STMV 8192 / 16384 3200 / 3206
+us against 3183, the relists every 12.5 -> 16.7 steps; Cellulose 1326 / 1358 against 1328); the centre-of-mass sum
+block-reduced with one final block instead of every block's atomics on one address (46 us of kernel, nothing in the
+step - kept, as it is no slower). The relist's phase 2 (2.35 ms on STMV, SM-bound at 76%, 50% occupancy) stalls first on
+the candidate atoms' dependent gathers (36% of samples) and spends 37% of its instructions on the 8 distance tests: what
+is left there is a different list (cuPotential sorts and migrates every step and never rebuilds), not a tuning.

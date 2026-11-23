@@ -28,21 +28,36 @@ __global__ void ommInternal(int n, const int* atomIndex, int* internal) {
 // the System's CMMotionRemover inside a graph (a step at a time OpenMM's own runs it, from updateContextState): at the
 // start of a step whose number (the context's, ctxStep + the step's place in the run) is a multiple of the frequency, the
 // centre of mass's velocity taken out of every atom with mass - OpenMM's removal. The momentum summed here (a block's
-// warps in shared memory, then four atomics a block), the removal in ommIntegrate (before the forces in OpenMM, which do
+// warps in shared memory, the blocks' partials by the last block), the removal in ommIntegrate (before the forces in OpenMM, which do
 // not read velocities - so the same). mom[2]: one accumulates while the other is zeroed for the next removal.
-__global__ void ommMomentum(int n, const double4* velm, double4* mom, const long long* ctxStep, int offset, int freq) {
+__global__ void ommMomentum(int n, const double4* velm, double4* mom, double4* part, unsigned* ticket, const long long* ctxStep, int offset, int freq) {
     const long long t = *ctxStep + offset; if (t % freq) return;
-    double4* m = mom + ((t / freq) & 1);
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     double4 p = make_double4(0, 0, 0, 0);
     if (k < n) { const double4 v = velm[k]; if (v.w != 0) { const double ms = 1 / v.w; p = make_double4(ms * v.x, ms * v.y, ms * v.z, ms); } }
     for (int o = 16; o; o >>= 1) { p.x += __shfl_xor_sync(0xffffffffu, p.x, o); p.y += __shfl_xor_sync(0xffffffffu, p.y, o); p.z += __shfl_xor_sync(0xffffffffu, p.z, o); p.w += __shfl_xor_sync(0xffffffffu, p.w, o); }
-    __shared__ double4 w[8];
+    __shared__ double4 w[8]; __shared__ bool last;
     if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = p;
     __syncthreads();
+    // a block's sum into its partial; the last block to finish sums the partials (one address took every block's
+    // atomics before: 46 us a step on STMV)
     if (threadIdx.x == 0) {
         for (int j = 1; j < (int)(blockDim.x >> 5); j++) { p.x += w[j].x; p.y += w[j].y; p.z += w[j].z; p.w += w[j].w; }
-        if (p.w != 0) { atomicAdd(&m->x, p.x); atomicAdd(&m->y, p.y); atomicAdd(&m->z, p.z); atomicAdd(&m->w, p.w); }
+        part[blockIdx.x] = p; __threadfence();
+        last = atomicAdd(ticket, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    double4 q = make_double4(0, 0, 0, 0);
+    for (int j = threadIdx.x; j < (int)gridDim.x; j += blockDim.x) { const volatile double* r = (const volatile double*)(part + j); q.x += r[0]; q.y += r[1]; q.z += r[2]; q.w += r[3]; }
+    for (int o = 16; o; o >>= 1) { q.x += __shfl_xor_sync(0xffffffffu, q.x, o); q.y += __shfl_xor_sync(0xffffffffu, q.y, o); q.z += __shfl_xor_sync(0xffffffffu, q.z, o); q.w += __shfl_xor_sync(0xffffffffu, q.w, o); }
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = q;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int j = 1; j < (int)(blockDim.x >> 5); j++) { q.x += w[j].x; q.y += w[j].y; q.z += w[j].z; q.w += w[j].w; }
+        mom[(t / freq) & 1] = q; *ticket = 0;
     }
 }
 // the noise's step counter moved on past a run of steps (each step's own is the counter plus its place in the run)
@@ -147,7 +162,7 @@ private:
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu;
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true;
-    long long* ctxStep = nullptr; double4* mom = nullptr; Vec3 gBox[3];
+    long long* ctxStep = nullptr; double4 *mom = nullptr, *momPart = nullptr; unsigned* momTicket = nullptr; Vec3 gBox[3];
     omm::Cluster* units = nullptr; double* invm = nullptr; int* internal = nullptr; unsigned long long* stepCount = nullptr; double* ke = nullptr;
     cudaGraphExec_t graph = nullptr; const void *gPos = nullptr, *gForce = nullptr; cudaStream_t gs = nullptr; ComputeQueue gq;
 };
@@ -211,6 +226,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     CK(cudaMalloc(&units, nunits * sizeof(omm::Cluster))); CK(cudaMemcpy(units, hc.data(), nunits * sizeof(omm::Cluster), cudaMemcpyHostToDevice));
     CK(cudaMalloc(&invm, n * 8)); CK(cudaMemcpy(invm, wv.data(), n * 8, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&internal, n * 4)); CK(cudaMalloc(&stepCount, 8)); CK(cudaMemset(stepCount, 0, 8)); CK(cudaMalloc(&ke, 8)); CK(cudaMalloc(&ctxStep, 8)); CK(cudaMalloc(&mom, 2 * sizeof(double4))); CK(cudaMemset(mom, 0, 2 * sizeof(double4)));
+    CK(cudaMalloc(&momPart, ((n + 255) / 256) * sizeof(double4))); CK(cudaMalloc(&momTicket, 4)); CK(cudaMemset(momTicket, 0, 4));
     CK(cudaStreamCreate(&gs)); gq = std::make_shared<CudaQueue>((CUstream)gs);
     omm::IntegratorConsts ic{};
     const double dt = integ.getStepSize(), kB = 0.00831446261815324;
@@ -243,7 +259,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     if (!captured) context.updateContextState();
     else if (cmFreq) {
         double4* velm = (double4*)cu.getVelm().getDevicePointer();
-        ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, ctxStep, offset, cmFreq);
+        ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, momPart, momTicket, ctxStep, offset, cmFreq);
     }
     context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
     if (ommJoinPending) { CK(cudaStreamWaitEvent(st, ommForceDone, 0)); ommJoinPending = false; }   // (omm's force, beside OpenMM's: OmmForce.cu)

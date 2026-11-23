@@ -77,8 +77,8 @@ omm-md against cuPotential with its own integrator (its fastest configuration):
 | DHFR | 23,558 | 4 fs, H 1.5 amu | **3034** | 2875-2943 | |
 | JAC | 23,558 | 4 fs, H 1.5 amu | **3185** | 2818-2821 | |
 | ApoA1 | 92,224 | 4 fs, H 1.5 amu | **1054** | 1039-1048 | |
-| Cellulose (Amber20 suite) | 408,609 | 2 fs | 130.9 | **148.3** | 66.1 |
-| STMV (Amber20 suite) | 1,067,095 | 2 fs | 53.8 | **57.9** | 23.1 |
+| Cellulose (Amber20 suite) | 408,609 | 2 fs | 130.2 | **148.3** | 66.1 |
+| STMV (Amber20 suite) | 1,067,095 | 2 fs | 54.4 | **57.9** | 23.1 |
 
 The plugin inside OpenMM: under OpenMM's LangevinMiddleIntegrator against cuPotential's force under the same, and
 under omm's integrator against cuPotential's force with its own:
@@ -88,8 +88,8 @@ under omm's integrator against cuPotential's force with its own:
 | DHFR | 655 | **1104** | 1101 | **1503** | 1449 |
 | JAC | 684 | 1056 | **1095** | **1430** | 1386 |
 | ApoA1 | 242 | **439** | 390 | **528** | 526 |
-| Cellulose | 66.1 | **112.2** | 109.2 | 124.7 | **148.4** |
-| STMV | 23.1 | **45.5** | 41.8 | 53.3 | **57.9** |
+| Cellulose | 66.1 | **112.8** | 109.2 | 125.6 | **148.4** |
+| STMV | 23.1 | **45.9** | 41.8 | 53.9 | **57.9** |
 | DHFR, NPT (MonteCarloBarostat) | 543 | 721 | | | 1320 (its barostat) |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)

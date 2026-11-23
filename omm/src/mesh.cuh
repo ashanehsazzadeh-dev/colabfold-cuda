@@ -48,7 +48,8 @@ __device__ __forceinline__ int wrapIndex(int m, int k) { int n = MC.n[k]; m += m
 // tile ~12 us less of the step); its P^3 products are added into the tile in shared memory, a thread a (atom, x-y
 // line); the tile is added into the mesh once, z contiguous (coalesced). Atoms are staged SPCH at a time. Groups of 2 x 2
 // columns (fewer, bigger tiles) were 2 us slower a step, 3 x 3 slower still.
-constexpr int SPCH = 128;   // (256: 18 KB of staging a block, and two blocks an SM on STMV)
+constexpr int SPCH = 96;    // (128: 9.2 KB of staging, and three blocks an SM on STMV - four at 96, the spread 324 -> 288 us;
+                            // 64-80 slower, 104-112 the same)
 constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
 template <int P>
 __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
@@ -84,6 +85,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     const int zs = n | 1, bx = lo[0], by = lo[1], Wx = hi[0] - bx + P, Wy = hi[1] - by + P, cells = Wx * Wy * zs;
     if (Wx > TW || Wy > TW) { if (threadIdx.x == 0) atomicMax(overflow, 300000 + max(Wx, Wy)); return; }
     for (int i = threadIdx.x; i < cells; i += blockDim.x) reinterpret_cast<int*>(tile)[i] = 0;
+    const int per = blockDim.x / (P * P), lk = threadIdx.x / (P * P), lline = threadIdx.x - lk * (P * P), la = lline / P, lb = lline - la * P;
     for (int base = 0; base < total; base += SPCH) {
         if (threadIdx.x == 0) cnt = 0;
         __syncthreads();
@@ -94,19 +96,26 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
             windowAxis<P>(p.x, 0, mx, wx, d); windowAxis<P>(p.y, 1, my, wy, d); windowAxis<P>(p.z, 2, mz, wz, d);
             const int k = atomicAdd(&cnt, 1);
 #pragma unroll
-            for (int a = 0; a < P; a++) { sw[k][a] = p.w * wx[a]; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
-            sm[k][0] = mx - bx; sm[k][1] = my - by; sm[k][2] = mz;
+            for (int a = 0; a < P; a++) { sw[k][a] = p.w * wx[a] * TILE_FIX; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
+            sm[k][0] = mx - bx; sm[k][1] = my - by; sm[k][2] = mz < 0 ? mz + n : mz;
         }
         __syncthreads();
-        const int items = cnt * P * P;
-        for (int i = threadIdx.x; i < items; i += blockDim.x) {
-            const int k = i / (P * P), line = i - k * (P * P), a = line / P, b = line - a * P;
-            const float v = sw[k][a] * sw[k][P + b];
-            float* row = tile + ((sm[k][0] + a) * Wy + sm[k][1] + b) * zs;
-            int z = sm[k][2]; z += z < 0 ? n : 0;
+        // a thread a fixed line (a, b) of the window, over every per-th staged atom: no division an item, and an atom
+        // whose z points do not cross the mesh's top (all but P - 1 of every n) adds them with no wrap test (the loop was
+        // 70 instructions an item, 14 a mesh point: the spread was issue-bound)
+        if (lk < per)
+            for (int k = lk; k < cnt; k += per) {
+                const float v = sw[k][la] * sw[k][P + lb];
+                int* row = reinterpret_cast<int*>(tile) + ((sm[k][0] + la) * Wy + sm[k][1] + lb) * zs;
+                int z = sm[k][2];
+                if (z <= n - P) {
 #pragma unroll
-            for (int c = 0; c < P; c++) { atomicAdd(reinterpret_cast<int*>(row) + z, __float2int_rn(v * sw[k][2 * P + c] * TILE_FIX)); z = z + 1 == n ? 0 : z + 1; }
-        }
+                    for (int c = 0; c < P; c++) atomicAdd(row + z + c, __float2int_rn(v * sw[k][2 * P + c]));
+                } else {
+#pragma unroll
+                    for (int c = 0; c < P; c++) { atomicAdd(row + z, __float2int_rn(v * sw[k][2 * P + c])); z = z + 1 == n ? 0 : z + 1; }
+                }
+            }
         __syncthreads();
     }
     // a warp a line (z along the lanes): the line's mesh row found once, not divided out of every cell's index
