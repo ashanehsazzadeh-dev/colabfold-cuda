@@ -349,6 +349,9 @@ struct Nonbonded {
     // slot-order forces (fslot, zeroed here) and, with energy, the energy into this->energy (zeroed here; the constant
     // self and background terms are eSelf + eBg, on the host). Three branches run at once - the pair kernel on st, the
     // mesh and the exceptions each on a stream of their own - and join on st; all three add into fslot atomically.
+    // the exceptions a force evaluation takes: all of them, or the first nexcNow (a caller that ordered them so)
+    int nexcNow = -1;
+    int excNow() const { return nexcNow >= 0 ? nexcNow : nexc; }
     void forces(bool withEnergy, cudaStream_t st, bool cleared = false) {
         if (!cleared) CK(cudaMemsetAsync(fslot, 0, maxSlots * sizeof(float4), st));
         if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
@@ -367,7 +370,7 @@ struct Nonbonded {
         else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
         CK(cudaEventRecord(evMesh, sMesh));
         // the exceptions, and whatever the caller hangs on that stream (extra)
-        if (exceptionsHere) exceptionForces<<<(nexc + 255) / 256, 256, 0, sExc>>>(nexc, ei, ej, eprm, inv, spos, fslot, withEnergy ? energy : nullptr);
+        if (exceptionsHere) exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, spos, fslot, withEnergy ? energy : nullptr);
         if (extra) extra(sExc);
         CK(cudaEventRecord(evExc, sExc));
         // the pairs

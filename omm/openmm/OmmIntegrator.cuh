@@ -206,7 +206,9 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
                 // our stream - blocking, so ordered with the default stream's work - for the capture, and the graph runs there)
                 cu.setCurrentQueue(gq);
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
+                ommDynamicsOnly = true;   // (omm's force leaves out what the constraints take: OmmForce.cu)
                 try { for (int s = 0; s < K; s++) oneStep(context, integ, gs); } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
+                ommDynamicsOnly = false;
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
                 if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, 0) != cudaSuccess) {
