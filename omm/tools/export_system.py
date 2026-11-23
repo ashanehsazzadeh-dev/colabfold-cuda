@@ -17,6 +17,8 @@ then the rest of the system (omm-md reads it; nbtest stops before it):
   int32 ntorsion; ntorsion x (int32 i, j, k, l, periodicity; float64 phase rad, k kJ/mol)  E = k (1 + cos(n phi - phase))
   int32 nconstraint; nconstraint x (int32 i, j; float64 distance nm)
   float64 all_force[N][3], all_energy: every force together (the same PME, double, no dispersion correction)
+  float64 disp: the long-range dispersion correction's coefficient (kJ/mol nm^3: the correction is disp / V), OpenMM's at
+  the export (older files end before it: no correction)
 """
 import argparse, os, sys, struct
 import numpy as np
@@ -85,6 +87,12 @@ with open(a.out, 'wb') as f:
     st = c.getState(getForces=True, getEnergy=True)
     f.write(np.ascontiguousarray(st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole/u.nanometer), '<f8').tobytes())
     f.write(struct.pack('<d', st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)))
+    # the dispersion correction's coefficient: OpenMM's, from the nonbonded energy with it and without, at this box
+    nb.setUseDispersionCorrection(True)
+    cd = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName('CUDA'), {'Precision': 'double'}); cd.setPositions(positions)
+    Ed = cd.getState(getEnergy=True, groups={1}).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole); del cd
+    nb.setUseDispersionCorrection(False)
+    f.write(struct.pack('<d', (Ed - En) * box[0] * box[1] * box[2]))
     print(f'  {len(bonds)} bonds, {len(angles)} angles, {len(tors)} torsions, {len(cons)} constraints; all forces energy '
           f'{st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole):.2f} kJ/mol')
 print(f'{a.system}: {N} atoms, {E} exceptions ({(eqq != 0).sum()} with charge, {(ee != 0).sum()} with LJ), box {box} nm, '

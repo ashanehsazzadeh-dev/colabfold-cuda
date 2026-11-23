@@ -23,6 +23,7 @@ struct HostSystem {
     std::vector<int> ti, tj, tk, tl, tn; std::vector<double> tph, tkk;
     std::vector<int> ci, cj; std::vector<double> cd;
     std::vector<double> all_force; double all_energy = 0;
+    double disp = 0;                                   // the dispersion correction's coefficient (the correction: disp / V)
 
     static HostSystem load(const std::string& path) {
         FILE* f = fopen(path.c_str(), "rb");
@@ -53,6 +54,7 @@ struct HostSystem {
             rd(&m, 4, 1);
             for (int k = 0; k < m; k++) { int32_t ij[2]; double v; rd(ij, 4, 2); rd(&v, 8, 1); s.ci.push_back(ij[0]); s.cj.push_back(ij[1]); s.cd.push_back(v); }
             vec(s.all_force, 3 * (size_t)s.n); rd(&s.all_energy, 8, 1);
+            if (fread(&s.disp, 8, 1, f) != 1) s.disp = 0;   // (older exports end here: no dispersion correction)
         }
         fclose(f);
         return s;

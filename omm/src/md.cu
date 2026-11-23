@@ -354,7 +354,8 @@ int main(int argc, char** argv) {
         CK(cudaMemsetAsync(ke, 0, 8, st)); kinetic<<<gN, B, 0, st>>>(n, v, dmass, ke);
         CK(cudaStreamSynchronize(st)); nb.checkFlags("run");
         double en, eb, k; CK(cudaMemcpy(&en, nb.energy, 8, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&eb, bondedE, 8, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&k, ke, 8, cudaMemcpyDeviceToHost));
-        pe = en + nb.eSelf + nb.eBg + eb; temp = 2 * k / (dof * kB);
+        pe = en + nb.eSelf + nb.eBg + eb + hs.disp / (nb.box[0] * nb.box[1] * nb.box[2]); temp = 2 * k / (dof * kB);   // (+ the dispersion correction; the
+        // kinetic energy from the integrator's half-step velocities, as OpenMM reports its LangevinMiddleIntegrator's)
     };
     // warm up one report interval, then time the rest
     long long done = 0; double sumPE = 0, sumT = 0; int nrep = 0;
