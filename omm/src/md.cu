@@ -26,6 +26,7 @@ using namespace omm;
 
 int main(int argc, char** argv) {
     std::string sys_path; NonbondedParams prm;
+    bool autoSkin = true;   // the skins chosen by timing unless --skin or --skin-h is given
     long long steps = 10000; int K = 50, report = 1000; double dt = 0.002, T = 300, gamma = 1.0, tol = 1e-5; unsigned seed = 1; bool check = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -40,8 +41,8 @@ int main(int argc, char** argv) {
         else if (!val("--report=").empty()) report = std::stoi(val("--report="));
         else if (!val("--tolerance=").empty()) tol = std::stod(val("--tolerance="));
         else if (a == "--check") check = true;
-        else if (!val("--skin=").empty()) prm.skin = std::stod(val("--skin="));
-        else if (!val("--skin-h=").empty()) prm.skinH = std::stod(val("--skin-h="));
+        else if (!val("--skin=").empty()) { prm.skin = std::stod(val("--skin=")); autoSkin = false; }
+        else if (!val("--skin-h=").empty()) { prm.skinH = std::stod(val("--skin-h=")); autoSkin = false; }
         else if (!val("--c=").empty()) prm.c = std::stod(val("--c="));
         else if (!val("--P=").empty()) prm.P = std::stoi(val("--P="));
         else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));
@@ -246,7 +247,10 @@ int main(int argc, char** argv) {
     // clears the one the next step's integration will set)
     unsigned long long* nrebuild; CK(cudaMalloc(&nrebuild, 8)); CK(cudaMemset(nrebuild, 0, 8));
     int* flags; CK(cudaMalloc(&flags, 8)); CK(cudaMemset(flags, 0, 8));
-    cudaGraph_t g; cudaGraphExec_t ge;
+    cudaGraphExec_t ge = nullptr;
+    auto capture = [&]() {
+    if (ge) CK(cudaGraphExecDestroy(ge));
+    cudaGraph_t g;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     nb.rebuild(posq, st);
     for (int s = 0; s < K; s++) {
@@ -264,7 +268,31 @@ int main(int argc, char** argv) {
                     nb.sortRef, nb.driftBits, nb.halfSkin};
         stepUnits<<<(nU + 127) / 128, 128, 0, st>>>(sa);
     }
-    CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0));
+    CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));
+    };
+    capture();
+    // the skins, chosen by timing: the cost of a step is the pair kernel's (growing with the skin) and the list's rebuilds
+    // (fewer with it), and where they balance depends on the system and the time step - 0.05 / 0.15 nm on ApoA1 at 2 fs,
+    // 0.08 / 0.15 on STMV, 0.15 / 0.2 on ApoA1 at 4 fs. Each trial runs whole graphs for at least 0.15 s (and two), the
+    // first graph of a trial untimed.
+    if (autoSkin) {
+        auto trial = [&](double sk, double skH) {
+            nb.setSkins(hs, sk, skH); capture();
+            CK(cudaGraphLaunch(ge, st)); CK(cudaStreamSynchronize(st)); nb.checkFlags("skin trial");
+            auto a = std::chrono::steady_clock::now(); int runs = 0; double t = 0;
+            while (runs < 2 || t < 0.15) { CK(cudaGraphLaunch(ge, st)); CK(cudaStreamSynchronize(st)); runs++; t = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); }
+            nb.checkFlags("skin trial");
+            return t / (runs * K);
+        };
+        // a grid, not a coordinate search: the two interact (a coordinate search stopped at 0.07 / 0.077 on ApoA1 at 4 fs,
+        // 6% slower than the grid's 0.13 / 0.17)
+        double sk = 0, skH = 0, best = 1e30;
+        for (double a : {0.04, 0.06, 0.09, 0.13, 0.18, 0.25})
+            for (double b : {0.12, 0.17, 0.24, 0.32}) { double t = trial(a, b); if (t < best) { best = t; sk = a; skH = b; } }
+        nb.setSkins(hs, sk, skH); capture();
+        printf("skins by timing: %.3f nm (hydrogens %.3f), %.1f us a step in the trials\n", sk, skH, best * 1e6);
+        CK(cudaMemset(nrebuild, 0, 8));
+    }
     auto measure = [&](double& pe, double& temp) {
         forcesAll(true, bondedE);
         CK(cudaMemsetAsync(ke, 0, 8, st)); kinetic<<<gN, B, 0, st>>>(n, v, dmass, ke);

@@ -114,7 +114,7 @@ struct Nonbonded {
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
         for (int k = 0; k < 3; k++) box[k] = hs.box[k];     // rectangular (orthorhombic): the export refuses a triclinic box
-        for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(p.skin, p.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
+
         if (p.P != 5 && p.P != 6) { fprintf(stderr, "omm: the window takes 5 or 6 points, not %d\n", p.P); exit(1); }
         Prolate S(p.c, 48, p.degree);
         auto pg = S.pg();
@@ -140,11 +140,9 @@ struct Nonbonded {
         up(lj, hlj); up(eprm, heprm); up(ei, hs.ei); up(ej, hs.ej); up(exStart, exS); up(exList, exL);
 
         ncx = std::max(1, (int)(box[0] / p.colw)); ncy = std::max(1, (int)(box[1] / p.colw)); colwx = box[0] / ncx; colwy = box[1] / ncy;
-        reach = rc + std::max(p.skin, p.skinH); ncols = ncx * ncy;
-        // each atom's half skin: hydrogens (mass < 1.5, or every atom when the export has no masses) and the rest
-        halfSkinH.resize(n);
-        for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * ((hs.full && hs.mass[i] >= 1.5) ? p.skin : p.skinH));
-        CK(cudaMalloc(&halfSkin, n * 4)); CK(cudaMemcpy(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice));
+        ncols = ncx * ncy;
+        CK(cudaMalloc(&halfSkin, n * 4));
+        setSkins(hs, p.skin, p.skinH);
         if (ncols > 4096) { fprintf(stderr, "omm: %d columns, past the sort key's 12 bits\n", ncols); exit(1); }
         {   // the slots: every column padded to whole groups, and room for groups closed early at gaps (layoutColumns) - twice
             // what the starting positions need, and 8 groups more (the per-group grids are sized from it: n / 32 spare, or 64 groups, was 2-3 us
@@ -228,6 +226,17 @@ struct Nonbonded {
         CK(cudaFuncSetAttribute(spreadTile<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
     }
 
+    // the skins (heavy atoms, hydrogens): each atom's half skin and the searches' reach. Takes effect at the next rebuild;
+    // a captured graph holds the reach, so capture again after a change.
+    void setSkins(const HostSystem& hs, double skin, double skinH) {
+        prm.skin = skin; prm.skinH = skinH;
+        for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(skin, skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
+        reach = rc + std::max(skin, skinH);
+        // hydrogens (mass < 1.5, or every atom when the export has no masses) and the rest
+        halfSkinH.resize(n);
+        for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * ((hs.full && hs.mass[i] >= 1.5) ? skin : skinH));
+        CK(cudaMemcpy(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice));
+    }
     void rebuild(const float4* posq, cudaStream_t st) {
         CK(cudaMemsetAsync(colCount, 0, ncols * 4, st)); CK(cudaMemsetAsync(slotAtom, 0xff, maxSlots * 4, st));
         CK(cudaMemsetAsync(spos, 0, maxSlots * sizeof(float4), st)); CK(cudaMemsetAsync(slj, 0, maxSlots * sizeof(float2), st));
