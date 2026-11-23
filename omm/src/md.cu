@@ -192,8 +192,8 @@ int main(int argc, char** argv) {
     CK(cudaMemcpy(v, hv.data(), n * sizeof(double3), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dinvm, invm.data(), n * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dmass, hs.mass.data(), n * 8, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dq, hs.q.data(), n * 8, cudaMemcpyHostToDevice));
-    IntegratorConsts ic{}; ic.dt = dt; ic.a = std::exp(-gamma * dt); ic.kT = kB * T; ic.seed = seed; ic.tol = tol;
-    for (int k = 0; k < 3; k++) ic.L[k] = hs.box[k];
+    IntegratorConsts ic{}; ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = std::exp(-gamma * dt); ic.kT = kB * T; ic.seed = seed; ic.tol = tol;
+    for (int k = 0; k < 3; k++) { ic.L[k] = hs.box[k]; ic.invL[k] = 1 / hs.box[k]; }
     CK(cudaMemcpyToSymbol(IC, &ic, sizeof ic));
     const int dof = 3 * n - (int)hs.ci.size() - 3;
     printf("%zu of %d exceptions along constraints (left out of the dynamics)\n", hxAll.size() - hxFree.size(), hs.nexc);
@@ -254,12 +254,12 @@ int main(int argc, char** argv) {
         int* seen = flags + (s + 1) % 2;      // set by the step before
         int* mine = flags + s % 2;            // this step's integration sets it; cleared here first
         nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
-        if (s > 0) nb.relist(posq, st, seen, nrebuild);
+        if (s > 0) nb.beforePairs = [&](cudaStream_t s1) { nb.relist(posq, s1, seen, nrebuild); };
         nb.extra = [&](cudaStream_t s2) { const TermSet& T = tsDyn;
                                           termForces<false><<<(T.nTerms + 255) / 256, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
                                           sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.own, T.slot, f); };
         nb.forces(false, st, true);
-        nb.extra = nullptr;
+        nb.extra = nullptr; nb.beforePairs = nullptr;
         StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
                     nb.sortRef, nb.driftBits, nb.halfSkin};
         stepUnits<<<(nU + 127) / 128, 128, 0, st>>>(sa);

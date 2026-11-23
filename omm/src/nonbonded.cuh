@@ -102,6 +102,9 @@ struct Nonbonded {
     void* tmp = nullptr; size_t tmpb = 0;
     cudaStream_t sMesh = nullptr, sExc = nullptr; cudaEvent_t evFork = nullptr, evMesh = nullptr, evExc = nullptr;
     std::function<void(cudaStream_t)> extra;     // more work for the exception stream (omm-md: the bonded forces)
+    // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
+    // its kernels (or their early exits) overlap the mesh instead of holding it up
+    std::function<void(cudaStream_t)> beforePairs;
     bool exceptionsHere = true;                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
 
     void setup(const HostSystem& hs, const NonbondedParams& p) {
@@ -264,6 +267,7 @@ struct Nonbonded {
         if (extra) extra(sExc);
         CK(cudaEventRecord(evExc, sExc));
         // the pairs
+        if (beforePairs) beforePairs(st);
         pairs(withEnergy, st);
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
