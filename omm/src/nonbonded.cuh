@@ -89,7 +89,7 @@ struct Nonbonded {
     unsigned* bkey = nullptr; int* border = nullptr; int* exSlot = nullptr; int2* exRange = nullptr; int2* exGroup = nullptr;
     float4* sortRef = nullptr; unsigned* driftBits = nullptr; unsigned* maxHz = nullptr; float* sortZ = nullptr;   // positions at the last re-sort; the largest drift since (float bits)
     int *slotAtom = nullptr, *list = nullptr, *llen = nullptr, *ovf = nullptr, *spov = nullptr, *moved = nullptr;
-    uint8_t* lexcl = nullptr;
+    Mask* lexcl = nullptr;
     int4* img = nullptr; float4 *spos = nullptr, *fslot = nullptr, *gbc = nullptr, *gbh = nullptr, *ref = nullptr;
     float2* slj = nullptr;
     float *grid = nullptr, *G = nullptr; cufftComplex* spec = nullptr; cufftHandle fwd = 0, inv_ = 0;
@@ -136,7 +136,7 @@ struct Nonbonded {
         CK(cudaMalloc(&slotAtom, maxSlots * 4)); CK(cudaMalloc(&img, maxSlots * sizeof(int4)));
         CK(cudaMalloc(&spos, maxSlots * sizeof(float4))); CK(cudaMalloc(&slj, maxSlots * sizeof(float2))); CK(cudaMalloc(&fslot, maxSlots * sizeof(float4)));
         CK(cudaMalloc(&gbc, maxGroups * sizeof(float4))); CK(cudaMalloc(&gbh, maxGroups * sizeof(float4)));
-        CK(cudaMalloc(&list, (size_t)maxGroups * LCAP * 4)); CK(cudaMalloc(&lexcl, (size_t)maxGroups * LCAP)); CK(cudaMalloc(&llen, maxGroups * 4));
+        CK(cudaMalloc(&list, (size_t)maxGroups * LCAP * 4)); CK(cudaMalloc(&lexcl, (size_t)maxGroups * LCAP * sizeof(Mask))); CK(cudaMalloc(&llen, maxGroups * 4));
         CK(cudaMalloc(&ref, n * sizeof(float4))); CK(cudaMalloc(&sortRef, n * sizeof(float4))); CK(cudaMalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
         CK(cudaMalloc(&maxHz, 4)); CK(cudaMalloc(&sortZ, maxGroups * sizeof(float)));
         for (int** q : {&ovf, &spov, &moved}) { CK(cudaMalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }

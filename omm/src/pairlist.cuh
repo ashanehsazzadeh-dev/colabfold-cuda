@@ -26,7 +26,12 @@
 
 namespace omm {
 
-constexpr int GS = OMM_GS;         // atoms a group (the exclusion byte holds up to 8)
+constexpr int GS = OMM_GS;         // atoms a group
+#if OMM_GS > 8
+typedef uint16_t Mask;            // an entry's interact bits: one a group atom
+#else
+typedef uint8_t Mask;
+#endif
 constexpr int LCAP = 1536;        // list entries a group (a fold past it fails loudly)
 constexpr int EXG = 16;           // (group, mask) pairs of exception partners a slot holds (slotExclusions)
 
@@ -106,7 +111,7 @@ constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups 
 __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, float colw, float reach, const unsigned* driftBits, const unsigned* maxHz,
                            const float* sortZ, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
-                           const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, int* list, uint8_t* lexcl, int* llen, int* overflow, bool half,
+                           const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, int* list, Mask* lexcl, int* llen, int* overflow, bool half,
                            const int* when, unsigned long long* counter) {
     if (when && !*when) return;
     if (counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
@@ -179,35 +184,49 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
     }
     if (nc > GCAP) { if (l == 0) atomicMax(overflow, 100000 + nc); nc = GCAP; }
     __syncwarp();
+    // phase 2, software-pipelined: the next pass's atom (its slot, validity, position, exception range) is loaded before
+    // this pass is tested - the gathers were the build's latency (phase 2 was ~230 of ~260 us on ApoA1)
     int count = 0;
-    for (int k0 = 0; k0 < nc; k0 += 4) {
-        const int kq = k0 + (l >> 3);
-        int s = -1;
-        if (kq < nc) s = cand[wl][kq] * GS + (l & 7);
+    auto fetch = [&](int k0, int& s_, bool& ok_, float4& p_, int2& r_) {
+        const int kq = k0 + l / GS;
+        s_ = kq < nc ? cand[wl][kq] * GS + (l & (GS - 1)) : -1;
+        // three independent loads (not a chain: validity, then position, then range)
+        const int sc = s_ >= 0 ? s_ : 0;
+        const int at_ = __ldg(slotAtom + sc); p_ = __ldg(spos + sc); r_ = __ldg(exRange + sc);
+        ok_ = s_ >= 0 && at_ >= 0;
+    };
+    int sN; bool okN; float4 pN; int2 rN;
+    constexpr int GPP = 32 / GS;       // candidate groups a pass (a lane an atom)
+    fetch(0, sN, okN, pN, rN);
+    for (int k0 = 0; k0 < nc; k0 += GPP) {
+        const int s = sN; const bool ok = okN; float4 p = pN; const int2 r = rN;
+        if (k0 + GPP < nc) fetch(k0 + GPP, sN, okN, pN, rN);
         bool keep = false; uint32_t im = 0;
         int sx = 0, sy = 0, sz = 0;
-        if (s >= 0 && slotAtom[s] >= 0) {
-            float4 p = spos[s];
+        if (ok) {
             // j's image near the group, once; then 8 plain distance tests
             sx = -(int)rintf((p.x - c.x) * PC.invL[0]); sy = -(int)rintf((p.y - c.y) * PC.invL[1]); sz = -(int)rintf((p.z - c.z) * PC.invL[2]);
             p.x += sx * PC.L[0]; p.y += sy * PC.L[1]; p.z += sz * PC.L[2];
+            // first against the group's box (one test; about half the candidate atoms are out of reach of all 8)
+            const float bx_ = fmaxf(0.f, fabsf(p.x - c.x) - h.x), by_ = fmaxf(0.f, fabsf(p.y - c.y) - h.y), bz_ = fmaxf(0.f, fabsf(p.z - c.z) - h.z);
+            if (bx_ * bx_ + by_ * by_ + bz_ * bz_ < r2max) {
 #pragma unroll
-            for (int a = 0; a < GS; a++) {
-                float4 q = gp[wl][a];
-                float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
-                if (dx * dx + dy * dy + dz * dz < r2max) im |= 1u << a;
+                for (int a = 0; a < GS; a++) {
+                    float4 q = gp[wl][a];
+                    float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
+                    if (dx * dx + dy * dy + dz * dz < r2max) im |= 1u << a;
+                }
             }
             if (im) {
-                uint8_t e = 0;
+                uint32_t e = 0;
                 if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
-                int2 r = exRange[s];
                 if (r.y >= g * GS && r.x < (g + 1) * GS) {
                     const int4* eg = reinterpret_cast<const int4*>(exGroup + (size_t)s * EXG);
 #pragma unroll
                     for (int t = 0; t < EXG / 2; t++) {
                         int4 v = __ldg(eg + t);
-                        if (v.x == g) e |= (uint8_t)v.y;
-                        if (v.z == g) e |= (uint8_t)v.w;
+                        if (v.x == g) e |= (uint32_t)v.y;
+                        if (v.z == g) e |= (uint32_t)v.w;
                         if (v.z < 0) break;
                     }
                 }
@@ -218,7 +237,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int ngroups, int ncol, flo
         unsigned b = __ballot_sync(0xffffffffu, keep);
         if (keep) {
             int at = count + __popc(b & ((1u << l) - 1));
-            if (at < LCAP) { list[(size_t)g * LCAP + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * LCAP + at] = (uint8_t)im; }
+            if (at < LCAP) { list[(size_t)g * LCAP + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * LCAP + at] = (Mask)im; }
         }
         count += __popc(b);
     }
@@ -251,7 +270,7 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // memory, the same address in every lane: a broadcast). j's force stays in the lane; the 8 i forces accumulate in each
 // lane and are summed across the warp once at the end (24 values), instead of a reduction every step.
 template <bool ENERGY>
-__global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const uint8_t* lexcl, const int* llen,
+__global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
                                                     const float4* spos, const float2* slj, const int* slotAtom,
                                                     float4* force, double* energy) {
     __shared__ float4 shift[27];
@@ -270,7 +289,7 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
     if (g >= ngroups) return;
     const int len = min(llen[g], c0 + chunk);
     if (c0 >= len) return;
-    const int* L_ = list + (size_t)g * LCAP; const uint8_t* E_ = lexcl + (size_t)g * LCAP;
+    const int* L_ = list + (size_t)g * LCAP; const Mask* E_ = lexcl + (size_t)g * LCAP;
     float fi[GS][3];
 #pragma unroll
     for (int a = 0; a < GS; a++) fi[a][0] = fi[a][1] = fi[a][2] = 0;
