@@ -359,3 +359,18 @@ Also not taken: the list rebuilt in the background on a low-priority stream, joi
 bound, the forces wrong on purpose: STMV 3196 -> 3256 us - the GPU has no idle capacity to hide 3 ms of build in); a water
 kernel by oxygen index beside the rest, no cluster record to load (STMV -25 us, DHFR +3.6); 4-point windows with the mesh
 oversampled (numpy against OpenMM on DHFR: best 5.1e-4 at oversampling 2, c1 10.7 - short of cuPotential's 3.9e-4).
+
+## The OpenMM plugin, NPT, validation (2026-11-23, later still)
+
+`omm/openmm`: OmmNonbondedForce replaces a NonbondedForce on OpenMM's CUDA platform (see omm/README.md). Each evaluation
+is one of two CUDA graphs on OpenMM's stream (launched kernel by kernel the host was a quarter of a DHFR step: 783 -> 1020
+ns/day); OpenMM's positions come in and the half-skin check runs in one pass, and the slot forces go straight into
+OpenMM's fixed-point buffer (1020 -> 1050). Box changes go through Nonbonded::setBox on the stream, with the box's
+constants (and the column widths, which were kernel arguments) read at run time, so a barostat's move keeps the graphs
+and the list: DHFR NPT 618 -> 753 ns/day, density 1023.0 against stock's 1022.7 kg/m^3 over 1 ns.
+
+The validation found two things in omm-md, neither in the forces: single-precision SETTLE and velocity constraints lost
+energy every step (-1240 to -1580 kJ/mol/ns on DHFR without a thermostat, at 1 fs worse per ns, so not integration
+error), fixed in double at no cost; and the reported potential left out the dispersion correction (-2157 kJ/mol on DHFR:
+the exports carry OpenMM's coefficient now). OpenMM reports a LangevinMiddleIntegrator's kinetic energy from its half-step
+velocities, as omm-md does, so NVE is compared with LangevinMiddle at zero friction in every arm.

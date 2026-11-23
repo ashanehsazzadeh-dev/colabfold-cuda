@@ -1,21 +1,104 @@
 # omm
 
-OpenMM's nonbonded forces on CUDA, as open source: electrostatics and Lennard-Jones for molecular dynamics, meant
-to plug into OpenMM in place of its `NonbondedForce` and to run faster than both stock OpenMM and NVIDIA's
-[cuPotential](https://github.com/NVIDIA/cuPotential) (whose OpenMM plugin is Apache-2.0 but whose compute core,
-`libcupo.so`, is a proprietary binary).
+Molecular dynamics on CUDA, open source: OpenMM's physics (amber/CHARMM-style force fields, PME-class electrostatics,
+Lennard-Jones, bonded terms, constraints, a Langevin thermostat) with its nonbonded forces computed by ESP - Ewald
+summation with prolate spheroidal windows (Liang, Lu, Barnett, Greengard, Jiang,
+[arXiv:2505.09727](https://arxiv.org/abs/2505.09727)), the method NVIDIA's [cuPotential](https://docs.nvidia.com/cuda/cupotential)
+builds its default splitting on. cuPotential's compute core is a closed binary; this is the whole thing, readable.
 
-**Not built yet.** What is here is the reference the CUDA kernels will be held to:
+Two ways to use it:
 
-- `ref/prolate.py` - the prolate spheroidal wave function psi_0^c, the split of 1/r into a short-range part (zero
-  past the cutoff) and a smooth long-range part, and that part's Fourier transform
-- `ref/esp.py` - ESP electrostatics in numpy (spread the charges onto a mesh with a prolate window, FFT, scale,
-  inverse FFT, interpolate forces with the window's derivative; the short-range pairs; the self term), and an
-  exact Ewald sum to check it against
-- `ref/check_prolate.py`, `ref/check_esp.py` - the split, and ESP against exact Ewald
-- `bench_openmm.py` - stock OpenMM against cuPotential on OpenMM's own benchmark systems (DHFR, ApoA1): force
-  error against a tight PME reference, and ns/day
+- **`omm/openmm`: an OpenMM plugin.** `OmmNonbondedForce` replaces a `NonbondedForce` (PME, a rectangular box) on
+  OpenMM's CUDA platform; integrators, constraints, barostats and every other force stay OpenMM's.
+- **`omm-md`: a standalone NVT engine** - the force, the bonded terms, SETTLE/SHAKE constraints and LangevinMiddle
+  dynamics in one CUDA graph a few tens of steps long - on a system exported from OpenMM.
 
-The method is ESP, Ewald summation with prolates (Liang, Lu, Barnett, Greengard, Jiang,
-[arXiv:2505.09727](https://arxiv.org/abs/2505.09727)), which cuPotential's default "C2 Prolate" splitting is built
-on. Development notes: [`dev/omm.md`](../dev/omm.md).
+## The OpenMM plugin
+
+```
+ENV=$CONDA_PREFIX CUDA=/usr/local/cuda omm/openmm/build.sh      # needs OpenMM's CUDA headers (conda's openmm has them)
+```
+
+```python
+import openmm, sys
+sys.path.insert(0, 'omm/openmm'); import omm_openmm
+i, nb = next((i, f) for i, f in enumerate(system.getForces()) if isinstance(f, openmm.NonbondedForce))
+system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
+# ... make the Context on the CUDA platform as usual; MonteCarloBarostat, LangevinMiddleIntegrator etc. work unchanged
+```
+
+`omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
+system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Limits: PME or Ewald,
+no switching function, no parameter offsets, a rectangular box, one GPU, one such force per process.
+
+## omm-md
+
+```
+C=/usr/local/cuda; $C/bin/nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft
+python omm/tools/export_system.py --system=dhfr --out=dhfr.ommsys       # (or jac, apoa1, cellulose, stmv: tools/systems.py)
+omm/omm-md --system=dhfr.ommsys --steps=100000 [--dt=0.002] [--check]
+```
+
+`--check` compares the forces with OpenMM's (the export carries them) and runs the dynamics until the list hands on
+atoms past their half skins, comparing that step's forces with a fresh list's. The list's skins and overflow cap are
+chosen by timing at the start unless given (`--skin`, `--skin-h`, `--overflow`).
+
+## Speed
+
+A100-SXM4-40GB, mixed precision, HBonds, 0.9 nm cutoff, 300 K; each pair timed alternately in one sitting; ns/day.
+OpenMM 8.4, cuPotential 1.0 (`nv_openmm_plugin`).
+
+omm-md against cuPotential with its own integrator (its fastest configuration):
+
+| system | atoms | step | omm-md | cuPotential | stock OpenMM |
+|---|---:|---|---:|---:|---:|
+| DHFR (amber14, TIP3P) | 23,558 | 2 fs | **1693** | 1446-1481 | 655 |
+| JAC (Amber20 suite) | 23,558 | 2 fs | **1727** | 1380-1448 | 685 |
+| ApoA1 | 92,224 | 2 fs | **564** | 523-530 | 242 |
+| DHFR | 23,558 | 4 fs, H 1.5 amu | **3034** | 2875-2943 | |
+| JAC | 23,558 | 4 fs, H 1.5 amu | **3185** | 2818-2821 | |
+| ApoA1 | 92,224 | 4 fs, H 1.5 amu | **1054** | 1039-1048 | |
+| Cellulose (Amber20 suite) | 408,609 | 2 fs | 130.9 | **148.3** | 66.1 |
+| STMV (Amber20 suite) | 1,067,095 | 2 fs | 53.8 | **57.9** | 23.1 |
+
+The plugin inside OpenMM, with OpenMM's LangevinMiddleIntegrator, against cuPotential's force under the same integrator
+and with its own:
+
+| system | stock OpenMM | omm plugin | cuPotential force | cuPotential + its integrator |
+|---|---:|---:|---:|---:|
+| DHFR | 655 | 1046 | **1111** | 1476 |
+| JAC | 685 | 997 | **1088** | 1391 |
+| ApoA1 | 242 | **405** | 389 | 523 |
+| Cellulose | 66.1 | 108.6 | **109.2** | 148.4 |
+| STMV | 23.1 | **44.3** | 41.7 | 57.9 |
+| DHFR, NPT (MonteCarloBarostat) | 540 | 753 | | 1275 (its barostat) |
+
+omm-md is slower than cuPotential on the two largest systems: there the list's rebuilds (the fastest of a million
+atoms passes its half skin every few steps) and the charge spread (125 mesh points an atom at this accuracy, to
+cuPotential's 64) cost more than its other kernels save. Inside OpenMM most of cuPotential's lead is its integrator.
+
+## Accuracy and validation
+
+Forces against OpenMM's PME at a 1e-6 tolerance in double precision (relative RMS, all forces):
+
+| | DHFR | JAC | ApoA1 | Cellulose | STMV |
+|---|---:|---:|---:|---:|---:|
+| omm | 3.1e-4 | 3.1e-4 | 2.9e-4 | 3.6e-4 | 3.5e-4 |
+| cuPotential | 3.9e-4 | | 3.6e-4 | 4.2e-4 | |
+| stock OpenMM (its default 5e-4) | | | | 5.7e-4 | |
+
+(Cellulose's reference is at 1e-5 and STMV's at 3e-5: OpenMM's PME in double breaks below those.) Dynamics on DHFR at
+2 fs against stock OpenMM (`tools/validate.py`): energy drift without a thermostat over 500 ps omm-md +50, the plugin
+-152, stock -137 kJ/mol/ns; mean potential energy over 200 ps at 300 K -298385, -298290, -298250 (+-35); density over
+1 ns at 1 bar (the plugin under OpenMM's barostat) 1023.0 against 1022.7 kg/m^3.
+
+## Layout
+
+- `src/` - the engine: `nonbonded.cuh` (pair list, mesh, exceptions), `pairlist.cuh`, `mesh.cuh`, `bonded.cuh`,
+  `integrate.cuh`, and the drivers `md.cu` (omm-md) and `nbtest.cu`
+- `openmm/` - the plugin (`OmmForce.h`, `OmmForce.cu`, `build.sh`, `omm_openmm.py`) and its tests
+- `ref/` - the numpy reference (the prolate split, ESP, exact Ewald) and the checkers holding the CUDA code to it
+- `tools/` - `systems.py` (the benchmark systems), `export_system.py`, `validate.py`
+- `bench_openmm.py` - stock OpenMM, cuPotential and the plugin on the same systems
+
+Development log, with every measurement and what did not work: [`dev/omm.md`](../dev/omm.md).
