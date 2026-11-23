@@ -319,7 +319,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
 // flags[2]; past EXCAP it raises the rebuild flag, flags[0]); for one step they are taken out of the pair kernel (the sign
 // of their slj.x flipped: their charge and LJ read as zero there) and their pairs computed here directly, a warp an atom,
 // from the columns. Every pair without such an atom still meets the list's condition. A step that relists has none.
-constexpr int EXCAP = 1024;   // the most overflow atoms a step can hold (the cap in use, chosen by timing, is at most this)
+constexpr int EXCAP = 4096;   // the most overflow atoms a step can hold (the cap in use, chosen by timing, is at most this)
 __global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* slj) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x, count = flags[1];
     if (flags[0] || count > cap || t >= count) return;

@@ -316,7 +316,7 @@ int main(int argc, char** argv) {
         // 6% slower than the grid's 0.13 / 0.17) - and with them the overflow cap: carrying atoms past their half skin pays
         // on a million atoms and costs on 23,000, where relisting at once is cheaper
         double sk = 0, skH = 0, best = 1e30; int cap = 0;
-        for (int c : {0, 128, EXCAP})
+        for (int c : {0, 128, 1024, EXCAP})
             for (double a : {0.04, 0.07, 0.11, 0.17})
                 for (double b : {0.12, 0.17, 0.24}) { nb.ovCap = c; double t = trial(a, b); if (t < best) { best = t; sk = a; skH = b; cap = c; } }
         nb.ovCap = cap;
