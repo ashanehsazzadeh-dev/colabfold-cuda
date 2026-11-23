@@ -105,6 +105,8 @@ __global__ void __launch_bounds__(LBT) lbUpdate(LbDev L) {
         }
         __syncthreads();
         if (threadIdx.x == 0) {
+            // (the entries with t or u = 0 read here are block 0's to rewrite below, possibly mid-write: every one of them is
+            // overwritten from this pass's sums before use)
             double SY[LBM][LBM], YY[LBM][LBM], sg[LBM], yg[LBM], ys[LBM], al[LBM], c[LBM];   // (by t; unrolled: registers)
             #pragma unroll
             for (int t = 0; t < LBM; t++) {

@@ -10,12 +10,16 @@ excluded residues, max_outer_iterations 3. Needs openmm and pdbfixer beside alph
 installed package's - ColabFold's fork converts the tolerance per A (100 kJ/mol/nm) where AlphaFold's own code, every
 release and its main, minimizes at 2.39 kcal/mol = 10 (kJ/mol/nm since its 2025-09-02 unit fix).
 """
-import argparse, json, time
+import argparse, json, os, time
 import sys
 import numpy as np
 ap0 = argparse.ArgumentParser(add_help=False); ap0.add_argument('--deepmind-relax', default=None)
 pre, _ = ap0.parse_known_args()
 if pre.deepmind_relax:
+    # (a directory without DeepMind's files would leave the installed package's - ColabFold's fork - in use, silently)
+    for f in ('relax.py', 'amber_minimize.py', 'cleanup.py', 'utils.py'):
+        if not os.path.isfile(os.path.join(pre.deepmind_relax, f)):
+            sys.exit(f'--deepmind-relax={pre.deepmind_relax}: no {f} there')
     import alphafold.relax
     alphafold.relax.__path__.insert(0, pre.deepmind_relax)
 from alphafold.common import protein

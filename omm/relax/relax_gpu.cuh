@@ -2,8 +2,8 @@
 // the hydrogens' force field for the cleaning. Nonbonded: every pair, no cutoff (amber99sb in vacuum, as AlphaFold's
 // relax runs it), over 32 x 32 tiles (rxTiles), in float relative to each 32-atom block's origin, accumulated in
 // double; a pair the exceptions replace is skipped by a mask over the 128 atoms after the lower one (the exceptions of
-// a protein's atoms in residue order lie within ~35 of each other; one further - a disulfide's - is taken out exactly
-// in double). The exceptions, bonded terms, restraints and the minimizer's constraint springs: one kernel, a thread a
+// a protein's atoms in residue order lie within ~35 of each other; one further - a disulfide's - is taken out again
+// by rxPairs in double, leaving the float pair's rounding: ~1e-3 kJ/mol, ~1 kJ/mol/nm on the two sulfurs). The exceptions, bonded terms, restraints and the minimizer's constraint springs: one kernel, a thread a
 // term, in double (rxTerms), on a branch of the evaluation's graph beside the pairs.
 #pragma once
 #include "relax.h"
@@ -241,7 +241,7 @@ struct GpuEval {
     void copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) { RCK(cudaMemcpyAsync(dst, src, bytes, kind, st)); RCK(cudaStreamSynchronize(st)); }
     template <typename T> T* up(const std::vector<T>& v) { T* d = alloc<T>(v.size()); if (!v.empty()) copy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice); return d; }
     void init(int atoms) {
-        n = atoms; RCK(cudaStreamCreate(&st)); RCK(cudaStreamCreate(&st2));
+        n = atoms; RCK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)); RCK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));   // (no tie to the legacy default stream: another thread's work there cannot touch a capture)
         RCK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming)); RCK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
         x = alloc<double>(3 * n); f = alloc<double>(3 * n); energy = alloc<double>(1); xf = alloc<float4>(n); org = alloc<double>(3 * ((n + 31) / 32)); box = alloc<float4>((n + 31) / 32);
         RCK(cudaMallocHost(&hx, (6 * n + 1) * 8)); hf = hx + 3 * n;

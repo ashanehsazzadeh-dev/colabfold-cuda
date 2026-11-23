@@ -35,7 +35,7 @@ hydrogen tilt is unseeded - so the bar is its own spread. On cf-af2 predictions:
 | | 6MRR | 1BRS (2 chains) | 1TIM | 5CAJ | BPTI (3 disulfides) |
 |---|---:|---:|---:|---:|---:|
 | heavy atoms from AlphaFold's relaxed | 0.022 A | 0.028 | 0.024 | 0.024 | 0.041 |
-| two AlphaFold runs from each other | 0.031-0.045 | | | 0.026-0.041 | |
+| AlphaFold's runs from that one | 0.031-0.045 | | | 0.026-0.076 | |
 | final energy, kcal/mol | -2054.9 | -5256.9 | -4619.5 | -6081.3 | -1113.6 |
 | AlphaFold's | -2048.3, -2054.3, -2054.9 | -5241.1 | -4629.6 | -6069.6, -6086.3, -6087.6 | -1128.7 |
 | passes, violations left (AlphaFold's) | 1, 0 (1, 0) | 1, 0 (1, 0) | 1, 0 (1, 0) | 1, 0 (1, 0) | 1, 0 (1, 0) |
@@ -43,8 +43,9 @@ hydrogen tilt is unseeded - so the bar is its own spread. On cf-af2 predictions:
 | time, `omm-relax` (CUDA start-up included) | 0.18 s | 0.25 s | 0.26 s | 0.35 s | 0.17 s |
 | AlphaFold's time (CPU) | 6.4 s | 10.2 s | 11.5 s | 15.2 s | 6.0 s |
 
-(5CAJ lands in either of two minima, on both sides: -6063.8 and -6081.3 here on different runs, AlphaFold's runs
--6069.6 and -6086.3/-6087.6; heavy atoms 0.041 and 0.024 A from AlphaFold's.)
+(5CAJ's minimizations spread on both sides. Eight runs each of one prediction: here -6083 kcal/mol at 0.022-0.024 A
+from AlphaFold's relaxed (five) or -6048 at 0.061-0.062 (three); AlphaFold's own eight -6059 to -6092, 0.046-0.076 A
+from that same relaxed structure.)
 
 At ColabFold's looser tolerance the same holds against its fork (heavy atoms 0.057-0.11 A where its runs differ by
 0.08-0.14). An 816-residue prediction that does not relax clean takes all three passes on both sides (violations left:
@@ -87,7 +88,7 @@ interned, ~1-14 ms), the OXT's soft minimization (a few atoms), the final SHAKE 
 evaluation inside the minimizer costs 82 us at 1,170 atoms and 206 us at 7,516, everything included; the
 stiffening passes of OpenMM's constraint scheme set how many there are (250-1,600 a relax on the targets above).
 The run is not bit-reproducible: forces are summed by atomics, and the hydrogens' capped minimization amplifies the
-last bits (structures 0.003-0.014 A apart run to run, inside AlphaFold's own spread).
+last bits (three runs of one input, one seed: heavy atoms 0.001-0.006 A apart, inside AlphaFold's own spread).
 
 ## Files
 

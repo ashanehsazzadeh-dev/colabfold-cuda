@@ -568,4 +568,14 @@ In order of what it bought:
   stream (cf-af2 builds with a per-thread default stream). Two --multi lanes, six relaxed jobs: all clean.
 
 Not bit-reproducible run to run (atomics; the hydrogens' 50-iteration minimization amplifies the last bits): structures
-0.003-0.014 A apart, against DeepMind's own 0.026-0.045.
+0.001-0.006 A apart (three runs each of 6MRR, 1TIM, 5CAJ, one seed), against DeepMind's own 0.026-0.045.
+
+Double-checked the same day: the hydrogens' GPU terms against the committed host formula (energy 1e-8, forces 6e-7 on
+three structures); the masked minimizer against host liblbfgs (same status and evaluations, <= 2e-4 A after 50
+iterations, fixed atoms unmoved); a tolerance-0 run to line-search failure (same status, 0.002 A); amber energies with
+disulfides and two chains (1e-6). An independent review of lbfgs_gpu.cuh and relax_gpu.cuh found no bug; its two
+notes taken (the relax's streams non-blocking; the far exceptions' comment, which overstated "exact"). 5CAJ minimizes
+into two basins here (-6083 at 0.023 A from DeepMind's relaxed, -6048 at 0.061, 5:3 over eight runs - the committed
+binary alike); DeepMind's own eight spread -6059..-6092, 0.046-0.076 A - wider than the three runs the README had.
+af2_reference.py fell back to the installed ColabFold fork when --deepmind-relax named a directory without
+DeepMind's files (it produced -5800 and 0.11 A, a different relax); it refuses now.
