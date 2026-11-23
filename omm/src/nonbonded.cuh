@@ -16,6 +16,7 @@ constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
 #include <cub/cub.cuh>
 #include <cufft.h>
 #include <vector>
+#include <memory>
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -82,10 +83,27 @@ struct NonbondedParams {
     int nf = 0;           // mesh points along every axis (0: along each, ceil(c L_k / (pi rc)) rounded up to 2,3,5,7-smooth)
 };
 
+// the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) h^6 / (W_x W_y W_z)^2 / V (k = 0: zero), the
+// split's transform by its quadrature (qa: weights times psi / mass, then qx: nodes), w1 the window's per axis
+__global__ void influence(int nx, int ny, int nz, double Lx, double Ly, double Lz, double rc, double h6V, const double* quad, int nq,
+                          const double* w1, float* G) {
+    const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
+    const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
+    const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
+    const double kx = fx / Lx, ky = fy / Ly, kz = z / Lz, k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz);
+    if (k2 == 0) { G[i] = 0.f; return; }
+    const double kr = sqrt(k2) * rc; double ch = 0;
+    for (int q = 0; q < nq; q++) ch += quad[q] * cos(kr * quad[nq + q]);
+    const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
+    G[i] = (float)(138.935456 * 4 * M_PI / k2 * ch * h6V / (Wk * Wk));
+}
+
 struct Nonbonded {
     NonbondedParams prm;
     int lb1 = 0, lb2 = 0; int* work = nullptr; bool fetch = false;   // the list kernels' grids (as many blocks as the device holds) and their group counters
-    int nm[3] = {0, 0, 0}; size_t ngrid = 0;   // mesh points along each axis, and in all
+    int nm[3] = {0, 0, 0}; size_t ngrid = 0;
+    std::unique_ptr<Prolate> winP, splitP;       // the window and the split (setBox recomputes the influence function from them)
+    double* dQuad = nullptr; double* dW1 = nullptr; int nquad = 0; double qsum = 0;   // mesh points along each axis, and in all
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
@@ -189,39 +207,33 @@ struct Nonbonded {
         cub::DeviceScan::ExclusiveSum(nullptr, t2, colCount, colStart, ncols);
         tmpb = std::max(t1, t2); CK(cudaMalloc(&tmp, tmpb));
 
-        // the mesh: along each axis, about c L_k / (pi rc) points (the same spacing whatever the box's shape)
+        // the mesh: along each axis, about c L_k / (pi rc) points (the same spacing whatever the box's shape); fixed from
+        // here on - a box that changes (a barostat) rescales the spacing, setBox
         auto smooth = [](int v) { for (int q : {2, 3, 5, 7}) while (v % q == 0) v /= q; return v == 1; };
         for (int k = 0; k < 3; k++) {
             nm[k] = p.nf;
             if (nm[k] == 0) { nm[k] = (int)std::ceil(p.c * box[k] / (M_PI * rc)); while (!smooth(nm[k])) nm[k]++; }
         }
         ngrid = (size_t)nm[0] * nm[1] * nm[2];
-        Prolate W(p.c1, 48, NWIN - 1);
-        MeshConsts mc{}; mc.P = p.P;
-        double hk[3];
-        for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.n[k] = nm[k]; mc.h[k] = hk[k]; mc.inv_h[k] = nm[k] / box[k]; mc.two_over_Ph[k] = 2 / (p.P * hk[k]); }
-        for (int j = 0; j < NWIN; j++) { mc.win[j] = W.a[j]; if (j) mc.dwin[j - 1] = j * W.a[j]; }
-        CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc));
-        const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
-        std::vector<float> Gh(nspec);
-        const double kc = 138.935456, V = box[0] * box[1] * box[2];
-        std::vector<double> w1[3];
-        for (int k = 0; k < 3; k++) {
-            w1[k].resize(nm[k]);
-            for (int m = 0; m < nm[k]; m++) { int f = m <= nm[k] / 2 ? m : m - nm[k]; w1[k][m] = (p.P * hk[k] / 2) * W.mass * W.chihat(2 * M_PI * std::abs(f) / box[k] * p.P * hk[k] / 2); }
+        winP = std::make_unique<Prolate>(p.c1, 48, NWIN - 1); splitP = std::make_unique<Prolate>(p.c, 48, p.degree);
+        {   // the window's polynomial and the point counts (the spacings: setBox)
+            MeshConsts mc{}; mc.P = p.P;
+            for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
+            for (int j = 0; j < NWIN; j++) { mc.win[j] = winP->a[j]; if (j) mc.dwin[j - 1] = j * winP->a[j]; }
+            CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc));
         }
-        const double h6 = std::pow(hk[0] * hk[1] * hk[2], 2);
-        for (int x = 0; x < nm[0]; x++) for (int y = 0; y < nm[1]; y++) for (int z = 0; z < nh; z++) {
-            int fx = x <= nm[0] / 2 ? x : x - nm[0], fy = y <= nm[1] / 2 ? y : y - nm[1];
-            double kx = fx / box[0], ky = fy / box[1], kz = z / box[2];
-            double k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz), Wk = w1[0][x] * w1[1][y] * w1[2][z];
-            Gh[((size_t)x * nm[1] + y) * nh + z] = k2 == 0 ? 0.f : (float)(kc * 4 * M_PI / k2 * S.chihat(std::sqrt(k2) * rc) * h6 / (Wk * Wk) / V);
+        const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
+        {   // the split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i): its quadrature on the device
+            std::vector<double> qa(splitP->gx.size()), qx(splitP->gx.size());
+            for (size_t i = 0; i < qa.size(); i++) { qa[i] = splitP->gw[i] * splitP->psi(splitP->gx[i]) / splitP->mass; qx[i] = splitP->gx[i]; }
+            nquad = (int)qa.size();
+            CK(cudaMalloc(&dQuad, 2 * nquad * sizeof(double))); CK(cudaMemcpy(dQuad, qa.data(), nquad * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dQuad + nquad, qx.data(), nquad * 8, cudaMemcpyHostToDevice));
+            CK(cudaMalloc(&dW1, (size_t)(nm[0] + nm[1] + nm[2]) * sizeof(double)));
         }
         double qs = 0, q2 = 0; for (double v : hs.q) { qs += v; q2 += v * v; }
-        eSelf = -kc * S.chi(0) / rc * q2;
-        eBg = -kc * qs * qs / (2 * V) * 2 * M_PI * rc * rc * S.x2();
+        qsum = qs;
+        eSelf = -138.935456 * S.chi(0) / rc * q2;
         CK(cudaMalloc(&grid, ngrid * 4)); CK(cudaMalloc(&G, nspec * 4)); CK(cudaMalloc(&spec, nspec * sizeof(cufftComplex)));
-        CK(cudaMemcpy(G, Gh.data(), nspec * 4, cudaMemcpyHostToDevice));
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
         {
             int dev = 0, sms = 0, o1 = 0, o2 = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
@@ -233,13 +245,14 @@ struct Nonbonded {
         }
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
-        tileW = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + p.P + 3;
+        tileW = (int)std::ceil(SPREAD_CG * std::max(colwx * nm[0] / box[0], colwy * nm[1] / box[1])) + p.P + 3;
         tileBytes = (size_t)tileW * tileW * (nm[2] | 1) * 4;
         if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB\n", tileBytes, nm[2], tileW); exit(1); }
         for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
         }
+        setBox(box);
     }
 
     // the skins (heavy atoms, hydrogens): each atom's half skin and the searches' reach. Takes effect at the next rebuild;
@@ -252,6 +265,30 @@ struct Nonbonded {
         halfSkinH.resize(n);
         for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * ((hs.full && hs.mass[i] >= 1.5) ? skin : skinH));
         CK(cudaMemcpy(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice));
+    }
+    // a new box (rectangular; the mesh's point counts and the columns' counts stay, their spacings follow): the constants,
+    // the influence function (on the device: a 48-point quadrature a wavevector) and the background term. The lists and
+    // slots are the old box's - rebuild before the next forces.
+    void setBox(const double* b) {
+        for (int k = 0; k < 3; k++) box[k] = b[k];
+        for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
+        float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
+        CK(cudaMemcpyToSymbol(PC, L, sizeof L, offsetof(PairConsts, L))); CK(cudaMemcpyToSymbol(PC, invL, sizeof invL, offsetof(PairConsts, invL)));
+        colwx = box[0] / ncx; colwy = box[1] / ncy;
+        double hk[3];
+        MeshConsts mc{}; CK(cudaMemcpyFromSymbol(&mc, MC, sizeof mc));
+        for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = hk[k]; mc.inv_h[k] = nm[k] / box[k]; mc.two_over_Ph[k] = 2 / (prm.P * hk[k]); }
+        CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc));
+        const int tw = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + prm.P + 3;
+        if (tw > tileW) { fprintf(stderr, "omm: the box changed shape too far for the spread tile (%d points across, room for %d)\n", tw, tileW); exit(1); }
+        std::vector<double> w1; w1.reserve(nm[0] + nm[1] + nm[2]);
+        for (int k = 0; k < 3; k++)
+            for (int m = 0; m < nm[k]; m++) { int f = m <= nm[k] / 2 ? m : m - nm[k]; w1.push_back((prm.P * hk[k] / 2) * winP->mass * winP->chihat(2 * M_PI * std::abs(f) / box[k] * prm.P * hk[k] / 2)); }
+        CK(cudaMemcpy(dW1, w1.data(), w1.size() * 8, cudaMemcpyHostToDevice));
+        const double V = box[0] * box[1] * box[2];
+        influence<<<(nspec + 255) / 256, 256>>>(nm[0], nm[1], nm[2], box[0], box[1], box[2], rc, std::pow(hk[0] * hk[1] * hk[2], 2) / V, dQuad, nquad, dW1, G);
+        CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+        eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
     }
     void rebuild(const float4* posq, cudaStream_t st) {
         CK(cudaMemsetAsync(colCount, 0, ncols * 4, st)); CK(cudaMemsetAsync(slotAtom, 0xff, maxSlots * 4, st));

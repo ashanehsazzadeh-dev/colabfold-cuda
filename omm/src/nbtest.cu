@@ -19,7 +19,7 @@ __global__ void toPosq(int n, const double* pos, const double* q, float4* posq) 
 }
 
 int main(int argc, char** argv) {
-    std::string sys_path, out; NonbondedParams prm; bool shortOnly = false; int reps = 200;
+    std::string sys_path, out; NonbondedParams prm; bool shortOnly = false; int reps = 200; double scale = 1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&](const char* k) { size_t m = strlen(k); return a.compare(0, m, k) == 0 ? a.substr(m) : std::string(); };
@@ -35,12 +35,18 @@ int main(int argc, char** argv) {
         else if (a == "--short") shortOnly = true;
         else if (!val("--out=").empty()) out = val("--out=");
         else if (!val("--reps=").empty()) reps = std::stoi(val("--reps="));
+        else if (!val("--scale=").empty()) scale = std::stod(val("--scale="));
         else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
     }
     if (sys_path.empty()) { fprintf(stderr, "--system=<file.ommsys> is required\n"); return 1; }
     HostSystem hs = HostSystem::load(sys_path);
     const int n = hs.n;
     Nonbonded nb; nb.setup(hs, prm);
+    if (scale != 1) {   // --scale: the box and the positions scaled after setup (the engine's setBox: a barostat's move)
+        double b[3]; for (int k = 0; k < 3; k++) b[k] = hs.box[k] * scale;
+        for (double& x : hs.pos) x *= scale;
+        nb.setBox(b);
+    }
     double *dpos, *dq; float4 *posq, *f;
     CK(cudaMalloc(&dpos, 3 * n * 8)); CK(cudaMalloc(&dq, n * 8)); CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&f, n * sizeof(float4)));
     CK(cudaMemcpy(dpos, hs.pos.data(), 3 * n * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dq, hs.q.data(), n * 8, cudaMemcpyHostToDevice));
