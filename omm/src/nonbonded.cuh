@@ -207,7 +207,7 @@ struct Nonbonded {
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
         tileW = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + p.P + 4;
-        tileBytes = (size_t)tileW * tileW * nm[2] * 4;
+        tileBytes = (size_t)tileW * tileW * (nm[2] | 1) * 4;
         if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB\n", tileBytes, nm[2], tileW); exit(1); }
         CK(cudaFuncSetAttribute(spreadTile<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
         CK(cudaFuncSetAttribute(spreadTile<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));

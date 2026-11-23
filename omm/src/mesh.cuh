@@ -53,7 +53,8 @@ constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a ce
 template <int P>
 __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
                                                   const float4* spos, const int* slotAtom, float* grid, int* overflow) {
-    extern __shared__ float tile[];                       // TW x TW x n, [x][y][z]
+    extern __shared__ float tile[];                       // TW x TW x zs, [x][y][z]: rows zs = n | 1 long (odd: an even
+                                                          // row put an atom's 25 lines in 2 banks at n = 80, 4 at 40)
     __shared__ float sw[SPCH][3 * P]; __shared__ int sm[SPCH][3];
     __shared__ int lo[2], hi[2], cnt;
     const int n = MC.n[2], ngy = (ncy + cg - 1) / cg, gx = blockIdx.x / ngy, gy = blockIdx.x % ngy;
@@ -80,7 +81,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     if ((threadIdx.x & 31) == 0) { atomicMin(&lo[0], l0); atomicMax(&hi[0], h0); atomicMin(&lo[1], l1); atomicMax(&hi[1], h1); }
     __syncthreads();
     if (hi[0] < lo[0]) return;                            // no charged atom
-    const int bx = lo[0], by = lo[1], Wx = hi[0] - bx + P, Wy = hi[1] - by + P, cells = Wx * Wy * n;
+    const int zs = n | 1, bx = lo[0], by = lo[1], Wx = hi[0] - bx + P, Wy = hi[1] - by + P, cells = Wx * Wy * zs;
     if (Wx > TW || Wy > TW) { if (threadIdx.x == 0) atomicMax(overflow, 300000 + max(Wx, Wy)); return; }
     for (int i = threadIdx.x; i < cells; i += blockDim.x) reinterpret_cast<int*>(tile)[i] = 0;
     for (int base = 0; base < total; base += SPCH) {
@@ -101,7 +102,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         for (int i = threadIdx.x; i < items; i += blockDim.x) {
             const int k = i / (P * P), line = i - k * (P * P), a = line / P, b = line - a * P;
             const float v = sw[k][a] * sw[k][P + b];
-            float* row = tile + ((sm[k][0] + a) * Wy + sm[k][1] + b) * n;
+            float* row = tile + ((sm[k][0] + a) * Wy + sm[k][1] + b) * zs;
             int z = sm[k][2]; z += z < 0 ? n : 0;
 #pragma unroll
             for (int c = 0; c < P; c++) { atomicAdd(reinterpret_cast<int*>(row) + z, __float2int_rn(v * sw[k][2 * P + c] * TILE_FIX)); z = z + 1 == n ? 0 : z + 1; }
@@ -111,7 +112,8 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     for (int i = threadIdx.x; i < cells; i += blockDim.x) {
         const int vi = reinterpret_cast<const int*>(tile)[i]; if (vi == 0) continue;
         const float v = vi * (1.f / TILE_FIX);
-        const int line = i / n, lz = i - line * n, lx = line / Wy, ly = line - lx * Wy;
+        const int line = i / zs, lz = i - line * zs, lx = line / Wy, ly = line - lx * Wy;
+        if (lz >= n) continue;
         atomicAdd(grid + ((size_t)wrapIndex(bx + lx, 0) * MC.n[1] + wrapIndex(by + ly, 1)) * n + lz, v);
     }
 }
