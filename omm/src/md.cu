@@ -90,6 +90,8 @@ int main(int argc, char** argv) {
     for (auto& t : ha) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), 0);
     for (auto& t : ht) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), take(t.l));
     for (auto& t : hx_) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
+    std::vector<int> owner(nSlots); for (int i = 0; i < n; i++) for (int k = tStart[i]; k < tStart[i + 1]; k++) owner[k] = i;
+    int* dOwn; CK(cudaMalloc(&dOwn, std::max(1, nSlots) * 4)); CK(cudaMemcpy(dOwn, owner.data(), nSlots * 4, cudaMemcpyHostToDevice));
     int* dTS; int4* dTL; ExceptionTerm* dX; float4* dSlot;
     CK(cudaMalloc(&dTS, (n + 1) * 4)); CK(cudaMalloc(&dTL, std::max(1, nTerms) * sizeof(int4))); CK(cudaMalloc(&dX, std::max(1, hs.nexc) * sizeof(ExceptionTerm)));
     CK(cudaMalloc(&dSlot, std::max(1, nSlots) * sizeof(float4)));
@@ -180,7 +182,7 @@ int main(int argc, char** argv) {
         nb.forces(withEnergy, st);
         if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); termForces<true><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, bondedE); }
         else termForces<false><<<gTm, 256, 0, st>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
-        sumSlots<<<gN, B, 0, st>>>(n, dTS, dSlot, f);
+        sumSlotsWarp<<<(n + 127) / 128, 128, 0, st>>>(n, dTS, dOwn, dSlot, f);
         nb.addForces(f, st);
     };
     double* bondedE; CK(cudaMalloc(&bondedE, 8));
@@ -226,7 +228,7 @@ int main(int argc, char** argv) {
         nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
         if (s > 0) nb.relist(posq, st, seen, nrebuild);
         nb.extra = [&](cudaStream_t s2) { termForces<false><<<gTm, 256, 0, s2>>>(TB, dB, dA, dT, dX, dTL, posq, dSlot, nullptr);
-                                          sumSlots<<<gN, B, 0, s2>>>(n, dTS, dSlot, f); };
+                                          sumSlotsWarp<<<(n + 127) / 128, 128, 0, s2>>>(n, dTS, dOwn, dSlot, f); };
         nb.forces(false, st, true);
         nb.extra = nullptr;
         StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,

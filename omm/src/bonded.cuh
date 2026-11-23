@@ -145,6 +145,34 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         if ((threadIdx.x & 31) == 0) atomicAdd(energy, (double)e);
     }
 }
+// a warp 32 consecutive atoms: their slots (contiguous) read in passes of 32 by the warp - coalesced - and summed by a
+// segmented shuffle reduction keyed on each slot's atom; the last lane of each run adds into the atom's shared sum
+// (runs in one pass are distinct atoms: no conflict). A thread an atom walking its own slots was 45 us on ApoA1.
+__global__ void sumSlotsWarp(int n, const int* start, const int* owner, const float4* slot, float4* f) {
+    __shared__ float acc[4][32][3];
+    const int wl = threadIdx.x >> 5, l = threadIdx.x & 31, a0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 32;
+    acc[wl][l][0] = acc[wl][l][1] = acc[wl][l][2] = 0.f;
+    __syncwarp();
+    if (a0 >= n) return;
+    const int s0 = start[a0], s1 = start[min(n, a0 + 32)];
+    for (int b = s0; b < s1; b += 32) {
+        int k = b + l; bool in = k < s1;
+        float4 g = in ? slot[k] : make_float4(0.f, 0.f, 0.f, 0.f);
+        int o = in ? owner[k] : -1;
+        float x = g.x, y = g.y, z = g.z;
+        // inclusive segmented scan towards higher lanes: lane l adds lane l-d if both belong to one atom
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float xs = __shfl_up_sync(0xffffffffu, x, d), ys = __shfl_up_sync(0xffffffffu, y, d), zs = __shfl_up_sync(0xffffffffu, z, d);
+            int os = __shfl_up_sync(0xffffffffu, o, d);
+            if (l >= d && os == o) { x += xs; y += ys; z += zs; }
+        }
+        int on = __shfl_down_sync(0xffffffffu, o, 1);
+        if (in && (l == 31 || on != o)) { int t = o - a0; acc[wl][t][0] += x; acc[wl][t][1] += y; acc[wl][t][2] += z; }
+        __syncwarp();
+    }
+    if (a0 + l < n) f[a0 + l] = make_float4(acc[wl][l][0], acc[wl][l][1], acc[wl][l][2], 0.f);
+}
 __global__ void sumSlots(int n, const int* start, const float4* slot, float4* f) {
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
     float x = 0.f, y = 0.f, z = 0.f;
