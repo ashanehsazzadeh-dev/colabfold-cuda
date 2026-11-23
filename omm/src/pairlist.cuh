@@ -288,28 +288,28 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
         float gx = 0, gy = 0, gz = 0;
 #pragma unroll
         for (int a = 0; a < GS; a++) {
-            if (!((ex >> a) & 1u)) continue;                   // not within reach, or an exception (nearly uniform: sorted)
-            float4 pi = ip[wl][a];
-            float dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
-            float r2 = dx * dx + dy * dy + dz * dz;
-            if (r2 < PC.rc2) {
-                float2 li = il[wl][a];
-                float ir = rsqrtf(r2), ir2 = ir * ir, u = r2 * PC.inv_rc * PC.inv_rc;
-                float qq = pi.w * pj.w;
-                float dpg = horner<NPG - 1>(PC.dpg, u);
-                float fr = qq * (ir * ir2 + dpg * PC.two_inv_rc3);
-                if (ENERGY) e += qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc);
-                // Lennard-Jones only where both atoms have it: a water hydrogen (TIP3P) has none, so with one as the group's
-                // atom every lane skips this together
-                const float ep = li.y * lj.y;
-                if (ep != 0.f) {
-                    float sg = li.x + lj.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
-                    if (ENERGY) e += 4.f * ep * (sr6 * sr6 - sr6);
-                    fr += 24.f * ep * (2.f * sr6 * sr6 - sr6) * ir2;
-                }
-                fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
-                gx += fr * dx; gy += fr * dy; gz += fr * dz;
+            // branch-free: every lane computes all 8 (the expensive path ran whenever any lane needed it - nearly always -
+            // and the branch kept the compiler from interleaving the 8 independent computations); an out-of-range or
+            // excluded pair is a zero factor. The branch left is uniform: does the group's atom have LJ at all
+            const float4 pi = ip[wl][a];
+            const float dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
+            const float r2 = dx * dx + dy * dy + dz * dz;
+            const bool on = ((ex >> a) & 1u) && r2 < PC.rc2;
+            const float rs = on ? r2 : PC.rc2;                 // a safe argument where off
+            const float ir = rsqrtf(rs), ir2 = ir * ir, u = rs * PC.inv_rc * PC.inv_rc;
+            const float qq = on ? pi.w * pj.w : 0.f;
+            const float dpg = horner<NPG - 1>(PC.dpg, u);
+            float fr = qq * (ir * ir2 + dpg * PC.two_inv_rc3);
+            if (ENERGY) e += qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc);
+            const float2 li = il[wl][a];
+            if (li.y != 0.f) {                                 // uniform: the group's atom has LJ (not a water hydrogen)
+                const float ep = on ? li.y * lj.y : 0.f;
+                const float sg = li.x + lj.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
+                if (ENERGY) e += 4.f * ep * (sr6 * sr6 - sr6);
+                fr += 24.f * ep * (2.f * sr6 * sr6 - sr6) * ir2;
             }
+            fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
+            gx += fr * dx; gy += fr * dy; gz += fr * dz;
         }
         if (gx != 0.f || gy != 0.f || gz != 0.f) { atomicAdd(&force[sj].x, -gx); atomicAdd(&force[sj].y, -gy); atomicAdd(&force[sj].z, -gz); }
     }
