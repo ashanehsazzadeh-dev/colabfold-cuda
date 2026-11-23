@@ -320,6 +320,15 @@ int main(int argc, char** argv) {
             for (double a : {0.04, 0.07, 0.11, 0.17})
                 for (double b : {0.12, 0.17, 0.24}) { nb.ovCap = c; double t = trial(a, b); if (t < best) { best = t; sk = a; skH = b; cap = c; } }
         nb.ovCap = cap;
+        // then the skins refined around the best, at its cap (the grid's steps are ~1.5x)
+        {
+            const double a0 = sk, b0 = skH;
+            for (double fa : {0.8, 1.0, 1.25})
+                for (double fb : {0.8, 1.0, 1.25}) {
+                    if (fa == 1.0 && fb == 1.0) continue;
+                    double t = trial(a0 * fa, b0 * fb); if (t < best) { best = t; sk = a0 * fa; skH = b0 * fb; }
+                }
+        }
         nb.setSkins(hs, sk, skH); capture();
         printf("skins by timing: %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step in the trials\n", sk, skH, nb.ovCap, best * 1e6);
         CK(cudaMemset(nrebuild, 0, 8));
