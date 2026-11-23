@@ -1,7 +1,7 @@
 // omm's nonbonded kernels on an exported system: forces written for the numpy reference to check, kernels timed.
 //
 //   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu
-//   omm/nbtest --system=<file.ommsys> [--c=9.99] [--degree=7] [--skin=0] [--col=0.35] [--out=<forces.bin>] [--reps=200]
+//   omm/nbtest --system=<file.ommsys> [--c=9.99] [--degree=7] [--skin=0] [--col=0.45] [--chunk=<entries a warp>] [--out=<forces.bin>] [--reps=200]
 //
 // --out writes int32 n, then the short-range forces (pairs + exceptions) as float64 n*3 in the system's atom order,
 // then that energy as float64.
@@ -18,7 +18,7 @@
 using namespace omm;
 
 int main(int argc, char** argv) {
-    std::string sys_path, out; double c = 9.99, skin = 0.0, colw_ = 0.35; int degree = 7, reps = 200;
+    std::string sys_path, out; double c = 9.99, skin = 0.0, colw_ = 0.45; const bool half = true; int chunk = LCAP; int degree = 7, reps = 200;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&](const char* k) { size_t n = strlen(k); return a.compare(0, n, k) == 0 ? a.substr(n) : std::string(); };
@@ -26,6 +26,7 @@ int main(int argc, char** argv) {
         else if (!val("--c=").empty()) c = std::stod(val("--c="));
         else if (!val("--degree=").empty()) degree = std::stoi(val("--degree="));
         else if (!val("--skin=").empty()) skin = std::stod(val("--skin="));
+        else if (!val("--chunk=").empty()) chunk = std::stoi(val("--chunk="));
         else if (!val("--col=").empty()) colw_ = std::stod(val("--col="));
         else if (!val("--out=").empty()) out = val("--out=");
         else if (!val("--reps=").empty()) reps = std::stoi(val("--reps="));
@@ -82,7 +83,7 @@ int main(int argc, char** argv) {
     const int ncol = std::max(1, (int)(hs.box[0] / colw_)); const float colw = hs.box[0] / ncol, reach = hs.cutoff + skin;
     const int ncols = ncol * ncol;
     // slots: at most n + 7 a column
-    const int maxSlots = n + 7 * ncols, maxGroups = maxSlots / GS;
+    const int maxSlots = n + (GS - 1) * ncols, maxGroups = maxSlots / GS;
     unsigned long long *ckey, *cskey; int *colCount, *colPad, *colStart, *colPadStart, *colPadEnd, *slotAtom, *list, *llen, *ovf;
     float4 *gbc, *gbh, *sposv; float2* sljv; uint8_t* lexcl;
     CK(cudaMalloc(&ckey, n * 8)); CK(cudaMalloc(&cskey, n * 8));
@@ -109,7 +110,7 @@ int main(int argc, char** argv) {
         placeSlots<<<(n + 255) / 256, 256>>>(n, cskey, order, colStart, colPadStart, pos, lj, sposv, sljv, inv, slotAtom);
         groupBoxes<<<(maxGroups + 127) / 128, 128>>>(maxGroups, sposv, slotAtom, gbc, gbh);
         buildLists<<<(maxGroups * 32 + 127) / 128, 128>>>(maxGroups, ncol, colw, reach, gbc, gbh, colPadStart, colPadEnd, sposv, slotAtom, inv,
-                                                          exStart, exList, list, lexcl, llen, ovf);
+                                                          exStart, exList, list, lexcl, llen, ovf, half);
     };
     build(); CK(cudaDeviceSynchronize()); CK(cudaGetLastError());
     CK(cudaEventRecord(t0)); for (int r = 0; r < 20; r++) build(); CK(cudaEventRecord(t1)); float tlist = ms() / 20;
@@ -120,10 +121,12 @@ int main(int argc, char** argv) {
     printf("%d atoms, %d columns of %.3f nm, %d groups, list %lld entries (mean %.0f, max %d; %.1f M slot evaluations), rebuild %.1f us\n",
            n, ncols, colw, ng, tot, (double)tot / ng, mx, tot * GS / 1e6, tlist * 1e3);
 
+    const int nchunk = (LCAP + chunk - 1) / chunk;
     // ---- forces
     auto run = [&]() {
         CK(cudaMemsetAsync(energy, 0, 8));
-        groupForces<true><<<(maxGroups * 32 + 127) / 128, 128>>>(maxGroups, list, lexcl, llen, sposv, sljv, slotAtom, forcev, energy);
+        CK(cudaMemsetAsync(forcev, 0, maxSlots * sizeof(float4)));
+        groupForcesT<true><<<(maxGroups * nchunk * 32 + 127) / 128, 128>>>(maxGroups, nchunk, chunk, list, lexcl, llen, sposv, sljv, slotAtom, forcev, energy);
         exceptionForces<<<(hs.nexc + 255) / 256, 256>>>(hs.nexc, ei, ej, eprm, inv, sposv, forcev, energy);
     };
     run(); CK(cudaDeviceSynchronize()); CK(cudaGetLastError());
@@ -139,13 +142,15 @@ int main(int argc, char** argv) {
         fwrite(F.data(), 8, F.size(), f); fwrite(&en, 8, 1, f); fclose(f);
     }
     CK(cudaEventRecord(t0));
-    for (int r = 0; r < reps; r++) groupForces<false><<<(maxGroups * 32 + 127) / 128, 128>>>(maxGroups, list, lexcl, llen, sposv, sljv, slotAtom, forcev, energy);
+    for (int r = 0; r < reps; r++)
+        groupForcesT<false><<<(maxGroups * nchunk * 32 + 127) / 128, 128>>>(maxGroups, nchunk, chunk, list, lexcl, llen, sposv, sljv, slotAtom, forcev, energy);
     CK(cudaEventRecord(t1)); float tp = ms() / reps;
     CK(cudaEventRecord(t0));
     for (int r = 0; r < reps; r++) exceptionForces<<<(hs.nexc + 255) / 256, 256>>>(hs.nexc, ei, ej, eprm, inv, sposv, forcev, energy);
     CK(cudaEventRecord(t1)); float te = ms() / reps;
     CK(cudaEventRecord(t0));
-    for (int r = 0; r < reps; r++) groupForces<true><<<(maxGroups * 32 + 127) / 128, 128>>>(maxGroups, list, lexcl, llen, sposv, sljv, slotAtom, forcev, energy);
+    for (int r = 0; r < reps; r++)
+        groupForcesT<true><<<(maxGroups * nchunk * 32 + 127) / 128, 128>>>(maxGroups, nchunk, chunk, list, lexcl, llen, sposv, sljv, slotAtom, forcev, energy);
     CK(cudaEventRecord(t1)); float tpe = ms() / reps;
     printf("pair kernel %.1f us (with energy %.1f), exceptions %.1f us\n", tp * 1e3, tpe * 1e3, te * 1e3);
     return 0;

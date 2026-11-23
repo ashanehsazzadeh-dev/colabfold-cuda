@@ -102,6 +102,13 @@ Speed, skin 0, forces only (the energy path costs +18%):
 | ... Horner at a compile-time degree (it was a runtime loop over constant memory) | | 170 | 535 |
 | ... degree 7, image codes in the list (no per-pair wrap), energy only when asked | | **134** | **446** |
 | per-atom lists (a thread an atom, full) - not taken: too few warps on DHFR, gathers | 73% at skin 0.1 | 304 | 483 |
+| half list (each pair once), the 8 lanes sharing an entry reduce j's force by shuffle each step | | 122 | 301 |
+| ... the list cut into chunks of 64 a warp (DHFR has only ~3,000 groups) | | 89 | 294 (unchunked) |
+| **half list, transposed: a lane an entry, the group's 8 atoms from shared memory, j's force kept in the lane, the 8 i forces summed once at the end** | | **59** | **165** |
+| ... at skin 0.1 (what a list that lives several steps needs) | 28% | 68 | 197 |
+| ... columns 0.45 nm | | **62** | **187** |
+| 4-atom groups instead (any column width) - not taken: a j load serves 4 atoms | | 75 | 275 |
+| chunking the transposed kernel - not taken: each chunk pays the 24-value reduction | | 70 | 249 |
 | cuPotential's `ca_piece_*_force` (its own list settings) | | 48 | 175 |
 
 List efficiency (real pairs / evaluated slots, numpy on DHFR at skin 0.1): Z-order 32x32 tiles 6%, xy columns
@@ -110,8 +117,11 @@ kernel (ApoA1, before the last row): the FP32 pipe 74% busy, 22 of 32 lanes acti
 warp step - it is bound by arithmetic on slots that are not pairs. The rebuild is 364 us (DHFR) / 990 us (ApoA1),
 amortised over the steps a list lives.
 
-**Still 2.8x behind cuPotential's pair kernel.** Next: a half list (each pair once, j forces reduced across the 8
-lanes that share an entry), 4-atom groups, and fewer evaluated slots per real pair.
+**At skin 0.1: 62 us against cuPotential's 48 on DHFR (1.3x behind), 187 against 175 on ApoA1 (1.07x).** Nsight
+Compute (transposed, DHFR): FP32 pipe 67%, 19.5 of 32 lanes active (the in-range path runs for each of the 8 atoms
+whenever any lane needs it, and ~35% of entry-atom slots are in range), 35% of warps resident (64 registers and only
+~3,000 groups). The rebuild (338 us DHFR, 784 us ApoA1 at skin 0.1) is not yet amortised or tuned: cuPotential's
+list upkeep is ~10 us a step.
 
 ## Next
 
