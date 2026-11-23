@@ -15,30 +15,29 @@ namespace omm {
 constexpr int NWIN = 9;           // the window's polynomial terms (degree 8 in u: the fp32 floor - 9.2e-6 against numpy on DHFR, 8.1e-6 at degree 11)
 
 struct MeshConsts {
-    int n, P;                     // mesh points a dimension; window points a dimension
-    float h, inv_h, two_over_Ph;  // spacing; 2/(P h)
-    float L, invL;
+    int n[3], P;                  // mesh points along each axis; window points a dimension
+    float h[3], inv_h[3], two_over_Ph[3];   // spacing along each axis; 2/(P h)
     float win[NWIN], dwin[NWIN];  // psi_0^{c1}(s) and dpsi/du as polynomials in u = s^2
 };
 __constant__ MeshConsts MC;
 
-// window weights and their derivatives along one axis for coordinate x (wrapped into [0, L)): first mesh index m0
+// window weights and their derivatives along axis k for coordinate x (wrapped into [0, L_k)): first mesh index m0
 template <int P>
-__device__ __forceinline__ void windowAxis(float x, int& m0, float* w, float* dw) {
-    float xs = x * MC.inv_h;
+__device__ __forceinline__ void windowAxis(float x, int k, int& m0, float* w, float* dw) {
+    float xs = x * MC.inv_h[k];
     m0 = (int)floorf(xs - 0.5f * P) + 1;
 #pragma unroll
     for (int a = 0; a < P; a++) {
-        float s = (xs - (float)(m0 + a)) * MC.h * MC.two_over_Ph;        // in (-1, 1)
+        float s = (xs - (float)(m0 + a)) * MC.h[k] * MC.two_over_Ph[k];        // in (-1, 1)
         float u = s * s;
         float p = horner<NWIN>(MC.win, u), dp = horner<NWIN - 1>(MC.dwin, u);
         bool in = u < 1.f;
         w[a] = in ? p : 0.f;
-        dw[a] = in ? 2.f * s * dp * MC.two_over_Ph : 0.f;                  // d psi(s(x))/dx
+        dw[a] = in ? 2.f * s * dp * MC.two_over_Ph[k] : 0.f;                  // d psi(s(x))/dx
     }
 }
 // m within a mesh's width of the box (a window start, a drifted atom's): two compares, no division
-__device__ __forceinline__ int wrapIndex(int m) { int n = MC.n; m += m < 0 ? n : 0; m -= m >= n ? n : 0; return m; }
+__device__ __forceinline__ int wrapIndex(int m, int k) { int n = MC.n[k]; m += m < 0 ? n : 0; m -= m >= n ? n : 0; return m; }
 
 
 
@@ -52,17 +51,17 @@ __device__ __forceinline__ int wrapIndex(int m) { int n = MC.n; m += m < 0 ? n :
 constexpr int SPCH = 256;
 constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
 template <int P>
-__global__ void __launch_bounds__(256) spreadTile(int ncol, int cg, int TW, const int* colPadStart, const int* colPadEnd,
+__global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
                                                   const float4* spos, const int* slotAtom, float* grid, int* overflow) {
     extern __shared__ float tile[];                       // TW x TW x n, [x][y][z]
     __shared__ float sw[SPCH][3 * P]; __shared__ int sm[SPCH][3];
     __shared__ int lo[2], hi[2], cnt;
-    const int n = MC.n, ngc = (ncol + cg - 1) / cg, gx = blockIdx.x / ngc, gy = blockIdx.x % ngc;
-    const int cx1 = min(ncol, gx * cg + cg), cy1 = min(ncol, gy * cg + cg);
+    const int n = MC.n[2], ngy = (ncy + cg - 1) / cg, gx = blockIdx.x / ngy, gy = blockIdx.x % ngy;
+    const int cx1 = min(ncx, gx * cg + cg), cy1 = min(ncy, gy * cg + cg);
     // the group's slots, column by column (at most 4 x 4 columns)
     int cs[16], ce[16], nc = 0, total = 0;
     for (int cx = gx * cg; cx < cx1; cx++)
-        for (int cy = gy * cg; cy < cy1; cy++) { const int c = cx * ncol + cy; cs[nc] = colPadStart[c]; ce[nc] = colPadEnd[c]; total += ce[nc] - cs[nc]; nc++; }
+        for (int cy = gy * cg; cy < cy1; cy++) { const int c = cx * ncy + cy; cs[nc] = colPadStart[c]; ce[nc] = colPadEnd[c]; total += ce[nc] - cs[nc]; nc++; }
     auto slotAt = [&](int f) { for (int k = 0; k < nc; k++) { const int m = ce[k] - cs[k]; if (f < m) return cs[k] + f; f -= m; } return -1; };
     if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff; }
     __syncthreads();
@@ -71,7 +70,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncol, int cg, int TW, cons
     for (int f = threadIdx.x; f < total; f += blockDim.x) {
         const int s = slotAt(f); if (slotAtom[s] < 0) continue;
         const float4 p = spos[s]; if (p.w == 0.f) continue;
-        const int mx = (int)floorf(p.x * MC.inv_h - 0.5f * P) + 1, my = (int)floorf(p.y * MC.inv_h - 0.5f * P) + 1;
+        const int mx = (int)floorf(p.x * MC.inv_h[0] - 0.5f * P) + 1, my = (int)floorf(p.y * MC.inv_h[1] - 0.5f * P) + 1;
         l0 = min(l0, mx); h0 = max(h0, mx); l1 = min(l1, my); h1 = max(h1, my);
     }
     for (int o = 16; o; o >>= 1) {
@@ -91,7 +90,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncol, int cg, int TW, cons
             const int s = slotAt(f); if (slotAtom[s] < 0) continue;
             const float4 p = spos[s]; if (p.w == 0.f) continue;
             int mx, my, mz; float wx[P], wy[P], wz[P], d[P];
-            windowAxis<P>(p.x, mx, wx, d); windowAxis<P>(p.y, my, wy, d); windowAxis<P>(p.z, mz, wz, d);
+            windowAxis<P>(p.x, 0, mx, wx, d); windowAxis<P>(p.y, 1, my, wy, d); windowAxis<P>(p.z, 2, mz, wz, d);
             const int k = atomicAdd(&cnt, 1);
 #pragma unroll
             for (int a = 0; a < P; a++) { sw[k][a] = p.w * wx[a]; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
@@ -113,7 +112,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncol, int cg, int TW, cons
         const int vi = reinterpret_cast<const int*>(tile)[i]; if (vi == 0) continue;
         const float v = vi * (1.f / TILE_FIX);
         const int line = i / n, lz = i - line * n, lx = line / Wy, ly = line - lx * Wy;
-        atomicAdd(grid + ((size_t)wrapIndex(bx + lx) * n + wrapIndex(by + ly)) * n + lz, v);
+        atomicAdd(grid + ((size_t)wrapIndex(bx + lx, 0) * MC.n[1] + wrapIndex(by + ly, 1)) * n + lz, v);
     }
 }
 
@@ -125,8 +124,8 @@ __global__ void applyInfluence(int total, const float* G, cufftComplex* B, doubl
     if (i < total) {
         float g = G[i]; cufftComplex b = B[i];
         if (ENERGY) {
-            int nh = MC.n / 2 + 1, kz = i % nh;
-            float mult = (kz == 0 || (MC.n % 2 == 0 && kz == MC.n / 2)) ? 1.f : 2.f;
+            int nh = MC.n[2] / 2 + 1, kz = i % nh;
+            float mult = (kz == 0 || (MC.n[2] % 2 == 0 && kz == MC.n[2] / 2)) ? 1.f : 2.f;
             e = 0.5f * mult * g * (b.x * b.x + b.y * b.y);
         }
         b.x *= g; b.y *= g; B[i] = b;
@@ -144,19 +143,19 @@ __global__ void interpolateForces(int nslots, const float4* spos, const int* slo
     if (slotAtom[s] < 0) return;
     float4 p = spos[s]; if (p.w == 0.f) return;
     int mx, my, mz; float wx[P], wy[P], wz[P], dx[P], dy[P], dz[P];
-    windowAxis<P>(p.x, mx, wx, dx); windowAxis<P>(p.y, my, wy, dy); windowAxis<P>(p.z, mz, wz, dz);
-    const int n = MC.n;
+    windowAxis<P>(p.x, 0, mx, wx, dx); windowAxis<P>(p.y, 1, my, wy, dy); windowAxis<P>(p.z, 2, mz, wz, dz);
+    const int ny = MC.n[1], nz = MC.n[2];
     float fx = 0, fy = 0, fz = 0;
 #pragma unroll
     for (int a = 0; a < P; a++) {
-        int ix = wrapIndex(mx + a);
+        int ix = wrapIndex(mx + a, 0);
 #pragma unroll
         for (int b = 0; b < P; b++) {
-            int iy = wrapIndex(my + b);
-            const float* row = cgrid + ((size_t)ix * n + iy) * n;
+            int iy = wrapIndex(my + b, 1);
+            const float* row = cgrid + ((size_t)ix * ny + iy) * nz;
             float sx = 0, sz = 0;
 #pragma unroll
-            for (int c = 0; c < P; c++) { float v = __ldg(row + wrapIndex(mz + c)); sx += wz[c] * v; sz += dz[c] * v; }
+            for (int c = 0; c < P; c++) { float v = __ldg(row + wrapIndex(mz + c, 2)); sx += wz[c] * v; sz += dz[c] * v; }
             fx += dx[a] * wy[b] * sx; fy += wx[a] * dy[b] * sx; fz += wx[a] * wy[b] * sz;
         }
     }

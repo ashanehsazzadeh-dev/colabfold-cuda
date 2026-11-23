@@ -49,8 +49,8 @@ int main(int argc, char** argv) {
     nb.rebuild(posq, st); nb.gather(posq, st); CK(cudaDeviceSynchronize()); nb.checkFlags("rebuild");
     std::vector<int> hl(nb.maxGroups); CK(cudaMemcpy(hl.data(), nb.llen, nb.maxGroups * 4, cudaMemcpyDeviceToHost));
     long long tot = 0; int mx = 0; for (int v : hl) { tot += v; mx = std::max(mx, v); }
-    printf("%d atoms, %d columns of %.3f nm, list %lld entries (max %d), mesh %d^3 (P %d, c1 %g), self %.2f, background %.2f kJ/mol\n",
-           n, nb.ncols, nb.colw, tot, mx, nb.nf, prm.P, prm.c1, nb.eSelf, nb.eBg);
+    printf("%d atoms, %d x %d columns of %.3f x %.3f nm, list %lld entries (max %d), mesh %d x %d x %d (P %d, c1 %g), self %.2f, background %.2f kJ/mol\n",
+           n, nb.ncx, nb.ncy, nb.colwx, nb.colwy, tot, mx, nb.nm[0], nb.nm[1], nb.nm[2], prm.P, prm.c1, nb.eSelf, nb.eBg);
 
     CK(cudaMemset(f, 0, n * sizeof(float4)));
     if (shortOnly) {

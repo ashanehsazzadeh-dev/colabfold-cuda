@@ -77,16 +77,18 @@ struct NonbondedParams {
     double colw = 0.45;   // column width, nm
     int P = 5;            // window points a dimension (5 or 6)
     double c1 = 12.0;     // the window's shape
-    int nf = 0;           // mesh points a dimension (0: ceil(c L / (pi rc)) rounded up to 2,3,5,7-smooth)
+    int nf = 0;           // mesh points along every axis (0: along each, ceil(c L_k / (pi rc)) rounded up to 2,3,5,7-smooth)
 };
 
 struct Nonbonded {
     NonbondedParams prm;
-    int n = 0, nexc = 0, ncol = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nf = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
+    int nm[3] = {0, 0, 0}; size_t ngrid = 0;   // mesh points along each axis, and in all
+    int ncx = 0, ncy = 0;                      // columns along x and y
+    int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
-    float colw = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
+    float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr;   // a half skin an atom; by slot
-    double L = 0, rc = 0, eSelf = 0, eBg = 0;
+    double box[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0;
     // device
     float2* lj = nullptr; float4* eprm = nullptr; int *ei = nullptr, *ej = nullptr, *exStart = nullptr, *exList = nullptr;
     int *idx = nullptr, *order = nullptr, *inv = nullptr;
@@ -110,8 +112,9 @@ struct Nonbonded {
     bool exceptionsHere = true;                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
 
     void setup(const HostSystem& hs, const NonbondedParams& p) {
-        prm = p; n = hs.n; nexc = hs.nexc; L = hs.box[0]; rc = hs.cutoff;
-        if (!(hs.box[0] == hs.box[1] && hs.box[1] == hs.box[2])) { fprintf(stderr, "omm: a cubic box only, for now\n"); exit(1); }
+        prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
+        for (int k = 0; k < 3; k++) box[k] = hs.box[k];     // rectangular (orthorhombic): the export refuses a triclinic box
+        for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(p.skin, p.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
         if (p.P != 5 && p.P != 6) { fprintf(stderr, "omm: the window takes 5 or 6 points, not %d\n", p.P); exit(1); }
         Prolate S(p.c, 48, p.degree);
         auto pg = S.pg();
@@ -136,7 +139,8 @@ struct Nonbonded {
         auto up = [](auto*& d, const auto& v) { CK(cudaMalloc(&d, v.size() * sizeof(v[0]))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice)); };
         up(lj, hlj); up(eprm, heprm); up(ei, hs.ei); up(ej, hs.ej); up(exStart, exS); up(exList, exL);
 
-        ncol = std::max(1, (int)(L / p.colw)); colw = L / ncol; reach = rc + std::max(p.skin, p.skinH); ncols = ncol * ncol;
+        ncx = std::max(1, (int)(box[0] / p.colw)); ncy = std::max(1, (int)(box[1] / p.colw)); colwx = box[0] / ncx; colwy = box[1] / ncy;
+        reach = rc + std::max(p.skin, p.skinH); ncols = ncx * ncy;
         // each atom's half skin: hydrogens (mass < 1.5, or every atom when the export has no masses) and the rest
         halfSkinH.resize(n);
         for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * ((hs.full && hs.mass[i] >= 1.5) ? p.skin : p.skinH));
@@ -166,38 +170,45 @@ struct Nonbonded {
         cub::DeviceScan::ExclusiveSum(nullptr, t2, colCount, colStart, ncols);
         tmpb = std::max(t1, t2); CK(cudaMalloc(&tmp, tmpb));
 
-        // the mesh
-        nf = p.nf;
-        if (nf == 0) {
-            nf = (int)std::ceil(p.c * L / (M_PI * rc));
-            auto smooth = [](int v) { for (int q : {2, 3, 5, 7}) while (v % q == 0) v /= q; return v == 1; };
-            while (!smooth(nf)) nf++;
+        // the mesh: along each axis, about c L_k / (pi rc) points (the same spacing whatever the box's shape)
+        auto smooth = [](int v) { for (int q : {2, 3, 5, 7}) while (v % q == 0) v /= q; return v == 1; };
+        for (int k = 0; k < 3; k++) {
+            nm[k] = p.nf;
+            if (nm[k] == 0) { nm[k] = (int)std::ceil(p.c * box[k] / (M_PI * rc)); while (!smooth(nm[k])) nm[k]++; }
         }
+        ngrid = (size_t)nm[0] * nm[1] * nm[2];
         Prolate W(p.c1, 48, NWIN - 1);
-        MeshConsts mc{}; mc.n = nf; mc.P = p.P; mc.h = L / nf; mc.inv_h = nf / L; mc.two_over_Ph = 2 / (p.P * L / nf); mc.L = L; mc.invL = 1 / L;
+        MeshConsts mc{}; mc.P = p.P;
+        double hk[3];
+        for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.n[k] = nm[k]; mc.h[k] = hk[k]; mc.inv_h[k] = nm[k] / box[k]; mc.two_over_Ph[k] = 2 / (p.P * hk[k]); }
         for (int j = 0; j < NWIN; j++) { mc.win[j] = W.a[j]; if (j) mc.dwin[j - 1] = j * W.a[j]; }
         CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc));
-        const int nh = nf / 2 + 1; nspec = nf * nf * nh;
+        const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
         std::vector<float> Gh(nspec);
-        const double h = L / nf, kc = 138.935456;
-        std::vector<double> w1(nf);
-        for (int m = 0; m < nf; m++) { int f = m <= nf / 2 ? m : m - nf; w1[m] = (p.P * h / 2) * W.mass * W.chihat(2 * M_PI * std::abs(f) / L * p.P * h / 2); }
-        for (int x = 0; x < nf; x++) for (int y = 0; y < nf; y++) for (int z = 0; z < nh; z++) {
-            int fx = x <= nf / 2 ? x : x - nf, fy = y <= nf / 2 ? y : y - nf;
-            double k2 = 4 * M_PI * M_PI * (fx * fx + fy * fy + z * z) / (L * L), Wk = w1[x] * w1[y] * w1[z];
-            Gh[((size_t)x * nf + y) * nh + z] = k2 == 0 ? 0.f : (float)(kc * 4 * M_PI / k2 * S.chihat(std::sqrt(k2) * rc) * std::pow(h, 6) / (Wk * Wk) / (L * L * L));
+        const double kc = 138.935456, V = box[0] * box[1] * box[2];
+        std::vector<double> w1[3];
+        for (int k = 0; k < 3; k++) {
+            w1[k].resize(nm[k]);
+            for (int m = 0; m < nm[k]; m++) { int f = m <= nm[k] / 2 ? m : m - nm[k]; w1[k][m] = (p.P * hk[k] / 2) * W.mass * W.chihat(2 * M_PI * std::abs(f) / box[k] * p.P * hk[k] / 2); }
+        }
+        const double h6 = std::pow(hk[0] * hk[1] * hk[2], 2);
+        for (int x = 0; x < nm[0]; x++) for (int y = 0; y < nm[1]; y++) for (int z = 0; z < nh; z++) {
+            int fx = x <= nm[0] / 2 ? x : x - nm[0], fy = y <= nm[1] / 2 ? y : y - nm[1];
+            double kx = fx / box[0], ky = fy / box[1], kz = z / box[2];
+            double k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz), Wk = w1[0][x] * w1[1][y] * w1[2][z];
+            Gh[((size_t)x * nm[1] + y) * nh + z] = k2 == 0 ? 0.f : (float)(kc * 4 * M_PI / k2 * S.chihat(std::sqrt(k2) * rc) * h6 / (Wk * Wk) / V);
         }
         double qs = 0, q2 = 0; for (double v : hs.q) { qs += v; q2 += v * v; }
         eSelf = -kc * S.chi(0) / rc * q2;
-        eBg = -kc * qs * qs / (2 * L * L * L) * 2 * M_PI * rc * rc * S.x2();
-        CK(cudaMalloc(&grid, (size_t)nf * nf * nf * 4)); CK(cudaMalloc(&G, nspec * 4)); CK(cudaMalloc(&spec, nspec * sizeof(cufftComplex)));
+        eBg = -kc * qs * qs / (2 * V) * 2 * M_PI * rc * rc * S.x2();
+        CK(cudaMalloc(&grid, ngrid * 4)); CK(cudaMalloc(&G, nspec * 4)); CK(cudaMalloc(&spec, nspec * sizeof(cufftComplex)));
         CK(cudaMemcpy(G, Gh.data(), nspec * 4, cudaMemcpyHostToDevice));
-        if (cufftPlan3d(&fwd, nf, nf, nf, CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nf, nf, nf, CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
+        if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
-        ngc = (ncol + SPREAD_CG - 1) / SPREAD_CG;
-        tileW = (int)std::ceil(SPREAD_CG * colw / (L / nf)) + p.P + 4;
-        tileBytes = (size_t)tileW * tileW * nf * 4;
-        if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (mesh %d, %d points across), past 160 KB\n", tileBytes, nf, tileW); exit(1); }
+        ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
+        tileW = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + p.P + 4;
+        tileBytes = (size_t)tileW * tileW * nm[2] * 4;
+        if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB\n", tileBytes, nm[2], tileW); exit(1); }
         CK(cudaFuncSetAttribute(spreadTile<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
         CK(cudaFuncSetAttribute(spreadTile<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
     }
@@ -205,7 +216,7 @@ struct Nonbonded {
     void rebuild(const float4* posq, cudaStream_t st) {
         CK(cudaMemsetAsync(colCount, 0, ncols * 4, st)); CK(cudaMemsetAsync(slotAtom, 0xff, maxSlots * 4, st));
         CK(cudaMemsetAsync(spos, 0, maxSlots * sizeof(float4), st)); CK(cudaMemsetAsync(slj, 0, maxSlots * sizeof(float2), st));
-        columnKeys<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ncol, colw, ckey, idx, colCount);
+        columnKeys<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ncx, ncy, colwx, colwy, ckey, idx, colCount);
         size_t tb = tmpb; cub::DeviceScan::ExclusiveSum(tmp, tb, colCount, colStart, ncols, st);
         CK(cudaMemsetAsync(colCursor, 0, ncols * 4, st));
         scatterByColumn<<<(n + 255) / 256, 256, 0, st>>>(n, ckey, colStart, colCursor, bkey, border);
@@ -221,9 +232,9 @@ struct Nonbonded {
         columnZBins<<<(ncols * NZB + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPadEnd, sortZ, zbin);
         CK(cudaMemsetAsync(driftBits, 0, 4, st)); recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, nullptr, nullptr);
         slotExclusions<<<(n + 255) / 256, 256, 0, st>>>(n, exStart, exList, inv, exSlot, exRange, exGroup, exBloom, ovf);
-        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncol, colw, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr);
-        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncol, colw, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, nullptr, nullptr);
     }
     // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now (spos must be
@@ -232,19 +243,19 @@ struct Nonbonded {
     void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
         recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz);
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, gbc, gbh, when, maxHz, nullptr);
-        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncol, colw, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<1><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter);
-        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncol, colw, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
+        buildLists<2><<<(maxGroups + BW - 1) / BW, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter);
     }
     void gather(const float4* posq, cudaStream_t st, float4* fsys = nullptr, int nsys = 0) {
-        int m = std::max(std::max(maxSlots, nsys), nf * nf * nf);
+        int m = std::max(std::max(maxSlots, nsys), (int)ngrid);
         gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, nullptr, nsys, fsys, 0, nullptr, StepStart{});
     }
     // the step's start in one kernel: slot positions, slot forces and mesh zeroed, fsys (system order) zeroed
     void gatherAndClear(const float4* posq, float4* fsys, int nsys, cudaStream_t st, StepStart ss = StepStart{}) {
-        int m = std::max(std::max(maxSlots, nsys), nf * nf * nf);
-        gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, fslot, nsys, fsys, nf * nf * nf, grid, ss);
+        int m = std::max(std::max(maxSlots, nsys), (int)ngrid);
+        gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, fslot, nsys, fsys, (int)ngrid, grid, ss);
     }
     void checkDisplacement(const float4* posq, cudaStream_t st) {
         float lim = 0.5f * prm.skin;
@@ -259,9 +270,9 @@ struct Nonbonded {
         CK(cudaEventRecord(evFork, st));
         CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
         // the mesh
-        if (!cleared) CK(cudaMemsetAsync(grid, 0, (size_t)nf * nf * nf * 4, sMesh));
-        if (prm.P == 5) spreadTile<5><<<ngc * ngc, 256, tileBytes, sMesh>>>(ncol, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
-        else spreadTile<6><<<ngc * ngc, 256, tileBytes, sMesh>>>(ncol, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
+        if (!cleared) CK(cudaMemsetAsync(grid, 0, (size_t)ngrid * 4, sMesh));
+        if (prm.P == 5) spreadTile<5><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
+        else spreadTile<6><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
         cufftSetStream(fwd, sMesh); cufftSetStream(inv_, sMesh);
         cufftExecR2C(fwd, grid, spec);
         if (withEnergy) applyInfluence<true><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G, spec, energy);

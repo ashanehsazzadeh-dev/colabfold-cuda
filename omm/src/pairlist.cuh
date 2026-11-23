@@ -36,12 +36,12 @@ constexpr int LCAP = 1536;        // list entries a group (a fold past it fails 
 constexpr int EXG = 16;           // (group, mask) pairs of exception partners a slot holds (slotExclusions)
 
 // column key: column id in the high 12 bits, z quantised in the low 20 (one 32-bit radix sort: half the passes of 64)
-__global__ void columnKeys(int n, const float4* pos, int ncol, float colw, unsigned* key, int* idx, int* colCount) {
+__global__ void columnKeys(int n, const float4* pos, int ncx, int ncy, float colwx, float colwy, unsigned* key, int* idx, int* colCount) {
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
     float4 p = pos[i];
     float x = p.x - PC.L[0] * floorf(p.x * PC.invL[0]), y = p.y - PC.L[1] * floorf(p.y * PC.invL[1]), z = p.z - PC.L[2] * floorf(p.z * PC.invL[2]);
-    int cx = min(ncol - 1, (int)(x / colw)), cy = min(ncol - 1, (int)(y / colw));
-    int col = cx * ncol + cy;
+    int cx = min(ncx - 1, (int)(x / colwx)), cy = min(ncy - 1, (int)(y / colwy));
+    int col = cx * ncy + cy;
     unsigned zq = min(1048575u, (unsigned)(z * PC.invL[2] * 1048576.f));
     key[i] = ((unsigned)col << 20) | zq; idx[i] = i;
     atomicAdd(&colCount[col], 1);
@@ -126,7 +126,7 @@ constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups 
 // warp's phase-1 latency (binary searches, box loads) and phase-2 latency (the candidates' atoms) were served in series at
 // half occupancy (~245 us on ApoA1, where phase 1 alone is ~34).
 template <int PH>
-__global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int ngroups, int ncol, float colw, float reach, float rc,
+__global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int ngroups, int ncx, int ncy, float colwx, float colwy, float reach, float rc,
                            const float* shalf, const unsigned* driftBits, const unsigned* maxHz,
                            const float* sortZ, const int* zbin, const float4* bc, const float4* bh,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const int* slotAtom, const int* inv,
@@ -152,14 +152,14 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     const float r2max = reach * reach;
     int nc = 0;
     if (PH == 1) {
-    int m = (int)ceilf((reach + slack + fmaxf(h.x, h.y)) / colw) + 1;      // columns either side worth visiting
-    m = min(m, (ncol - 1) / 2);
-    int ccx = min(ncol - 1, max(0, (int)(c.x / colw))), ccy = min(ncol - 1, max(0, (int)(c.y / colw)));
+    int mx = (int)ceilf((reach + slack + h.x) / colwx) + 1, my = (int)ceilf((reach + slack + h.y) / colwy) + 1;   // columns either side worth visiting
+    mx = min(mx, (ncx - 1) / 2); my = min(my, (ncy - 1) / 2);
+    int ccx = min(ncx - 1, max(0, (int)(c.x / colwx))), ccy = min(ncy - 1, max(0, (int)(c.y / colwy)));
     // phase 1, a lane a neighbouring column: its groups run in z order (slots are z-sorted in a column at the re-sort,
     // and groups are 8 consecutive slots), so the groups whose z can reach this box are one or two runs - found by binary
     // search on the group centres (padded by the largest half-extent and the drift) - and only those are box-tested.
     // (A warp walking 81 columns one by one, testing every group of each, was most of the build.)
-    const int side = 2 * m + 1, ncand = side * side;
+    const int sidey = 2 * my + 1, ncand = (2 * mx + 1) * sidey;
     // a group within reach now has its centre within reach + both half-heights of ours, and its centre at the re-sort
     // within that plus its drift since (sortZ is the re-sort's: monotonic along the column, unlike the centres now)
     const float zreach = reach + h.z + __uint_as_float(*maxHz) + slack;
@@ -167,12 +167,12 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         int ci = c0 + l, found = 0, qs[2] = {0, 0}, qe[2] = {0, 0};
         int col = -1;
         if (ci < ncand) {
-            int cx = ccx + ci / side - m, cy = ccy + ci % side - m;
-            cx += cx < 0 ? ncol : (cx >= ncol ? -ncol : 0); cy += cy < 0 ? ncol : (cy >= ncol ? -ncol : 0);
-            float rx = (cx + 0.5f) * colw, ry = (cy + 0.5f) * colw;
-            float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colw - slack), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colw - slack);
+            int cx = ccx + ci / sidey - mx, cy = ccy + ci % sidey - my;
+            cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
+            float rx = (cx + 0.5f) * colwx, ry = (cy + 0.5f) * colwy;
+            float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colwx - slack), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colwy - slack);
             if (dx * dx + dy * dy < r2max) {
-                col = cx * ncol + cy;
+                col = cx * ncy + cy;
                 int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
                 auto lower = [&](float z) {       // the bin's first group, then forward to the first at or past z
                     int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB)));

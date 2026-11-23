@@ -15,6 +15,7 @@ ap.add_argument('--steps', type=int, default=0); ap.add_argument('--check', acti
 ap.add_argument('--npt', action='store_true'); ap.add_argument('--profile', action='store_true'); ap.add_argument('--cutoff', type=float, default=0.9)
 ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass, amu')
 ap.add_argument('--amber-suite', default=None)
+ap.add_argument('--ref-tolerance', type=float, default=1e-6, help="--check's reference PME tolerance (1e-5 on Cellulose, 3e-5 on STMV: OpenMM in double breaks below)")
 a = ap.parse_args()
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
 import systems
@@ -49,7 +50,7 @@ def forces(c):
     st = c.getState(getForces=True, getEnergy=True)
     return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole/u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
 
-REFTOL = 1e-6   # 1e-7 in double returns ~1e31 kJ/mol on ApoA1 (an OpenMM quirk, not ours)
+REFTOL = a.ref_tolerance   # 1e-7 in double returns ~1e31 kJ/mol on ApoA1 (an OpenMM quirk, not ours)
 name = a.arm
 s, integ = arm(make(5e-4), name)
 c = ctx(s, integ)

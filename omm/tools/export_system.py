@@ -8,7 +8,7 @@ Layout (little endian):
   float64 box[3], cutoff (nm), ewald tolerance
   float64 pos[N][3] (nm), q[N] (e), sigma[N] (nm), epsilon[N] (kJ/mol)
   int32 exc_i[nexc], exc_j[nexc]; float64 exc_qq[nexc] (e^2), exc_sigma[nexc], exc_eps[nexc]
-  float64 ref_force[N][3] (kJ/mol/nm) and ref_energy: the NonbondedForce alone, PME at 1e-6 in double precision,
+  float64 ref_force[N][3] (kJ/mol/nm) and ref_energy: the NonbondedForce alone, PME at --ref-tolerance (1e-6) in double precision,
   no dispersion correction
 then the rest of the system (omm-md reads it; nbtest stops before it):
   float64 mass[N] (dalton)
@@ -16,7 +16,7 @@ then the rest of the system (omm-md reads it; nbtest stops before it):
   int32 nangle;   nangle x (int32 i, j, k; float64 theta0 rad, k kJ/mol/rad^2)    E = k/2 (theta - theta0)^2
   int32 ntorsion; ntorsion x (int32 i, j, k, l, periodicity; float64 phase rad, k kJ/mol)  E = k (1 + cos(n phi - phase))
   int32 nconstraint; nconstraint x (int32 i, j; float64 distance nm)
-  float64 all_force[N][3], all_energy: every force together (PME 1e-6, double, no dispersion correction)
+  float64 all_force[N][3], all_energy: every force together (the same PME, double, no dispersion correction)
 """
 import argparse, os, sys, struct
 import numpy as np
@@ -27,10 +27,11 @@ ap.add_argument('--system', default='dhfr'); ap.add_argument('--out', required=T
 ap.add_argument('--cutoff', type=float, default=0.9)
 ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass (amu), repartitioned from the heavy atom')
 ap.add_argument('--amber-suite', default=None, help='the extracted Amber20 benchmark suite (jac, cellulose, stmv)')
+ap.add_argument('--ref-tolerance', type=float, default=1e-6, help="the reference PME's error tolerance (OpenMM in double returns ~1e31 kJ/mol on Cellulose at 1e-6, and cannot plan STMV's FFT)")
 a = ap.parse_args()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import systems
-s, positions, _ = systems.make(a.system, a.cutoff, 1e-6, a.hmass, a.amber_suite)
+s, positions, _ = systems.make(a.system, a.cutoff, a.ref_tolerance, a.hmass, a.amber_suite)
 nb = [f for f in s.getForces() if isinstance(f, mm.NonbondedForce)][0]
 nb.setUseDispersionCorrection(False)
 assert not nb.getUseSwitchingFunction()
@@ -46,15 +47,18 @@ for k in range(E):
     i, j, qq, sg, ep = nb.getExceptionParameters(k)
     ei[k], ej[k] = i, j; eqq[k] = qq.value_in_unit(u.elementary_charge**2)
     es[k] = sg.value_in_unit(u.nanometer); ee[k] = ep.value_in_unit(u.kilojoule_per_mole)
-box = np.array([v[k].value_in_unit(u.nanometer) for k, v in enumerate(s.getDefaultPeriodicBoxVectors())])
+bv = [np.array(v.value_in_unit(u.nanometer)) for v in s.getDefaultPeriodicBoxVectors()]
+assert all(abs(bv[k][j]) < 1e-9 for k in range(3) for j in range(3) if j != k), f'a triclinic box (omm takes a rectangular one): {bv}'
+box = np.array([bv[k][k] for k in range(3)])
 pos = np.array(positions.value_in_unit(u.nanometer))
 c = mm.Context(s, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName('CUDA'), {'Precision': 'double'})
 c.setPositions(positions)
 st = c.getState(getForces=True, getEnergy=True, groups={1})
 F = st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole/u.nanometer)
 En = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+assert abs(En) < 1e3 * N, f'the reference nonbonded energy is {En:.3g} kJ/mol: OpenMM\'s PME broke (try a looser --ref-tolerance)'
 with open(a.out, 'wb') as f:
-    f.write(struct.pack('<3i', 0x4f4d4d31, N, E)); f.write(struct.pack('<5d', *box, a.cutoff, 1e-6))
+    f.write(struct.pack('<3i', 0x4f4d4d31, N, E)); f.write(struct.pack('<5d', *box, a.cutoff, a.ref_tolerance))
     for arr in (pos, q, sig, eps): f.write(np.ascontiguousarray(arr, '<f8').tobytes())
     f.write(ei.astype('<i4').tobytes()); f.write(ej.astype('<i4').tobytes())
     for arr in (eqq, es, ee): f.write(arr.astype('<f8').tobytes())

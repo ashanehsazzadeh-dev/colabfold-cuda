@@ -197,8 +197,8 @@ int main(int argc, char** argv) {
     CK(cudaMemcpyToSymbol(IC, &ic, sizeof ic));
     const int dof = 3 * n - (int)hs.ci.size() - 3;
     printf("%zu of %d exceptions along constraints (left out of the dynamics)\n", hxAll.size() - hxFree.size(), hs.nexc);
-    printf("%d atoms, %d bonds, %d angles, %d torsions, %zu constraints in %d clusters (%d waters by SETTLE), %d degrees of freedom; mesh %d^3, skin %.2f nm (hydrogens %.2f)\n",
-           n, nB, nA, nT, hs.ci.size(), nCl, nWater, dof, nb.nf, prm.skin, prm.skinH);
+    printf("%d atoms, %d bonds, %d angles, %d torsions, %zu constraints in %d clusters (%d waters by SETTLE), %d degrees of freedom; box %.3f x %.3f x %.3f nm, mesh %d x %d x %d, skin %.2f nm (hydrogens %.2f)\n",
+           n, nB, nA, nT, hs.ci.size(), nCl, nWater, dof, nb.box[0], nb.box[1], nb.box[2], nb.nm[0], nb.nm[1], nb.nm[2], prm.skin, prm.skinH);
 
     cudaStream_t st; CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int B = 256, gN = (n + B - 1) / B, gC = (nCl + B - 1) / B, gBd = (nBonded + B - 1) / B;
