@@ -138,6 +138,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
     const float slack = __uint_as_float(*driftBits);
     __shared__ float4 gp[BW][GS]; __shared__ float gh[BW][GS];   // the group's atoms, and their half skins
+    __shared__ int rEnd[BW][32], rS0[BW][32], rN0[BW][32], rS1[BW][32];   // phase 1: each lane's runs, packed
     // the candidate groups live in global memory (gcand), written by phase 1 and read by phase 2: in shared memory they
     // were 16 KB a block and held the build's occupancy down
     int* candG = gcand + (size_t)((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * GCAP;
@@ -188,27 +189,38 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                 }
             }
         }
-        // each lane box-tests its runs and appends what passes (one append at a time, the warp in step)
-        for (int rr = 0; rr < 2; rr++) {
-            int q = rr < found ? qs[rr] : 0, qend = rr < found ? qe[rr] : 0;
-            while (__any_sync(0xffffffffu, q < qend)) {
-                bool keep = false; int qq = q;
-                if (q < qend) {
-                    if (!half || q >= g) {
-                        float4 d = bc[q], e = bh[q];
-                        if (d.w >= 0) {
-                            float ex = fmaxf(0.f, fabsf(wrap(d.x - c.x, 0)) - h.x - e.x), ey = fmaxf(0.f, fabsf(wrap(d.y - c.y, 1)) - h.y - e.y),
-                                  ez = fmaxf(0.f, fabsf(wrap(d.z - c.z, 2)) - h.z - e.z);
-                            keep = ex * ex + ey * ey + ez * ez < r2max;
-                        }
-                    }
-                    q++;
+        // a half list wants only groups from g on: clamp the runs (half of every run is otherwise tested and thrown away)
+        if (half) for (int rr = 0; rr < 2; rr++) { qs[rr] = max(qs[rr], g); qe[rr] = max(qe[rr], qs[rr]); }
+        // the warp's runs packed end to end, 32 groups a pass whatever their lengths (a lane walking its own runs ran
+        // every pass as long as the longest run, with most lanes idle)
+        const int n0 = found > 0 ? qe[0] - qs[0] : 0, n1 = found > 1 ? qe[1] - qs[1] : 0;
+        int inc = n0 + n1;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { int v = __shfl_up_sync(0xffffffffu, inc, o); if (l >= o) inc += v; }
+        const int all = __shfl_sync(0xffffffffu, inc, 31);
+        __syncwarp();
+        rEnd[wl][l] = inc; rS0[wl][l] = qs[0]; rN0[wl][l] = n0; rS1[wl][l] = qs[1];
+        __syncwarp();
+        for (int base = 0; base < all; base += 32) {
+            const int i = base + l; bool keep = false; int qq = 0;
+            if (i < all) {
+                int o = 0;                                     // the lane whose runs hold item i: the first end past i
+#pragma unroll
+                for (int step = 16; step; step >>= 1) if (rEnd[wl][o + step - 1] <= i) o += step;
+                const int off = i - (o ? rEnd[wl][o - 1] : 0), k0 = rN0[wl][o];
+                qq = off < k0 ? rS0[wl][o] + off : rS1[wl][o] + off - k0;
+                float4 d = bc[qq], e = bh[qq];
+                if (d.w >= 0) {
+                    float ex = fmaxf(0.f, fabsf(wrap(d.x - c.x, 0)) - h.x - e.x), ey = fmaxf(0.f, fabsf(wrap(d.y - c.y, 1)) - h.y - e.y),
+                          ez = fmaxf(0.f, fabsf(wrap(d.z - c.z, 2)) - h.z - e.z);
+                    keep = ex * ex + ey * ey + ez * ez < r2max;
                 }
-                unsigned b = __ballot_sync(0xffffffffu, keep);
-                if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) candG[at] = qq; }
-                nc += __popc(b);
             }
+            unsigned b = __ballot_sync(0xffffffffu, keep);
+            if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) candG[at] = qq; }
+            nc += __popc(b);
         }
+        __syncwarp();
     }
     if (nc > GCAP) { if (l == 0) atomicMax(overflow, 100000 + nc); nc = GCAP; }
     __syncwarp();

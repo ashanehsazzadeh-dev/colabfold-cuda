@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
     }
     if (sys_path.empty()) { fprintf(stderr, "--system=<file.ommsys> is required\n"); return 1; }
     if (report % K) { fprintf(stderr, "--report must be a multiple of --graph\n"); return 1; }
-    if (K % 2) { fprintf(stderr, "--graph must be even (the momentum sums alternate)\n"); return 1; }
+    if (K < 2 || K % 2) { fprintf(stderr, "--graph must be even and at least 2 (the momentum sums alternate)\n"); return 1; }
     HostSystem hs = HostSystem::load(sys_path);
     if (!hs.full) { fprintf(stderr, "%s has no bonded terms or masses: re-export it with omm/tools/export_system.py\n", sys_path.c_str()); return 1; }
     const int n = hs.n;
