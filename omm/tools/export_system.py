@@ -9,6 +9,13 @@ Layout (little endian):
   int32 exc_i[nexc], exc_j[nexc]; float64 exc_qq[nexc] (e^2), exc_sigma[nexc], exc_eps[nexc]
   float64 ref_force[N][3] (kJ/mol/nm) and ref_energy: the NonbondedForce alone, PME at 1e-6 in double precision,
   no dispersion correction
+then the rest of the system (omm-md reads it; nbtest stops before it):
+  float64 mass[N] (dalton)
+  int32 nbond;    nbond x (int32 i, j; float64 r0 nm, k kJ/mol/nm^2)            E = k/2 (r - r0)^2
+  int32 nangle;   nangle x (int32 i, j, k; float64 theta0 rad, k kJ/mol/rad^2)    E = k/2 (theta - theta0)^2
+  int32 ntorsion; ntorsion x (int32 i, j, k, l, periodicity; float64 phase rad, k kJ/mol)  E = k (1 + cos(n phi - phase))
+  int32 nconstraint; nconstraint x (int32 i, j; float64 distance nm)
+  float64 all_force[N][3], all_energy: every force together (PME 1e-6, double, no dispersion correction)
 """
 import argparse, os, sys, struct
 import numpy as np
@@ -51,5 +58,29 @@ with open(a.out, 'wb') as f:
     f.write(ei.astype('<i4').tobytes()); f.write(ej.astype('<i4').tobytes())
     for arr in (eqq, es, ee): f.write(arr.astype('<f8').tobytes())
     f.write(np.ascontiguousarray(F, '<f8').tobytes()); f.write(struct.pack('<d', En))
+    f.write(np.array([s.getParticleMass(i).value_in_unit(u.dalton) for i in range(N)], '<f8').tobytes())
+    hb = [g for g in s.getForces() if isinstance(g, mm.HarmonicBondForce)]
+    ha = [g for g in s.getForces() if isinstance(g, mm.HarmonicAngleForce)]
+    pt = [g for g in s.getForces() if isinstance(g, mm.PeriodicTorsionForce)]
+    known = (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.NonbondedForce, mm.CMMotionRemover)
+    other = [type(g).__name__ for g in s.getForces() if not isinstance(g, known)]
+    assert not other, f'forces omm-md does not have: {other}'
+    bonds = [g.getBondParameters(k) for g in hb for k in range(g.getNumBonds())]
+    f.write(struct.pack('<i', len(bonds)))
+    for i, j, r0, kk in bonds: f.write(struct.pack('<2i2d', i, j, r0.value_in_unit(u.nanometer), kk.value_in_unit(u.kilojoule_per_mole/u.nanometer**2)))
+    angles = [g.getAngleParameters(k) for g in ha for k in range(g.getNumAngles())]
+    f.write(struct.pack('<i', len(angles)))
+    for i, j, k_, t0, kk in angles: f.write(struct.pack('<3i2d', i, j, k_, t0.value_in_unit(u.radian), kk.value_in_unit(u.kilojoule_per_mole/u.radian**2)))
+    tors = [g.getTorsionParameters(k) for g in pt for k in range(g.getNumTorsions())]
+    f.write(struct.pack('<i', len(tors)))
+    for i, j, k_, l, per, ph, kk in tors: f.write(struct.pack('<5i2d', i, j, k_, l, per, ph.value_in_unit(u.radian), kk.value_in_unit(u.kilojoule_per_mole)))
+    cons = [s.getConstraintParameters(k) for k in range(s.getNumConstraints())]
+    f.write(struct.pack('<i', len(cons)))
+    for i, j, dd in cons: f.write(struct.pack('<2id', i, j, dd.value_in_unit(u.nanometer)))
+    st = c.getState(getForces=True, getEnergy=True)
+    f.write(np.ascontiguousarray(st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole/u.nanometer), '<f8').tobytes())
+    f.write(struct.pack('<d', st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)))
+    print(f'  {len(bonds)} bonds, {len(angles)} angles, {len(tors)} torsions, {len(cons)} constraints; all forces energy '
+          f'{st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole):.2f} kJ/mol')
 print(f'{a.system}: {N} atoms, {E} exceptions ({(eqq != 0).sum()} with charge, {(ee != 0).sum()} with LJ), box {box} nm, '
       f'nonbonded energy {En:.2f} kJ/mol -> {a.out}')

@@ -46,18 +46,18 @@ __device__ __forceinline__ int wrapIndex(int m) { int n = MC.n; m %= n; return m
 // atom once with its z weights expanded over the slab (ZS values, zero outside its window), then a thread a (line, quarter
 // of the atoms) accumulates ZS outputs with no branch but a range test in x and y, the quarters meet in shared memory, and
 // each slab point is added into the mesh once.
-constexpr int ZS = 8, SPMAX = 256, NSUB = 4;   // slab depth (the code assumes 8), atoms a block, atom quarters
+constexpr int ZS = 8, SPMAX = 256, NSUB = 4, WMAX = 12;   // slab depth (the code assumes 8), atoms a block, atom quarters, sub-mesh side
 template <int P>
-__global__ void __launch_bounds__(256) spreadDense(int ncol, float colw, int W, const int* colPadStart, const int* colPadEnd,
+__global__ void __launch_bounds__(256) spreadDense(int ncol, float colw, int W, int margin, const int* colPadStart, const int* colPadEnd,
                                                    const float4* spos, const int* slotAtom, float* grid, int* overflow) {
     __shared__ int sx0[SPMAX], sy0[SPMAX]; __shared__ float swx[SPMAX][P], swy[SPMAX][P];
     __shared__ __align__(16) float szr[SPMAX][ZS];
-    __shared__ float tile[16 * 16 * ZS]; __shared__ int cnt;
+    __shared__ float tile[NSUB][WMAX * WMAX * ZS]; __shared__ int cnt;   // a copy a quarter: plain stores, no atomics
     const int nz = (MC.n + ZS - 1) / ZS, col = blockIdx.x / nz, z0 = (blockIdx.x % nz) * ZS, n = MC.n;
     const int cx = col / ncol, cy = col % ncol;
-    const int bx = (int)floorf(cx * colw * MC.inv_h - 0.5f * P), by = (int)floorf(cy * colw * MC.inv_h - 0.5f * P);
+    // the first mesh index an atom of this column can touch, less the drift allowed between rebuilds
+    const int bx = (int)floorf(cx * colw * MC.inv_h - 0.5f * P) - margin, by = (int)floorf(cy * colw * MC.inv_h - 0.5f * P) - margin;
     if (threadIdx.x == 0) cnt = 0;
-    for (int i = threadIdx.x; i < W * W * ZS; i += blockDim.x) tile[i] = 0.f;
     __syncthreads();
     for (int s = colPadStart[col] + threadIdx.x; s < colPadEnd[col]; s += blockDim.x) {
         if (slotAtom[s] < 0) continue;
@@ -93,12 +93,12 @@ __global__ void __launch_bounds__(256) spreadDense(int ncol, float colw, int W, 
             v[0] += wxy * z1.x; v[1] += wxy * z1.y; v[2] += wxy * z1.z; v[3] += wxy * z1.w;
             v[4] += wxy * z2.x; v[5] += wxy * z2.y; v[6] += wxy * z2.z; v[7] += wxy * z2.w;
         }
-#pragma unroll
-        for (int t = 0; t < ZS; t++) if (v[t] != 0.f) atomicAdd(&tile[line * ZS + t], v[t]);
+        float4* out = reinterpret_cast<float4*>(&tile[sub][line * ZS]);
+        out[0] = make_float4(v[0], v[1], v[2], v[3]); out[1] = make_float4(v[4], v[5], v[6], v[7]);
     }
     __syncthreads();
     for (int i = threadIdx.x; i < W * W * ZS; i += blockDim.x) {
-        float v = tile[i]; int lz = i % ZS;
+        float v = tile[0][i] + tile[1][i] + tile[2][i] + tile[3][i]; int lz = i % ZS;
         if (v == 0.f || z0 + lz >= n) continue;
         int ly = (i / ZS) % W, lx = i / (ZS * W);
         atomicAdd(grid + ((size_t)wrapIndex(bx + lx) * n + wrapIndex(by + ly)) * n + z0 + lz, v);

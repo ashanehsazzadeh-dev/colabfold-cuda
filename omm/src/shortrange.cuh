@@ -55,8 +55,10 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
         atomicAdd(&force[a].x, fr * dx); atomicAdd(&force[a].y, fr * dy); atomicAdd(&force[a].z, fr * dz);
         atomicAdd(&force[b].x, -fr * dx); atomicAdd(&force[b].y, -fr * dy); atomicAdd(&force[b].z, -fr * dz);
     }
-    for (int o = 16; o; o >>= 1) en += __shfl_xor_sync(0xffffffffu, en, o);
-    if ((threadIdx.x & 31) == 0) atomicAdd(energy, (double)en);
+    if (energy) {
+        for (int o = 16; o; o >>= 1) en += __shfl_xor_sync(0xffffffffu, en, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(energy, (double)en);
+    }
 }
 
 }  // namespace omm

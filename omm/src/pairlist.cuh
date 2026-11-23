@@ -4,8 +4,10 @@
 // multiple of 8 slots, so a GROUP (8 consecutive slots) never straddles two columns and is compact: ~0.35 nm across.
 // Padding slots hold no atom (valid = 0) and are never listed.
 //
-// Lists. A group lists every real atom within cutoff + skin of its bounding box (its own atoms included), with an
-// exclusion byte per entry (bit k: the group's k-th atom must not pair with this one - an exception, or itself).
+// Lists. A group lists every real atom within cutoff + skin of any of its atoms (half: of later groups, or later in its
+// own), with an INTERACT byte per entry: bit k says the group's k-th atom is within reach of this one and is not an
+// exception with it (nor itself). sortLists then orders each group's entries by that byte, so a warp's 32 lanes mostly
+// share a pattern and skip the same atoms together (the pair kernel's branch on the byte is then nearly uniform).
 // Measured on DHFR (numpy, omm/ref): 35% of the evaluated slots are real pairs, against 6-9% for 32x32 cluster
 // tiles in any ordering.
 //
@@ -89,27 +91,52 @@ __global__ void buildLists(int ngroups, int ncol, float colw, float reach, const
         if (dx * dx + dy * dy >= r2max) continue;
         for (int s0 = colPadStart[col]; s0 < colPadEnd[col]; s0 += 32) {
             int s = s0 + l; bool keep = false;
+            uint32_t im = 0;                                         // the group atoms within reach of this j
             if (s < colPadEnd[col] && slotAtom[s] >= 0 && (!half || s / GS >= g)) {
                 float4 p = spos[s];
                 float ex = fmaxf(0.f, fabsf(wrap(p.x - c.x, 0)) - h.x), ey = fmaxf(0.f, fabsf(wrap(p.y - c.y, 1)) - h.y),
                       ez = fmaxf(0.f, fabsf(wrap(p.z - c.z, 2)) - h.z);
-                keep = ex * ex + ey * ey + ez * ez < r2max;
+                if (ex * ex + ey * ey + ez * ez < r2max) {
+                    for (int a = 0; a < GS; a++) {
+                        int si = g * GS + a; if (slotAtom[si] < 0) continue;
+                        float4 q = spos[si];
+                        float dx = wrap(q.x - p.x, 0), dy = wrap(q.y - p.y, 1), dz = wrap(q.z - p.z, 2);
+                        if (dx * dx + dy * dy + dz * dz < r2max) im |= 1u << a;
+                    }
+                    uint8_t e = 0;
+                    if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
+                    int o = slotAtom[s];
+                    for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = inv[exList[k]]; if (ps / GS == g) e |= 1u << (ps % GS); }
+                    im &= ~(uint32_t)e;
+                    keep = im != 0;
+                }
             }
             unsigned b = __ballot_sync(0xffffffffu, keep);
             if (keep) {
                 int at = count + __popc(b & ((1u << l) - 1));
-                uint8_t e = 0;
-                if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
-                int o = slotAtom[s];
-                for (int k = exStart[o]; k < exStart[o + 1]; k++) { int ps = inv[exList[k]]; if (ps / GS == g) e |= 1u << (ps % GS); }
                 float4 p = spos[s];
                 int sx = -(int)rintf((p.x - c.x) * PC.invL[0]), sy = -(int)rintf((p.y - c.y) * PC.invL[1]), sz = -(int)rintf((p.z - c.z) * PC.invL[2]);
-                if (at < LCAP) { list[(size_t)g * LCAP + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * LCAP + at] = e; }
+                if (at < LCAP) { list[(size_t)g * LCAP + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * LCAP + at] = (uint8_t)im; }
             }
             count += __popc(b);
         }
     }
     if (l == 0) { llen[g] = min(count, LCAP); if (count > LCAP) atomicMax(overflow, count); }
+}
+
+// each group's entries ordered by their interact byte (a counting sort, a block a group)
+__global__ void sortLists(int ngroups, int* list, uint8_t* lbyte, const int* llen) {
+    __shared__ int cnt[256]; __shared__ int ent[LCAP]; __shared__ uint8_t by[LCAP];
+    const int g = blockIdx.x; if (g >= ngroups) return;
+    const int len = llen[g];
+    int* L_ = list + (size_t)g * LCAP; uint8_t* B_ = lbyte + (size_t)g * LCAP;
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) cnt[i] = 0;
+    __syncthreads();
+    for (int i = threadIdx.x; i < len; i += blockDim.x) { ent[i] = L_[i]; by[i] = B_[i]; atomicAdd(&cnt[by[i]], 1); }
+    __syncthreads();
+    if (threadIdx.x == 0) { int run = 0; for (int k = 0; k < 256; k++) { int c = cnt[k]; cnt[k] = run; run += c; } }
+    __syncthreads();
+    for (int i = threadIdx.x; i < len; i += blockDim.x) { int at = atomicAdd(&cnt[by[i]], 1); L_[at] = ent[i]; B_[at] = by[i]; }
 }
 
 // The half list, transposed: lane l takes list entry l of each 32 and walks the group's 8 i atoms (read from shared
@@ -140,18 +167,24 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
 #pragma unroll
     for (int a = 0; a < GS; a++) fi[a][0] = fi[a][1] = fi[a][2] = 0;
     float e = 0;
-    for (int k = c0 + l; k < len; k += 32) {
-        int ent = __ldg(L_ + k); unsigned ex = __ldg(E_ + k);
-        int sj = ent >> 5; float4 sh = shift[ent & 31];
-        float4 pj = __ldg(spos + sj); float2 lj = __ldg(slj + sj);
+    // the next entry's j is loaded before this one is computed (the kernel waited on these gathers: long-scoreboard
+    // stalls first, with a third of the warps resident on DHFR)
+    int k = c0 + l;
+    int ent = k < len ? __ldg(L_ + k) : 0; unsigned exn = k < len ? __ldg(E_ + k) : 0u;
+    float4 pjn = __ldg(spos + (ent >> 5)); float2 ljn = __ldg(slj + (ent >> 5));
+    for (; k < len; k += 32) {
+        const int sj = ent >> 5; float4 sh = shift[ent & 31];
+        float4 pj = pjn; float2 lj = ljn; const unsigned ex = exn;
+        if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = __ldg(spos + (ent >> 5)); ljn = __ldg(slj + (ent >> 5)); }
         pj.x += sh.x; pj.y += sh.y; pj.z += sh.z;          // j's image near the group
         float gx = 0, gy = 0, gz = 0;
 #pragma unroll
         for (int a = 0; a < GS; a++) {
+            if (!((ex >> a) & 1u)) continue;                   // not within reach, or an exception (nearly uniform: sorted)
             float4 pi = ip[wl][a];
             float dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
             float r2 = dx * dx + dy * dy + dz * dz;
-            if (!((ex >> a) & 1u) && r2 < PC.rc2) {
+            if (r2 < PC.rc2) {
                 float2 li = il[wl][a];
                 float ir = rsqrtf(r2), ir2 = ir * ir, u = r2 * PC.inv_rc * PC.inv_rc;
                 float qq = pi.w * pj.w;

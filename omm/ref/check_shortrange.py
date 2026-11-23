@@ -9,7 +9,7 @@ here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 path, extra = sys.argv[1], sys.argv[2:]
 c = next((float(a[4:]) for a in extra if a.startswith('--c=')), 9.99)
 out = tempfile.mktemp(suffix='.bin')
-r = subprocess.run([os.path.join(here, 'nbtest'), f'--system={path}', f'--out={out}', *extra], capture_output=True, text=True)
+r = subprocess.run([os.path.join(here, 'nbtest'), f'--system={path}', f'--out={out}', '--short', *extra], capture_output=True, text=True)
 print(r.stdout.strip()); assert r.returncode == 0, r.stderr
 b = open(out, 'rb').read(); n = np.frombuffer(b, '<i4', 1)[0]
 F = np.frombuffer(b, '<f8', 3*n, 4).reshape(n, 3); E = np.frombuffer(b, '<f8', 1, 4 + 24*n)[0]; os.unlink(out)

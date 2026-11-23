@@ -148,6 +148,27 @@ Global float atomics are the wall (2.9M on DHFR take ~130 us whatever the order)
 on every point, so the smaller mesh that makes the prolate split cheap makes scattering into it contended - gather it.
 FFT + influence + inverse: 22 us of GPU time on DHFR (cuFFT, 24^3); interpolation 10-12 us.
 
+## One engine, three streams (2026-11-23)
+
+`src/nonbonded.cuh` is the nonbonded force as one object (setup, rebuild, gather, forces, addForces, flags) that nbtest
+and the MD driver share. Slots keep the periodic image fixed at the rebuild, so a slot's position is continuous until
+the next rebuild and the list's image codes stay valid; a displacement check flags an atom past half the skin.
+
+The spread, continued (GPU time, nsys): the dense slab product was half shared-memory float atomics (a CAS loop on
+A100) and its zeroing; **a copy of the slab a quarter, plain stores, summed at the flush: 26 -> 19 us (DHFR), 93 -> 71
+(ApoA1)**. Not taken: bucketing atoms by window start (the bookkeeping cost more: 37 / 113 us), dense X/Y vectors with
+x-sorted atoms (37 / 113).
+
+The step's nonbonded work as a graph: pairs on the main stream, the mesh and the exceptions each on a stream of their
+own, joined (all three add into the slot forces atomically): 122 -> 111 us (DHFR), 351 -> 336 (ApoA1).
+
+The pair list, continued. Each entry's byte is now an INTERACT mask - the group atoms within reach of j at build, minus
+exceptions - and entries with none are dropped (1.22M -> 1.00M on DHFR); each group's entries are counting-sorted by it.
+The kernel prefetches the next entry's j. Pair kernel alone: **65 us DHFR (cuPotential 48), 168 ApoA1 (175)**; the step
+107 / 314 us. Disabling j's force atomics changed nothing (they are not the cost); the kernel is FP32-bound with ~43% of
+(entry, atom) slots in range, and on DHFR latency-bound too (35% of warps resident). Not taken: a two-phase kernel
+(stage 128 entries, queue the in-range pairs per atom with ballot/popc, then run each queue on full warps): 92 / 283 us.
+
 ## Next
 
 1. Time stock and cuPotential (NVT and NPT, DHFR and ApoA1) and profile where each spends a step.

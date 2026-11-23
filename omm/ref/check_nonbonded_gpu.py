@@ -9,7 +9,7 @@ here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 path, extra = sys.argv[1], sys.argv[2:]
 arg = lambda k, d: next((type(d)(a.split('=', 1)[1]) for a in extra if a.startswith(f'--{k}=')), d)
 out = tempfile.mktemp(suffix='.bin')
-r = subprocess.run([os.path.join(here, 'nbtest'), f'--system={path}', f'--out={out}', '--mesh', *extra], capture_output=True, text=True)
+r = subprocess.run([os.path.join(here, 'nbtest'), f'--system={path}', f'--out={out}', *extra], capture_output=True, text=True)
 print(r.stdout.strip()); assert r.returncode == 0, r.stderr
 nf = int(r.stdout.split('mesh ')[1].split('^3')[0])
 b = open(out, 'rb').read(); n = np.frombuffer(b, '<i4', 1)[0]
