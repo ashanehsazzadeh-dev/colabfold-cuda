@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <unordered_map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -60,7 +61,7 @@ inline std::string writePdb(const Structure& s) {
 }
 
 // ---- the tables
-struct TermDef { char kind, next; std::vector<std::pair<int, std::string>> at; double p[3]; };   // kind: B(ond) C(onstraint) A(ngle) T(orsion); next: '*' any, 'A' not a proline, 'P' a proline
+struct TermDef { char kind, next; std::vector<std::pair<int, std::string>> at; double p[3]; std::vector<int> nid; };   // nid: at's names interned (nameId)   // kind: B(ond) C(onstraint) A(ngle) T(orsion); next: '*' any, 'A' not a proline, 'P' a proline
 struct AtomDef { std::string name, element, cls; double q, sig, eps, mass; };
 struct VariantDef { std::vector<AtomDef> atoms; std::vector<TermDef> terms; int find(const std::string& n) const { for (size_t k = 0; k < atoms.size(); k++) if (atoms[k].name == n) return k; return -1; } };
 struct ImproperDef { std::string cls[4]; std::vector<int> per; std::vector<double> phase, k; };   // cls[0] the centre; "" a wildcard
@@ -72,6 +73,8 @@ struct Tables {
     std::vector<ImproperDef> impropers;           // amber99sb's, in its order
     std::map<std::string, std::vector<TermDef>> oxtSoft;   // PDBFixer's soft force field through a C-terminal residue's OXT
 };
+// atom names as small integers (buildSystem's lookups)
+inline int nameId(const std::string& n) { static std::unordered_map<std::string, int> ids; auto it = ids.find(n); if (it != ids.end()) return it->second; const int k = ids.size(); ids[n] = k; return k; }
 inline const Tables& tables() {
     static Tables T; static bool done = false;
     if (done) return T;
@@ -80,6 +83,7 @@ inline const Tables& tables() {
         TermDef t; t.kind = kind; std::string nx; ls >> nx; t.next = nx[0]; const int na = kind == 'A' ? 3 : (kind == 'T' || kind == 'I') ? 4 : 2, np = (kind == 'T' || kind == 'I') ? 3 : kind == 'C' ? 1 : 2;
         for (int k = 0; k < na; k++) { int o; std::string n; ls >> o >> n; t.at.push_back({o, n}); }
         for (int k = 0; k < np; k++) ls >> t.p[k];
+        for (auto& a : t.at) t.nid.push_back(nameId(a.second));
         return t;
     };
     while (std::getline(in, line)) {
@@ -149,11 +153,13 @@ inline System buildSystem(const Structure& s) {
             }
         }
     }
-    // atom lookup: (flat residue, name)
-    auto atomAt = [&](int res, const std::string& name) {
-        const auto [c, r] = resPos[res]; const Residue& R = s.chains[c][r]; const int k = R.find(name);
-        return k < 0 ? -1 : resBase[res] + k;
-    };
+    // atom lookup: (flat residue, name id), through each residue's table of its atoms by name id
+    std::vector<std::vector<int>> lut(vdef.size());
+    for (int res = 0; res < (int)vdef.size(); res++) {
+        const auto [c, r] = resPos[res]; const Residue& R = s.chains[c][r];
+        for (int k = 0; k < (int)R.atoms.size(); k++) { const int id = nameId(R.atoms[k].name); if (id >= (int)lut[res].size()) lut[res].resize(id + 1, -1); if (lut[res][id] < 0) lut[res][id] = resBase[res] + k; }
+    }
+    auto atomAt = [&](int res, int id) { return id < (int)lut[res].size() ? lut[res][id] : -1; };
     auto neighbour = [&](int res, int off) {            // the flat index of the residue off along its chain, or -1
         const auto [c, r] = resPos[res]; const int t = r + off;
         if (t < 0 || t >= (int)s.chains[c].size()) return -1;
@@ -161,7 +167,7 @@ inline System buildSystem(const Structure& s) {
     };
     std::vector<std::pair<int, int>> graph;
     auto instantiate = [&](const TermDef& t, auto resolve) {
-        std::vector<int> ix; for (auto& [o, n] : t.at) { const int a = resolve(o, n); if (a < 0) return; ix.push_back(a); }
+        int ix[4]; for (size_t k = 0; k < t.at.size(); k++) { const int a = resolve(t.at[k].first, t.nid[k]); if (a < 0) return; ix[k] = a; }
         if (t.kind == 'B') { S.bonds.push_back({ix[0], ix[1], t.p[0], t.p[1]}); graph.push_back({ix[0], ix[1]}); }
         else if (t.kind == 'C') { S.cons.push_back({ix[0], ix[1], t.p[0]}); graph.push_back({ix[0], ix[1]}); }
         else if (t.kind == 'A') S.angles.push_back({ix[0], ix[1], ix[2], t.p[0], t.p[1]});
@@ -175,7 +181,7 @@ inline System buildSystem(const Structure& s) {
         const int nx = neighbour(res, 1); const bool nextPro = nx >= 0 && S.variant[nx] == "PRO";
         for (const TermDef& t : vdef[res]->terms) {
             if ((t.next == 'A' && nextPro) || (t.next == 'P' && !nextPro)) continue;
-            instantiate(t, [&](int o, const std::string& n) { const int r2 = neighbour(res, o); return r2 < 0 ? -1 : atomAt(r2, n); });
+            instantiate(t, [&](int o, int id) { const int r2 = neighbour(res, o); return r2 < 0 ? -1 : atomAt(r2, id); });
         }
     }
     // disulfides: CYX pairs with SG within 0.3 nm (OpenMM's Topology.createDisulfideBonds)
@@ -183,11 +189,11 @@ inline System buildSystem(const Structure& s) {
     std::vector<char> paired(vdef.size(), 0);
     for (size_t a = 0; a < cyx.size(); a++)
         for (size_t b = a + 1; b < cyx.size(); b++) {
-            const int sa = atomAt(cyx[a], "SG"), sb = atomAt(cyx[b], "SG");
+            const int sa = atomAt(cyx[a], nameId("SG")), sb = atomAt(cyx[b], nameId("SG"));
             double d2 = 0; for (int m = 0; m < 3; m++) d2 += std::pow(S.x[3 * sa + m] - S.x[3 * sb + m], 2);
             if (d2 < 0.3 * 0.3 && !paired[cyx[a]] && !paired[cyx[b]]) {
                 paired[cyx[a]] = paired[cyx[b]] = 1;
-                for (const TermDef& t : T.ssbond.at('M')) instantiate(t, [&](int side, const std::string& n) { return atomAt(side == 0 ? cyx[a] : cyx[b], n); });
+                for (const TermDef& t : T.ssbond.at('M')) instantiate(t, [&](int side, int id) { return atomAt(side == 0 ? cyx[a] : cyx[b], id); });
             }
         }
     for (int res : cyx) if (!paired[res]) fail("a CYS without its hydrogen and no disulfide partner (residue " + std::to_string(res) + ")");
@@ -199,19 +205,23 @@ inline System buildSystem(const Structure& s) {
     // more bonded atoms, every three of them in index order; the first permutation of the three matching a definition's
     // classes (a later definition without wildcards overriding one with), written (a1, a2, centre, a4) with a1 and a2
     // swapped by index when they are one element, else when a1 is not a carbon and a2 is (or is heavier)
+    std::unordered_map<std::string, int> clsId; auto cid = [&](const std::string& c) { if (c.empty()) return -1; auto it = clsId.find(c); if (it != clsId.end()) return it->second; const int k = clsId.size(); clsId[c] = k; return k; };
+    std::vector<int> acls(S.n); for (int i = 0; i < S.n; i++) acls[i] = cid(S.cls[i]);
+    struct Imp { int c[4]; bool wild; const ImproperDef* d; }; std::vector<Imp> imps;
+    for (const ImproperDef& d : T.impropers) { Imp m; for (int k = 0; k < 4; k++) m.c[k] = cid(d.cls[k]); m.wild = m.c[0] < 0 || m.c[1] < 0 || m.c[2] < 0 || m.c[3] < 0; m.d = &d; imps.push_back(m); }
     for (int c = 0; c < S.n; c++) {
         const auto& b = nb[c]; if (b.size() < 3) continue;
         for (size_t x = 0; x < b.size(); x++) for (size_t y = x + 1; y < b.size(); y++) for (size_t z = y + 1; z < b.size(); z++) {
             const int tor[4] = {c, b[x], b[y], b[z]};
             const ImproperDef* md = nullptr; int ma[4];
-            auto isC = [&](int a, const std::string& want) { return want.empty() || S.cls[a] == want; };
-            for (const ImproperDef& d : T.impropers) {
-                const bool wild = d.cls[0].empty() || d.cls[1].empty() || d.cls[2].empty() || d.cls[3].empty();
-                if (md && wild) continue;
-                if (!isC(tor[0], d.cls[0])) continue;
+            auto isC = [&](int a, int want) { return want < 0 || acls[a] == want; };
+            for (const Imp& im : imps) {
+                const ImproperDef& d = *im.d; const int* cl = im.c;
+                if (md && im.wild) continue;
+                if (!isC(tor[0], cl[0])) continue;
                 static const int perm[6][3] = {{1, 2, 3}, {1, 3, 2}, {2, 1, 3}, {2, 3, 1}, {3, 1, 2}, {3, 2, 1}};
                 for (auto& p : perm) {
-                    if (!isC(tor[p[0]], d.cls[1]) || !isC(tor[p[1]], d.cls[2]) || !isC(tor[p[2]], d.cls[3])) continue;
+                    if (!isC(tor[p[0]], cl[1]) || !isC(tor[p[1]], cl[2]) || !isC(tor[p[2]], cl[3])) continue;
                     int a1 = tor[p[0]], a2 = tor[p[1]];
                     const std::string &e1 = S.element[a1], &e2 = S.element[a2];
                     if (e1 == e2 && a1 > a2) std::swap(a1, a2);
@@ -223,14 +233,17 @@ inline System buildSystem(const Structure& s) {
             if (md) for (size_t k = 0; k < md->k.size(); k++) if (md->k[k] != 0) S.torsions.push_back({ma[0], ma[1], ma[2], ma[3], md->per[k], md->phase[k], md->k[k]});
         }
     }
-    std::map<std::pair<int, int>, int> seen;        // pair -> bonds apart
+    std::vector<std::pair<long long, int>> seen;    // (pair, bonds apart): each pair at the fewest, in pair order
+    auto key = [&](int a, int b) { const auto k = std::minmax(a, b); return (long long)k.first * S.n + k.second; };
     for (int i = 0; i < S.n; i++) {
-        for (int j : nb[i]) { auto k = std::minmax(i, j); seen[{k.first, k.second}] = 1; }
-        for (int j : nb[i]) for (int l : nb[j]) if (l != i) { auto k = std::minmax(i, l); auto& v = seen[{k.first, k.second}]; if (v == 0 || v > 2) v = 2; }
-        for (int j : nb[i]) for (int l : nb[j]) for (int m : nb[l]) if (m != j && m != i) { auto k = std::minmax(i, m); auto& v = seen[{k.first, k.second}]; if (v == 0) v = 3; }
+        for (int j : nb[i]) seen.push_back({key(i, j), 1});
+        for (int j : nb[i]) for (int l : nb[j]) if (l != i) seen.push_back({key(i, l), 2});
+        for (int j : nb[i]) for (int l : nb[j]) for (int m : nb[l]) if (m != j && m != i) seen.push_back({key(i, m), 3});
     }
-    for (auto& [p, d] : seen) {
-        const int i = p.first, j = p.second;
+    std::sort(seen.begin(), seen.end());
+    for (size_t q = 0; q < seen.size(); q++) {
+        if (q > 0 && seen[q].first == seen[q - 1].first) continue;
+        const int i = seen[q].first / S.n, j = seen[q].first % S.n, d = seen[q].second;
         if (d < 3) S.exceptions.push_back({i, j, 0, 1, 0});
         else S.exceptions.push_back({i, j, 0.833333 * S.q[i] * S.q[j], 0.5 * (S.sig[i] + S.sig[j]), 0.5 * std::sqrt(S.eps[i] * S.eps[j])});
     }

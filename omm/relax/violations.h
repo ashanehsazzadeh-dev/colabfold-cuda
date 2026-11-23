@@ -5,7 +5,7 @@
 // its bounds. Residues are numbered as the PDB numbers them, across chains, as AlphaFold's protein.from_pdb_string
 // reads them: two residues are neighbours when their numbers differ by one, whichever chains they are on.
 #pragma once
-#include "relax.h"
+#include "relax_gpu.cuh"
 #include "af2_violations.inc"
 
 namespace omm_relax {
@@ -29,6 +29,34 @@ inline const ViolationTables& violationTables() {
     }
     done = true; return V;
 }
+
+// residues i, j (a thread the pair, i < j by number) clash: an atom pair closer than its radii's sum less 1.5 A, but
+// the peptide bond C(i)-N(i+1) and slot 5 with slot 5 (CYS SG, masked for every residue as AlphaFold masks it).
+// x: N x 14 x (x, y, z, radius; radius < 0 an absent atom), A
+__global__ void rxClashes(int N, const double* __restrict__ x, const int* __restrict__ index, char* hit) {
+    const int i = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= N || !(index[i] < index[j])) return;
+    const bool next = index[i] + 1 == index[j];
+    const double* A = x + (size_t)i * 56; const double* B = x + (size_t)j * 56;
+    for (int a = 0; a < 14; a++) { if (A[4 * a + 3] < 0) continue;
+        for (int b = 0; b < 14; b++) { if (B[4 * b + 3] < 0) continue;
+            if ((next && a == 2 && b == 0) || (a == 5 && b == 5)) continue;
+            double s = 1e-10; for (int m = 0; m < 3; m++) s += (A[4 * a + m] - B[4 * b + m]) * (A[4 * a + m] - B[4 * b + m]);
+            if (sqrt(s) < A[4 * a + 3] + B[4 * b + 3] - 1.5) { hit[i] = 1; hit[j] = 1; return; }
+        } }
+}
+struct ClashGpu {
+    std::vector<char> run(int N, const std::vector<double>& hx, const std::vector<int>& hidx) {
+        std::vector<char> hit(N, 0); if (N == 0) return hit;
+        double* x; int* idx; char* h;
+        RCK(cudaMalloc(&x, hx.size() * 8)); RCK(cudaMalloc(&idx, N * 4)); RCK(cudaMalloc(&h, N));
+        RCK(cudaMemcpy(x, hx.data(), hx.size() * 8, cudaMemcpyHostToDevice)); RCK(cudaMemcpy(idx, hidx.data(), N * 4, cudaMemcpyHostToDevice)); RCK(cudaMemset(h, 0, N));
+        rxClashes<<<dim3((N + 127) / 128, N), 128>>>(N, x, idx, h);
+        RCK(cudaMemcpy(hit.data(), h, N, cudaMemcpyDeviceToHost)); RCK(cudaGetLastError());
+        cudaFree(x); cudaFree(idx); cudaFree(h);
+        return hit;
+    }
+};
 
 struct ViolationReport { std::vector<char> perResidue; int residues = 0; double fraction = 0; };
 inline ViolationReport findViolations(const Structure& s) {
@@ -61,18 +89,16 @@ inline ViolationReport findViolations(const Structure& s) {
         if (viol) out.perResidue[i] = out.perResidue[i + 1] = 1;
     }
     // between residues: clashes, every atom pair of residues i < j (by number), but the C(i)-N(i+1) bond and CYS SG-SG
+    // (on the GPU: rxClashes, a thread a pair of residues, in double as here)
     auto radius = [&](const std::string& n) { return V.vdw.at(n.substr(0, 1)); };
-    std::vector<std::array<double, 14>> rad(N);
-    for (int i = 0; i < N; i++) for (int a = 0; a < 14; a++) rad[i][a] = rs[i].ex[a] ? radius(V.names.at(rs[i].name)[a]) : 0;
-    for (int i = 0; i < N; i++) for (int j = 0; j < N; j++) {
-        if (!(rs[i].index < rs[j].index)) continue;
-        for (int a = 0; a < 14; a++) { if (!rs[i].ex[a]) continue;
-            for (int b = 0; b < 14; b++) { if (!rs[j].ex[b]) continue;
-                if (rs[i].index + 1 == rs[j].index && a == 2 && b == 0) continue;           // the peptide bond
-                if (a == 5 && b == 5) continue;                                            // (atom14 slot 5: CYS's SG - for every residue, as AlphaFold masks it)
-                const double d = dist(rs[i].x[a], rs[j].x[b], 1e-10);
-                if (d < rad[i][a] + rad[j][b] - 1.5) { out.perResidue[i] = out.perResidue[j] = 1; }
-            } }
+    {
+        std::vector<double> hx((size_t)N * 14 * 4); std::vector<int> hidx(N);
+        for (int i = 0; i < N; i++) {
+            hidx[i] = rs[i].index;
+            for (int a = 0; a < 14; a++) { double* q = &hx[((size_t)i * 14 + a) * 4]; for (int m = 0; m < 3; m++) q[m] = rs[i].x[a][m]; q[3] = rs[i].ex[a] ? radius(V.names.at(rs[i].name)[a]) : -1; }
+        }
+        ClashGpu C; const std::vector<char> hit = C.run(N, hx, hidx);
+        for (int i = 0; i < N; i++) if (hit[i]) out.perResidue[i] = 1;
     }
     // within residues: every atom pair against its bounds
     for (int i = 0; i < N; i++) {

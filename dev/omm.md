@@ -532,3 +532,40 @@ kcal/mol/A = 100 kJ/mol/nm. AlphaFold's own code minimizes at 2.39 kcal/mol = 10
 and in its main since the 2025-09-02 unit fix (2.39 kcal/mol/nm): the default is AlphaFold's now. Against DeepMind's
 relax at that tolerance the agreement is tighter (heavy atoms 0.023-0.041 A from it, where its own runs differ by
 0.026-0.045), the minimization ~3x the evaluations.
+
+## The relax, everything per evaluation on the GPU (2026-11-23)
+
+Where the time went first (A100, 7,516 atoms, one pass): the cleaning 1.14 s (the hydrogens' force field on the host),
+the minimizer 0.45 s of which 0.58 ms an evaluation was host liblbfgs (its serial dot products over 22,548 doubles, a
+latency-bound add chain) against 0.70 ms on the GPU - and that GPU kernel was 20 blocks of 128 threads at 1,170 atoms
+(467 us), 472 at 7,516. Now, with the CUDA context up (cf-af2's case): 6MRR 0.27 -> 0.024 s, 1BRS 0.98 -> 0.087, 1TIM
+1.29 -> 0.099, 5CAJ 1.65 -> 0.13, 1TIM's dimer 2.49 -> 0.22; heavy atoms still 0.022-0.041 A from DeepMind's relax.
+In order of what it bought:
+- **The hydrogens on the GPU** (cleaning 1.14 -> 0.07 s): Modeller's 1/r^4 term over every pair with a hydrogen in
+  1 nm, through the same tile kernel as the amber pairs (tiles beyond the cutoff culled by bounding boxes), no
+  neighbour list.
+- **L-BFGS on the GPU** (lbfgs_gpu.cuh): liblbfgs's control flow on the host, every vector on the device. First as one
+  kernel a two-loop step (11 launches an iteration, 38 us at 1,170 atoms), then one cooperative kernel with grid syncs
+  (35 us: the 12 syncs), then the compact form - every dot product the recursion takes in one pass, kept as small Gram
+  matrices, the recursion on scalars, the direction in a second pass (18 us; its 31 sums reduced together, not one
+  block reduction each). The next line search's first trial rides in the update's graph and is taken back when the
+  tests stop the run; the kernels read the step and write their partial sums straight to pinned host memory (no copy
+  nodes: 108 -> 82 us an evaluation at 1,170 atoms). Held to host liblbfgs on the same energy at 3, 10, 30 iterations
+  and to convergence: the same evaluations and energies to the printed digit.
+- **The pair kernel**: tiles of 32 x 32, a warp a row of up to three (one below 3,000 tiles: fewer warps lose more than
+  the atomics saved), positions in float from each block's origin, j forces by shuffle; then the pair's arithmetic cut
+  to what it needs (x_i plus the origin offset once a tile, q, sigma/2 and sqrt(4 eps) packed per atom, rsqrt.ftz,
+  FMAs) - 467 -> 15 us at 1,170 atoms; at 7,516 the first tiled version's 258 -> 123 us. Measured and not the lever: a branch-free path for full
+  tiles and float energy sums a tile (nothing); the atomics after the rows (2 us of 150). What is left is issue-bound
+  FP32: 28 M pairs an evaluation, no cutoff, as AlphaFold's NoCutoff asks.
+- **The bonded terms** fused into one kernel on a second branch of the graph, beside the pairs.
+- **The clash check** on the GPU (24 -> 1 ms at 494 residues, 77 -> 1.7 at 816): the same residues on 12 structures.
+- **The host's bookkeeping**: atom names and classes interned (buildSystem 24 -> 12 ms, the same term lists to the last
+  digit; the cleaning's (chain, residue, name) map and its hydrogen-definition scan likewise, the cleaned structures
+  byte-identical).
+- cf-af2 holds its capture lock (CAPTURE_MU) around the relax - it allocates and captures graphs, which would break a
+  --multi thread's capture (the committed relax allocated unlocked too); every copy that feeds a stream goes on that
+  stream (cf-af2 builds with a per-thread default stream). Two --multi lanes, six relaxed jobs: all clean.
+
+Not bit-reproducible run to run (atomics; the hydrogens' 50-iteration minimization amplifies the last bits): structures
+0.003-0.014 A apart, against DeepMind's own 0.026-0.045.

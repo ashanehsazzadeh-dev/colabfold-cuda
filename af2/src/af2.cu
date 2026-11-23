@@ -842,7 +842,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (RELAX) {
     const auto r0 = std::chrono::steady_clock::now();
     std::string text; { FILE* rf = fopen(out.c_str(), "rb"); char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf); }
-    std::string summary; const std::string relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary);
+    // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another
+    // --multi thread's capture)
+    std::string summary, relaxed; { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary); }
     const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
     writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());

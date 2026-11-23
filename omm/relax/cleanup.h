@@ -9,9 +9,10 @@
 //   - the hydrogens after their parents, each started 0.1 nm from it along the sum of its bonds, with Modeller's random
 //     tilt (seeded here, unseeded there), then moved alone in Modeller's force field (100/(r/0.1)^4 between every pair
 //     within 1 nm, H-X bonds at 0.1 nm, k 1e5; the X-O-H angles of hydroxyls) by L-BFGS, tolerance 1, 50 iterations
+//     (the force field and the minimizer on the GPU: relax_gpu.cuh's GpuHydrogens, lbfgs_gpu.cuh)
 //   - positions rounded to 0.001 A (AlphaFold writes the cleaned structure as PDB text and reads it back)
 #pragma once
-#include "relax.h"
+#include "lbfgs_gpu.cuh"
 #include "lbfgs/lbfgs.h"
 #include <random>
 #include <functional>
@@ -20,17 +21,27 @@ namespace omm_relax {
 
 struct CleanInfo { int oxt = 0, hydrogens = 0, disulfides = 0, removedChains = 0; std::vector<std::string> histidines; };
 
-// heavy-atom bonds of a residue in a chain position, from its template's bonds and constraints: (offset, name) pairs
-inline void heavyBonds(const std::string& var, char state, std::vector<std::pair<std::pair<int, std::string>, std::pair<int, std::string>>>& out) {
-    const Tables& T = tables(); auto it = T.var.find(var + " " + state); if (it == T.var.end()) fail("no template " + var + " " + state);
+// heavy-atom bonds of a residue in a chain position, from its template's bonds and constraints: (offset, name id) pairs
+using HeavyBond = std::pair<std::pair<int, int>, std::pair<int, int>>;
+inline const std::vector<HeavyBond>& heavyBonds(const std::string& var, char state) {
+    static std::map<std::string, std::vector<HeavyBond>> cache; const std::string key = var + " " + state;
+    auto c = cache.find(key); if (c != cache.end()) return c->second;
+    const Tables& T = tables(); auto it = T.var.find(key); if (it == T.var.end()) fail("no template " + key);
+    std::vector<HeavyBond>& out = cache[key];
     for (const TermDef& t : it->second.terms) {
         if (t.kind != 'B' && t.kind != 'C') continue;
-        auto isH = [&](const std::pair<int, std::string>& a) { return a.second[0] == 'H'; };
-        if (isH(t.at[0]) || isH(t.at[1])) continue;
-        out.push_back({t.at[0], t.at[1]});
+        if (t.at[0].second[0] == 'H' || t.at[1].second[0] == 'H') continue;
+        out.push_back({{t.at[0].first, t.nid[0]}, {t.at[1].first, t.nid[1]}});
     }
+    return out;
 }
 
+// the hydrogen definitions on a residue's atom, in the tables' order
+inline const std::vector<const HydrogenDef*>& hydrogensOn(const std::string& res, const std::string& parent) {
+    static std::map<std::string, std::vector<const HydrogenDef*>> by; static bool done = false;
+    if (!done) { for (const HydrogenDef& h : tables().hydrogens) by[h.res + " " + h.parent].push_back(&h); done = true; }
+    static const std::vector<const HydrogenDef*> none; auto it = by.find(res + " " + parent); return it == by.end() ? none : it->second;
+}
 inline std::string heavyVariant(const std::string& rn) { return rn == "HIS" ? "HIE" : rn; }   // (the heavy atoms and bonds are a residue's whatever its variant)
 
 inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
@@ -52,19 +63,25 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     }
     // flat heavy atoms and their bonds
     struct Ref { int c, r, a; };
-    std::vector<Ref> flat; std::map<std::tuple<int, int, std::string>, int> idx;
-    for (int c = 0; c < (int)s.chains.size(); c++) for (int r = 0; r < (int)s.chains[c].size(); r++) for (int a = 0; a < (int)s.chains[c][r].atoms.size(); a++) {
-        idx[{c, r, s.chains[c][r].atoms[a].name}] = flat.size(); flat.push_back({c, r, a});
+    std::vector<Ref> flat; std::vector<std::vector<int>> resOf(s.chains.size()), lut;   // (chain, residue) -> flat residue; its atoms by name id
+    for (int c = 0; c < (int)s.chains.size(); c++) for (int r = 0; r < (int)s.chains[c].size(); r++) {
+        resOf[c].push_back(lut.size()); lut.emplace_back();
+        for (int a = 0; a < (int)s.chains[c][r].atoms.size(); a++) {
+            const int id = nameId(s.chains[c][r].atoms[a].name); auto& L = lut.back(); if (id >= (int)L.size()) L.resize(id + 1, -1);
+            L[id] = flat.size(); flat.push_back({c, r, a});
+        }
     }
+    auto find = [&](int c, int r, int id) { if (r < 0 || r >= (int)s.chains[c].size()) return -1; const auto& L = lut[resOf[c][r]]; return id < (int)L.size() ? L[id] : -1; };
+    auto findName = [&](int c, int r, const std::string& n) { return find(c, r, nameId(n)); };
+    auto need = [&](int c, int r, const std::string& n) { const int k = findName(c, r, n); if (k < 0) fail("residue " + s.chains[c][r].name + " " + s.chains[c][r].id + " has no " + n); return k; };
     auto X = [&](int i) { const Ref& f = flat[i]; return s.chains[f.c][f.r].atoms[f.a].x; };
     std::vector<std::vector<int>> bonded(flat.size());
     for (int c = 0; c < (int)s.chains.size(); c++) for (int r = 0; r < (int)s.chains[c].size(); r++) {
         const char st = r == 0 ? 'N' : (r + 1 == (int)s.chains[c].size() ? 'C' : 'M');
-        std::vector<std::pair<std::pair<int, std::string>, std::pair<int, std::string>>> hb; heavyBonds(heavyVariant(s.chains[c][r].name), st, hb);
-        for (auto& [a, b] : hb) {
-            auto ia = idx.find({c, r + a.first, a.second}), ib = idx.find({c, r + b.first, b.second});
-            if (ia == idx.end() || ib == idx.end()) continue;
-            bonded[ia->second].push_back(ib->second); bonded[ib->second].push_back(ia->second);
+        for (auto& [a, b] : heavyBonds(heavyVariant(s.chains[c][r].name), st)) {
+            const int ia = find(c, r + a.first, a.second), ib = find(c, r + b.first, b.second);
+            if (ia < 0 || ib < 0) continue;
+            bonded[ia].push_back(ib); bonded[ib].push_back(ia);
         }
     }
     // disulfides
@@ -84,9 +101,9 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
             if (!newOxt[c]) continue;
             const int r = s.chains[c].size() - 1; auto it = T.oxtSoft.find(s.chains[c][r].name);
             if (it == T.oxtSoft.end()) fail("no soft terms for a C-terminal " + s.chains[c][r].name);
-            const int o = idx[{c, r, "OXT"}]; oxts.push_back(o); std::set<int> ex{o};
+            const int o = need(c, r, "OXT"); oxts.push_back(o); std::set<int> ex{o};
             for (const TermDef& t : it->second) {
-                OT q; q.kind = t.kind; for (auto& [off, n] : t.at) { auto f = idx.find({c, r + off, n}); if (f == idx.end()) fail("soft OXT term: no atom " + n); q.a.push_back(f->second); }
+                OT q; q.kind = t.kind; for (auto& [off, n] : t.at) { const int f = findName(c, r + off, n); if (f < 0) fail("soft OXT term: no atom " + n); q.a.push_back(f); }
                 for (int k = 0; k < 3; k++) q.p[k] = t.p[k];
                 if (t.kind == 'B') ex.insert(q.a[0] == o ? q.a[1] : q.a[0]);
                 if (t.kind == 'A') { if (q.a[0] == o) ex.insert(q.a[2]); if (q.a[2] == o) ex.insert(q.a[0]); }
@@ -159,20 +176,20 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
             const Residue& R = s.chains[c][r];
             const bool nTerm = r == 0, cTerm = r + 1 == (int)s.chains[c].size();
             std::string variant = "";
-            if (R.name == "CYS") { const int k = idx[{c, r, "SG"}]; if (inSS[k]) variant = "CYX"; }
+            if (R.name == "CYS") { const int k = need(c, r, "SG"); if (inSS[k]) variant = "CYX"; }
             if (R.name == "HIS") {
-                const int nd1 = idx.count({c, r, "ND1"}) ? idx[{c, r, "ND1"}] : -1, ne2 = idx.count({c, r, "NE2"}) ? idx[{c, r, "NE2"}] : -1;
+                const int nd1 = findName(c, r, "ND1"), ne2 = findName(c, r, "NE2");
                 if (nd1 < 0 || ne2 < 0) fail("HIS " + R.id + " without ND1 and NE2");
                 const bool b1 = hbondFrom(nd1, c, r), b2 = !b1 && hbondFrom(ne2, c, r);
                 variant = (b2 && !b1) ? "HIE" : "HID"; info.histidines.push_back(variant);
             }
             Residue N; N.name = R.name; N.chain = R.chain; N.id = R.id;
             for (int a = 0; a < (int)R.atoms.size(); a++) {
-                const int old = idx[{c, r, R.atoms[a].name}];
+                const int old = find(c, r, nameId(R.atoms[a].name));
                 N.atoms.push_back(R.atoms[a]); const int me = pos.size();
                 pos.push_back({R.atoms[a].x[0], R.atoms[a].x[1], R.atoms[a].x[2]}); mobile.push_back(0); element.push_back(R.atoms[a].element); oldOf.push_back(old);
-                for (const HydrogenDef& h : T.hydrogens) {
-                    if (h.res != R.name || h.parent != R.atoms[a].name) continue;
+                for (const HydrogenDef* hp : hydrogensOn(R.name, R.atoms[a].name)) {
+                    const HydrogenDef& h = *hp;
                     const bool inVariant = h.variants != "-" && !variant.empty() && ("," + h.variants + ",").find("," + variant + ",") != std::string::npos;
                     const bool keep = (variant.empty() && 7.0 <= h.maxph) || (h.variants == "-" && 7.0 <= h.maxph) || inVariant;
                     if (!keep) continue;
@@ -205,69 +222,19 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
       for (auto [h, p] : hParent) { nbNew[h].push_back(p); nbNew[p].push_back(h); } }
     std::vector<std::array<int, 3>> angles;   // X-O-H, an oxygen with two bonded atoms one of them a hydrogen (within its residue)
     for (int i = 0; i < na; i++) if (element[i] == "O" && nbNew[i].size() == 2 && (element[nbNew[i][0]] == "H" || element[nbNew[i][1]] == "H")) angles.push_back({nbNew[i][0], i, nbNew[i][1]});
-    std::vector<int> mob; for (int i = 0; i < na; i++) if (mobile[i]) mob.push_back(i);
-    // (the 1/r^4 term's pairs from a list of every atom within 1.3 nm of a hydrogen, rebuilt when a hydrogen has moved
-    // 0.15 nm since: the term itself is cut at 1 nm, as Modeller's CutoffNonPeriodic force is)
-    struct HData { std::vector<std::array<double, 3>>* pos; std::vector<int>* mob; std::vector<char>* mobile; std::vector<std::pair<int, int>>* hp; std::vector<std::array<int, 3>>* ang;
-                   std::vector<std::pair<int, int>> pairs; std::vector<double> built; std::function<void(HData&, const double*)> buildPairs; };
-    HData hd{&pos, &mob, &mobile, &hParent, &angles, {}, {}, {}};
-    auto buildPairs = [](HData& D, const double* x) {
-        auto& P = *D.pos; const int na = P.size(); D.pairs.clear(); D.built.assign(x, x + 3 * na);
-        double lo[3] = {1e30, 1e30, 1e30}; for (int i = 0; i < na; i++) for (int m = 0; m < 3; m++) lo[m] = std::min(lo[m], x[3 * i + m]);
-        const double w = 1.3; std::map<std::array<int, 3>, std::vector<int>> cells;
-        auto cell = [&](int i) { return std::array<int, 3>{(int)((x[3 * i] - lo[0]) / w), (int)((x[3 * i + 1] - lo[1]) / w), (int)((x[3 * i + 2] - lo[2]) / w)}; };
-        for (int i = 0; i < na; i++) cells[cell(i)].push_back(i);
-        for (int i : *D.mob) {
-            const auto c = cell(i);
-            for (int a = -1; a <= 1; a++) for (int b = -1; b <= 1; b++) for (int e = -1; e <= 1; e++) {
-                auto it = cells.find({c[0] + a, c[1] + b, c[2] + e}); if (it == cells.end()) continue;
-                for (int j : it->second) {
-                    if (j == i || ((*D.mobile)[j] && j < i)) continue;
-                    double r2 = 0; for (int m = 0; m < 3; m++) r2 += (x[3 * i + m] - x[3 * j + m]) * (x[3 * i + m] - x[3 * j + m]);
-                    if (r2 < w * w) D.pairs.push_back({i, j});
-                }
-            }
-        }
-    };
-    hd.buildPairs = buildPairs;
-    auto energy = [](void* inst, const lbfgsfloatval_t* x, lbfgsfloatval_t* g, const int n, const lbfgsfloatval_t) -> lbfgsfloatval_t {
-        HData& D = *(HData*)inst; auto& P = *D.pos; const int na = P.size();
-        std::vector<double> xx(x, x + n), gg(n, 0.0); double E = 0;
-        // 100/(r/0.1)^4 within 1 nm, every pair with a hydrogen that moves (a fixed pair is a constant)
-        bool stale = D.built.empty();
-        if (!stale) for (int i : *D.mob) { double r2 = 0; for (int m = 0; m < 3; m++) r2 += (x[3 * i + m] - D.built[3 * i + m]) * (x[3 * i + m] - D.built[3 * i + m]); if (r2 > 0.15 * 0.15) { stale = true; break; } }
-        if (stale) D.buildPairs(D, x);
-        for (auto [i, j] : D.pairs) {
-            double d[3], r2 = 0; for (int m = 0; m < 3; m++) { d[m] = xx[3 * i + m] - xx[3 * j + m]; r2 += d[m] * d[m]; }
-            if (r2 >= 1.0) continue;
-            const double s = 0.01 / r2, e = 100 * s * s; E += e;
-            const double dEdr2 = -2 * e / r2;
-            for (int m = 0; m < 3; m++) { gg[3 * i + m] += 2 * dEdr2 * d[m]; gg[3 * j + m] -= 2 * dEdr2 * d[m]; }
-        }
-        for (auto [h, p] : *D.hp) {
-            double d[3], r2 = 0; for (int m = 0; m < 3; m++) { d[m] = xx[3 * h + m] - xx[3 * p + m]; r2 += d[m] * d[m]; }
-            const double r = std::sqrt(r2), dr = r - 0.1; E += 0.5 * 1e5 * dr * dr;
-            for (int m = 0; m < 3; m++) { gg[3 * h + m] += 1e5 * dr * d[m] / r; gg[3 * p + m] -= 1e5 * dr * d[m] / r; }
-        }
-        for (auto& a : *D.ang) {
-            double u[3], v[3], ru = 0, rv = 0, dt = 0;
-            for (int m = 0; m < 3; m++) { u[m] = xx[3 * a[0] + m] - xx[3 * a[1] + m]; v[m] = xx[3 * a[2] + m] - xx[3 * a[1] + m]; ru += u[m] * u[m]; rv += v[m] * v[m]; dt += u[m] * v[m]; }
-            ru = std::sqrt(ru); rv = std::sqrt(rv); double c = std::max(-1.0, std::min(1.0, dt / (ru * rv)));
-            const double th = std::acos(c), dth = th - 1.894; E += 0.5 * 460.24 * dth * dth;
-            const double s = std::max(1e-12, std::sqrt(1 - c * c)), gc = -460.24 * dth / s;
-            for (int m = 0; m < 3; m++) { gg[3 * a[0] + m] += gc * (v[m] / (ru * rv) - c * u[m] / (ru * ru)); gg[3 * a[2] + m] += gc * (u[m] / (ru * rv) - c * v[m] / (rv * rv));
-                                          gg[3 * a[1] + m] -= gc * (v[m] / (ru * rv) - c * u[m] / (ru * ru)) + gc * (u[m] / (ru * rv) - c * v[m] / (rv * rv)); }
-        }
-        for (int i = 0; i < na; i++) for (int m = 0; m < 3; m++) g[3 * i + m] = (*D.mobile)[i] ? gg[3 * i + m] : 0.0;   // (a massless atom does not move)
-        return E;
-    };
-    lbfgsfloatval_t* x = lbfgs_malloc(3 * na);
-    double norm = 0; for (int i = 0; i < na; i++) for (int m = 0; m < 3; m++) { x[3 * i + m] = pos[i][m]; norm += pos[i][m] * pos[i][m]; }
-    norm /= na; norm = norm < 1 ? 1 : std::sqrt(norm);
-    lbfgs_parameter_t prm; lbfgs_parameter_init(&prm); prm.max_iterations = 50; prm.linesearch = LBFGS_LINESEARCH_BACKTRACKING_STRONG_WOLFE; prm.epsilon = 1.0 / norm; prm.xtol = 1e-7;
-    lbfgsfloatval_t fx; lbfgs(3 * na, x, &fx, energy, nullptr, &hd, &prm);
-    { int k = 0; for (auto& ch : out.chains) for (auto& R : ch) for (auto& a : R.atoms) { if (mobile[k]) for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; } }
-    lbfgs_free(x);
+    // (on the GPU: every pair with a hydrogen, the 1/r^4 term cut at 1 nm, as Modeller's CutoffNonPeriodic force is)
+    std::vector<Bond> hb; for (auto [h, p] : hParent) hb.push_back({h, p, 0.1, 1e5});
+    std::vector<Angle> ha; for (auto& a : angles) ha.push_back({a[0], a[1], a[2], 1.894, 460.24});
+    GpuHydrogens G; G.setup(mobile, hb, ha);
+    {
+        std::vector<double> x(3 * na); double norm = 0;
+        for (int i = 0; i < na; i++) for (int m = 0; m < 3; m++) { x[3 * i + m] = pos[i][m]; norm += pos[i][m] * pos[i][m]; }
+        norm /= na; norm = norm < 1 ? 1 : std::sqrt(norm);
+        G.copy(G.x, x.data(), 3 * na * 8, cudaMemcpyHostToDevice);
+        GpuLbfgs lb(G, G.hyd.mobile); int evals = 0; lb.run(1.0 / norm, 50, evals);   // (the fixed atoms' gradient zero: they do not move)
+        G.copy(x.data(), G.x, 3 * na * 8, cudaMemcpyDeviceToHost);
+        int k = 0; for (auto& ch : out.chains) for (auto& R : ch) for (auto& a : R.atoms) { if (mobile[k]) for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; }
+    }
     // chains of one residue (no template is both termini): removed, as AlphaFold's clean_structure does
     Structure kept; for (auto& ch : out.chains) { if (ch.size() > 1) kept.chains.push_back(ch); else info.removedChains++; }
     // the PDB text round trip: 0.001 A

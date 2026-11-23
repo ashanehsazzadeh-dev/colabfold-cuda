@@ -1,11 +1,11 @@
 // omm's relax: OpenMM's LocalEnergyMinimizer as its CPU and Reference platforms run it (ReferenceMinimize.cpp, OpenMM
-// 8.6), on a GpuSystem. L-BFGS (liblbfgs, strong-Wolfe backtracking, epsilon = tolerance over the positions' RMS, xtol
+// 8.6), on a GpuSystem. L-BFGS (liblbfgs's, run on the GPU by lbfgs_gpu.cuh: strong-Wolfe backtracking, epsilon = tolerance over the positions' RMS, xtol
 // 1e-7 as for a platform without double precision) on the energy plus each constraint as a spring k (r - d)^2 / 2,
 // k = 100 / the working tolerance (max(1e-4, the integrator's 1e-5)); after each pass, if a constraint is still off by
 // more than that tolerance, k ten times stiffer and again (from the start if one was off by more than 100x), until they
 // hold or stop improving; then the constraints applied exactly at the integrator's tolerance (SHAKE, mass-weighted).
 #pragma once
-#include "relax_gpu.cuh"
+#include "lbfgs_gpu.cuh"
 #include "lbfgs/lbfgs.h"
 
 namespace omm_relax {
@@ -39,28 +39,19 @@ inline void minimize(const System& S, GpuSystem& G, std::vector<double>& x, doub
     applyConstraints(S, x, workingTol);
     const std::vector<double> initial = x;
     double norm = 0; for (double v : x) norm += v * v; norm /= n; norm = norm < 1 ? 1 : std::sqrt(norm);
-    lbfgs_parameter_t prm; lbfgs_parameter_init(&prm);
-    prm.xtol = 1e-7; prm.max_iterations = maxIterations; prm.linesearch = LBFGS_LINESEARCH_BACKTRACKING_STRONG_WOLFE; prm.epsilon = tolerance / norm;
-    lbfgsfloatval_t* xb = lbfgs_malloc(3 * n); for (int i = 0; i < 3 * n; i++) xb[i] = x[i];
-    struct D { GpuSystem* G; std::vector<double> f; MinimizeStats* st; };
-    D d{&G, std::vector<double>(3 * n), &st};
-    auto eval = [](void* inst, const lbfgsfloatval_t* xx, lbfgsfloatval_t* g, const int nn, const lbfgsfloatval_t) -> lbfgsfloatval_t {
-        D& q = *(D*)inst; const double e = q.G->evaluate(xx, q.f.data()); q.st->evaluations++;
-        for (int i = 0; i < nn; i++) g[i] = -q.f[i];
-        return e;
-    };
+    GpuLbfgs lb(G, nullptr);   // (the positions on the device throughout; back to the host after each pass for the constraints' test)
+    G.copy(G.x, x.data(), 3 * n * 8, cudaMemcpyHostToDevice);
     double prev1 = 1e10, prev2 = 1e10;
     while (true) {
-        G.setConstraintK(k); lbfgsfloatval_t fx; st.status = lbfgs(3 * n, xb, &fx, eval, nullptr, &d, &prm); st.passes++;
-        const double err = constraintError(S, xb);
+        G.setConstraintK(k); st.status = lb.run(tolerance / norm, maxIterations, st.evaluations); st.passes++;
+        G.copy(x.data(), G.x, 3 * n * 8, cudaMemcpyDeviceToHost);
+        const double err = constraintError(S, x.data());
         if (err <= workingTol) break;
         if (err >= prev2) break;
         prev2 = prev1; prev1 = err; k *= 10;
-        if (err > 100 * workingTol) for (int i = 0; i < 3 * n; i++) xb[i] = initial[i];
+        if (err > 100 * workingTol) G.copy(G.x, initial.data(), 3 * n * 8, cudaMemcpyHostToDevice);
     }
     G.setConstraintK(0);
-    for (int i = 0; i < 3 * n; i++) x[i] = xb[i];
-    lbfgs_free(xb);
     if (constraintTol < workingTol) applyConstraints(S, x, constraintTol);
 }
 
