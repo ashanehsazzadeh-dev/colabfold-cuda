@@ -5,13 +5,15 @@
 //   nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft        (CUDA 12.4 or later: graph conditionals)
 //   omm/omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]
 //              [--graph=50] [--report=1000] [--tolerance=1e-5] [--check]
-//              [nonbonded: --skin=0.05 --skin-h=0.15 --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
+//              [nonbonded: --skin=S --skin-h=S --overflow=N --c=9.99 --P=5 --c1=12 --col=0.45 --nf=N]
 //
-// --check: forces at the starting positions against OpenMM's (the export's references), and nothing else.
-// The list is rebuilt when an atom has moved past half the skin since the last rebuild (OpenMM's criterion: no pair
-// outside cutoff + skin at the rebuild can be inside the cutoff before the next), decided on the device every step
-// (kernels that return at once unless the step before flagged it). The atoms are re-sorted into their columns every
-// --graph steps, the length of the CUDA graph that is replayed.
+// --check: forces at the starting positions against OpenMM's (the export's references); then the dynamics until a step
+// hands on overflow atoms, and that step's nonbonded forces against a fresh list's.
+// The list holds every pair within cutoff + the two atoms' half skins (--skin for heavy atoms, --skin-h for hydrogens,
+// nm). An atom past its half skin since the list was built is an overflow atom the next step: its pairs leave the pair
+// kernel and are computed directly; past --overflow of them the list is rebuilt (0: rebuilt at the first, OpenMM's
+// criterion). Whichever of the skins and --overflow is not given is chosen by timing at the start. The atoms are
+// re-sorted into their columns every --graph steps, the length of the CUDA graph that is replayed.
 #include "nonbonded.cuh"
 #include "bonded.cuh"
 #include "integrate.cuh"
@@ -26,7 +28,8 @@ using namespace omm;
 
 int main(int argc, char** argv) {
     std::string sys_path; NonbondedParams prm;
-    bool autoSkin = true;   // the skins chosen by timing unless --skin or --skin-h is given
+    bool autoSkin = true, autoCap = true;   // chosen by timing unless given: the skins (--skin, --skin-h), the overflow cap (--overflow)
+    int ovCap = 0;
     long long steps = 10000; int K = 50, report = 1000; double dt = 0.002, T = 300, gamma = 1.0, tol = 1e-5; unsigned seed = 1; bool check = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -43,6 +46,7 @@ int main(int argc, char** argv) {
         else if (a == "--check") check = true;
         else if (!val("--skin=").empty()) { prm.skin = std::stod(val("--skin=")); autoSkin = false; }
         else if (!val("--skin-h=").empty()) { prm.skinH = std::stod(val("--skin-h=")); autoSkin = false; }
+        else if (!val("--overflow=").empty()) { ovCap = std::stoi(val("--overflow=")); autoCap = false; }
         else if (!val("--c=").empty()) prm.c = std::stod(val("--c="));
         else if (!val("--P=").empty()) prm.P = std::stoi(val("--P="));
         else if (!val("--c1=").empty()) prm.c1 = std::stod(val("--c1="));
@@ -56,7 +60,8 @@ int main(int argc, char** argv) {
     HostSystem hs = HostSystem::load(sys_path);
     if (!hs.full) { fprintf(stderr, "%s has no bonded terms or masses: re-export it with omm/tools/export_system.py\n", sys_path.c_str()); return 1; }
     const int n = hs.n;
-    Nonbonded nb; nb.setup(hs, prm);
+    if (ovCap < 0 || ovCap > EXCAP) { fprintf(stderr, "--overflow takes 0 to %d\n", EXCAP); return 1; }
+    Nonbonded nb; nb.setup(hs, prm); nb.ovCap = ovCap;
 
     // bonded terms
     std::vector<BondTerm> hb; std::vector<AngleTerm> ha; std::vector<TorsionTerm> ht;
@@ -303,7 +308,7 @@ int main(int argc, char** argv) {
     // (fewer with it), and where they balance depends on the system and the time step - 0.05 / 0.15 nm on ApoA1 at 2 fs,
     // 0.08 / 0.15 on STMV, 0.15 / 0.2 on ApoA1 at 4 fs. Each trial runs whole graphs for at least 0.15 s (and two), the
     // first graph of a trial untimed.
-    if (autoSkin) {
+    if (autoSkin || autoCap) {
         auto trial = [&](double sk, double skH) {
             nb.setSkins(hs, sk, skH); capture();
             CK(cudaGraphLaunch(ge, st)); CK(cudaStreamSynchronize(st)); nb.checkFlags("skin trial");
@@ -315,13 +320,16 @@ int main(int argc, char** argv) {
         // a grid, not a coordinate search: the two interact (a coordinate search stopped at 0.07 / 0.077 on ApoA1 at 4 fs,
         // 6% slower than the grid's 0.13 / 0.17) - and with them the overflow cap: carrying atoms past their half skin pays
         // on a million atoms and costs on 23,000, where relisting at once is cheaper
-        double sk = 0, skH = 0, best = 1e30; int cap = 0;
-        for (int c : {0, 128, 1024, EXCAP})
-            for (double a : {0.04, 0.07, 0.11, 0.17})
-                for (double b : {0.12, 0.17, 0.24}) { nb.ovCap = c; double t = trial(a, b); if (t < best) { best = t; sk = a; skH = b; cap = c; } }
+        double sk = prm.skin, skH = prm.skinH, best = 1e30; int cap = ovCap;
+        std::vector<int> caps = autoCap ? std::vector<int>{0, 128, 1024, EXCAP} : std::vector<int>{ovCap};
+        std::vector<std::pair<double, double>> skins;
+        if (autoSkin) { for (double a : {0.04, 0.07, 0.11, 0.17}) for (double b : {0.12, 0.17, 0.24}) skins.push_back({a, b}); }
+        else skins.push_back({prm.skin, prm.skinH});
+        for (int c : caps)
+            for (auto [a, b] : skins) { nb.ovCap = c; double t = trial(a, b); if (t < best) { best = t; sk = a; skH = b; cap = c; } }
         nb.ovCap = cap;
         // then the skins refined around the best, at its cap (the grid's steps are ~1.5x)
-        {
+        if (autoSkin) {
             const double a0 = sk, b0 = skH;
             for (double fa : {0.8, 1.0, 1.25})
                 for (double fb : {0.8, 1.0, 1.25}) {
@@ -330,7 +338,7 @@ int main(int argc, char** argv) {
                 }
         }
         nb.setSkins(hs, sk, skH); capture();
-        printf("skins by timing: %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step in the trials\n", sk, skH, nb.ovCap, best * 1e6);
+        printf("list by timing: skins %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step in the trials\n", sk, skH, nb.ovCap, best * 1e6);
         CK(cudaMemset(nrebuild, 0, 8));
     }
     auto measure = [&](double& pe, double& temp) {
