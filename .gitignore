@@ -29,3 +29,4 @@ __pycache__/
 
 # the ports, each one binary at the top (build.sh: cf-af3, cf-af2, ...)
 /cf-*
+omm/nbtest

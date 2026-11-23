@@ -81,6 +81,38 @@ The split identity holds: the long-range part g(r/rc)/r is the inverse 3D transf
 six digits (`check_prolate.py`). c here is chosen as psi_0^c(1)/psi_0^c(0) = eps, which gives slightly smaller c
 than the paper's Table 2 (9.26 against 9.54 at 1e-3).
 
+## The short-range kernel (2026-11-23)
+
+`omm/src/nbtest.cu` (`nvcc -O3 -std=c++17 -arch=sm_80 -o omm/nbtest omm/src/nbtest.cu`) builds the list and runs the
+short-range kernels on an exported system; `ref/check_shortrange.py <file.ommsys>` holds its forces to the numpy
+reference's pairs + exceptions. ψ0 is computed in C++ (`src/prolate.h`: the Legendre eigenproblem by inverse
+iteration, then a Chebyshev fit in u = x^2) and agrees with scipy to ~3e-11.
+
+Correct: force rel RMS 8.1e-6 (DHFR), 9.7e-6 (ApoA1) against the float64 reference - the fp32 floor. Pg at degree
+7 in u is that floor (degree 9: 5.0e-6, degree 6: 6.4e-5, degree 5: 5.0e-4); the energy is 4e-6 off at degree 7.
+One sign bug on the way: the exception kernel removing the mesh's share of an excluded pair adds +2 q Pg'/rc^3 to
+force/r, not minus (energy exact, forces 9% off, which is how it showed).
+
+Speed, skin 0, forces only (the energy path costs +18%):
+
+| pair kernel | list efficiency | DHFR | ApoA1 |
+|---|---:|---:|---:|
+| 32x32 cluster tiles, Z-order, half list, j forces rotated by shuffle | 7% | 260 us | 848 us |
+| 8-atom groups (xy columns 0.35 nm, padded to 8) x atom lists, full list | 23% | 233 | 699 |
+| ... Horner at a compile-time degree (it was a runtime loop over constant memory) | | 170 | 535 |
+| ... degree 7, image codes in the list (no per-pair wrap), energy only when asked | | **134** | **446** |
+| per-atom lists (a thread an atom, full) - not taken: too few warps on DHFR, gathers | 73% at skin 0.1 | 304 | 483 |
+| cuPotential's `ca_piece_*_force` (its own list settings) | | 48 | 175 |
+
+List efficiency (real pairs / evaluated slots, numpy on DHFR at skin 0.1): Z-order 32x32 tiles 6%, xy columns
+32x32 9%, 32 x atom list 22%, 8x8 tiles 22%, 8 x atom list 35%, 4 x atom list 45%. Nsight Compute on the group
+kernel (ApoA1, before the last row): the FP32 pipe 74% busy, 22 of 32 lanes active on average, 87 instructions a
+warp step - it is bound by arithmetic on slots that are not pairs. The rebuild is 364 us (DHFR) / 990 us (ApoA1),
+amortised over the steps a list lives.
+
+**Still 2.8x behind cuPotential's pair kernel.** Next: a half list (each pair once, j forces reduced across the 8
+lanes that share an entry), 4-atom groups, and fewer evaluated slots per real pair.
+
 ## Next
 
 1. Time stock and cuPotential (NVT and NPT, DHFR and ApoA1) and profile where each spends a step.
