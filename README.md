@@ -22,6 +22,7 @@ notebook fold through them. This repository also stands alone.
 | `grad/train-of3` | Training: the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | [`grad/`](grad/README.md) |
 | `grad/train-boltz2` | Boltz-2's own training recipe, its structure and confidence stages, on Boltz-2's own parameters | [`grad/`](grad/README.md) |
 | `grad/train-protenix` | Protenix's own training recipe (its losses held to Protenix's, its crop) for protenix2 | [`grad/`](grad/README.md) |
+| | omm: OpenMM's nonbonded forces (ESP electrostatics) on CUDA, open - in progress, the numpy reference so far | [`omm/`](omm/README.md) |
 | | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library) | [`plm/`](plm/README.md) |
 | | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
 | | The development notes of each port: what was measured, tried and not taken, and what is open | [`dev/`](dev/README.md) |
