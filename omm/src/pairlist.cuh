@@ -68,17 +68,35 @@ __global__ void sortColumns(const int* colStart, const int* colCount, const unsi
         skey[s0 + r] = ki; order[s0 + r] = oi;
     }
 }
-__global__ void padColumns(int ncols, const int* count, int* padded) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < ncols) padded[i] = (count[i] + GS - 1) & ~(GS - 1);
+// each column's slots: its z-sorted atoms in groups of GS, a group closed early at a gap - the next atom more than ZGAP above
+// the last, or more than ZSPAN above the group's first (a group across a gap in the column - water either side of a small
+// void - was 4 nm tall on ApoA1 and 10 on STMV, and the tallest group sets how far every group's list search reaches in
+// z; closing on span alone, at 0.8 nm, split ordinary groups too and cost DHFR's pair kernel 3%). A thread a column:
+// slotOff[s], each sorted atom's slot in its column, and padded[col], the column's slots (a multiple of GS).
+constexpr float ZGAP = 0.6f, ZSPAN = 1.5f;
+__global__ void layoutColumns(int ncols, const int* colStart, const int* count, const unsigned* skey, float zscale, int* padded, int* slotOff) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x; if (col >= ncols) return;
+    int off = 0, k = 0; float z0 = 0.f, zp = 0.f;
+    for (int s = colStart[col], e = s + count[col]; s < e; s++) {
+        const float z = (skey[s] & 0xFFFFFu) * zscale;
+        if (k == GS) k = 0;
+        else if (k > 0 && (z - zp > ZGAP || z - z0 > ZSPAN)) { off += GS - k; k = 0; }
+        if (k == 0) z0 = z;
+        zp = z; slotOff[s] = off++; k++;
+    }
+    padded[col] = (off + GS - 1) & ~(GS - 1);
 }
-__global__ void columnEnds(int ncols, const int* start, const int* padded, int* end) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i < ncols) end[i] = start[i] + padded[i];
+__global__ void columnEnds(int ncols, const int* start, const int* padded, int* end, int maxSlots, int* overflow) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ncols) return;
+    end[i] = start[i] + padded[i];
+    if (end[i] > maxSlots) atomicMax(overflow, 500000);
 }
-// slot of each sorted atom: its column's padded start + its rank in the column
-__global__ void placeSlots(int n, const unsigned* skey, const int* order, const int* colStart, const int* colPadStart,
+// slot of each sorted atom: its column's padded start + its place in the column's layout (layoutColumns)
+__global__ void placeSlots(int n, const unsigned* skey, const int* order, const int* slotOff, const int* colPadStart, int maxSlots,
                            const float4* pos, const float2* lj, float4* spos, float2* slj, int* inv, int* slotAtom) {
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= n) return;
-    int col = (int)(skey[s] >> 20), slot = colPadStart[col] + (s - colStart[col]);
+    int col = (int)(skey[s] >> 20), slot = colPadStart[col] + slotOff[s];
+    if (slot >= maxSlots) return;     // columnEnds raised the overflow
     int i = order[s]; float4 p = pos[i];
     p.x -= PC.L[0] * floorf(p.x * PC.invL[0]); p.y -= PC.L[1] * floorf(p.y * PC.invL[1]); p.z -= PC.L[2] * floorf(p.z * PC.invL[2]);
     spos[slot] = p; slj[slot] = lj[i]; inv[i] = slot; slotAtom[slot] = i;
