@@ -21,6 +21,7 @@
 #include "openmm/serialization/SerializationProxy.h"
 #include "openmm/serialization/SerializationNode.h"
 #include <cmath>
+#include <functional>
 
 using namespace OpenMM;
 
@@ -195,6 +196,10 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
             double e; CK(cudaMemcpyAsync(&e, nb->energy, 8, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
             energy = e + nb->eSelf + nb->eBg + dispCoef / (box[0] * box[1] * box[2]);
         }
+    } else if ([&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs != cudaStreamCaptureStatusNone; }()) {
+        // inside a capture (omm's integrator taking a run of steps as one graph): the kernels go into that graph directly
+        // (an instantiated graph cannot be launched into a capturing stream)
+        evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap);
     } else {
         cudaGraphExec_t& g = rebuild ? gRebuild : gStep;
         if (!g) {
@@ -232,13 +237,15 @@ private:
 ForceImpl* OmmNonbondedForce::createImpl() const { return new OmmNonbondedForceImpl(*this); }
 
 // ---- the factory and the proxy
+KernelImpl* createIntegrator(std::string name, const Platform& platform, CudaContext& cu);   // (OmmIntegrator.cuh)
 class OmmKernelFactory : public KernelFactory {
 public:
     KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
         auto& data = *static_cast<CudaPlatform::PlatformData*>(context.getPlatformData());
         if (data.contexts.size() != 1) throw OpenMMException("OmmNonbondedForce: one GPU a context");
         if (name == CalcOmmNonbondedKernel::Name()) return new CalcOmmNonbondedKernel(name, platform, *data.contexts[0]);
-        throw OpenMMException("OmmNonbondedForce: no kernel " + name);
+        if (name == "IntegrateOmmLangevinMiddle") return createIntegrator(name, platform, *data.contexts[0]);
+        throw OpenMMException("omm: no kernel " + name);
     }
 };
 // serialized as the NonbondedForce it stands for, under its own type, with omm's settings beside: so Python makes one by
@@ -262,12 +269,15 @@ public:
 
 }  // namespace OmmPlugin
 
+#include "OmmIntegrator.cuh"
+
 extern "C" OPENMM_EXPORT void registerPlatforms() {}
 extern "C" OPENMM_EXPORT void registerKernelFactories() {
     using namespace OmmPlugin;
     for (int i = 0; i < Platform::getNumPlatforms(); i++) {
         Platform& p = Platform::getPlatform(i);
-        if (p.getName() == "CUDA") p.registerKernelFactory(CalcOmmNonbondedKernel::Name(), new OmmKernelFactory());
+        if (p.getName() == "CUDA") { p.registerKernelFactory(CalcOmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory()); }
     }
     SerializationProxy::registerProxy(typeid(OmmNonbondedForce), new OmmNonbondedForceProxy());
+    SerializationProxy::registerProxy(typeid(OmmLangevinMiddleIntegrator), new OmmLangevinMiddleIntegratorProxy());
 }

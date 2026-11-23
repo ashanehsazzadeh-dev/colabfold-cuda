@@ -19,7 +19,7 @@ ap.add_argument('what', choices=['nve', 'nvt', 'npt'])
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None)
 ap.add_argument('--ps', type=float, default=200); ap.add_argument('--equil-ps', type=float, default=20); ap.add_argument('--sample-ps', type=float, default=1)
 ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
-ap.add_argument('--arms', default='omm-md,omm,stock', help='which of omm-md (the standalone engine), omm (the plugin), stock')
+ap.add_argument('--arms', default='omm-md,omm,stock', help='which of omm-md (the standalone engine), omm (the plugin), omm+int (the plugin and its integrator), stock')
 ap.add_argument('--sys-file', default=None, help='the .ommsys export for the omm-md arm (default ~/md-bench/sys/<system>.ommsys)')
 a = ap.parse_args()
 CUDA = mm.Platform.getPlatformByName('CUDA')
@@ -29,7 +29,7 @@ def build(arm, barostat=False):
     s, pos, box = systems.make(a.system, 0.9, 5e-4, a.hmass, a.amber_suite)
     for f in s.getForces():
         if isinstance(f, mm.NonbondedForce): f.setUseDispersionCorrection(True)
-    if arm == 'omm':
+    if arm in ('omm', 'omm+int'):
         import omm_openmm
         i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
         s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
@@ -44,9 +44,17 @@ def run_openmm(arm):
     # NVE is LangevinMiddle at zero friction after an NVT equilibration: omm-md's algorithm, and OpenMM reports its kinetic
     # energy as omm-md does (from the half-step velocities)
     integ = mm.LangevinMiddleIntegrator(300 * u.kelvin, 1 / u.picosecond, dt * u.picoseconds)
+    if arm == 'omm+int':   # (omm's integrator: NVE as a second one at zero friction, the state handed over)
+        import omm_openmm
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 1, dt)
     c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(pos); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
     integ.step(equil)
-    if a.what == 'nve': integ.setFriction(0)
+    if a.what == 'nve':
+        if arm == 'omm+int':
+            st0 = c.getState(getPositions=True, getVelocities=True); del c
+            integ = omm_openmm.LangevinMiddleIntegrator(300, 0, dt)
+            c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(st0.getPositions()); c.setVelocities(st0.getVelocities())
+        else: integ.setFriction(0)
     mass = sum(s.getParticleMass(i).value_in_unit(u.dalton) for i in range(s.getNumParticles()))
     t, E, PE, T, rho = [], [], [], [], []
     nd = dof(s); kB = 0.00831446261815324

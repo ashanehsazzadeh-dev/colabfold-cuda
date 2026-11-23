@@ -392,7 +392,10 @@ struct Nonbonded {
     }
     // the flags checked every 100th call (a synchronisation): the OpenMM plugin, which has no reporting points of its own
     int checkCount = 0;
-    void checkFlagsIfDue(cudaStream_t st) { if (++checkCount % 100) return; CK(cudaStreamSynchronize(st)); checkFlags("OpenMM plugin"); }
+    void checkFlagsIfDue(cudaStream_t st) {
+        cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); if (cs != cudaStreamCaptureStatusNone) return;   // (inside an integrator's graph)
+        if (++checkCount % 100) return; CK(cudaStreamSynchronize(st)); checkFlags("OpenMM plugin");
+    }
     // the flags a run must check (fails loudly): list overflow, spread overflow
     void checkFlags(const char* where) {
         int a = 0, b = 0;

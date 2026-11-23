@@ -34,10 +34,12 @@ def arm(s, name):
     stockInteg = lambda: mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
     if name == 'stock':
         return s, stockInteg()
-    if name == 'omm':
+    if name in ('omm', 'omm+int'):
+        # omm: the plugin's force, OpenMM's integrator; omm+int: and omm's integrator (runs of steps as CUDA graphs)
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'openmm')); import omm_openmm
         i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
         s.addForce(omm_openmm.NonbondedForce(src)); s.removeForce(i)
+        if name == 'omm+int': return s, omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3)
         return s, stockInteg()
     import nv_openmm_plugin as nv
     i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]

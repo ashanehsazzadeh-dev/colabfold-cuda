@@ -34,3 +34,16 @@ def NonbondedForce(force, skin=None, skin_h=None, overflow=None):
              f' ommOverflow="{-1 if overflow is None else int(overflow)}"')
     head = head.replace('type="OmmNonbondedForce"', 'type="OmmNonbondedForce"' + extra, 1)
     return openmm.XmlSerializer.deserialize(head)
+
+def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5):
+    """omm's LangevinMiddle integrator: OpenMM's scheme, its update fused into one kernel a constraint cluster (waters,
+    X-H stars: HBonds) and runs of graph_steps steps - forces included - replayed as one CUDA graph when no force in the
+    system needs the host every step (a barostat does: then a step at a time). temperature K, friction 1/ps, step ps
+    (plain floats or openmm.unit quantities)."""
+    import openmm.unit as u
+    v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
+    load()
+    xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
+           f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="{v(friction, 1/u.picosecond)!r}" '
+           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" integrationForceGroups="-1"/>')
+    return openmm.XmlSerializer.deserialize(xml)
