@@ -731,6 +731,40 @@ CutoffNonPeriodic 2858 / 1827 / 2621; whole NoCutoff 154 / 123 / 128 (the tile k
 939 / 919 / 1588, CutoffPeriodic 870 / 1165 / 1572. The small solute is per-evaluation overhead: ommIn's extent and the
 fallback were a kernel each (4 and 2.7 us of a 97 us step) and are folded in.
 
+**Small and all-pairs speed** (2026-11-24, later). Five things, each measured.
+- *An all-pairs path for an evaluation.* NoCutoff and a small CutoffNonPeriodic system skip the list's machinery
+  (forcesAllPairs: the pair kernel and the exceptions, concurrently on a second stream, then ommOut zeroing as it
+  writes).
+- *CutoffNonPeriodic below 5,000 atoms takes every pair* (the cutoff in the pair kernel) rather than the list in its
+  internal box. The crossover was measured on TIP3P droplets (us a LangevinMiddle step, all pairs / list; stock beside):
+
+  | atoms | all pairs | list | stock |
+  |---:|---:|---:|---:|
+  | 774 | 46 | 91 | 44 |
+  | 1,692 | 56 | 105 | 50 |
+  | 3,222 | 74 | 115 | 102 |
+  | 5,310 | 132 | 129 | 117 |
+  | 8,301 | 229 | 133 | 137 |
+  | 12,255 | 444 | 145 | 157 |
+  | 21,384 | 1214 | 184 | 174 |
+
+  Every system took all pairs for one session, and whole-DHFR CutoffNonPeriodic fell to 117 ns/day.
+- *Work items along a row.* A warp takes a run of up to 8 tile pairs along one row, its i forces in registers and
+  landing once, where there are 8 runs a warp or more; otherwise one tile pair a warp, numbered over the triangle so
+  no warp walks the lower half. On 23,558 atoms this is 230 -> 254 Gpair/s, while a run of 8 on 2,489 atoms is 76
+  against 106. The force atomics were 8 of the small kernel's 28 us.
+- *rsq in float is rsqrt.approx.ftz.* rsqrtf wraps each MUFU in a three-instruction denormal fixup, and a squared
+  distance is never denormal (OpenMM builds with fast math). With ir2 factored out of the force too, the tile kernel
+  goes from 254 to 273 Gpair/s.
+- *Measured and not taken:* two j atoms a step in two rotating chains of 16 (more instruction-level parallelism):
+  225 Gpair/s large, 112 small, so the chain is not what bounds it. Occupancy 40 / 48 / 64 warps an SM: the same. The
+  small kernel is one wave of 3,081 tile pairs at ~1,660 instructions each, issuing every ~9 cycles.
+
+Now, in ns/day (stock / omm's force under OpenMM's integrator / with omm's): solute NoCutoff 2958 / 2761 / 3156,
+CutoffNonPeriodic 2895 / 2582 / 3276; whole NoCutoff 154 / 156 / 162, CutoffNonPeriodic 929 / 909 / 1584. The solute's
+force under OpenMM's integrator is still ~4 us a step over stock's (29.8 against 25.5 us, of a 34 us step without it).
+NVE drift on the solute varies run to run: -1.0 to +7.5 kJ/mol/ps over four runs of NoCutoff (stock +4.4).
+
 **Triclinic boxes** (2026-11-24). OpenMM's reduced form (a along x, b in x y; |b_x|, |c_x| <= a_x/2, |c_y| <= b_y/2).
 Everything the engine lays out is in fractional coordinates now: columns are ranges of (f_x, f_y), a slot's position
 is in the cell (each f in [0, 1)), z - which only c has - is the column's sort, so every periodic shift is an index

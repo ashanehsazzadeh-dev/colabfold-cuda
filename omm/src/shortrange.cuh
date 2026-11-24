@@ -70,7 +70,9 @@ template <class R> struct V4;   // the 4-vector of a precision
 template <> struct V4<float> { using t = float4; __device__ static float4 make(float a, float b, float c, float d) { return make_float4(a, b, c, d); } };
 template <> struct V4<double> { using t = double4; __device__ static double4 make(double a, double b, double c, double d) { return make_double4(a, b, c, d); } };
 template <class R> __device__ __forceinline__ R rsq(R x);
-template <> __device__ __forceinline__ float rsq<float>(float x) { return rsqrtf(x); }
+// (flush-to-zero: rsqrtf's own wraps the MUFU in a denormal fixup, three instructions a pair - and a squared distance
+// is never denormal; OpenMM builds with fast math, which drops it the same way)
+template <> __device__ __forceinline__ float rsq<float>(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 template <> __device__ __forceinline__ double rsq<double>(double x) { return 1.0 / sqrt(x); }
 template <int N, class R> __device__ __forceinline__ R hornerT(const R* c, R u) {
     R s = c[N - 1];
@@ -149,7 +151,7 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
         R dx = pa.x - pb.x, dy = pa.y - pb.y, dz = pa.z - pb.z;
         if (C.excPBC) wrap3T<R>(dx, dy, dz);
         else { const int4 ia = img[a], ib = img[b]; R tx, ty, tz; latticeT<R>(R(ia.x - ib.x), R(ia.y - ib.y), R(ia.z - ib.z), tx, ty, tz); dx += tx; dy += ty; dz += tz; }
-        const R r2 = dx * dx + dy * dy + dz * dz, ir = R(1) / sqrt(r2), ir2 = ir * ir;
+        const R r2 = dx * dx + dy * dy + dz * dz, ir = rsq<R>(r2), ir2 = ir * ir;
         const R qe = C.k_coul * R(pr.x);
         R fr = qe * ir * ir2, ee = qe * ir;
         if (pr.z != 0.f) {

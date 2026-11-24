@@ -37,8 +37,9 @@ NonbondedForce can be set to:
   CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with its polynomial where the split's is);
   CutoffNonPeriodic (the same, in an internal box no image comes within the cutoff of - rebuilt bigger when the atoms
   spread toward its edge, and an evaluation that finds them past it takes every pair within the cutoff directly);
-  NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile). The exact methods match stock's forces and energy
-  to stock's own mixed-precision error;
+  NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile; CutoffNonPeriodic below 5,000 atoms too, with the
+  cutoff in the tile - whole DHFR NoCutoff 156 ns/day against stock's 154). The exact methods match stock's forces and
+  energy to stock's own mixed-precision error;
 - any box OpenMM takes, triclinic too (Modeller's rhombic dodecahedron and truncated octahedron: DHFR at 1479 and 1420
   ns/day against stock's 697 and 665, PME 3.1-3.2e-4 from stock's in double);
 - the Ewald error tolerance (below), or given PME parameters (setPMEParameters: omm's split is its own, so it takes the

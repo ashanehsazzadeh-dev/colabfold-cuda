@@ -111,6 +111,7 @@ struct NonbondedParams {
     bool reactionField = false; double rfDielectric = 78.3;   // no mesh: OpenMM's reaction field (CutoffPeriodic) for the Coulomb
     bool excPBC = true;   // the exceptions' own terms at the nearest image (OpenMM's default is not: false)
     bool allPairs = false; // every pair, no cutoff, no images (OpenMM's NoCutoff: allpairs.cuh) - no list, no mesh, no box
+    bool allPairsCut = false;   // ...within the cutoff, the reaction field's (a small CutoffNonPeriodic system: no list)
     bool dbl = false;   // double precision: the forces' arithmetic in double (positions, pairs, exceptions, the mesh); the list in float
     bool ljpme = false; double ljBeta = 0;   // OpenMM's LJPME: the dispersion's long range on a second mesh, Ewald's split at beta (1/nm)
     bool ljShiftAtBeta = false;             // the energy shift's C6 g(beta rc)/rc^6 (OpenMM's at a given beta); else C6/rc^6 (its limit)
@@ -254,7 +255,7 @@ struct Nonbonded {
         CK(cudaMemcpyAsync(slotAtom, slotAtomB, (size_t)maxSlots * 4, cudaMemcpyDeviceToDevice, st));
     }
     bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // (the long range on a mesh: ESP)
-    int T = 0, apGrid = 0; int* excIdx = nullptr; unsigned* excMask = nullptr;   // all pairs: tiles a side, the grid, the exclusion masks (allpairs.cuh)
+    int T = 0, apGrid = 0, apRun = 1; int* excIdx = nullptr; unsigned* excMask = nullptr;   // all pairs: tiles a side, the grid, the exclusion masks (allpairs.cuh)
     int* fallback = nullptr; const float4* sysPos = nullptr;
     // groups whose list overflowed its room (pairlist.cuh: their pairs computed directly) and the room they wanted; the
     // arguments of that direct path (on the device: the pair kernel takes a pointer)
@@ -275,7 +276,12 @@ struct Nonbonded {
         CK(dmalloc(&excMask, xm.size() * 4)); CK(cudaMemcpy(excMask, xm.data(), xm.size() * 4, cudaMemcpyHostToDevice));
         int dev = 0, sms = 0, occ = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, allPairForces<false, false>, 128, 0));
-        apGrid = std::max(1, std::min(sms * occ, (int)(((long long)T * T + 3) / 4)));
+        apGrid = std::max(1, std::min(sms * occ, (int)(((long long)T * (T + 1) / 2 + 3) / 4)));   // (a warp a tile pair, the device's worth at most)
+        // a warp a run of apRun tile pairs along a row when there are eight runs a warp or more (one force atomic a run for
+        // the i atoms, not one a tile: 23,558 atoms 230 -> 254 Gpair/s at 8 on an A100), one tile pair a warp otherwise
+        // (2,489 atoms: 106 Gpair/s at 1, 76 at 8 - too few runs to fill the device)
+        apRun = 1;
+        for (int S : {8, 4, 2}) if ((long long)T * ((T + S - 1) / S) / 2 >= 8LL * apGrid * 4) { apRun = S; break; }
         CK(dmalloc(&fallback, 4)); CK(cudaMemset(fallback, 0, 4));
     }
     bool exceptionsHere = true;
@@ -378,7 +384,8 @@ struct Nonbonded {
             CK(dmalloc(&spos, n * sizeof(float4))); CK(dmalloc(&fslot, n * sizeof(float4))); CK(dmalloc(&energy, 8));
             for (int** q : {&ovf, &spov, &moved}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
             allPairSetup(hs);
-            if (p.dbl) { CK(dmalloc(&sposD, n * sizeof(double4))); CK(dmalloc(&fslotD, n * sizeof(double4))); uploadD(0); }
+            CK(cudaMemset(fslot, 0, n * sizeof(float4)));
+            if (p.dbl) { CK(dmalloc(&sposD, n * sizeof(double4))); CK(dmalloc(&fslotD, n * sizeof(double4))); CK(cudaMemset(fslotD, 0, n * sizeof(double4))); uploadD(0); }
             { int lo, hi; CK(cudaDeviceGetStreamPriorityRange(&lo, &hi)); CK(cudaStreamCreateWithPriority(&sMesh, cudaStreamNonBlocking, hi)); } CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sOvf, cudaStreamNonBlocking));
             for (cudaEvent_t* e : {&evFork, &evMesh, &evExc, &evFlip, &evOvf}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
             chargeTotals(hs.q); CK(cudaDeviceSynchronize());
@@ -817,11 +824,11 @@ struct Nonbonded {
             }
             const int gb = (maxGroups * 32 + 127) / 128;
             if (prm.allPairs) {
-                AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr, sposD};
+                AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr, sposD, apRun};
                 if (withEnergy) allPairForces<true, false, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy);
                 else allPairForces<false, false, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy);
             } else if (prm.internalBox) {
-                AllPairArgs A{n, T, sysPos, lj, excIdx, excMask, inv, sysPosD};
+                AllPairArgs A{n, T, sysPos, lj, excIdx, excMask, inv, sysPosD, apRun};
                 if (withEnergy) groupForcesT<true, true, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, fallback, A, nullptr, govf, dDirect);
                 else groupForcesT<false, true, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, fallback, A, nullptr, govf, dDirect);
             } else if (prm.ljpme) {
@@ -835,15 +842,36 @@ struct Nonbonded {
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
+    // all pairs, the short way (a small system's every microsecond is a launch): the exceptions and the pairs on one
+    // stream, from the caller's system-order positions (posq; posqD in double) - no slots to gather into; the forces into
+    // fslot (fslotD), which the caller reads and zeroes (ommOut)
+    void forcesAllPairs(bool withEnergy, cudaStream_t st, const float4* posq, const double4* posqD) {
+        if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
+        double* en = withEnergy ? energy : nullptr;
+        // (the exceptions beside the pairs, on a stream of their own: in series they added their 6.5 us to the pairs')
+        if (nexc) { CK(cudaEventRecord(evFork, st)); CK(cudaStreamWaitEvent(sExc, evFork, 0)); }
+        if (!prm.dbl) {
+            if (nexc) exceptionForces<float><<<(nexc + 255) / 256, 256, 0, sExc>>>(nexc, ei, ej, eprm, inv, posq, img, fslot, en, nullptr, 0.f);
+            const AllPairArgs A{n, T, posq, lj, excIdx, excMask, nullptr, nullptr, apRun};
+            if (prm.allPairsCut) { if (withEnergy) allPairForces<true, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); else allPairForces<false, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); }
+            else { if (withEnergy) allPairForces<true, false><<<apGrid, 128, 0, st>>>(A, fslot, energy); else allPairForces<false, false><<<apGrid, 128, 0, st>>>(A, fslot, energy); }
+        } else {
+            if (nexc) exceptionForces<double><<<(nexc + 255) / 256, 256, 0, sExc>>>(nexc, ei, ej, eprm, inv, posqD, img, fslotD, en, nullptr, 0.f);
+            const AllPairArgs A{n, T, posq, lj, excIdx, excMask, nullptr, posqD, apRun};
+            if (prm.allPairsCut) { if (withEnergy) allPairForces<true, true, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy); else allPairForces<false, true, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy); }
+            else { if (withEnergy) allPairForces<true, false, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy); else allPairForces<false, false, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy); }
+        }
+        if (nexc) { CK(cudaEventRecord(evExc, sExc)); CK(cudaStreamWaitEvent(st, evExc, 0)); }
+    }
     void pairs(bool withEnergy, cudaStream_t st) {
         if (prm.allPairs) {
-            const AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr};
+            const AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr, nullptr, apRun};
             if (withEnergy) allPairForces<true, false><<<apGrid, 128, 0, st>>>(A, fslot, energy);
             else allPairForces<false, false><<<apGrid, 128, 0, st>>>(A, fslot, energy);
             return;
         }
         if (prm.internalBox) {   // (the list's kernel, or - the caller's flag set - every pair within the cutoff instead)
-            const AllPairArgs A{n, T, sysPos, lj, excIdx, excMask, inv};
+            const AllPairArgs A{n, T, sysPos, lj, excIdx, excMask, inv, nullptr, apRun};
             if (withEnergy) groupForcesT<true, true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, fallback, A, nullptr, govf, dDirect);
             else groupForcesT<false, true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, fallback, A, nullptr, govf, dDirect);
             return;

@@ -32,6 +32,10 @@ using namespace OpenMM;
 #include <map>
 #include <algorithm>
 namespace OmmPlugin {
+// CutoffNonPeriodic below this many atoms takes every pair (allpairs.cuh, the cutoff applied in the pair kernel) rather
+// than the list in an internal box: measured on water droplets on an A100 (mixed, us a LangevinMiddle step, all pairs
+// against the list): 774 atoms 46 / 91, 1,692 56 / 105, 3,222 74 / 115, 5,310 132 / 129, 8,301 229 / 133
+static constexpr int CNP_ALLPAIRS_MAX = 5000;
 
 // ---- the force
 // omm's split (c), window (P points an axis, shape c1) for an Ewald error tolerance: the cheapest measured to keep the
@@ -291,9 +295,10 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 // three read-modify-writes were scattered, 4.4 us of a DHFR step to 2.x); and the next evaluation's relist flag and
 // overflow count zeroed - everything reading them has run (a memset node of its own costs ~4 us of a step in latency)
 template <bool ATOMIC, class F = float4>
-__global__ void ommOut(int n, const int* atomIndex, const int* slotOf, const F* fslot, int padded, long long* force, int* flags) {
+__global__ void ommOut(int n, const int* atomIndex, const int* slotOf, F* fslot, int padded, long long* force, int* flags, bool zero = false) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k == 0) flags[0] = flags[1] = 0; if (k >= n) return;
-    const F v = fslot[slotOf[atomIndex[k]]];
+    const int s = slotOf[atomIndex[k]]; const F v = fslot[s];
+    if (zero) { F z{}; fslot[s] = z; }   // (the all-pairs path: no gather clears the slots' forces)
     const long long f[3] = {__double2ll_rn((double)v.x * 4294967296.0), __double2ll_rn((double)v.y * 4294967296.0), __double2ll_rn((double)v.z * 4294967296.0)};
     for (int c = 0; c < 3; c++)
         if (ATOMIC) atomicAdd((unsigned long long*)&force[k + c * padded], (unsigned long long)f[c]);
@@ -315,7 +320,11 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     }
     omm::HostSystem hs;
     hs.n = n; hs.nexc = force->ei.size(); hs.cutoff = force->cutoff; hs.tol = 0;
-    periodic = force->usesPeriodicBoundaryConditions(); internalBox = force->method == NonbondedForce::CutoffNonPeriodic;
+    periodic = force->usesPeriodicBoundaryConditions();
+    // CutoffNonPeriodic: a small system takes every pair within the cutoff directly (no list, no box: a launch or two),
+    // a large one the list in an internal box
+    const bool cnpAllPairs = force->method == NonbondedForce::CutoffNonPeriodic && n < CNP_ALLPAIRS_MAX;
+    internalBox = force->method == NonbondedForce::CutoffNonPeriodic && !cnpAllPairs;
     if (periodic) boxOf(context, hs.box, hs.boxOff); else for (int k = 0; k < 3; k++) hs.box[k] = 1;   // (an internal box: below)
     for (int k = 0; k < 3; k++) boxO[k] = hs.boxOff[k];
     std::vector<Vec3> pos; context.getPositions(pos);
@@ -340,7 +349,8 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     prm.dbl = cu.getUseDoublePrecision() || tolNow < 1e-4;
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
     prm.reactionField = force->method == NonbondedForce::CutoffPeriodic || internalBox; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC && periodic;
-    prm.allPairs = force->method == NonbondedForce::NoCutoff; prm.internalBox = internalBox;
+    prm.allPairs = force->method == NonbondedForce::NoCutoff || cnpAllPairs; prm.allPairsCut = cnpAllPairs; prm.internalBox = internalBox;
+    if (cnpAllPairs) prm.reactionField = true;
     if (force->method == NonbondedForce::LJPME) { prm.ljpme = true; prm.ljBeta = force->ljAlpha > 0 ? force->ljAlpha : ljpmeBeta(force->ewaldTolerance, force->cutoff); prm.ljShiftAtBeta = true; }
     const bool small = n < 50000, mid = n < 200000;
     prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
@@ -443,6 +453,14 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
+    if (nb->prm.allPairs) {   // (all pairs: the short way - no slots, one stream)
+        nb->forcesAllPairs(energy, st, posq, posqD);
+        if (nb->prm.dbl) { if (atomicOut) ommOut<true, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags, true);
+                           else ommOut<false, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags, true); }
+        else if (atomicOut) ommOut<true><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags, true);
+        else ommOut<false><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags, true);
+        return;
+    }
     if (rebuild) {   // (a layout that did not fit is not taken: the old one's lists then relisted from where the atoms are)
         nb->rebuild(posq, st); nb->gatherAndClear(posq, nullptr, 0, st);
         nb->beforePairs = [&](cudaStream_t s1) { nb->relistIfNotTaken(posq, s1); };

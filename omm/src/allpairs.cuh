@@ -20,7 +20,7 @@
 
 namespace omm {
 
-struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; const double4* posD = nullptr; };
+struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; const double4* posD = nullptr; int S = 1; };
 template <class R> __device__ __forceinline__ typename V4<R>::t apPos(const AllPairArgs& A, int i);
 template <> __device__ __forceinline__ float4 apPos<float>(const AllPairArgs& A, int i) { return A.pos[i]; }
 template <> __device__ __forceinline__ double4 apPos<double>(const AllPairArgs& A, int i) { return A.posD[i]; }
@@ -31,20 +31,56 @@ template <bool ENERGY, bool CUT, class R = float>
 __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, long long nw, typename V4<R>::t* smp, float2* sml, typename V4<R>::t* force, double& e) {
     using V = typename V4<R>::t; const auto& C = Cst<R>::c(); constexpr int NG = Cst<R>::NG;
     const int l = threadIdx.x & 31, T = A.T, n = A.n;
-    for (long long p = w; p < (long long)T * T; p += nw) {
-        const int ti = (int)(p / T), tj = (int)(p % T);
-        if (tj < ti) continue;
-        const int i = ti * 32 + l, j0 = tj * 32 + l;
-        const bool iv = i < n, jv = j0 < n;
+    // A work item is a run of up to S tile pairs along one row (ti, tj..tj+S-1, tj >= ti): the i forces stay in registers
+    // over the run and land once (a force atomic a tile was 8 of a 28 us call on 2,500 atoms, more on 23,000). S = 1:
+    // the tile pairs ti <= tj numbered row by row, each warp straight to one (walking T x T and skipping the lower half
+    // left half the warps idle on a small system); S > 1 (a large one, warps to spare): items over T x ceil(T/S), those
+    // wholly below the diagonal skipped.
+    const int S = A.S, NS = (T + S - 1) / S;
+    const long long nitem = S == 1 ? (long long)T * (T + 1) / 2 : (long long)T * NS;
+    for (long long p = w; p < nitem; p += nw) {
+        int ti, tjA, tjB;
+        if (S == 1) {
+            const double b = 2.0 * T + 1;
+            ti = (int)((b - sqrt(b * b - 8.0 * (double)p)) * 0.5);
+            auto rowStart = [&](long long r) { return r * (2LL * T - r + 1) / 2; };
+            while (ti > 0 && rowStart(ti) > p) ti--;
+            while (ti + 1 < T && rowStart(ti + 1) <= p) ti++;
+            tjA = ti + (int)(p - rowStart(ti)); tjB = tjA + 1;
+        } else {
+            ti = (int)(p / NS); const int k = (int)(p % NS);
+            tjA = max(ti, k * S); tjB = min(T, k * S + S);
+            if (tjA >= tjB) continue;
+        }
+        const int i = ti * 32 + l;
+        const bool iv = i < n;
         V pi = iv ? apPos<R>(A, i) : V4<R>::make(0, 0, 0, 0); const float2 li = iv ? A.lj[i] : make_float2(0.f, 0.f);
         pi.w *= C.k_coul;
+        R fix = 0, fiy = 0, fiz = 0;
+        for (int tj = tjA; tj < tjB; tj++) {
+        const int j0 = tj * 32 + l; const bool jv = j0 < n;
         __syncwarp();
         smp[l] = jv ? apPos<R>(A, j0) : V4<R>::make(0, 0, 0, 0); sml[l] = jv ? A.lj[j0] : make_float2(0.f, 0.f);
         __syncwarp();
         const int ex = A.excIdx[(size_t)ti * T + tj];
         const unsigned mask = ex >= 0 ? A.excMask[(size_t)ex * 32 + l] : 0u;
         const unsigned jvalid = __ballot_sync(0xffffffffu, jv);   // (a padded j is never computed)
-        R fix = 0, fiy = 0, fiz = 0, fjx = 0, fjy = 0, fjz = 0;
+        R fjx = 0, fjy = 0, fjz = 0;
+        if (!CUT && ex < 0 && ti != tj && jvalid == 0xffffffffu && iv) {
+            // (the common tile: off the diagonal, no exclusion, every atom real - no per-pair test at all)
+            for (int k = 0; k < 32; k++) {
+                const int jl = (l + k) & 31;
+                const V pj = smp[jl]; const float2 lq = sml[jl];
+                const R dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
+                const R ir = rsq<R>(dx * dx + dy * dy + dz * dz), ir2 = ir * ir, qq = pi.w * pj.w;
+                const R sg = R(li.x) + R(lq.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2, ep24 = R(li.y) * R(lq.y);
+                const R fr = (qq * ir + ep24 * sr6 * (R(2) * sr6 - R(1))) * ir2;
+                if (ENERGY) e += (double)(qq * ir + (R(1) / R(6)) * ep24 * (sr6 * sr6 - sr6));
+                fix += fr * dx; fiy += fr * dy; fiz += fr * dz; fjx -= fr * dx; fjy -= fr * dy; fjz -= fr * dz;
+                const int src = (l + 1) & 31;
+                fjx = __shfl_sync(0xffffffffu, fjx, src); fjy = __shfl_sync(0xffffffffu, fjy, src); fjz = __shfl_sync(0xffffffffu, fjz, src);
+            }
+        } else
         for (int k = 0; k < 32; k++) {
             const int jl = (l + k) & 31;                     // the j atom this lane takes now (its force rotates with it)
             const V pj = smp[jl]; const float2 lq = sml[jl];
@@ -69,8 +105,9 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
             const int src = (l + 1) & 31;
             fjx = __shfl_sync(0xffffffffu, fjx, src); fjy = __shfl_sync(0xffffffffu, fjy, src); fjz = __shfl_sync(0xffffffffu, fjz, src);
         }
-        if (iv) { const int a = A.inv ? A.inv[i] : i; atomicAdd(&force[a].x, fix); atomicAdd(&force[a].y, fiy); atomicAdd(&force[a].z, fiz); }
         if (jv) { const int b = A.inv ? A.inv[j0] : j0; atomicAdd(&force[b].x, fjx); atomicAdd(&force[b].y, fjy); atomicAdd(&force[b].z, fjz); }
+        }
+        if (iv) { const int a = A.inv ? A.inv[i] : i; atomicAdd(&force[a].x, fix); atomicAdd(&force[a].y, fiy); atomicAdd(&force[a].z, fiz); }
     }
 }
 template <bool ENERGY, bool CUT, class R = float>
