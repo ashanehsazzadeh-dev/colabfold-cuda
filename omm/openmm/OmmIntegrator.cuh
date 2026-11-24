@@ -148,7 +148,7 @@ public:
 private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
-    CudaContext& cu; OmmShared* shared = &ommSharedOf(cu);   // (the omm forces in this context: OmmForce.cu)
+    CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true;
     long long* ctxStep = nullptr; double4* mom = nullptr;
     // a MonteCarloBarostat (OpenMM's): its updateContextState counts its calls and moves the box on every baroFreq-th.
@@ -306,6 +306,8 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
         // the run's next graph: K steps, or with a barostat the steps up to its next move (0: this step moves it)
         int len = K;
         if (baro && baroFreq > 0) len = std::min<long long>(K, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
+        for (OmmLink* l : shared->links) if (l->wantsDirect && l->wantsDirect()) warm = 0;   // (a force to be called: OmmForce.cu)
+        if (shared->generation != seenGeneration) { dropGraphs(); seenGeneration = shared->generation; }   // (a force joined, left or was built again)
         if (graphable && warm >= 2 && len > 0 && steps >= len) {
             cudaGraphExec_t& graph = graphs[len];
             if (!graph) {

@@ -29,9 +29,12 @@ system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 ```
 
 `omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
-system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Limits: PME, Ewald or
-CutoffPeriodic (OpenMM's reaction field, no mesh: the same pair list and kernels with the reaction field's polynomial
-where the split's is - stock OpenMM's forces and energy to its own mixed-precision error), a rectangular box, one GPU a context. Any number of contexts a process, and of omm forces a context (two in one context
+system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Every nonbonded method
+but LJPME: PME and Ewald (omm's mesh); CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with
+its polynomial where the split's is, no mesh); CutoffNonPeriodic (the same, in an internal box no image comes within
+the cutoff of - rebuilt bigger when the atoms spread toward its edge, and an evaluation that finds them past it takes
+every pair within the cutoff directly); NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile). The exact
+methods match stock OpenMM's forces and energy to stock's own mixed-precision error. Limits: a rectangular box, one GPU a context. Any number of contexts a process, and of omm forces a context (two in one context
 share its device constants, each putting its own back at the start of its evaluation).
 
 ```python

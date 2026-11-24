@@ -25,17 +25,18 @@ def state(s, prec, pos=POS):
     st = c.getState(getForces=True, getEnergy=True); del c
     return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
 
-def compare(name, change, frel=5e-4, ediff=5.0, control=False):
+def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=None):
     """the system with its NonbondedForce changed by change(nbf): stock OpenMM (PME 1e-6, double) against omm (mixed).
     control: a method computed exactly (no mesh) - the bar is stock OpenMM's own in mixed precision against double, twice
     over (float arithmetic, and a pair at the cutoff's edge on one side of it and not the other)"""
-    ref = mm.XmlSerializer.clone(S0); i, nb = nbOf(ref); change(nb); nb.setEwaldErrorTolerance(1e-6)
-    om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); change(nb2)
+    base = S0 if base is None else base; pos = POS if pos is None else pos
+    ref = mm.XmlSerializer.clone(base); i, nb = nbOf(ref); change(nb); nb.setEwaldErrorTolerance(1e-6)
+    om = mm.XmlSerializer.clone(base); j, nb2 = nbOf(om); change(nb2)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
-    Fr, Er = state(ref, 'double'); F, E = state(om, 'mixed')
+    Fr, Er = state(ref, 'double', pos); F, E = state(om, 'mixed', pos)
     rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''
     if control:
-        Fm, Em = state(ref, 'mixed'); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
+        Fm, Em = state(ref, 'mixed', pos); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
         frel = max(2 * ctl, 3e-5); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
     report(name, rel < frel and abs(E - Er) < ediff, f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f}){extra}')
     return rel, E - Er
@@ -176,6 +177,72 @@ if want('exceptions-pbc'):
     for method, name in ((mm.NonbondedForce.PME, 'pme'), (mm.NonbondedForce.CutoffPeriodic, 'rf')):
         for pbc in (False, True):
             compare(f'exceptions-pbc {name} {"on" if pbc else "off"}', exc(pbc, method), *((5e-4, 5.0) if name == 'pme' else (5e-4, 0.5, True)))
+
+def vacuum():
+    """the system's solute alone (the trailing waters - O, H, H - dropped), its own forces kept: a molecule in vacuum"""
+    m = S0.getNumParticles()
+    while m >= 3 and abs(S0.getParticleMass(m - 3).value_in_unit(u.dalton) - 15.999) < 0.01 and all(abs(S0.getParticleMass(m - k).value_in_unit(u.dalton) - 1.008) < 0.01 for k in (1, 2)): m -= 3
+    s = mm.System(); s.setDefaultPeriodicBoxVectors(*S0.getDefaultPeriodicBoxVectors())
+    for i in range(m): s.addParticle(S0.getParticleMass(i))
+    for k in range(S0.getNumConstraints()):
+        i, j, d = S0.getConstraintParameters(k)
+        if i < m and j < m: s.addConstraint(i, j, d)
+    for f in S0.getForces():
+        if isinstance(f, mm.HarmonicBondForce):
+            g = mm.HarmonicBondForce(); [g.addBond(*f.getBondParameters(k)) for k in range(f.getNumBonds()) if max(f.getBondParameters(k)[:2]) < m]
+        elif isinstance(f, mm.HarmonicAngleForce):
+            g = mm.HarmonicAngleForce(); [g.addAngle(*f.getAngleParameters(k)) for k in range(f.getNumAngles()) if max(f.getAngleParameters(k)[:3]) < m]
+        elif isinstance(f, mm.PeriodicTorsionForce):
+            g = mm.PeriodicTorsionForce(); [g.addTorsion(*f.getTorsionParameters(k)) for k in range(f.getNumTorsions()) if max(f.getTorsionParameters(k)[:4]) < m]
+        elif isinstance(f, mm.NonbondedForce):
+            g = mm.NonbondedForce(); g.setCutoffDistance(f.getCutoffDistance())
+            for i in range(m): g.addParticle(*f.getParticleParameters(i))
+            for k in range(f.getNumExceptions()):
+                e = f.getExceptionParameters(k)
+                if e[0] < m and e[1] < m: g.addException(*e)
+        else: continue
+        s.addForce(g)
+    return s, POS[:m]
+
+if want('no-cutoff') or want('cutoff-nonperiodic') or want('nonperiodic-run'):
+    V, VPOS = vacuum()
+    NC, CNP = mm.NonbondedForce.NoCutoff, mm.NonbondedForce.CutoffNonPeriodic
+if want('no-cutoff'):
+    # NoCutoff: every pair, no images (allpairs.cuh) - the solute in vacuum, and the whole system as it stands
+    compare('no-cutoff', lambda nb: nb.setNonbondedMethod(NC), ediff=0.5, control=True, base=V, pos=VPOS)
+    compare('no-cutoff whole', lambda nb: nb.setNonbondedMethod(NC), ediff=5.0, control=True)
+if want('cutoff-nonperiodic'):
+    # CutoffNonPeriodic: the reaction field with no images (the pair list in an internal box no image comes within the
+    # cutoff of) - the solute, switched, and the whole system
+    compare('cutoff-nonperiodic', lambda nb: nb.setNonbondedMethod(CNP), ediff=0.5, control=True, base=V, pos=VPOS)
+    compare('cutoff-nonperiodic sw', lambda nb: (nb.setNonbondedMethod(CNP), nb.setUseSwitchingFunction(True), nb.setSwitchingDistance(0.75), nb.setReactionFieldDielectric(1.0)), ediff=0.5, control=True, base=V, pos=VPOS)
+    compare('cutoff-nonperiodic whole', lambda nb: nb.setNonbondedMethod(CNP), ediff=0.5, control=True)
+    # the internal box grows: the solute spread threefold about its centre through setPositions, and back
+    ref = mm.XmlSerializer.clone(V); _, nb = nbOf(ref); nb.setNonbondedMethod(CNP)
+    om = mm.XmlSerializer.clone(V); _, nb2 = nbOf(om); nb2.setNonbondedMethod(CNP); withOmm(om)
+    cr = mm.Context(ref, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'double'}); co = mm.Context(om, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed'})
+    X = np.array(VPOS.value_in_unit(u.nanometer)); c0 = X.mean(0); msg, worst = [], 0.0
+    for scale in (1.0, 3.0, 1.0):
+        P = (c0 + scale * (X - c0)) * u.nanometer; cr.setPositions(P); co.setPositions(P)
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'x{scale:g} {rel:.2e} {E - Er:+.2f}')
+    del cr, co
+    report('cutoff-nonperiodic grow', worst < 1e-4, 'spread threefold and back (forces rel RMS, energy diff): ' + '; '.join(msg))
+if want('nonperiodic-run'):
+    # dynamics under omm's integrator (graphs), no friction: the total energy's drift and fluctuation over 2000 steps
+    # (2 fs) against stock's integrator with stock's force, each method
+    def run(method, omm):
+        s = mm.XmlSerializer.clone(V); _, nb = nbOf(s); nb.setNonbondedMethod(method)
+        if omm: withOmm(s)
+        integ = (omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1) if omm else mm.LangevinMiddleIntegrator(300, 0, 0.002))
+        c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(VPOS); mm.LocalEnergyMinimizer.minimize(c, 10, 200)
+        c.setVelocitiesToTemperature(300 * u.kelvin, 3); es = []
+        for k in range(20):
+            integ.step(100); st = c.getState(getEnergy=True); es.append((st.getPotentialEnergy() + st.getKineticEnergy()).value_in_unit(u.kilojoule_per_mole))
+        del c, integ; es = np.array(es); t = np.arange(len(es)) * 0.2
+        fit = np.polyfit(t, es, 1); return fit[0], (es - np.polyval(fit, t)).std()
+    for method, name in ((NC, 'no-cutoff'), (CNP, 'cutoff-nonperiodic')):
+        (ds, fs), (do, fo) = run(method, False), run(method, True)
+        report(f'nonperiodic-run {name}', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
 
 if want('groups'):
     # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the

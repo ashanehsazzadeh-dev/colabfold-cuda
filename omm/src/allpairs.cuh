@@ -1,0 +1,98 @@
+// Every pair, no periodic images: OpenMM's NoCutoff (Coulomb qq/r and Lennard-Jones, Lorentz-Berthelot, over all pairs
+// but the exceptions, whose own terms are the exception kernel's: shortrange.cuh, with no mesh) - and, with CUT, the
+// pairs within the cutoff with the reaction field's polynomial and the LJ switch (PC): CutoffNonPeriodic's fallback,
+// taken for an evaluation that finds its atoms spread past the internal box the list works in (Nonbonded::fallback) -
+// inside the list's own pair kernel (groupForcesT, FB), its blocks striding over the tile pairs instead.
+//
+// Atoms in system order, 32 to a tile; a warp a tile pair (ti <= tj), the warps striding over them. Lane l holds atom
+// i = 32 ti + l; the tile's j atoms are in shared memory, lane l taking atom (l + k) & 31 at step k, and the j forces
+// rotate round the warp by a shuffle a step - after 32 steps each is back in the lane whose atom it is. A diagonal tile takes each pair once (i before j). An excluded pair (every
+// exception: OpenMM's exceptions replace the pair) is masked inside the tile, never computed and subtracted: an exception
+// between bonded atoms has an LJ of ~1e6 kJ/mol at 0.1 nm, and the difference of two such float sums is the size of the
+// answer's error budget. The masks (bit jl of lane l's word: the pair (32 ti + l, 32 tj + jl) excluded) are built on the
+// host, 32 words a tile pair that has any, found through excIdx[ti * T + tj] (-1: none). Forces land at inv[i] (a slot)
+// or, without inv, at i.
+#pragma once
+#include <cuda_runtime.h>
+#include <vector>
+#include <algorithm>
+#include "shortrange.cuh"
+
+namespace omm {
+
+struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; };
+// the pairs of the tile pairs this warp takes (warp w of nw, striding), their energy into e. smp/sml: the warp's 32 j
+// atoms in shared memory (a lane reads atom (l + k) & 31 at step k: distinct, no conflicts), so only the j forces rotate
+// round the warp (3 shuffles a step, not 9)
+template <bool ENERGY, bool CUT>
+__device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, long long nw, float4* smp, float2* sml, float4* force, double& e) {
+    const int l = threadIdx.x & 31, T = A.T, n = A.n;
+    for (long long p = w; p < (long long)T * T; p += nw) {
+        const int ti = (int)(p / T), tj = (int)(p % T);
+        if (tj < ti) continue;
+        const int i = ti * 32 + l, j0 = tj * 32 + l;
+        const bool iv = i < n, jv = j0 < n;
+        float4 pi = iv ? A.pos[i] : make_float4(0.f, 0.f, 0.f, 0.f); const float2 li = iv ? A.lj[i] : make_float2(0.f, 0.f);
+        pi.w *= 138.935456f;
+        __syncwarp();
+        smp[l] = jv ? A.pos[j0] : make_float4(0.f, 0.f, 0.f, 0.f); sml[l] = jv ? A.lj[j0] : make_float2(0.f, 0.f);
+        __syncwarp();
+        const int ex = A.excIdx[(size_t)ti * T + tj];
+        const unsigned mask = ex >= 0 ? A.excMask[(size_t)ex * 32 + l] : 0u;
+        const unsigned jvalid = __ballot_sync(0xffffffffu, jv);   // (a padded j is never computed)
+        float fix = 0.f, fiy = 0.f, fiz = 0.f, fjx = 0.f, fjy = 0.f, fjz = 0.f;
+        for (int k = 0; k < 32; k++) {
+            const int jl = (l + k) & 31;                     // the j atom this lane takes now (its force rotates with it)
+            const float4 pj = smp[jl]; const float2 lq = sml[jl];
+            const float dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z, d2 = dx * dx + dy * dy + dz * dz;
+            const bool on = iv && ((jvalid >> jl) & 1u) && !((mask >> jl) & 1u) && (ti != tj || l < jl) && (!CUT || d2 < PC.rc2);
+            const float r2 = on ? d2 : 1.f;
+            const float ir = rsqrtf(r2), ir2 = ir * ir;
+            const float qq = on ? pi.w * pj.w : 0.f;
+            float fr;
+            if (CUT) { const float u = r2 * PC.inv_rc2; fr = qq * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u)); if (ENERGY) e += (double)(qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc)); }
+            else { fr = qq * ir * ir2; if (ENERGY) e += (double)(qq * ir); }
+            const float ep24 = on ? li.y * lq.y : 0.f;
+            if (ep24 != 0.f) {
+                const float sg = li.x + lq.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
+                float elj = (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (2.f * sr6 - 1.f) * ir2;
+                if (CUT) ljSwitch(r2, ir, elj, frlj);
+                if (ENERGY) e += (double)elj;
+                fr += frlj;
+            }
+            fix += fr * dx; fiy += fr * dy; fiz += fr * dz; fjx -= fr * dx; fjy -= fr * dy; fjz -= fr * dz;
+            // the j force on to the lane that takes that atom next (lane l takes lane l + 1's)
+            const int src = (l + 1) & 31;
+            fjx = __shfl_sync(0xffffffffu, fjx, src); fjy = __shfl_sync(0xffffffffu, fjy, src); fjz = __shfl_sync(0xffffffffu, fjz, src);
+        }
+        if (iv) { const int a = A.inv ? A.inv[i] : i; atomicAdd(&force[a].x, fix); atomicAdd(&force[a].y, fiy); atomicAdd(&force[a].z, fiz); }
+        if (jv) { const int b = A.inv ? A.inv[j0] : j0; atomicAdd(&force[b].x, fjx); atomicAdd(&force[b].y, fjy); atomicAdd(&force[b].z, fjz); }
+    }
+}
+template <bool ENERGY, bool CUT>
+__global__ void __launch_bounds__(128) allPairForces(AllPairArgs A, float4* force, double* energy) {
+    __shared__ float4 smp[4][32]; __shared__ float2 sml[4][32];
+    const int wl = threadIdx.x >> 5;
+    double e = 0;   // (in double: a whole system's energy, ~1e5 kJ/mol over ~1e8 pairs)
+    allPairBody<ENERGY, CUT>(A, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, smp[wl], sml[wl], force, e);
+    if (ENERGY) {
+        for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(energy, e);
+    }
+}
+
+// the tile masks from the exceptions (host)
+inline void allPairMasks(int n, const std::vector<int>& ei, const std::vector<int>& ej, std::vector<int>& idx, std::vector<unsigned>& masks) {
+    const int T = (n + 31) / 32;
+    idx.assign((size_t)T * T, -1); masks.clear();
+    auto mark = [&](int a, int b) {          // the pair with a in tile row ti <= tj
+        if (a / 32 > b / 32 || (a / 32 == b / 32 && a > b)) std::swap(a, b);
+        const int t1 = a / 32, t2 = b / 32; int& x = idx[(size_t)t1 * T + t2];
+        if (x < 0) { x = (int)(masks.size() / 32); masks.resize(masks.size() + 32, 0u); }
+        masks[(size_t)x * 32 + a % 32] |= 1u << (b % 32);
+        if (t1 == t2) masks[(size_t)x * 32 + b % 32] |= 1u << (a % 32);   // (a diagonal tile asks either way round)
+    };
+    for (size_t e = 0; e < ei.size(); e++) mark(ei[e], ej[e]);
+}
+
+}  // namespace omm

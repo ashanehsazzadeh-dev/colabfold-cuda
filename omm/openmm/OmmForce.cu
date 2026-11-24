@@ -47,7 +47,7 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
     else { p.P = 6; p.c = 12; p.c1 = 13; }
 }
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
-    if (src.getNonbondedMethod() != NonbondedForce::PME && src.getNonbondedMethod() != NonbondedForce::Ewald && src.getNonbondedMethod() != NonbondedForce::CutoffPeriodic)
+    if (src.getNonbondedMethod() == NonbondedForce::LJPME)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce's method is not one omm takes yet");
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
     // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
@@ -107,7 +107,8 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
 //     it integrates (pending: recorded and not yet waited on)
 //   generation: moved when a force joins or leaves, so the others capture their graphs again (with or without the
 //     constants' upload)
-struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; cudaEvent_t done = nullptr; bool pending = false; };
+struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; cudaEvent_t done = nullptr; bool pending = false;
+                 std::function<bool()> wantsDirect; };   // (true: the force wants to be called directly before more graphed steps)
 struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0; };
 static std::mutex ommSharedMu;
 static std::map<const void*, std::unique_ptr<OmmShared>> ommShared;
@@ -169,6 +170,14 @@ private:
     void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3);
     cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
     OmmShared* shared = nullptr; OmmLink link; int seenGeneration = -1;
+    // a non-periodic method: no box (periodic: false); with a cutoff (CutoffNonPeriodic), an internal box the list works in
+    // - every atom inside its width less the cutoff, so no image of an atom comes within the cutoff of another - its extent
+    // tracked each evaluation (bbox, ext: mapped, extLimit) and the engine built again, in a box sized for where the atoms
+    // are, at a check when they spread toward its edge (or a rebuild finds their layout past its slots)
+    bool periodic = true, internalBox = false; unsigned* bbox = nullptr; float *ext = nullptr, *extDev = nullptr, *extLimit = nullptr;
+    bool wantsGrowth() const { for (int k = 0; k < 3; k++) if (ext[k] > box[k] - force->cutoff - GROW_SLACK) return true; return false; }
+    static constexpr double GROW_SLACK = 1.0;   // nm of the box's width short of its limit at which the engine is rebuilt
+    bool outgrown(ContextImpl& context);         // (the positions now: past the box's slack, or past the layout's slots)
     void dropGraphs() { for (int p = 0; p < 4; p++) for (auto* g : {&gStep[p], &gRebuild[p]}) if (*g) { CK(cudaGraphExecDestroy(*g)); *g = nullptr; } }
 };
 CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
@@ -179,7 +188,7 @@ CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
     force = &f; system = &sys; n = sys.getNumParticles();
     if ((int)f.q.size() != n) throw OpenMMException("OmmNonbondedForce: its particle count is not the system's");
-    if (f.dispersionCorrection) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
+    if (f.dispersionCorrection && f.usesPeriodicBoundaryConditions()) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
     // (the parameters held here from the start: an update before the first evaluation, which sets the engine up, is kept)
     q0 = f.q; sig0 = f.sig; eps0 = f.eps; eqq0 = f.eqq; esig0 = f.esig; eeps0 = f.eeps; pOff = f.particleOffsets; eOff = f.exceptionOffsets;
 }
@@ -188,22 +197,50 @@ void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedFor
 // given ref, the atoms past their half skin since the list was
 // built in the same pass - listed for the overflow path (flags[1] of them from flags[2]), past cap the relist flag
 // (flags[0]) - and the largest drift since the re-sort (driftBits, the searches' slack)
+// a float's bits in an order unsigned comparison keeps (atomicMin / atomicMax over floats of either sign)
+__device__ __forceinline__ unsigned orderedBits(float f) { const unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+__device__ __forceinline__ float fromOrdered(unsigned u) { return __uint_as_float((u & 0x80000000u) ? (u & 0x7fffffffu) : ~u); }
+struct ExtentArgs { unsigned* bbox = nullptr; unsigned* done = nullptr; volatile float* ext = nullptr; const float* limit = nullptr; int* fallback = nullptr; };
 template <typename P>
 __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out,
-                      const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits) {
+                      const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits, ExtentArgs X) {
+    unsigned* bbox = X.bbox;
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
-    float drift = 0.f;
+    float drift = 0.f; float lo[3] = {3e38f, 3e38f, 3e38f}, hi[3] = {-3e38f, -3e38f, -3e38f};
     if (k < n) {
         const int a = atomIndex[k]; const P p = pos[k];
         double x = p.x, y = p.y, z = p.z;
         if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
         const float4 pq = make_float4((float)x, (float)y, (float)z, q[a]);
         out[a] = pq;
+        if (bbox) { lo[0] = hi[0] = pq.x; lo[1] = hi[1] = pq.y; lo[2] = hi[2] = pq.z; }
         if (ref) {
             const float4 r = ref[a], s = sortRef[a];
             const float dx = pq.x - r.x, dy = pq.y - r.y, dz = pq.z - r.z, h = halfSkin[a];
             if (dx * dx + dy * dy + dz * dz > h * h) { const int m = atomicAdd(flags + 1, 1); if (m < cap) flags[2 + m] = a; else atomicOr(flags, 1); }
             const float ex = pq.x - s.x, ey = pq.y - s.y, ez = pq.z - s.z; drift = ex * ex + ey * ey + ez * ez;
+        }
+    }
+    if (bbox) {   // the atoms' bounding box: a non-periodic system's extent - and the last block to finish, from it, the extent
+                  // published to the host (mapped: the force builds its engine again in a bigger box at a check -
+                  // CalcOmmNonbondedKernel::outgrown) and against the box's limit, the width less the cutoff, past which an
+                  // atom's image could come within the cutoff of another: past it, this evaluation's pairs are the all-pairs
+                  // fallback's (Nonbonded::fallback); the box and the count reset for the next
+        for (int o = 16; o; o >>= 1) for (int c = 0; c < 3; c++) { lo[c] = fminf(lo[c], __shfl_xor_sync(0xffffffffu, lo[c], o)); hi[c] = fmaxf(hi[c], __shfl_xor_sync(0xffffffffu, hi[c], o)); }
+        if ((threadIdx.x & 31) == 0) for (int c = 0; c < 3; c++) { atomicMin(bbox + c, orderedBits(lo[c])); atomicMax(bbox + 3 + c, orderedBits(hi[c])); }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence();
+            if (atomicAdd(X.done, 1u) == gridDim.x - 1) {
+                __threadfence();
+                int past = 0;
+                for (int c = 0; c < 3; c++) {
+                    const float e = fromOrdered(atomicAdd(bbox + 3 + c, 0u)) - fromOrdered(atomicAdd(bbox + c, 0u));
+                    X.ext[c] = e; past |= e > X.limit[c];
+                    bbox[c] = 0xffffffffu; bbox[3 + c] = 0u;
+                }
+                *X.fallback = past; *X.done = 0;
+            }
         }
     }
     if (ref) {
@@ -234,9 +271,14 @@ static void boxOf(ContextImpl& context, double* b) {
 }
 
 void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
+    if (nb) {   // (built again: the old engine's link out, its graphs dropped)
+        auto& v = shared->links; v.erase(std::remove(v.begin(), v.end(), &link), v.end());
+        dropGraphs(); nb.reset(); excOrder.clear(); rebuildNext = true;
+    }
     omm::HostSystem hs;
     hs.n = n; hs.nexc = force->ei.size(); hs.cutoff = force->cutoff; hs.tol = 0;
-    boxOf(context, hs.box); for (int k = 0; k < 3; k++) box[k] = hs.box[k];
+    periodic = force->usesPeriodicBoundaryConditions(); internalBox = force->method == NonbondedForce::CutoffNonPeriodic;
+    if (periodic) boxOf(context, hs.box); else for (int k = 0; k < 3; k++) hs.box[k] = 1;   // (an internal box: below)
     std::vector<Vec3> pos; context.getPositions(pos);
     hs.pos.resize(3 * n); for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) hs.pos[3 * i + k] = pos[i][k];
     hs.q = q0; hs.sig = sig0; hs.eps = eps0;
@@ -254,18 +296,38 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     omm::NonbondedParams prm;
     accuracyFor(force->ewaldTolerance, prm);
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
-    prm.reactionField = force->method == NonbondedForce::CutoffPeriodic; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC;
+    prm.reactionField = force->method == NonbondedForce::CutoffPeriodic || internalBox; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC && periodic;
+    prm.allPairs = force->method == NonbondedForce::NoCutoff; prm.internalBox = internalBox;
     const bool small = n < 50000, mid = n < 200000;
     prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
     prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
     cap = force->overflowCap >= 0 ? force->overflowCap : (small ? 0 : mid ? 1024 : omm::EXCAP);
     if (cap > omm::EXCAP) throw OpenMMException("OmmNonbondedForce: the overflow cap is at most " + std::to_string(omm::EXCAP));
+    if (prm.allPairs) cap = 0;
+    if (internalBox) {
+        // the internal box: each width the atoms' extent and half again, the cutoff and 2 nm (at least twice the cutoff and
+        // skin, the list's own bound) - the columns as many as fit the sort key's 4096 at 0.45 nm or wider
+        double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+        for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], hs.pos[3 * i + k]); hi[k] = std::max(hi[k], hs.pos[3 * i + k]); }
+        for (int k = 0; k < 3; k++) hs.box[k] = std::max(1.5 * (hi[k] - lo[k]) + force->cutoff + 2.0, 2 * (force->cutoff + std::max(prm.skin, prm.skinH)) + 0.2);
+        prm.colw = std::max(0.45, std::max(hs.box[0], hs.box[1]) / 60);
+    }
+    for (int k = 0; k < 3; k++) box[k] = hs.box[k];
     nb = std::make_unique<omm::Nonbonded>(); nb->setup(hs, prm); nb->ovCap = cap; nb->exceptionsHere = true;
     shared = &ommSharedOf(cu); link.nb = nb.get(); link.seenReorder = &lastReorderCount;
+    if (internalBox) {
+        const unsigned init[6] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0u, 0u, 0u};
+        if (!bbox) { CK(cudaMalloc(&bbox, 28)); CK(cudaHostAlloc(&ext, 12, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer(&extDev, ext, 0)); CK(cudaMalloc(&extLimit, 12)); }
+        CK(cudaMemcpy(bbox, init, 24, cudaMemcpyHostToDevice)); CK(cudaMemset(bbox + 6, 0, 4)); for (int k = 0; k < 3; k++) ext[k] = 0;
+        const float lim[3] = {(float)(box[0] - force->cutoff), (float)(box[1] - force->cutoff), (float)(box[2] - force->cutoff)};
+        CK(cudaMemcpy(extLimit, lim, 12, cudaMemcpyHostToDevice));
+        link.wantsDirect = [this] { return wantsGrowth(); };   // (omm's integrator steps directly - this force called - to let it be rebuilt)
+    }
     shared->links.push_back(&link); shared->generation++; for (OmmLink* o : shared->links) o->nb->sharedConsts = shared->links.size() > 1;
     std::vector<float> q(q0.begin(), q0.end());
-    CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&qf, n * 4));
-    CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
+    if (!posq) { CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&qf, n * 4)); CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); }
+    CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
+    nb->sysPos = posq;   // (the all-pairs fallback's positions: ommIn's)
     if (!force->globalNames.empty()) applyParameters(context, (cudaStream_t)cu.getCurrentStream());
 }
 
@@ -302,7 +364,7 @@ void CalcOmmNonbondedKernel::copyParametersToContext(ContextImpl& context, const
     for (size_t k = 0; k < pOff.size(); k++) if (f.particleOffsets[k].index != pOff[k].index || f.particleOffsets[k].param != pOff[k].param) throw OpenMMException("OmmNonbondedForce: updateParametersInContext cannot change which particle or parameter an offset is for");
     for (size_t k = 0; k < eOff.size(); k++) if (f.exceptionOffsets[k].index != eOff[k].index || f.exceptionOffsets[k].param != eOff[k].param) throw OpenMMException("OmmNonbondedForce: updateParametersInContext cannot change which exception or parameter an offset is for");
     q0 = f.q; sig0 = f.sig; eps0 = f.eps; eqq0 = f.eqq; esig0 = f.esig; eeps0 = f.eeps; pOff = f.particleOffsets; eOff = f.exceptionOffsets;
-    if (force->dispersionCorrection) dispCoef = NonbondedForceImpl::calcDispersionCorrection(*system, f.toNonbondedForce());
+    if (force->dispersionCorrection && force->usesPeriodicBoundaryConditions()) dispCoef = NonbondedForceImpl::calcDispersionCorrection(*system, f.toNonbondedForce());
     if (!nb) return;   // (not set up yet: the first evaluation takes them)
     cu.pushAsCurrent(); applyParameters(context, (cudaStream_t)cu.getCurrentStream()); cu.popAsCurrent();
 }
@@ -313,8 +375,9 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     const int G = (n + 255) / 256;
     if (nb->sharedConsts) nb->uploadConsts(st);   // (another omm force in this context: its constants are on the device)
     const float4* ref = rebuild ? nullptr : nb->ref;
-    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
-    else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
+    ExtentArgs X; if (bbox) { X.bbox = bbox; X.done = (unsigned*)(bbox + 6); X.ext = extDev; X.limit = extLimit; X.fallback = nb->fallback; }
+    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X);
+    else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
     if (rebuild) { nb->rebuild(posq, st); nb->gatherAndClear(posq, nullptr, 0, st); }
     else {
@@ -328,6 +391,15 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     else ommOut<false><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
 }
 
+// the positions now against the internal box (their extent past its width less the cutoff and the slack) and against
+// the engine's slots (their column layout past them)
+bool CalcOmmNonbondedKernel::outgrown(ContextImpl& context) {
+    std::vector<Vec3> p; context.getPositions(p);
+    std::vector<double> x(3 * (size_t)n); double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+    for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) { x[3 * i + k] = p[i][k]; lo[k] = std::min(lo[k], p[i][k]); hi[k] = std::max(hi[k], p[i][k]); }
+    for (int k = 0; k < 3; k++) if (hi[k] - lo[k] > box[k] - force->cutoff - GROW_SLACK) return true;
+    return !nb->layoutFits(x);
+}
 double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
     const int parts = (includeDirect ? 1 : 0) | (includeReciprocal ? 2 : 0);
     if (!parts) return 0;
@@ -339,23 +411,34 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
         if (cs != cudaStreamCaptureStatusNone) throw OpenMMException("OmmNonbondedForce: a global parameter changed inside a captured run of steps");
         applyParameters(context, st);
     }
+    if (!periodic) {
+        // (a non-periodic system's engine built again, outside a capture, when the atoms reached its box's slack)
+        if (internalBox && wantsGrowth() && [&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs == cudaStreamCaptureStatusNone; }()) setup(context);
+    } else {
     double b[3]; boxOf(context, b);
     // a new box (a barostat's move): its constants on OpenMM's stream, read at run time, so the graphs stay; the list is
     // rebuilt (an atom's slot is a box's multiple from it, so a new box moves the imaged atoms against the rest; a list
     // kept across the change - its references moved with the images, the half skins and slack cut by the change - was
     // tried and missed pairs across the box's faces once the atoms did not move with the box: test_integrator.py's box-keep)
     if (b[0] != box[0] || b[1] != box[1] || b[2] != box[2]) { nb->setBox(b, st); for (int k = 0; k < 3; k++) box[k] = b[k]; rebuildNext = true; }
+    }
     // positions set from outside (Context.setPositions, setState: a replica's swap, a far configuration) are invisible
     // to a force except as OpenMM's reorder counter, which a step moves by one and setPositions by one more: past one
     // since the last evaluation, the list is rebuilt rather than relisted from atoms that may be anywhere (an
     // evaluation between steps - getState - sees it unmoved, and needs nothing)
     { const int rc = cu.getStepsSinceReorder(); if (rc != lastReorderCount && rc != lastReorderCount + 1) rebuildNext = true; lastReorderCount = rc; }
-    const void* pos = (const void*)cu.getPosq().getDevicePointer();
+    const void* pos = (const void*)cu.getPosq().getDevicePointer();   // (non-const: setup may move nothing, but reads it again)
     const float4* corr = cu.getUseMixedPrecision() ? (const float4*)cu.getPosqCorrection().getDevicePointer() : nullptr;
     const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
     long long* force = (long long*)cu.getLongForceBuffer().getDevicePointer();
     if (pos != capPos || force != capForce || atomIndex != capIndex || seenGeneration != shared->generation) { dropGraphs(); capPos = pos; capForce = force; capIndex = atomIndex; seenGeneration = shared->generation; }
-    const bool rebuild = rebuildNext || cu.getAtomsWereReordered() || ++sinceSort >= RESORT;
+    bool rebuild = rebuildNext || cu.getAtomsWereReordered() || ++sinceSort >= RESORT;
+    // (before a rebuild outside a capture - positions set from outside may be anywhere - a non-periodic system's positions
+    // checked against its box and its layout's slots, and its engine built again for them if they are past either)
+    if (internalBox && rebuild && [&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs == cudaStreamCaptureStatusNone; }() && outgrown(context)) {
+        setup(context); CK(cudaStreamSynchronize(st));
+        pos = (const void*)cu.getPosq().getDevicePointer();
+    }
     if (rebuild) { rebuildNext = false; sinceSort = 0; }
     double energy = 0;
     if (includeEnergy || !includeForces) {
@@ -365,6 +448,7 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
         if (!includeForces) { /* the forces went into the buffer too; OpenMM clears it before the next force evaluation */ }
         if (includeEnergy) {
             double e; CK(cudaMemcpyAsync(&e, nb->energy, 8, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
+            nb->checkFlags("OpenMM plugin");   // (synchronised already: an energy is never reported from a list past its room)
             energy = e + (includeReciprocal ? nb->eSelf + nb->eBg : 0) + (includeDirect ? dispCoef / (box[0] * box[1] * box[2]) : 0);
         }
     } else if ([&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs != cudaStreamCaptureStatusNone; }()) {

@@ -20,6 +20,7 @@
 // j's force stays in the lane and is added once an entry; the group's forces sum across the warp once at the end.
 #pragma once
 #include "shortrange.cuh"     // PairConsts, PC, horner, wrap
+#include "allpairs.cuh"       // (the non-periodic fallback, inside groupForcesT)
 #ifndef OMM_GS
 #define OMM_GS 8
 #endif
@@ -304,12 +305,17 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                 if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
                 if (r.y >= g * GS && r.x < (g + 1) * GS) {
                     const int4* eg = reinterpret_cast<const int4*>(exGroup + (size_t)s * EXG);
+                    if (__ldg(eg).x == -2) {   // (more partners' groups than the table holds: its partners walked)
+                        const int at = slotAtom[s];
+                        for (int k = exStart[at], k1 = exStart[at + 1]; k < k1; k++) { const int ps = exSlot[k]; if (ps / GS == g) e |= 1u << (ps % GS); }
+                    } else {
 #pragma unroll
                     for (int t = 0; t < EXG / 2; t++) {
                         int4 v = __ldg(eg + t);
                         if (v.x == g) e |= (uint32_t)v.y;
                         if (v.z == g) e |= (uint32_t)v.w;
                         if (v.z < 0) break;
+                    }
                     }
                 }
                 im &= ~(uint32_t)e;
@@ -343,7 +349,8 @@ __global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* 
 __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, int ncx, int ncy, float colwx, float colwy,
         const unsigned* driftBits, const unsigned* maxHz, const float* sortZ, const int* zbin, const int* colPadStart,
         const int* colPadEnd, const float4* spos, const float2* slj, const int* slotAtom, const int* inv,
-        const int* exStart, const int* exList, float4* force) {
+        const int* exStart, const int* exList, float4* force, const int* skip) {
+    if (skip && *skip) return;   // (the pairs are the all-pairs fallback's this evaluation: allpairs.cuh)
     const int count = flags[1];
     colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
     __shared__ int rEnd[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
@@ -443,11 +450,18 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
     for (int k = exStart[o]; k < exStart[o + 1]; k++) {
         int ps = inv[exList[k]]; exSlot[k] = ps; lo = min(lo, ps); hi = max(hi, ps);
         int gq = ps / GS, bit = 1 << (ps % GS), t = 0;
+        if (ng > EXG) continue;   // (past the table: the partners' slots are all that is wanted, exSlot above)
         for (; t < ng; t++) if (grp[t].x == gq) { grp[t].y |= bit; break; }
-        if (t == ng) { if (ng == EXG) { atomicMax(overflow, 400000 + ng + 1); continue; } grp[ng++] = make_int2(gq, bit); }
+        if (t == ng) { if (ng == EXG) { ng = EXG + 1; continue; } grp[ng++] = make_int2(gq, bit); }
     }
     const int s = inv[o];
     exRange[s] = make_int2(lo, hi);
+    if (ng > EXG) {   // partners in more groups than the table holds (a sparse layout: a molecule in vacuum, spread): the
+                      // slot marked (-2) for the list build to walk its partners itself, and every group "might"
+        exBloom[s] = ~0ull; exGroup[(size_t)s * EXG] = make_int2(-2, 0);
+        for (int t = 1; t < EXG; t++) exGroup[(size_t)s * EXG + t] = make_int2(-1, 0);
+        return;
+    }
     unsigned long long bloom = 0;
     for (int t = 0; t < ng; t++) bloom |= 1ull << (grp[t].x & 63);
     exBloom[s] = bloom;
@@ -457,10 +471,22 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // The half list, transposed: lane l takes list entry l of each 32 and walks the group's 8 i atoms (read from shared
 // memory, the same address in every lane: a broadcast). j's force stays in the lane; the 8 i forces accumulate in each
 // lane and are summed across the warp once at the end (24 values), instead of a reduction every step.
-template <bool ENERGY>
+// FB: a non-periodic system's (CutoffNonPeriodic), whose evaluation may find its atoms spread past the internal box the
+// list works in (*skip set): the kernel's blocks then take every pair within the cutoff, tile by tile (allpairs.cuh),
+// instead of the list - one launch either way
+template <bool ENERGY, bool FB = false>
 __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
                                                     const float4* spos, const float2* slj, const int* slotAtom,
-                                                    float4* force, double* energy) {
+                                                    float4* force, double* energy, const int* skip, AllPairArgs ap = AllPairArgs{}) {
+    if constexpr (FB) {
+        if (*skip) {
+            __shared__ float4 apP[4][32]; __shared__ float2 apL[4][32];
+            const int wl = threadIdx.x >> 5; double e = 0;
+            allPairBody<ENERGY, true>(ap, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, apP[wl], apL[wl], force, e);
+            if (ENERGY) { for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o); if ((threadIdx.x & 31) == 0) atomicAdd(energy, e); }
+            return;
+        }
+    }
     __shared__ float4 shift[27];
     __shared__ float4 ip[4][GS]; __shared__ float2 il[4][GS];
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;

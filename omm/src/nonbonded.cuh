@@ -13,6 +13,7 @@
 #include "pairlist.cuh"
 #include "mesh.cuh"
 #include "sorted.cuh"
+#include "allpairs.cuh"
 constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
 #include <cub/cub.cuh>
 #include <cufft.h>
@@ -92,6 +93,10 @@ struct NonbondedParams {
     double switchDist = -1; // OpenMM's LJ switching function from here to the cutoff (nm; negative: none)
     bool reactionField = false; double rfDielectric = 78.3;   // no mesh: OpenMM's reaction field (CutoffPeriodic) for the Coulomb
     bool excPBC = true;   // the exceptions' own terms at the nearest image (OpenMM's default is not: false)
+    bool allPairs = false; // every pair, no cutoff, no images (OpenMM's NoCutoff: allpairs.cuh) - no list, no mesh, no box
+    bool internalBox = false; // a non-periodic system (CutoffNonPeriodic) in a box no image comes within the cutoff of: the
+                              // caller sets fallback (device) for an evaluation whose atoms have spread past that, and the
+                              // pairs are allPairForces' then, from sysPos (the system-order positions)
 };
 
 // the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) h^6 / (W_x W_y W_z)^2 / V (k = 0: zero), the
@@ -110,6 +115,19 @@ __global__ void influence(int nx, int ny, int nz, double Lx, double Ly, double L
 }
 
 struct Nonbonded {
+    // every device allocation but the lists' (allocLists frees and remakes those), freed with the engine (an OpenMM force
+    // builds a new one when a non-periodic system outgrows its internal box)
+    std::vector<void*> allocs;
+    template <class T> cudaError_t dmalloc(T** p, size_t bytes) { const cudaError_t e = cudaMalloc(p, bytes); if (e == cudaSuccess) allocs.push_back((void*)*p); return e; }
+    Nonbonded() = default; Nonbonded(const Nonbonded&) = delete; Nonbonded& operator=(const Nonbonded&) = delete;
+    ~Nonbonded() {
+        for (void* p : allocs) cudaFree(p);
+        if (list) cudaFree(list); if (lexcl) cudaFree(lexcl);
+        if (hPC) cudaFreeHost(hPC); if (hMC) cudaFreeHost(hMC);
+        if (fwd) cufftDestroy(fwd); if (inv_) cufftDestroy(inv_);
+        for (cudaStream_t q : {sMesh, sExc, sOvf}) if (q) cudaStreamDestroy(q);
+        for (cudaEvent_t e : {evFork, evMesh, evExc, evFlip, evOvf}) if (e) cudaEventDestroy(e);
+    }
     NonbondedParams prm;
     int lb1 = 0, lb2 = 0; int* work = nullptr; bool fetch = false;   // the list kernels' grids (as many blocks as the device holds) and their group counters
     int nm[3] = {0, 0, 0}; size_t ngrid = 0;
@@ -166,10 +184,46 @@ struct Nonbonded {
         // report's force evaluation - would leave the two out of step)
         CK(cudaMemcpyAsync(slotAtom, slotAtomB, (size_t)maxSlots * 4, cudaMemcpyDeviceToDevice, st));
     }
-    bool meshOn() const { return !prm.reactionField; }   // (the long range on a mesh: ESP)
+    bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // (the long range on a mesh: ESP)
+    int T = 0, apGrid = 0; int* excIdx = nullptr; unsigned* excMask = nullptr;   // all pairs: tiles a side, the grid, the exclusion masks (allpairs.cuh)
+    int* fallback = nullptr; const float4* sysPos = nullptr;                    // (internalBox: the caller's flag, its system-order positions)
+    void allPairSetup(const HostSystem& hs) {
+        T = (n + 31) / 32;
+        std::vector<int> xi; std::vector<unsigned> xm; allPairMasks(n, hs.ei, hs.ej, xi, xm); if (xm.empty()) xm.push_back(0u);
+        CK(dmalloc(&excIdx, xi.size() * 4)); CK(cudaMemcpy(excIdx, xi.data(), xi.size() * 4, cudaMemcpyHostToDevice));
+        CK(dmalloc(&excMask, xm.size() * 4)); CK(cudaMemcpy(excMask, xm.data(), xm.size() * 4, cudaMemcpyHostToDevice));
+        int dev = 0, sms = 0, occ = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, allPairForces<false, false>, 128, 0));
+        apGrid = std::max(1, std::min(sms * occ, (int)(((long long)T * T + 3) / 4)));
+        CK(dmalloc(&fallback, 4)); CK(cudaMemset(fallback, 0, 4));
+    }
     bool exceptionsHere = true;
     bool sharedConsts = false;                   // another engine shares this CUDA context's constants (uploadConsts)                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
 
+    // the slots a layout of these positions (system order, x y z) closes early at gaps (layoutColumns' rule): each column
+    // padded to whole groups, a group closed early at a gap in z - setup allocates for twice this; a host-side check of
+    // whether a layout still fits (cz: each column's z, if wanted)
+    long earlySlots(const std::vector<double>& pos, std::vector<std::vector<float>>* czOut = nullptr) const {
+        std::vector<std::vector<float>> cz(ncols);
+        for (int i = 0; i < n; i++) {
+            double x[3]; for (int k = 0; k < 3; k++) x[k] = pos[3 * i + k] - box[k] * std::floor(pos[3 * i + k] / box[k]);
+            int cx = std::min(ncx - 1, (int)(x[0] / colwx)), cy = std::min(ncy - 1, (int)(x[1] / colwy));
+            cz[cx * ncy + cy].push_back((float)x[2]);
+        }
+        long early = 0;
+        for (auto& v : cz) {
+            std::sort(v.begin(), v.end()); int k = 0; float z0 = 0, zp = 0;
+            for (float z : v) { if (k == GS) k = 0; else if (k > 0 && (z - zp > ZGAP || z - z0 > ZSPAN)) { early += GS - k; k = 0; } if (k == 0) z0 = z; zp = z; k++; }
+        }
+        if (czOut) *czOut = std::move(cz);
+        return early;
+    }
+    // whether these positions' layout fits the slots (and no column is past the sort's COLMAX)
+    bool layoutFits(const std::vector<double>& pos) const {
+        std::vector<std::vector<float>> cz; const long early = earlySlots(pos, &cz);
+        for (auto& v : cz) if (v.size() > COLMAX) return false;
+        return n + (long)(GS - 1) * ncols + early <= maxSlots;
+    }
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
         for (int k = 0; k < 3; k++) box[k] = hs.box[k];     // rectangular (orthorhombic): the export refuses a triclinic box
@@ -190,7 +244,7 @@ struct Nonbonded {
             const double er = p.rfDielectric, krf = (er - 1) / ((2 * er + 1) * rc * rc * rc), crf = 1 / rc + krf * rc * rc;
             std::fill(pg.begin(), pg.end(), 0.0); pg[0] = rc * crf; pg[1] = -krf * rc * rc * rc;
         }
-        pc.meshOn = !p.reactionField; pc.excPBC = p.excPBC;
+        pc.meshOn = meshOn(); pc.excPBC = p.excPBC && !p.allPairs;
         for (int j = 0; j < NPG; j++) { pc.pg[j] = pg[j]; if (j) { pc.dpg[j - 1] = j * pg[j]; pc.dpgs[j - 1] = (float)(j * pg[j] * 2 / (rc * rc * rc)); } }
         pc.inv_rc2 = 1 / (rc * rc);
         CK(cudaMallocHost(&hPC, sizeof(PairConsts))); CK(cudaMallocHost(&hMC, sizeof(MeshConsts))); *hMC = MeshConsts{};
@@ -206,28 +260,32 @@ struct Nonbonded {
         for (int i = 0; i < n; i++) exS[i + 1] += exS[i];
         { std::vector<int> fill(exS.begin(), exS.end() - 1);
           for (int e = 0; e < nexc; e++) { exL[fill[hs.ei[e]]++] = hs.ej[e]; exL[fill[hs.ej[e]]++] = hs.ei[e]; } }
-        auto up = [](auto*& d, const auto& v) { CK(cudaMalloc(&d, v.size() * sizeof(v[0]))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice)); };
+        auto up = [this](auto*& d, const auto& v) { CK(dmalloc(&d, v.size() * sizeof(v[0]))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice)); };
         up(lj, hlj); up(eprm, heprm); up(ei, hs.ei); up(ej, hs.ej); up(exStart, exS); up(exList, exL);
+        if (p.allPairs) {   // a slot an atom, in system order, at its own position (no image): the exception kernel and the
+                            // step's gather work unchanged; the pairs are allPairForces'
+            maxSlots = n; T = (n + 31) / 32;
+            std::vector<int> id(n); for (int i = 0; i < n; i++) id[i] = i;
+            up(inv, id); up(slotAtom, id);
+            CK(dmalloc(&img, n * sizeof(int4))); CK(cudaMemset(img, 0, n * sizeof(int4)));
+            CK(dmalloc(&spos, n * sizeof(float4))); CK(dmalloc(&fslot, n * sizeof(float4))); CK(dmalloc(&energy, 8));
+            for (int** q : {&ovf, &spov, &moved}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
+            allPairSetup(hs);
+            { int lo, hi; CK(cudaDeviceGetStreamPriorityRange(&lo, &hi)); CK(cudaStreamCreateWithPriority(&sMesh, cudaStreamNonBlocking, hi)); } CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sOvf, cudaStreamNonBlocking));
+            for (cudaEvent_t* e : {&evFork, &evMesh, &evExc, &evFlip, &evOvf}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+            chargeTotals(hs.q); CK(cudaDeviceSynchronize());
+            return;
+        }
 
         ncx = std::max(1, (int)(box[0] / p.colw)); ncy = std::max(1, (int)(box[1] / p.colw)); colwx = box[0] / ncx; colwy = box[1] / ncy;
         ncols = ncx * ncy;
-        CK(cudaMalloc(&halfSkin, n * 4));
+        CK(dmalloc(&halfSkin, n * 4));
         setSkins(hs, p.skin, p.skinH);
         if (ncols > 4096) { fprintf(stderr, "omm: %d columns, past the sort key's 12 bits\n", ncols); exit(1); }
         {   // the slots: every column padded to whole groups, and room for groups closed early at gaps (layoutColumns) - twice
             // what the starting positions need, and 8 groups more (the per-group grids are sized from it: n / 32 spare, or 64 groups, was 2-3 us
             // of DHFR's 100)
-            std::vector<std::vector<float>> cz(ncols);
-            for (int i = 0; i < n; i++) {
-                double x[3]; for (int k = 0; k < 3; k++) x[k] = hs.pos[3 * i + k] - box[k] * std::floor(hs.pos[3 * i + k] / box[k]);
-                int cx = std::min(ncx - 1, (int)(x[0] / colwx)), cy = std::min(ncy - 1, (int)(x[1] / colwy));
-                cz[cx * ncy + cy].push_back((float)x[2]);
-            }
-            long early = 0;
-            for (auto& v : cz) {
-                std::sort(v.begin(), v.end()); int k = 0; float z0 = 0, zp = 0;
-                for (float z : v) { if (k == GS) k = 0; else if (k > 0 && (z - zp > ZGAP || z - z0 > ZSPAN)) { early += GS - k; k = 0; } if (k == 0) z0 = z; zp = z; k++; }
-            }
+            std::vector<std::vector<float>> cz; const long early = earlySlots(hs.pos, &cz);
             maxSlots = n + (GS - 1) * ncols + (int)(2 * early) + 8 * GS; maxGroups = maxSlots / GS;
             if (p.sorted) {   // a column's cap: its fullest at the start, a quarter more and 32, in whole groups
                 size_t most = 0; for (auto& v : cz) most = std::max(most, v.size());
@@ -237,22 +295,22 @@ struct Nonbonded {
                 if (maxSlots >= (1 << 24)) { fprintf(stderr, "omm: the sorted layout takes at most 2^24 slots (%d)\n", maxSlots); exit(1); }
             }
         }
-        CK(cudaMalloc(&idx, n * 4)); CK(cudaMalloc(&order, n * 4)); CK(cudaMalloc(&inv, n * 4));
-        CK(cudaMalloc(&ckey, n * 4)); CK(cudaMalloc(&cskey, n * 4)); CK(cudaMalloc(&slotOff, n * 4));
-        for (int** q : {&colCount, &colPad, &colStart, &colPadStart, &colPadEnd, &colCursor}) CK(cudaMalloc(q, ncols * 4));
-        CK(cudaMalloc(&bkey, n * 4)); CK(cudaMalloc(&border, n * 4));
-        CK(cudaMalloc(&exSlot, std::max<size_t>(1, exL.size()) * 4)); CK(cudaMalloc(&exRange, maxSlots * sizeof(int2)));
-        CK(cudaMalloc(&exGroup, (size_t)maxSlots * EXG * sizeof(int2))); CK(cudaMalloc(&exBloom, (size_t)maxSlots * 8)); CK(cudaMemset(exBloom, 0, (size_t)maxSlots * 8));
-        CK(cudaMalloc(&shalf, maxSlots * 4)); CK(cudaMalloc(&brec, maxSlots * sizeof(float4)));
-        CK(cudaMalloc(&gcand, (size_t)(prm.sorted ? 1 : maxGroups) * GCAP * 4)); CK(cudaMalloc(&gnc, maxGroups * 4)); CK(cudaMalloc(&zbin, (size_t)ncols * NZB * 4));
-        CK(cudaMalloc(&slotAtom, maxSlots * 4)); CK(cudaMalloc(&img, maxSlots * sizeof(int4)));
-        CK(cudaMalloc(&spos, maxSlots * sizeof(float4))); CK(cudaMalloc(&slj, maxSlots * sizeof(float2))); CK(cudaMalloc(&fslot, maxSlots * sizeof(float4)));
-        CK(cudaMalloc(&gbc, maxGroups * sizeof(float4))); CK(cudaMalloc(&gbh, maxGroups * sizeof(float4)));
-        CK(cudaMalloc(&llen, maxGroups * 4)); allocLists();
-        CK(cudaMalloc(&ref, n * sizeof(float4))); CK(cudaMalloc(&sortRef, n * sizeof(float4))); CK(cudaMalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
-        CK(cudaMalloc(&maxHz, 4)); CK(cudaMalloc(&sortZ, maxGroups * sizeof(float)));
-        for (int** q : {&ovf, &spov, &moved}) { CK(cudaMalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
-        CK(cudaMalloc(&energy, 8));
+        CK(dmalloc(&idx, n * 4)); CK(dmalloc(&order, n * 4)); CK(dmalloc(&inv, n * 4));
+        CK(dmalloc(&ckey, n * 4)); CK(dmalloc(&cskey, n * 4)); CK(dmalloc(&slotOff, n * 4));
+        for (int** q : {&colCount, &colPad, &colStart, &colPadStart, &colPadEnd, &colCursor}) CK(dmalloc(q, ncols * 4));
+        CK(dmalloc(&bkey, n * 4)); CK(dmalloc(&border, n * 4));
+        CK(dmalloc(&exSlot, std::max<size_t>(1, exL.size()) * 4)); CK(dmalloc(&exRange, maxSlots * sizeof(int2)));
+        CK(dmalloc(&exGroup, (size_t)maxSlots * EXG * sizeof(int2))); CK(dmalloc(&exBloom, (size_t)maxSlots * 8)); CK(cudaMemset(exBloom, 0, (size_t)maxSlots * 8));
+        CK(dmalloc(&shalf, maxSlots * 4)); CK(dmalloc(&brec, maxSlots * sizeof(float4)));
+        CK(dmalloc(&gcand, (size_t)(prm.sorted ? 1 : maxGroups) * GCAP * 4)); CK(dmalloc(&gnc, maxGroups * 4)); CK(dmalloc(&zbin, (size_t)ncols * NZB * 4));
+        CK(dmalloc(&slotAtom, maxSlots * 4)); CK(dmalloc(&img, maxSlots * sizeof(int4)));
+        CK(dmalloc(&spos, maxSlots * sizeof(float4))); CK(dmalloc(&slj, maxSlots * sizeof(float2))); CK(dmalloc(&fslot, maxSlots * sizeof(float4)));
+        CK(dmalloc(&gbc, maxGroups * sizeof(float4))); CK(dmalloc(&gbh, maxGroups * sizeof(float4)));
+        CK(dmalloc(&llen, maxGroups * 4)); allocLists();
+        CK(dmalloc(&ref, n * sizeof(float4))); CK(dmalloc(&sortRef, n * sizeof(float4))); CK(dmalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
+        CK(dmalloc(&maxHz, 4)); CK(dmalloc(&sortZ, maxGroups * sizeof(float)));
+        for (int** q : {&ovf, &spov, &moved}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
+        CK(dmalloc(&energy, 8));
         if (p.sorted) {
             sorted = true;
             Rcol = (int)std::ceil(rc / std::min(colwx, colwy)) + 1;
@@ -276,16 +334,16 @@ struct Nonbonded {
             std::vector<int> hsa(maxSlots, -1), hn(ncols);
             for (int c = 0; c < ncols; c++) { std::sort(cz[c].begin(), cz[c].end()); hn[c] = cz[c].size(); for (int r = 0; r < hn[c]; r++) hsa[c * cap + r] = cz[c][r].second; }
             CK(cudaMemcpy(slotAtom, hsa.data(), maxSlots * 4, cudaMemcpyHostToDevice));
-            up(colN, hn); CK(cudaMalloc(&slotAtomB, maxSlots * 4)); CK(cudaMalloc(&sexm, (size_t)maxSlots * 8));
-            CK(cudaMalloc(&inbox, (size_t)ncols * SINB * 4)); CK(cudaMalloc(&inboxN, ncols * 4)); CK(cudaMemset(inboxN, 0, ncols * 4));
-            CK(cudaMalloc(&szbin, (size_t)ncols * (SZB + 1) * 4));
+            up(colN, hn); CK(dmalloc(&slotAtomB, maxSlots * 4)); CK(dmalloc(&sexm, (size_t)maxSlots * 8));
+            CK(dmalloc(&inbox, (size_t)ncols * SINB * 4)); CK(dmalloc(&inboxN, ncols * 4)); CK(cudaMemset(inboxN, 0, ncols * 4));
+            CK(dmalloc(&szbin, (size_t)ncols * (SZB + 1) * 4));
         }
         { int lo, hi; CK(cudaDeviceGetStreamPriorityRange(&lo, &hi)); CK(cudaStreamCreateWithPriority(&sMesh, cudaStreamNonBlocking, hi)); } CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sOvf, cudaStreamNonBlocking));
         for (cudaEvent_t* e : {&evFork, &evMesh, &evExc, &evFlip, &evOvf}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
         size_t t1 = 0, t2 = 0;
         cub::DeviceRadixSort::SortPairs(nullptr, t1, ckey, cskey, idx, order, n);
         cub::DeviceScan::ExclusiveSum(nullptr, t2, colCount, colStart, ncols);
-        tmpb = std::max(t1, t2); CK(cudaMalloc(&tmp, tmpb));
+        tmpb = std::max(t1, t2); CK(dmalloc(&tmp, tmpb));
 
         if (meshOn()) {
         // the mesh: along each axis, about c L_k / (pi rc) points (the same spacing whatever the box's shape); fixed from
@@ -308,11 +366,11 @@ struct Nonbonded {
             std::vector<double> qa(splitP->gx.size()), qx(splitP->gx.size());
             for (size_t i = 0; i < qa.size(); i++) { qa[i] = splitP->gw[i] * splitP->psi(splitP->gx[i]) / splitP->mass; qx[i] = splitP->gx[i]; }
             nquad = (int)qa.size();
-            CK(cudaMalloc(&dQuad, 2 * nquad * sizeof(double))); CK(cudaMemcpy(dQuad, qa.data(), nquad * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dQuad + nquad, qx.data(), nquad * 8, cudaMemcpyHostToDevice));
-            CK(cudaMalloc(&dW1, (size_t)(nm[0] + nm[1] + nm[2]) * sizeof(double)));
+            CK(dmalloc(&dQuad, 2 * nquad * sizeof(double))); CK(cudaMemcpy(dQuad, qa.data(), nquad * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dQuad + nquad, qx.data(), nquad * 8, cudaMemcpyHostToDevice));
+            CK(dmalloc(&dW1, (size_t)(nm[0] + nm[1] + nm[2]) * sizeof(double)));
         }
         chi0 = S.chi(0); chargeTotals(hs.q);
-        CK(cudaMalloc(&grid, ngrid * 4)); CK(cudaMalloc(&G, nspec * 4)); CK(cudaMalloc(&spec, nspec * sizeof(cufftComplex)));
+        CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, nspec * 4)); CK(dmalloc(&spec, nspec * sizeof(cufftComplex)));
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
         } else { chi0 = 0; chargeTotals(hs.q); }
         {
@@ -321,7 +379,7 @@ struct Nonbonded {
             const int full = (maxGroups + BW - 1) / BW;
             fetch = full > std::min(sms * o1, sms * o2);            // the counters only where the grid would not fit at once
             lb1 = fetch ? sms * o1 : full; lb2 = fetch ? sms * o2 : full;
-            CK(cudaMalloc(&work, 8)); CK(cudaMemset(work, 0, 8));
+            CK(dmalloc(&work, 8)); CK(cudaMemset(work, 0, 8));
         }
         if (meshOn()) {
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
@@ -334,6 +392,7 @@ struct Nonbonded {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
         }
         }
+        if (p.internalBox) allPairSetup(hs);
         setBox(box); CK(cudaDeviceSynchronize());
     }
 
@@ -363,6 +422,7 @@ struct Nonbonded {
     // as "the box changed shape", and a barostat run it would have stopped)
     int tileAcross(int P) const { return std::max((SPREAD_CG * nm[0] + ncx - 1) / ncx, (SPREAD_CG * nm[1] + ncy - 1) / ncy) + P + 3; }
     void setBox(const double* b, cudaStream_t st = 0) {   // (on st: ordered after the work before it, no synchronisation)
+        if (prm.allPairs) return;
         for (int k = 0; k < 3; k++) box[k] = b[k];
         for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
         float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
@@ -415,6 +475,7 @@ struct Nonbonded {
     bool listBuilt = false;
     void rebuild(const float4* posq, cudaStream_t st) {
         if (sorted) { sortStep(posq, st); return; }
+        if (prm.allPairs) return;
         listBuilt = true;
         CK(cudaMemsetAsync(colCount, 0, ncols * 4, st)); CK(cudaMemsetAsync(slotAtom, 0xff, maxSlots * 4, st));
         CK(cudaMemsetAsync(spos, 0, maxSlots * sizeof(float4), st)); CK(cudaMemsetAsync(slj, 0, maxSlots * sizeof(float2), st));
@@ -444,7 +505,7 @@ struct Nonbonded {
     // current: after gather). `when`: a device flag - each kernel returns at once unless it is set (a graph conditional
     // node cost ~11 us a step on an A100 whether it ran its body or not; three early exits cost a few)
     void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
-        if (sorted) return;
+        if (sorted || prm.allPairs) return;
         recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz);
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, when, maxHz, nullptr);
         buildLists<1><<<lb1, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
@@ -511,7 +572,7 @@ struct Nonbonded {
             flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj);
             CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));
             overflowForces<<<(ovCap * 32 + 127) / 128, 128, 0, sOvf>>>(overflow, ovCap, ncx, ncy, colwx, colwy, driftBits, maxHz, sortZ, zbin, colPadStart,
-                                                               colPadEnd, spos, slj, slotAtom, inv, exStart, exList, fslot);
+                                                               colPadEnd, spos, slj, slotAtom, inv, exStart, exList, fslot, fallback);
             CK(cudaEventRecord(evOvf, sOvf));
         }
         pairs(withEnergy, st);
@@ -520,14 +581,26 @@ struct Nonbonded {
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
     void pairs(bool withEnergy, cudaStream_t st) {
+        if (prm.allPairs) {
+            const AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr};
+            if (withEnergy) allPairForces<true, false><<<apGrid, 128, 0, st>>>(A, fslot, energy);
+            else allPairForces<false, false><<<apGrid, 128, 0, st>>>(A, fslot, energy);
+            return;
+        }
+        if (prm.internalBox) {   // (the list's kernel, or - the caller's flag set - every pair within the cutoff instead)
+            const AllPairArgs A{n, T, sysPos, lj, excIdx, excMask, inv};
+            if (withEnergy) groupForcesT<true, true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, fallback, A);
+            else groupForcesT<false, true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, fallback, A);
+            return;
+        }
         if (sorted) {
             const int warps = ncols * (cap / GS), blocks = (warps * 32 + 127) / 128;
             if (withEnergy) columnPairs<true><<<blocks, 128, 0, st>>>(ncx, ncy, cap, Rcol, colN, szbin, spos, slj, slotAtom, sexm, fslot, energy);
             else columnPairs<false><<<blocks, 128, 0, st>>>(ncx, ncy, cap, Rcol, colN, szbin, spos, slj, slotAtom, sexm, fslot, energy);
             return;
         }
-        if (withEnergy) groupForcesT<true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy);
-        else groupForcesT<false><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy);
+        if (withEnergy) groupForcesT<true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr);
+        else groupForcesT<false><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr);
     }
     void addForces(float4* f, cudaStream_t st) {
         addSlotForces<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, fslot, f);

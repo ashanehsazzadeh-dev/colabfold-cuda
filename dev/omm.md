@@ -704,3 +704,29 @@ not for an exception between atoms imaged apart. Both now (the own positions as 
 rebuild); and with the mesh the excluded pair's share is taken at that same displacement, as OpenMM does - measured:
 the share at the nearest image with the term at the own positions was 1.8 kJ/mol off stock on five exceptions between
 protein atoms and far waters, and both at one displacement +0.59, the default's figure.
+
+**CutoffNonPeriodic and NoCutoff** (2026-11-24). NoCutoff: every pair (allpairs.cuh) - 32-atom tiles, a warp a tile
+pair, the j atoms in shared memory and their forces rotating round the warp; every exception masked inside its tile
+from host-built 32-bit masks, never computed and subtracted (a bonded pair's LJ is ~1e6 kJ/mol: the difference of two
+float sums would be the error budget); the energy summed in double (in float, the whole DHFR's was 2.6 kJ/mol off).
+CutoffNonPeriodic: the reaction field's pair list, in an internal box each width 1.5x the extent + the cutoff + 2 nm,
+so no image is within the cutoff. Three things keep it right however the atoms move: ommIn's bounding box (its last
+block compares it with the box's width less the cutoff) sets a device flag past which the list's own pair kernel
+takes every pair within the cutoff tile by tile instead (one launch either way: groupForcesT's FB variant) - a
+setPositions moves OpenMM's reorder counter by one, like a step, so a jump is not seen on the host first; the extent
+published to mapped memory, and the engine built again in a bigger box at the next direct call (omm's integrator steps
+directly when a force asks); and before each host-side rebuild the positions' column layout checked against the
+slots (a spread molecule's groups close early at gaps). Found on the way, in the periodic code as much as here: an
+atom's exception partners in more than EXG = 16 groups lost the rest of its exclusions, silently, until a check 100
+calls later (a sparse layout, 3x spread: forces 8e-3 off) - such a slot is marked now and the list build walks its
+partners itself; and an energy evaluation, which synchronises anyway, checks the engine's flags. The engine frees its
+memory (a destructor: it had always gone with its CUDA context).
+DHFR's solute in vacuum (2489 atoms) and the whole system, against stock in double (stock's mixed-precision error
+beside): NoCutoff 5.33e-5 (5.33e-5) and 2.20e-5 (2.20e-5), energy within 0.01 kJ/mol; CutoffNonPeriodic 5.36e-5,
+switched 5.33e-5, whole 2.38e-5, each stock's own; the solute spread 3x through setPositions and back 1.5e-6 / 5.4e-5.
+NVE under omm's integrator: drift +6.8 and +2.2 kJ/mol/ps (stock +4.4, +0.6), fluctuation 17.8 and 20.7 (49.5, 20.4).
+Speed, ns/day (stock / omm's force under OpenMM's integrator / with omm's): solute NoCutoff 2930 / 2446 / 2908,
+CutoffNonPeriodic 2858 / 1827 / 2621; whole NoCutoff 154 / 123 / 128 (the tile kernel is FP32-bound at ~225 Gpair/s,
+70% of the A100's issue for its ~32 operations a pair; a variant with fewer selects measured the same), CutoffNonPeriodic
+939 / 919 / 1588, CutoffPeriodic 870 / 1165 / 1572. The small solute is per-evaluation overhead: ommIn's extent and the
+fallback were a kernel each (4 and 2.7 us of a 97 us step) and are folded in.
