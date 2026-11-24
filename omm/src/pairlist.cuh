@@ -88,12 +88,19 @@ __global__ void layoutColumns(int ncols, const int* colStart, const int* count, 
     zscale = PC.L[2] * (1.f / 65536.f);   // (the argument is the box's at capture)
     int col = blockIdx.x * blockDim.x + threadIdx.x; if (col >= ncols) return;
     int off = 0, k = 0; float z0 = 0.f, zp = 0.f;
-    for (int s = colStart[col], e = s + count[col]; s < e; s++) {
-        const float z = (skey[s] & 0xFFFFu) * zscale;
-        if (k == GS) k = 0;
-        else if (k > 0 && (z - zp > ZGAP || z - z0 > ZSPAN)) { off += GS - k; k = 0; }
-        if (k == 0) z0 = z;
-        zp = z; slotOff[s] = off++; k++;
+    for (int s8 = colStart[col], e = s8 + count[col]; s8 < e; s8 += 8) {   // (the keys 8 at a time: one at a time, each iteration waited for its own)
+        unsigned ky[8];
+#pragma unroll
+        for (int a = 0; a < 8; a++) ky[a] = s8 + a < e ? skey[s8 + a] : 0u;
+#pragma unroll
+        for (int a = 0; a < 8; a++) {
+            const int s = s8 + a; if (s >= e) break;
+            const float z = (ky[a] & 0xFFFFu) * zscale;
+            if (k == GS) k = 0;
+            else if (k > 0 && (z - zp > ZGAP || z - z0 > ZSPAN)) { off += GS - k; k = 0; }
+            if (k == 0) z0 = z;
+            zp = z; slotOff[s] = off++; k++;
+        }
     }
     padded[col] = (off + GS - 1) & ~(GS - 1);
 }
@@ -131,23 +138,28 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
 // wrapped, and monotonic along a column, which is what buildLists searches)
 // ...and each slot's build record, brec: its position and half skin (negative: no atom) - one load where the list build
 // read the slot's atom, position and half skin from three arrays
-__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, const float* shalf, float4* brec, float4* bc, float4* bh,
+struct GBox { float4 c, h; };   // a group's box: centre (w < 0: no atoms) and half extent - one record, one sector, where the list's search read two arrays
+__global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, const float* shalf, float4* brec, GBox* gb,
                            const int* when, unsigned* maxHz, float* sortZ, int* govf = nullptr) {
     if (when && !*when) return;
     int g = blockIdx.x * blockDim.x + threadIdx.x; if (g >= ngroups) return;
     if (govf) { govf[g] = 0; if (g == 0) govf[ngroups] = 0; }   // (a new list: no group overflowed yet)
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, x0[3]; bool first = true;
+    int at[GS]; float4 ps[GS]; float hs[GS];   // (every load first: with a slot's stores between them, each waited for the one before)
+#pragma unroll
+    for (int a = 0; a < GS; a++) { const int s = g * GS + a; at[a] = slotAtom[s]; ps[a] = spos[s]; hs[a] = shalf[s]; }
+#pragma unroll
     for (int a = 0; a < GS; a++) {
-        int s = g * GS + a; if (slotAtom[s] < 0) { brec[s] = make_float4(0.f, 0.f, 0.f, -1.f); continue; }
-        float4 p = spos[s]; float x[3] = {p.x, p.y, p.z};
-        brec[s] = make_float4(p.x, p.y, p.z, shalf[s]);
+        int s = g * GS + a; if (at[a] < 0) { brec[s] = make_float4(0.f, 0.f, 0.f, -1.f); continue; }
+        float4 p = ps[a]; float x[3] = {p.x, p.y, p.z};
+        brec[s] = make_float4(p.x, p.y, p.z, hs[a]);
         if (first) { x0[0] = x[0]; x0[1] = x[1]; x0[2] = x[2]; first = false; }
         float d[3] = {x[0] - x0[0], x[1] - x0[1], x[2] - x0[2]}; wrap3(d[0], d[1], d[2]);
         for (int k = 0; k < 3; k++) { float v = x0[k] + d[k]; lo[k] = fminf(lo[k], v); hi[k] = fmaxf(hi[k], v); }
     }
-    if (first) { bc[g] = make_float4(0, 0, 0, -1); bh[g] = make_float4(0, 0, 0, 0); if (sortZ) sortZ[g] = 3.4e38f; return; }   // an empty group
-    bc[g] = make_float4(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]), 1);
-    bh[g] = make_float4(0.5f * (hi[0] - lo[0]), 0.5f * (hi[1] - lo[1]), 0.5f * (hi[2] - lo[2]), 0);
+    if (first) { gb[g].c = make_float4(0, 0, 0, -1); gb[g].h = make_float4(0, 0, 0, 0); if (sortZ) sortZ[g] = 3.4e38f; return; }   // an empty group
+    gb[g].c = make_float4(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]), 1);
+    gb[g].h = make_float4(0.5f * (hi[0] - lo[0]), 0.5f * (hi[1] - lo[1]), 0.5f * (hi[2] - lo[2]), 0);
     atomicMax(maxHz, __float_as_uint(0.5f * (hi[2] - lo[2])));
     if (sortZ) { float z = 0.5f * (lo[2] + hi[2]); sortZ[g] = z - PC.L[2] * floorf(z * PC.invL[2]); }
 }
@@ -178,9 +190,9 @@ constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups 
 template <int PH>
 __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int ngroups, int ncx, int ncy, float colwx, float colwy, float reach, float rc,
                            const float* shalf, const unsigned* driftBits, const unsigned* maxHz,
-                           const float* sortZ, const int* zbin, const float4* bc, const float4* bh,
+                           const float* sortZ, const int* zbin, const GBox* gb,
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const float4* brec, const int* slotAtom, const int* inv,
-                           const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, const unsigned long long* exBloom,
+                           const int* exStart, const int* exSlot, const int2* exGroup, const unsigned long long* exBloom,
                            int* list, Mask* lexcl, int* llen, int* overflow, bool half,
                            const int* when, unsigned long long* counter, int* work, int* govf = nullptr) {
     // (govf: a group whose candidates or list overflowed its room - its pairs computed directly, groupForcesT - with the
@@ -193,6 +205,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     const float slack = __uint_as_float(*driftBits);
     __shared__ float4 gp[BW][GS];   // the group's atoms, w: the cutoff and the atom's half skin
     __shared__ int rEnd[BW][32], rS0[BW][32], rN0[BW][32], rS1[BW][32];   // phase 1: each lane's runs, packed
+    __shared__ float4 cbuf[PH == 2 ? BW : 1][64]; __shared__ int cent[PH == 2 ? BW : 1][64];   // phase 2: the atoms past the box test, waiting for a whole warp of them
     // the candidate groups live in global memory (gcand), written by phase 1 and read by phase 2: in shared memory they
     // were 16 KB a block and held the build's occupancy down
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
@@ -208,7 +221,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     if (g >= ngroups) break;
     __syncwarp();
     int* candG = gcand + (size_t)g * GCAP;
-    float4 c = bc[g], h = bh[g];
+    float4 c = gb[g].c, h = gb[g].h;
     if (c.w < 0) { if (l == 0) { llen[g] = 0; gnc[g] = 0; } continue; }
     if (l < GS) { const float4 b = brec[g * GS + l]; gp[wl][l] = b.w >= 0.f ? make_float4(b.x, b.y, b.z, rc + b.w) : make_float4(1e30f, 1e30f, 1e30f, 0.f); }
     __syncwarp();
@@ -229,6 +242,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     // columns a side left an even count's opposite column unvisited, a 2 nm box's pairs one column apart across it)
     const int sidex = min(2 * mx + 1, ncx), sidey = min(2 * my + 1, ncy), ncand = sidex * sidey;
     const int x0 = 2 * mx + 1 >= ncx ? 0 : ccx - mx, y0 = 2 * my + 1 >= ncy ? 0 : ccy - my;
+    const float invSidey = 1.f / sidey;
     // a group within reach now has its centre within reach + both half-heights of ours, and its centre at the re-sort
     // within that plus its drift since (sortZ is the re-sort's: monotonic along the column, unlike the centres now)
     const float zreach = reach + h.z + __uint_as_float(*maxHz) + slack;
@@ -236,7 +250,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         int ci = c0 + l, found = 0, qs[2] = {0, 0}, qe[2] = {0, 0};
         int col = -1;
         if (ci < ncand) {
-            int cx = x0 + ci / sidey, cy = y0 + ci % sidey;
+            const int qx = (int)((ci + 0.5f) * invSidey);   // (ci / sidey: exact for these few hundred, without an integer division a lane a pass)
+            int cx = x0 + qx, cy = y0 + ci - qx * sidey;
             cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
             bool near;
             if (!PC.tric) {   // (a rectangular box: the column against the box as a circle in x y)
@@ -250,6 +265,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
             if (near) {
                 col = cx * ncy + cy;
                 int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
+                if (!half || g1 > g) {   // (a half list takes groups from g on: a column that ends before it has none, and is not searched)
                 auto lower = [&](float z) {       // the bin's first group, then forward to the first at or past z
                     int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB)));
                     int a = zbin[col * NZB + bb];
@@ -262,6 +278,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                     float a_ = lo - PC.L[2] * floorf(lo * PC.invL[2]), b_ = hi - PC.L[2] * floorf(hi * PC.invL[2]);
                     if (a_ <= b_) { qs[0] = lower(a_); qe[0] = lower(b_); found = 1; }
                     else { qs[0] = g0; qe[0] = lower(b_); qs[1] = lower(a_); qe[1] = g1; found = 2; }
+                }
                 }
             }
         }
@@ -277,24 +294,35 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         __syncwarp();
         rEnd[wl][l] = inc; rS0[wl][l] = qs[0]; rN0[wl][l] = n0; rS1[wl][l] = qs[1];
         __syncwarp();
-        for (int base = 0; base < all; base += 32) {
-            const int i = base + l; bool keep = false; int qq = 0;
-            if (i < all) {
+        // (a pass's boxes are asked for a pass early, into the registers the pass in hand is not reading - as phase 2's atoms)
+        auto look = [&](const int base, int& qq, bool& has, GBox& rec) {
+            const int i = base + l; has = i < all; qq = 0;
+            if (has) {
                 int o = 0;                                     // the lane whose runs hold item i: the first end past i
 #pragma unroll
                 for (int step = 16; step; step >>= 1) if (rEnd[wl][o + step - 1] <= i) o += step;
                 const int off = i - (o ? rEnd[wl][o - 1] : 0), k0 = rN0[wl][o];
                 qq = off < k0 ? rS0[wl][o] + off : rS1[wl][o] + off - k0;
-                float4 d = bc[qq], e = bh[qq];
-                if (d.w >= 0) {
-                    float ux = d.x - c.x, uy = d.y - c.y, uz = d.z - c.z; wrap3(ux, uy, uz);
-                    float ex = fmaxf(0.f, fabsf(ux) - h.x - e.x), ey = fmaxf(0.f, fabsf(uy) - h.y - e.y), ez = fmaxf(0.f, fabsf(uz) - h.z - e.z);
-                    keep = ex * ex + ey * ey + ez * ez < r2max;
-                }
+            }
+            rec.c = __ldg(&gb[qq].c); rec.h = __ldg(&gb[qq].h);
+        };
+        auto test = [&](const int qq, const bool has, const GBox& rec) {
+            bool keep = false;
+            const float4 d = rec.c, e = rec.h;
+            if (has && d.w >= 0) {
+                float ux = d.x - c.x, uy = d.y - c.y, uz = d.z - c.z; wrap3(ux, uy, uz);
+                float ex = fmaxf(0.f, fabsf(ux) - h.x - e.x), ey = fmaxf(0.f, fabsf(uy) - h.y - e.y), ez = fmaxf(0.f, fabsf(uz) - h.z - e.z);
+                keep = ex * ex + ey * ey + ez * ez < r2max;
             }
             unsigned b = __ballot_sync(0xffffffffu, keep);
             if (keep) { int at = nc + __popc(b & ((1u << l) - 1)); if (at < GCAP) candG[at] = qq; }
             nc += __popc(b);
+        };
+        int qA, qB; bool hA, hB; GBox rA, rB;
+        if (all > 0) look(0, qA, hA, rA);
+        for (int base = 0; base < all; base += 64) {
+            look(base + 32, qB, hB, rB); test(qA, hA, rA);
+            if (base + 32 < all) { look(base + 64, qA, hA, rA); test(qB, hB, rB); }
         }
         __syncwarp();
     }
@@ -305,59 +333,59 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     } else {
         nc = gnc[g];
     }
-    // phase 2, software-pipelined: the next pass's atom (its slot, validity, position, exception range) is loaded before
-    // this pass is tested - the gathers were the build's latency (phase 2 was ~230 of ~260 us on ApoA1)
+    // phase 2, software-pipelined two passes deep: a pass's candidate groups are loaded two passes before it and its atoms'
+    // records (position, half skin, validity; the exception filter) one pass before, and none of them is looked at until
+    // its own pass - a pass's loads have the pass before to arrive in. (Loaded one pass ahead but tested for validity
+    // where they were loaded, the warp waited on them there: a quarter of the kernel's samples.) Past the last candidate
+    // the loads repeat it (in the cache) and the lanes are off.
     int count = 0;
-    auto fetch = [&](int k0, int& s_, bool& ok_, float4& p_, int2& r_, float& hj_) {
-        const int kq = k0 + l / GS;
-        s_ = kq < nc ? __ldg(candG + kq) * GS + (l & (GS - 1)) : -1;
-        // two independent loads (the build record holds position, half skin and validity)
-        const int sc = s_ >= 0 ? s_ : 0;
-        p_ = __ldg(brec + sc); hj_ = p_.w;
-        const unsigned long long bl = __ldg(exBloom + sc);
-        r_ = ((bl >> (g & 63)) & 1ull) ? make_int2(0, 0x7fffffff) : make_int2(0x7fffffff, -1);   // (x, y): might / cannot
-        ok_ = s_ >= 0 && hj_ >= 0.f;
-    };
-    int sN; bool okN; float4 pN; int2 rN; float hN;
+    if (nc == 0) { if (l == 0) llen[g] = 0; continue; }
     constexpr int GPP = 32 / GS;       // candidate groups a pass (a lane an atom)
-    fetch(0, sN, okN, pN, rN, hN);
-    for (int k0 = 0; k0 < nc; k0 += GPP) {
-        const int s = sN; const bool ok = okN; float4 p = pN; const int2 r = rN; const float hj = hN;
-        if (k0 + GPP < nc) fetch(k0 + GPP, sN, okN, pN, rN, hN);
-        bool keep = false; uint32_t im = 0;
-        int sx = 0, sy = 0, sz = 0;
-        if (ok) {
-            // j's image near the group, once; then 8 plain distance tests
-            {   // (OpenMM's reduction, wrap3's, as integers: the image of j nearest the group's centre)
-                float dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z;
-                sz = -(int)rintf(dz * PC.invL[2]); dz += sz * PC.L[2]; dy += sz * PC.cy; dx += sz * PC.cx;
-                sy = -(int)rintf(dy * PC.invL[1]); dx += sy * PC.bx;
-                sx = -(int)rintf(dx * PC.invL[0]);
-                const float3 t = lattice(sx, sy, sz); p.x += t.x; p.y += t.y; p.z += t.z;
-            }
-            // first against the group's box (one test; about half the candidate atoms are out of reach of all 8)
-            const float bx_ = fmaxf(0.f, fabsf(p.x - c.x) - h.x), by_ = fmaxf(0.f, fabsf(p.y - c.y) - h.y), bz_ = fmaxf(0.f, fabsf(p.z - c.z) - h.z);
-            if (bx_ * bx_ + by_ * by_ + bz_ * bz_ < r2max) {
+    const int sub = l & (GS - 1), gq = l / GS;
+    const unsigned long long gbit = 1ull << (g & 63);
+    int* const lg = list + (size_t)g * PC.lcap; Mask* const mg = lexcl + (size_t)g * PC.lcap; const int room = PC.lcap;
+    unsigned sN = (unsigned)__ldg(candG + min(gq, nc - 1)) * GS + sub;
+    int cN = __ldg(candG + min(GPP + gq, nc - 1));
+    float4 pN = __ldg(brec + sN); unsigned long long bN = __ldg(exBloom + sN);
+    // (two sets of registers, a pass loading into the one it is not reading: with one, the compiler moved the record just
+    // asked for into the current pass's registers at once, and the warp waited there - 16% of the kernel's samples)
+    unsigned sM = 0; float4 pM = pN; unsigned long long bM = 0;
+    // two stages, the atoms that pass the first packed into whole warps for the second (cbuf, cent: 4 in 10 candidate atoms
+    // are out of reach of the group's box, and a warp ran the 8 tests and what follows for the lanes that were not):
+    // (1) the atom's image and the box test, into the buffer; (2) from the buffer, 32 at a time, the 8 tests, the
+    // exceptions and the entry. The order - by candidate, then atom - is kept.
+    // a group whose box, widened by the reach, lies inside the cell (and the slots' drift out of it since the sort): an
+    // atom within reach of it is there as it stands - no image to look for (most groups of a large box)
+    const float rin = reach + slack;
+    const bool inner = !PC.tric && c.x - h.x > rin && c.x + h.x + rin < PC.L[0] && c.y - h.y > rin && c.y + h.y + rin < PC.L[1] && c.z - h.z > rin && c.z + h.z + rin < PC.L[2];
+    int fill = 0, head = 0;
+    auto stage2 = [&](const int nv) {
+        bool keep = false; uint32_t im = 0; int ent = 0;
+        if (l < nv) {
+            const float4 p = cbuf[wl][(head + l) & 63]; ent = cent[wl][(head + l) & 63];
+            const float hj = fabsf(p.w);
+            const unsigned s = (unsigned)ent >> 6;
+            const bool mayEx = __float_as_uint(p.w) >> 31;   // (the filter: a partner's group might be this one)
+            const int4* eg = reinterpret_cast<const int4*>(exGroup + (size_t)s * EXG);
+            int4 v0 = make_int4(-1, 0, -1, 0); if (mayEx) v0 = __ldg(eg);   // (asked for before the tests, read after them)
 #pragma unroll
-                for (int a = 0; a < GS; a++) {
-                    float4 q = gp[wl][a];
-                    float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
-                    const float rr = q.w + hj;                 // the pair's reach: the cutoff and both half skins
-                    if (dx * dx + dy * dy + dz * dz < rr * rr) im |= 1u << a;
-                }
+            for (int a = 0; a < GS; a++) {
+                float4 q = gp[wl][a];
+                float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
+                const float rr = q.w + hj;                 // the pair's reach: the cutoff and both half skins
+                if (dx * dx + dy * dy + dz * dz < rr * rr) im |= 1u << a;
             }
             if (im) {
                 uint32_t e = 0;
-                if (s / GS == g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
-                if (r.y >= g * GS && r.x < (g + 1) * GS) {
-                    const int4* eg = reinterpret_cast<const int4*>(exGroup + (size_t)s * EXG);
-                    if (__ldg(eg).x == -2) {   // (more partners' groups than the table holds: its partners walked)
+                if (s / GS == (unsigned)g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));   // itself (half: and every i after it)
+                if (mayEx) {
+                    if (v0.x == -2) {   // (more partners' groups than the table holds: its partners walked)
                         const int at = slotAtom[s];
                         for (int k = exStart[at], k1 = exStart[at + 1]; k < k1; k++) { const int ps = exSlot[k]; if (ps / GS == g) e |= 1u << (ps % GS); }
                     } else {
 #pragma unroll
                     for (int t = 0; t < EXG / 2; t++) {
-                        int4 v = __ldg(eg + t);
+                        const int4 v = t ? __ldg(eg + t) : v0;
                         if (v.x == g) e |= (uint32_t)v.y;
                         if (v.z == g) e |= (uint32_t)v.w;
                         if (v.z < 0) break;
@@ -368,13 +396,46 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                 keep = im != 0;
             }
         }
-        unsigned b = __ballot_sync(0xffffffffu, keep);
+        const unsigned b = __ballot_sync(0xffffffffu, keep);
         if (keep) {
-            int at = count + __popc(b & ((1u << l) - 1));
-            if (at < PC.lcap) { list[(size_t)g * PC.lcap + at] = (s << 6) | ((sx + 2) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * PC.lcap + at] = (Mask)im; }
+            const int at = count + __popc(b & ((1u << l) - 1));
+            if (at < room) { lg[at] = ent; mg[at] = (Mask)im; }
         }
         count += __popc(b);
+    };
+    auto pass = [&](const int k0, const unsigned s, float4 p, const unsigned long long bl, unsigned& sX, float4& pX, unsigned long long& bX) {
+        sX = (unsigned)cN * GS + sub; pX = __ldg(brec + sX); bX = __ldg(exBloom + sX);
+        cN = __ldg(candG + min(k0 + 2 * GPP + gq, nc - 1));
+        const float hj = p.w; bool in = false; int code = 22;   // (22: no shift)
+        if (k0 + gq < nc && hj >= 0.f) {
+            if (!inner) {
+            // j's image near the group, once (OpenMM's reduction, wrap3's, as integers: the image of j nearest the group's centre)
+            float dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z;
+            const int sz = -(int)rintf(dz * PC.invL[2]); dz += sz * PC.L[2]; dy += sz * PC.cy; dx += sz * PC.cx;
+            const int sy = -(int)rintf(dy * PC.invL[1]); dx += sy * PC.bx;
+            const int sx = -(int)rintf(dx * PC.invL[0]);
+            const float3 t = lattice(sx, sy, sz); p.x += t.x; p.y += t.y; p.z += t.z;
+            code = (sx + 2) * 9 + (sy + 1) * 3 + (sz + 1);
+            }
+            // against the group's box (one test)
+            const float bx_ = fmaxf(0.f, fabsf(p.x - c.x) - h.x), by_ = fmaxf(0.f, fabsf(p.y - c.y) - h.y), bz_ = fmaxf(0.f, fabsf(p.z - c.z) - h.z);
+            in = bx_ * bx_ + by_ * by_ + bz_ * bz_ < r2max;
+        }
+        const unsigned b = __ballot_sync(0xffffffffu, in);
+        if (in) {
+            const int at = (head + fill + __popc(b & ((1u << l) - 1))) & 63;   // (a ring: nothing moves when a warp of them is taken)
+            cbuf[wl][at] = make_float4(p.x, p.y, p.z, __uint_as_float(__float_as_uint(hj) | ((bl & gbit) ? 0x80000000u : 0u)));   // (the sign: the exception filter's bit)
+            cent[wl][at] = (int)(s << 6) | code;
+        }
+        fill += __popc(b);
+        __syncwarp();
+        if (fill >= 32) { stage2(32); head += 32; fill -= 32; __syncwarp(); }
+    };
+    for (int k0 = 0; k0 < nc; k0 += 2 * GPP) {
+        pass(k0, sN, pN, bN, sM, pM, bM);
+        if (k0 + GPP < nc) pass(k0 + GPP, sM, pM, bM, sN, pN, bN);
     }
+    if (fill) stage2(fill);
     if (l == 0) { llen[g] = min(count, PC.lcap);
                   if (count > PC.lcap) { atomicMax(govf + 2 * ngroups + 1, count); if (atomicExch(govf + g, 1) == 0) govf[ngroups + 1 + atomicAdd(govf + ngroups, 1)] = g; } }
     }
@@ -404,6 +465,7 @@ struct DirectArgs {
     int ncx, ncy; const unsigned* driftBits; const unsigned* maxHz; const float* sortZ; const int* zbin; const int* colPadStart; const int* colPadEnd;
     const float4* spos; const float2* slj; const int* slotAtom; const int* exStart; const int* exList; const float* sc6;
     const double4* sposD;   // (the double kernels' positions; the search reads spos)
+    const unsigned long long* exBloom;   // (a slot's exception partners' groups, mod 64: slotExclusions)
 };
 template <class R> __device__ __forceinline__ typename V4<R>::t posOf(const DirectArgs& A, int s);
 template <> __device__ __forceinline__ float4 posOf<float>(const DirectArgs& A, int s) { return A.spos[s]; }
@@ -416,6 +478,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
     const float4 c = A.spos[si]; const V cr = posOf<R>(A, si); const R qi = cr.w * CC.k_coul; const float2 li = A.slj[si];
     const R sgi = R(fabsf(li.x)); const R ci6 = A.sc6 ? R(A.sc6[si]) : R(0);   // (sigma's sign is the overflow mark)
     const int e0 = A.exStart[i], e1 = A.exStart[i + 1], g = si / GS;
+    const unsigned long long exb = A.exBloom[si];
     const float slack = __uint_as_float(*A.driftBits), rc = PC.rc;
     const float rfx = (rc + slack) * PC.gfx, rfy = (rc + slack) * PC.gfy;
     const int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;
@@ -431,7 +494,8 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
         const int ci = c0 + l;
         int q0 = 0, q1 = 0, r0 = 0, r1 = 0;
         if (ci < ncand) {
-            int cx = x0 + ci / sidey, cy = y0 + ci % sidey;
+            const int qx = (int)((ci + 0.5f) / sidey);   // (ci / sidey, exact for these few)
+            int cx = x0 + qx, cy = y0 + ci - qx * sidey;
             cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
             bool near;
             if (!PC.tric) {
@@ -467,26 +531,31 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
         __syncwarp();
         rEnd[wl][l] = inc; rS0[wl][l] = q0 * GS; rN0[wl][l] = n0 * GS; rS1[wl][l] = r0 * GS;
         __syncwarp();
-        for (int base = 0; base < all; base += 32) {
-            const int it = base + l;
-            if (it >= all) continue;
-            int o = 0;
+        // a pass's slots are asked for a pass early (atom, LJ, position: three loads at once, where each waited for the
+        // one before behind a branch), into the registers the pass in hand is not reading - as the list build's
+        auto look = [&](const int base, int& sl, bool& has, int& j, float2& lj, V& pj) {
+            const int it = base + l; has = it < all; sl = 0;
+            if (has) {
+                int o = 0;
 #pragma unroll
-            for (int step = 16; step; step >>= 1) if (rEnd[wl][o + step - 1] <= it) o += step;
-            const int off = it - (o ? rEnd[wl][o - 1] : 0), k0 = rN0[wl][o];
-            const int sl = off < k0 ? rS0[wl][o] + off : rS1[wl][o] + off - k0;
-            const int j = A.slotAtom[sl];
-            if (j < 0 || j == i) continue;
-            if (MODE == 1 && !(sl / GS > g || (sl / GS == g && sl < si))) continue;   // (the half list's own)
-            const float2 lj = A.slj[sl];
-            if (__float_as_uint(lj.x) >> 31) { if (MODE == 1 || j < i) continue; }   // (an overflow atom's: its own)
-            const V pj = posOf<R>(A, sl);
+                for (int step = 16; step; step >>= 1) if (rEnd[wl][o + step - 1] <= it) o += step;
+                const int off = it - (o ? rEnd[wl][o - 1] : 0), k0 = rN0[wl][o];
+                sl = off < k0 ? rS0[wl][o] + off : rS1[wl][o] + off - k0;
+            }
+            j = A.slotAtom[sl]; lj = A.slj[sl]; pj = posOf<R>(A, sl);
+        };
+        auto eval = [&](const int sl, const bool has, const int j, const float2 lj, const V pj) {
+            if (!has || j < 0 || j == i) return;
+            if (MODE == 1 && !(sl / GS > g || (sl / GS == g && sl < si))) return;   // (the half list's own)
+            if (__float_as_uint(lj.x) >> 31) { if (MODE == 1 || j < i) return; }   // (an overflow atom's: its own)
             R dx = cr.x - pj.x, dy = cr.y - pj.y, dz = cr.z - pj.z; wrap3T<R>(dx, dy, dz);
             const R r2 = dx * dx + dy * dy + dz * dz;
-            if (r2 >= CC.rc2) continue;
-            bool ex = false;
-            for (int q = e0; q < e1; q++) ex |= A.exList[q] == j;
-            if (ex) continue;
+            if (r2 >= CC.rc2) return;
+            if ((exb >> ((sl / GS) & 63)) & 1ull) {   // (a partner's group, perhaps: the partners walked)
+                bool ex = false;
+                for (int q = e0; q < e1; q++) ex |= A.exList[q] == j;
+                if (ex) return;
+            }
             const R ir = rsq<R>(r2), ir2 = ir * ir, u = r2 * CC.inv_rc2, qq = qi * pj.w;
             R fr = qq * (ir * ir2 + hornerT<NG - 1>(CC.dpgs, u));
             if (ENERGY) e += (double)(qq * (ir - hornerT<NG>(CC.pg, u) * CC.inv_rc));
@@ -502,6 +571,12 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
             }
             fx += fr * dx; fy += fr * dy; fz += fr * dz;
             atomicAdd(&force[sl].x, -fr * dx); atomicAdd(&force[sl].y, -fr * dy); atomicAdd(&force[sl].z, -fr * dz);
+        };
+        int sA = 0, sB = 0, jA = -1, jB = -1; bool hA = false, hB = false; float2 lA = make_float2(0.f, 0.f), lB = lA; V pA = cr, pB = cr;
+        if (all > 0) look(0, sA, hA, jA, lA, pA);
+        for (int base = 0; base < all; base += 64) {
+            look(base + 32, sB, hB, jB, lB, pB); eval(sA, hA, jA, lA, pA);
+            if (base + 32 < all) { look(base + 64, sA, hA, jA, lA, pA); eval(sB, hB, jB, lB, pB); }
         }
         __syncwarp();
     }
@@ -534,31 +609,31 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
 
 // (exBloom: bit (group % 64) set for each partner's group - one load says "certainly no partner in this group" for
 // nearly every candidate, where the slot range of the partners, wide for a lipid or a protein atom, let most through)
-__global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot, int2* exRange,
+__global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot,
                                int2* exGroup, unsigned long long* exBloom, int* overflow, const int* when = nullptr) {
     if (when && !*when) return;
     int o = blockIdx.x * blockDim.x + threadIdx.x; if (o >= n) return;
-    int lo = 0x7fffffff, hi = -1, ng = 0;
+    int ng = 0;
     int2 grp[EXG];
     for (int k = exStart[o]; k < exStart[o + 1]; k++) {
-        int ps = inv[exList[k]]; exSlot[k] = ps; lo = min(lo, ps); hi = max(hi, ps);
+        int ps = inv[exList[k]]; exSlot[k] = ps;
         int gq = ps / GS, bit = 1 << (ps % GS), t = 0;
         if (ng > EXG) continue;   // (past the table: the partners' slots are all that is wanted, exSlot above)
         for (; t < ng; t++) if (grp[t].x == gq) { grp[t].y |= bit; break; }
         if (t == ng) { if (ng == EXG) { ng = EXG + 1; continue; } grp[ng++] = make_int2(gq, bit); }
     }
     const int s = inv[o];
-    exRange[s] = make_int2(lo, hi);
     if (ng > EXG) {   // partners in more groups than the table holds (a sparse layout: a molecule in vacuum, spread): the
                       // slot marked (-2) for the list build to walk its partners itself, and every group "might"
-        exBloom[s] = ~0ull; exGroup[(size_t)s * EXG] = make_int2(-2, 0);
-        for (int t = 1; t < EXG; t++) exGroup[(size_t)s * EXG + t] = make_int2(-1, 0);
+        exBloom[s] = ~0ull; exGroup[(size_t)s * EXG] = make_int2(-2, 0);   // (the mark is all that is read)
         return;
     }
     unsigned long long bloom = 0;
     for (int t = 0; t < ng; t++) bloom |= 1ull << (grp[t].x & 63);
     exBloom[s] = bloom;
-    for (int t = 0; t < EXG; t++) exGroup[(size_t)s * EXG + t] = t < ng ? grp[t] : make_int2(-1, 0);
+    // the table as far as it is read: its pairs, then the end mark through the pair of entries the reader takes together
+    // (the whole table, 128 bytes a slot, was 52 MB written at every re-sort on Cellulose: 318 us)
+    for (int t = 0, e = min(EXG, (ng & ~1) + 2); t < e; t++) exGroup[(size_t)s * EXG + t] = t < ng ? grp[t] : make_int2(-1, 0);
 }
 
 // The half list, transposed: lane l takes list entry l of each 32 and walks the group's 8 i atoms (read from shared

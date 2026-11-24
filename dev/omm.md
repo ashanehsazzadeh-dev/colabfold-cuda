@@ -1058,3 +1058,55 @@ removal (a graph's first step still sums the velocities itself: they may have be
 pass over every velocity opened each step, and its loads in rounds. With the old build in one sitting: Cellulose 124.2
 -> 130.5 ns/day, DHFR 1495 -> 1521. Its step on Cellulose is still 200 us longer than omm-md's: OpenMM's bonded kernel
 (240 us for omm-md's 150), the exceptions (68, atomics), and the copies in and out of OpenMM's arrays (62 + 18).
+
+## The list rebuild (2026-11-24, last)
+
+Cellulose's rebuild was 1099 us (the candidate groups 374, their atoms 724) every 10 steps, and the re-sort every 50
+another 500. Now **the rebuild is 886 us (303 + 583)** and the re-sort's extra 460; a step 1202 -> 1171 us:
+**Cellulose 143.7 -> 147.3 ns/day (cuPotential 148.2), STMV 58.8 -> 60.9 (57.9), ApoA1 574 -> 588**, DHFR and JAC as
+they were. Forces against OpenMM unchanged on all four systems. What the per-instruction profile (ncu, source
+counters) said: the atom phase issues on 79% of its cycles, so it is bound by its instruction count (290 a pass of 32
+candidate atoms) - and a quarter of its samples sat on two loads its "pipelining" did not pipeline.
+
+Taken, each timed as the kernel's mean when it runs (nsys) and checked with --check:
+
+- **The atom phase's loads really a pass early** (724 -> 673 us). A pass's records were loaded a pass ahead and then
+  tested for validity in the same statement, so the warp waited there; and the candidate group's index was loaded and
+  used at once. Now the index is loaded two passes ahead, the records one, and nothing is read before its pass.
+- **Two sets of registers, alternating** (673 -> 630). With one, the compiler moved the record just asked for into the
+  current pass's register straight after the load: 16% of the samples on one move. A pass now loads into the set it is
+  not reading. The same in the candidate phase's box tests and in the overflow atoms' pair loop.
+- **Two stages in the atom phase** (630 -> 592): the image and the box test, the atoms that pass (445 of 739 a group;
+  342 become entries) packed through a ring in shared memory into whole warps for the 8 distance tests, the exceptions
+  and the entry. Less than the count suggests (the first stage is still 100 instructions a pass), but the tests ran on
+  every lane for the 6 in 10 that needed them.
+- **The candidate phase** (374 -> 303): a column that ends before the group has nothing for a half list and is not
+  searched (its two z searches were dependent loads); a group's box one 32-byte record, not two arrays; the column's
+  coordinates without an integer division a lane.
+- **The exception table written as far as it is read** (slotExclusions 318 -> 166 us a re-sort): its pairs and one end
+  mark, where all 16 pairs a slot - 52 MB on Cellulose - were written. The slot's exception range, read by nothing since
+  the filter, is gone.
+- groupBoxes' loads before its stores (51 -> 32 us); layoutColumns' keys 8 at a time (107 -> 69); the exception table's
+  first pair asked for before the distance tests; no image search for a group whose box, widened by the reach, is
+  inside the cell (583 from 596).
+- **The overflow atoms' pairs**: the slot's atom, LJ and position loaded together and a pass early (each waited for the
+  one before behind a branch), and the exceptions walked only where the slot's filter says a partner's group might be
+  this one. The last overflow step of a cycle +121 -> +102 us.
+
+Measured and not taken:
+
+- **Skins by speed** (an atom's half skin alpha base + (1 - alpha) base |v| / mean |v|, capped at 1.5 base, set at each
+  build): the list 1.6-3.7% shorter and the rebuilds every 8.3 and 7.1 steps for 10 at alpha 0.5 and 0.3 - 1222 and
+  1243 us a step for 1202. Over the 20 fs between builds an atom's speed does not say who will have moved.
+- A column searched over the sphere's chord at its distance, not the diameter (the list search and the overflow
+  atoms'): no change in either - the box tests of the extra groups are not what those phases wait for.
+- Candidate groups tested against the group's 8 atoms, not its box: 93.4 -> 81.0 a group, where 64.4 hold an entry;
+  the atoms it removes are ones the first stage rejects cheaply, for 8 tests a candidate - not written.
+- Overflow caps of 6144, 8192, 12288 with the cheaper paths: 1170, 1171, 1187 us for 4096's 1170. Skins 0.06 / 0.12
+  and 0.07 / 0.10, caps 1024 and 2048: all slower; the timing search still lands on 0.07-0.09 / 0.12 and 4096.
+- A dual list (an outer list pruned every relist): the outer skin must cover the drift to the next re-sort, ~0.2 nm,
+  which doubles its entries to what the build's candidates already are - argued from the counts, not built.
+
+What a rebuild still is: 739 candidate atoms a group for 342 entries, each tested against 8 atoms - the groups'
+granularity - at 0.81 instructions a scheduler cycle. A cycle on Cellulose is now 5 plain steps at 1049 us, three with
+overflow atoms (+11, +47, +102) and the relist step at +855.
