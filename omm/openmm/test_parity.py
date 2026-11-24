@@ -600,8 +600,11 @@ if want('serialize'):
     # a switched omm force through XML and back: the same forces
     om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); nb2.setUseSwitchingFunction(True); nb2.setSwitchingDistance(0.8)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
-    F1, E1 = state(om, 'mixed'); F2, E2 = state(mm.XmlSerializer.clone(om), 'mixed')
-    report('serialize', np.abs(F1 - F2).max() < 1e-3 and abs(E1 - E2) < 1e-3, f'through XML and back: forces {np.abs(F1 - F2).max():.1e}, energy {E1 - E2:+.1e}')
+    # (against two contexts of the force as it is: the float atomics' summation order alone moves the largest atom's force
+    # by ~1e-3 kJ/mol/nm between contexts, which a fixed 1e-3 bar failed now and then)
+    F1, E1 = state(om, 'mixed'); F2, E2 = state(mm.XmlSerializer.clone(om), 'mixed'); F0, _ = state(om, 'mixed')
+    d, ctl = np.abs(F1 - F2).max(), np.abs(F1 - F0).max()
+    report('serialize', d < 4 * max(ctl, 1e-4) and abs(E1 - E2) < 1e-3, f'through XML and back: forces {d:.1e} (two contexts of the original: {ctl:.1e}), energy {E1 - E2:+.1e}')
 
 print(f'{len(fails)} failed' + (': ' + ', '.join(fails) if fails else ''))
 sys.exit(len(fails))

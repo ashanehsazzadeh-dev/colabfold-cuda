@@ -24,6 +24,7 @@
 // One warp a group; lane l takes entries l, l+32, ... and walks the group's atoms from shared memory (a broadcast), so
 // j's force stays in the lane and is added once an entry; the group's forces sum across the warp once at the end.
 #pragma once
+#include <type_traits>
 #include "shortrange.cuh"     // PairConsts, PC, horner, wrap
 #include "allpairs.cuh"       // (the non-periodic fallback, inside groupForcesT)
 #ifndef OMM_GS
@@ -562,7 +563,9 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // sc6: each slot's c), and its energy is shifted as OpenMM's (by its LB LJ and C6 / rc^6 at the cutoff; the switch, if
 // any, on the LB LJ alone: measured)
 template <bool ENERGY, bool FB = false, bool LJP = false, class R = float>
-__global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
+// (the hot variant - float, forces only - held to 64 registers, 8 blocks an SM: occupancy 44 -> 50%, Cellulose 1329 ->
+// 1312 us a step, DHFR unchanged, no spills; the double, energy, LJPME and fallback variants spill under it, 12-1160 bytes)
+__global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY && !FB && !LJP) ? 8 : 1) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
                                                     const typename V4<R>::t* spos, const float2* slj, const int* slotAtom,
                                                     typename V4<R>::t* force, double* energy, const int* skip, AllPairArgs ap = AllPairArgs{}, const float* sc6 = nullptr,
                                                     const int* govf = nullptr, const DirectArgs* da = nullptr) {
