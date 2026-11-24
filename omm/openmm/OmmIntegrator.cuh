@@ -24,6 +24,7 @@ namespace OmmPlugin {
 
 // ---- the kernel's device side
 // every atom's internal index: computed when OpenMM may have reordered its arrays (a run's start, a reorder), not a step
+constexpr int OMM_PBINS = 256;   // the momentum's bins (ommIntegrate fills them, ommMomentumBins sums them)
 __global__ void ommInternal(int n, const int* atomIndex, int* internal) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k < n) internal[atomIndex[k]] = k;
@@ -48,6 +49,20 @@ __global__ void ommMomentum(int n, const double4* velm, double4* mom, const long
         if (p.w != 0) { atomicAdd(&m->x, p.x); atomicAdd(&m->y, p.y); atomicAdd(&m->z, p.z); atomicAdd(&m->w, p.w); }
     }
 }
+// the bins ommIntegrate filled, summed into the momentum of a step due a removal (use: a graph's first step sums the
+// velocities itself, ommMomentum - they may have been set since the last graph - and only empties the bins) and zeroed
+__global__ void ommMomentumBins(double4* bins, double4* mom, const long long* ctxStep, int offset, int freq, bool use) {
+    __shared__ double4 w[OMM_PBINS / 32];
+    double4 p = bins[threadIdx.x]; bins[threadIdx.x] = make_double4(0, 0, 0, 0);
+    for (int o = 16; o; o >>= 1) { p.x += __shfl_xor_sync(0xffffffffu, p.x, o); p.y += __shfl_xor_sync(0xffffffffu, p.y, o); p.z += __shfl_xor_sync(0xffffffffu, p.z, o); p.w += __shfl_xor_sync(0xffffffffu, p.w, o); }
+    if ((threadIdx.x & 31) == 0) w[threadIdx.x >> 5] = p;
+    __syncthreads();
+    const long long t = *ctxStep + offset;
+    if (threadIdx.x == 0 && use && t % freq == 0) {
+        for (int j = 1; j < OMM_PBINS / 32; j++) { p.x += w[j].x; p.y += w[j].y; p.z += w[j].z; p.w += w[j].w; }
+        mom[(t / freq) & 1] = p;
+    }
+}
 // the noise's step counter moved on past a run of steps (each step's own is the counter plus its place in the run)
 __global__ void ommAdvance(unsigned long long* step, long long* ctxStep, int by) { *step += by; *ctxStep += by; }
 // one LangevinMiddle step a unit (a water, a star, a lone atom) on OpenMM's arrays: positions posq + correction (mixed
@@ -55,7 +70,7 @@ __global__ void ommAdvance(unsigned long long* step, long long* ctxStep, int by)
 // list bookkeeping (the force does its own) or its momentum removal (OpenMM's CMMotionRemover does that).
 template <typename P>
 __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* internal, P* posq, float4* corr, double4* velm,
-                             const long long* force, int padded, const double* invm, const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq) {
+                             const long long* force, int padded, const double* invm, const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins) {
     const int u = blockIdx.x * blockDim.x + threadIdx.x;
     // the CMMotionRemover's removal, when this step is due one (ommMomentum summed the momentum): every atom with mass
     double3 vcm = make_double3(0, 0, 0);
@@ -67,27 +82,36 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
             if (u == 0) mom[which ^ 1] = make_double4(0, 0, 0, 0);
         }
     }
-    if (u >= nunits) return;
-    const omm::Cluster C = units[u];
+    const bool live = u < nunits;   // (a lane past the units computes the first unit's and stores nothing: the warp sums below)
+    const omm::Cluster C = units[live ? u : 0];
     double3 x0[4], v0[4], xp[4], xu[4]; double w[4]; int k4[4];
     const unsigned long long st = *stepPtr + stepOffset + 1;
     const double scale = 1.0 / 4294967296.0;
+    // the loads in rounds - the unit, its atoms' places, their state - not an atom at a time behind a branch (a warp
+    // waiting on a load has nothing else to run: omm-md's stepUnits)
+    int ia[4]; P pq[4]; double4 vm[4]; float4 cr[4]; long long fq[4][3];
+#pragma unroll
+    for (int a = 0; a < 4; a++) ia[a] = C.atom[a < C.na ? a : 0];
+#pragma unroll
+    for (int a = 0; a < 4; a++) { k4[a] = internal[ia[a]]; w[a] = invm[ia[a]]; }
 #pragma unroll
     for (int a = 0; a < 4; a++) {
-        w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0); k4[a] = 0;
-        if (a < C.na) {
-            const int i = C.atom[a], k = internal[i]; k4[a] = k;
-            const P p = posq[k]; double3 x = make_double3(p.x, p.y, p.z);
-            if (corr) { const float4 c = corr[k]; x.x += c.x; x.y += c.y; x.z += c.z; }
-            x0[a] = x; const double4 vm = velm[k]; w[a] = invm[i];
-            double3 vv = make_double3(vm.x, vm.y, vm.z);
-            if (w[a] != 0) {
-                vv.x -= vcm.x; vv.y -= vcm.y; vv.z -= vcm.z;
-                const double fx = force[k] * scale, fy = force[k + padded] * scale, fz = force[k + 2 * padded] * scale;
-                vv.x += omm::IC.dt * fx * w[a]; vv.y += omm::IC.dt * fy * w[a]; vv.z += omm::IC.dt * fz * w[a];
-            }
-            v0[a] = vv;
+        const int k = k4[a];
+        pq[a] = posq[k]; vm[a] = velm[k]; if (corr) cr[a] = corr[k];
+        fq[a][0] = force[k]; fq[a][1] = force[k + padded]; fq[a][2] = force[k + 2 * padded];
+    }
+#pragma unroll
+    for (int a = 0; a < 4; a++) {
+        if (a >= C.na) { w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0); continue; }
+        double3 x = make_double3(pq[a].x, pq[a].y, pq[a].z);
+        if (corr) { x.x += cr[a].x; x.y += cr[a].y; x.z += cr[a].z; }
+        x0[a] = x;
+        double3 vv = make_double3(vm[a].x, vm[a].y, vm[a].z);
+        if (w[a] != 0) {
+            vv.x -= vcm.x; vv.y -= vcm.y; vv.z -= vcm.z;
+            vv.x += omm::IC.dt * (fq[a][0] * scale) * w[a]; vv.y += omm::IC.dt * (fq[a][1] * scale) * w[a]; vv.z += omm::IC.dt * (fq[a][2] * scale) * w[a];
         }
+        v0[a] = vv;
     }
     if (C.water) omm::velocityConstraints<true, 3>(x0, v0, w);
     else if (C.nc == 1) omm::velocityConstraints<false, 1>(x0, v0, w);
@@ -112,19 +136,27 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
     else if (C.nc == 2) omm::shakeStar<2>(C, x0, w, xp);
     else if (C.nc == 3) omm::shakeStar<3>(C, x0, w, xp);
 #pragma unroll
+    double4 pm = make_double4(0, 0, 0, 0);
     for (int a = 0; a < 4; a++) {
-        if (a >= C.na) continue;
+        if (a >= C.na || !live) continue;
         const int k = k4[a];
         double3 vv = v0[a];
         vv.x += (xp[a].x - xu[a].x) * omm::IC.inv_dt; vv.y += (xp[a].y - xu[a].y) * omm::IC.inv_dt; vv.z += (xp[a].z - xu[a].z) * omm::IC.inv_dt;
-        P p = posq[k];
+        P p = pq[a];   // (its w - the charge - as it was)
         if (corr) {
             const float fx = (float)xp[a].x, fy = (float)xp[a].y, fz = (float)xp[a].z;
             p.x = fx; p.y = fy; p.z = fz;
             corr[k] = make_float4((float)(xp[a].x - fx), (float)(xp[a].y - fy), (float)(xp[a].z - fz), 0.f);
         } else { p.x = xp[a].x; p.y = xp[a].y; p.z = xp[a].z; }
         posq[k] = p;
-        velm[k] = make_double4(vv.x, vv.y, vv.z, velm[k].w);
+        velm[k] = make_double4(vv.x, vv.y, vv.z, vm[a].w);
+        if (w[a] != 0) { const double ms = 1 / w[a]; pm.x += ms * vv.x; pm.y += ms * vv.y; pm.z += ms * vv.z; pm.w += ms; }
+    }
+    // the momentum after this step, for the next one's removal: a warp's sum into one of OMM_PBINS bins (ommMomentumBins
+    // sums them) - a pass over every velocity at the start of each step was 24 us of Cellulose's 1256
+    if (bins) {
+        for (int o = 16; o; o >>= 1) { pm.x += __shfl_xor_sync(0xffffffffu, pm.x, o); pm.y += __shfl_xor_sync(0xffffffffu, pm.y, o); pm.z += __shfl_xor_sync(0xffffffffu, pm.z, o); pm.w += __shfl_xor_sync(0xffffffffu, pm.w, o); }
+        if ((threadIdx.x & 31) == 0) { double4* q = bins + ((u >> 5) & (OMM_PBINS - 1)); atomicAdd(&q->x, pm.x); atomicAdd(&q->y, pm.y); atomicAdd(&q->z, pm.z); atomicAdd(&q->w, pm.w); }
     }
 }
 // the kinetic energy from the half-step velocities (as OpenMM reports its LangevinMiddleIntegrator's)
@@ -151,7 +183,7 @@ private:
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true;
-    long long* ctxStep = nullptr; double4* mom = nullptr;
+    long long* ctxStep = nullptr; double4* mom = nullptr; double4* momBins = nullptr;
     // a MonteCarloBarostat (OpenMM's): its updateContextState counts its calls and moves the box on every baroFreq-th.
     // That step is taken directly (OpenMM's barostat and omm's force see the move as on any direct step); the steps
     // between are graphs of exactly the gap, the barostat's counter moved on by calls that cannot fire. baroCalls: its
@@ -230,7 +262,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     nunits = hc.size();
     CK(cudaMalloc(&units, nunits * sizeof(omm::Cluster))); CK(cudaMemcpy(units, hc.data(), nunits * sizeof(omm::Cluster), cudaMemcpyHostToDevice));
     CK(cudaMalloc(&invm, n * 8)); CK(cudaMemcpy(invm, wv.data(), n * 8, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&internal, n * 4)); CK(cudaMalloc(&stepCount, 8)); CK(cudaMemset(stepCount, 0, 8)); CK(cudaMalloc(&ke, 8)); CK(cudaMalloc(&ctxStep, 8)); CK(cudaMalloc(&mom, 2 * sizeof(double4))); CK(cudaMemset(mom, 0, 2 * sizeof(double4)));
+    CK(cudaMalloc(&internal, n * 4)); CK(cudaMalloc(&stepCount, 8)); CK(cudaMemset(stepCount, 0, 8)); CK(cudaMalloc(&ke, 8)); CK(cudaMalloc(&ctxStep, 8)); CK(cudaMalloc(&mom, 2 * sizeof(double4))); CK(cudaMalloc(&momBins, OMM_PBINS * sizeof(double4))); CK(cudaMemset(momBins, 0, OMM_PBINS * sizeof(double4))); CK(cudaMemset(mom, 0, 2 * sizeof(double4)));
     CK(cudaStreamCreate(&gs)); gq = std::make_shared<CudaQueue>((CUstream)gs);
     omm::IntegratorConsts ic{};
     const double dt = integ.getStepSize(), kB = 0.00831446261815324;
@@ -272,16 +304,17 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     if (!captured) { context.updateContextState(); if (baro) baroCalls++; }
     else if (cmFreq) {
         double4* velm = (double4*)cu.getVelm().getDevicePointer();
-        ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, ctxStep, offset, cmFreq);
+        ommMomentumBins<<<1, OMM_PBINS, 0, st>>>(momBins, mom, ctxStep, offset, cmFreq, offset > 0);
+        if (offset == 0) ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, ctxStep, offset, cmFreq);
     }
     context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
     for (OmmLink* l : shared->links) if (l->pending) { CK(cudaStreamWaitEvent(st, l->done, 0)); l->pending = false; }   // (omm's forces, beside OpenMM's: OmmForce.cu)
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
     if (cu.getUseDoublePrecision())
-        ommIntegrate<double4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, captured ? cmFreq : 0);
+        ommIntegrate<double4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, captured ? cmFreq : 0, captured && cmFreq ? momBins : nullptr);
     else
-        ommIntegrate<float4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, captured ? cmFreq : 0);
+        ommIntegrate<float4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, captured ? cmFreq : 0, captured && cmFreq ? momBins : nullptr);
     cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
 }
 

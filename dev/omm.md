@@ -1028,3 +1028,33 @@ Measured and not taken:
 - A cluster-pair list would not remove the j atomics after all: there is one triple an entry either way.
 - The drift since the sort bounded from the reference check instead of read (16 bytes an atom): the bound is looser
   by the half skin, and the list build's wider search costs what the read saves.
+
+**Kernels beside the pair kernel** (2026-11-24, later still). The overflow atoms' kernel ran for 230 us beside the pair
+kernel without lengthening it: submitted first, with few blocks that all fit at once, where a kernel submitted later
+waits until the earlier one's blocks are all handed out. Tried on the rest, each against the build before it:
+
+- overflowForces from a counter on four blocks an SM (a warp took one atom on a grid of cap warps, which past ~2,000
+  atoms did not fit at once: the pair kernel then waited behind it): kept, -3 us on Cellulose.
+- termForces from a counter on one block an SM: a plain step 1090 -> 1049 us (the pair kernel starts at 108 us, not
+  241, and takes 743 for 680), Cellulose 1221 -> 1205 on average, STMV 2948 -> 2910; two blocks an SM 1209, four 1227.
+  DHFR and ApoA1 lose 0.5% to it, so it is used where the plain grid is over 16 blocks an SM.
+- the slot sum fused into that kernel behind a count of blocks done: no change. The spread from a counter: +3 us.
+  So the GPU is close to work-conserving here; what the first two gained was mostly the spread running alone.
+- Bonded forces added atomically into the atoms, no slots: 1263 us for 1221, and 1257 with the terms interleaved so
+  that neighbouring threads touch different atoms (the interleaving costs the slot version 120 us: its writes'
+  locality).
+- An overflow cap of 8192: no change; 16384 and 32768: 1259 and 1449 us. Graphs of 20, 100, 200 steps: 1244, 1208,
+  1218 for 50's 1201.
+- A kernel of the waters alone (three atoms, no shape to branch on): +21 us, as before.
+- j forces a 32-byte sector each (timing only): the pair kernel 742 -> 921 us. The atomics cost by the sectors they
+  touch, and neighbours in consecutive slots already share them.
+
+Cellulose **143.7 ns/day (1202 us a step) against cuPotential's 148.2, STMV 58.8 against 57.9**, interleaved. What is
+left on Cellulose is the list: a plain step is 1049 us, under cuPotential's mean, and the rebuilds (930 us every 10
+steps, compute-bound) with the overflow steps before them are the other 150.
+
+**The plugin's integrator** got the same two changes: the momentum summed by ommIntegrate into bins for the next step's
+removal (a graph's first step still sums the velocities itself: they may have been set since the last graph), where a
+pass over every velocity opened each step, and its loads in rounds. With the old build in one sitting: Cellulose 124.2
+-> 130.5 ns/day, DHFR 1495 -> 1521. Its step on Cellulose is still 200 us longer than omm-md's: OpenMM's bonded kernel
+(240 us for omm-md's 150), the exceptions (68, atomics), and the copies in and out of OpenMM's arrays (62 + 18).
