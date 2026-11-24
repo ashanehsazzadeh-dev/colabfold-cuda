@@ -263,6 +263,8 @@ static int run(int argc, char** argv) {
     unsigned long long* nrebuild; CK(cudaMalloc(&nrebuild, 8)); CK(cudaMemset(nrebuild, 0, 8));
     constexpr int FL = 2 + EXCAP;   // a step's flags: relist, the overflow count, the overflow atoms (pairlist.cuh)
     int* flags; CK(cudaMalloc(&flags, 2 * FL * 4)); CK(cudaMemset(flags, 0, 2 * FL * 4));
+    int* bwork; CK(cudaMalloc(&bwork, 16)); CK(cudaMemset(bwork, 0, 16));   // (the bonded kernel's term counter, zeroed by each step's gather)
+    int nSM = 0; CK(cudaDeviceGetAttribute(&nSM, cudaDevAttrMultiProcessorCount, 0));
     cudaGraphExec_t ge = nullptr;
     auto capture = [&]() {
     if (ge) CK(cudaGraphExecDestroy(ge));
@@ -273,10 +275,11 @@ static int run(int argc, char** argv) {
         double* Pprev = P; double* Pnext = P + 3;   // (the last step's total, summed by the gather; this step's bins)
         int* seen = flags + (s + 1) % 2 * FL;     // set by the step before
         int* mine = flags + s % 2 * FL;           // this step's integration sets it; cleared here first
-        nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, P, nullptr, P + 3});
+        nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, P, nullptr, P + 3, bwork});
         if (s > 0 && !nb.sorted) nb.beforePairs = [&](cudaStream_t s1) { nb.relist(posq, s1, seen, nrebuild); };
         nb.extra = [&](cudaStream_t s2) { const TermSet& T = tsDyn;
-                                          termForces<false><<<(T.nTerms + 255) / 256, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
+                                          const int plain = (T.nTerms + 255) / 256; const bool persistent = plain > 16 * nSM;   // (bonded.cuh: where the plain grid is many times what the device holds)
+                                          termForces<false><<<persistent ? nSM : plain, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr, persistent ? bwork : nullptr);
                                           sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.slot, f); };
         nb.overflow = s > 0 && nb.ovCap > 0 ? seen : nullptr;     // (a graph starts with a rebuild: nothing overflows)
         nb.forces(false, st, true);

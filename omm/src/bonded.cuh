@@ -76,6 +76,29 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
 struct ExceptionTerm { int i, j; float qq, sig, eps; };
 struct TermBases { int nb, na, nt, nx; };   // counts of each kind
 
+constexpr int SCH = 256;
+// a warp's chunk of SCH slots from b0, summed into f (sumSlotsChunk's body; a slot's w: its atom, written with it)
+__device__ __forceinline__ void sumChunk(int b0, int nslots, const float4* slot, float4* f) {
+    const int l = threadIdx.x & 31;
+    float4 g[SCH / 32]; int o[SCH / 32];
+#pragma unroll
+    for (int it = 0; it < SCH / 32; it++) {
+        int k = b0 + it * 32 + l; bool in = k < nslots;
+        g[it] = in ? __ldg(slot + k) : make_float4(0.f, 0.f, 0.f, 0.f); o[it] = in ? __float_as_int(g[it].w) : -1 - l;
+    }
+#pragma unroll
+    for (int it = 0; it < SCH / 32; it++) {
+        float x = g[it].x, y = g[it].y, z = g[it].z; const int ow = o[it];
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            float xs = __shfl_up_sync(0xffffffffu, x, d), ys = __shfl_up_sync(0xffffffffu, y, d), zs = __shfl_up_sync(0xffffffffu, z, d);
+            int os = __shfl_up_sync(0xffffffffu, ow, d);
+            if (l >= d && os == ow) { x += xs; y += ys; z += zs; }
+        }
+        int on = __shfl_down_sync(0xffffffffu, ow, 1);
+        if (ow >= 0 && (l == 31 || on != ow)) { atomicAdd(&f[ow].x, x); atomicAdd(&f[ow].y, y); atomicAdd(&f[ow].z, z); }
+    }
+}
 template <bool ENERGY>
 // tslot: each term's slots, one an atom of it (2 ints a bond, 3 an angle, 4 a torsion, 2 an exception, each kind after
 // the last) - numbered kind by kind and, within a kind, atom by atom: an atom's slots of a kind are contiguous, so the
@@ -84,9 +107,20 @@ template <bool ENERGY>
 // of every atom's stretch: termForces 120 -> 107 us on Cellulose). A slot stays a float4: 12-byte slots, unaligned
 // stores, were 137-173 us.
 __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* angles, const TorsionTerm* tors,
-                           const ExceptionTerm* exc, const int* tslot, const float4* x, float4* slot, double* energy) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
+                           const ExceptionTerm* exc, const int* tslot, const float4* x, float4* slot, double* energy, int* work = nullptr) {
+    // work: the grid is a few blocks an SM, each taking the next 256 terms from the counter until none are left - blocks
+    // that are all resident at once, so a kernel submitted after this one (the pair kernel) runs beside it and not behind
+    // (a step's kernels otherwise run one after another: a kernel's blocks are handed out after those of the one
+    // submitted before it). Cellulose 1221 -> 1205 us a step and STMV 2948 -> 2910 with a block an SM (two: 1209, four:
+    // 1227); DHFR and ApoA1, whose plain grids are a few blocks an SM, lose 0.5% to it and keep the plain grid. The sum
+    // fused in behind a count of blocks done, so that it too ran beside the pair kernel, gained nothing.
     float e = 0.f;
+    __shared__ int nextBase;
+    const int total = T.nb + T.na + T.nt + T.nx;
+    for (bool once = true;; once = false) {
+    int t;
+    if (work) { if (threadIdx.x == 0) nextBase = atomicAdd(work, (int)blockDim.x); __syncthreads(); t = nextBase + threadIdx.x; const bool done = nextBase >= total; __syncthreads(); if (done) break; }
+    else { if (!once) break; t = blockIdx.x * blockDim.x + threadIdx.x; }
     if (t < T.nb) {
         BondTerm b = bonds[t];
         float3 d = dvec(x, b.i, b.j); float r = sqrtf(dot3(d, d)), dr = r - b.r0;
@@ -143,6 +177,7 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         const int* o = tslot + 2 * T.nb + 3 * T.na + 4 * T.nt + 2 * t; const int o0 = o[0], o1 = o[1];
         slot[o0] = make_float4(fr * d.x, fr * d.y, fr * d.z, __int_as_float(q.i)); slot[o1] = make_float4(-fr * d.x, -fr * d.y, -fr * d.z, __int_as_float(q.j));
     }
+    }
     if (ENERGY) {
         for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
         if ((threadIdx.x & 31) == 0) atomicAdd(energy, (double)e);
@@ -152,28 +187,9 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
 // which are a segmented shuffle reduction keyed on each slot's atom; the last lane of each atom's run in a pass adds it
 // into f atomically (f zeroed beforehand) - an atomic triple a run, not a term. (A thread an atom walking its own slots
 // was 45 us on ApoA1; 32 atoms a warp left warps with protein atoms looping long after the rest: 42.)
-constexpr int SCH = 256;
-__global__ void sumSlotsChunk(int nslots, const float4* slot, float4* f) {   // (a slot's w: its atom, written with it)
-    const int l = threadIdx.x & 31, b0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * SCH;
-    if (b0 >= nslots) return;
-    float4 g[SCH / 32]; int o[SCH / 32];
-#pragma unroll
-    for (int it = 0; it < SCH / 32; it++) {
-        int k = b0 + it * 32 + l; bool in = k < nslots;
-        g[it] = in ? __ldg(slot + k) : make_float4(0.f, 0.f, 0.f, 0.f); o[it] = in ? __float_as_int(g[it].w) : -1 - l;
-    }
-#pragma unroll
-    for (int it = 0; it < SCH / 32; it++) {
-        float x = g[it].x, y = g[it].y, z = g[it].z; const int ow = o[it];
-#pragma unroll
-        for (int d = 1; d < 32; d <<= 1) {
-            float xs = __shfl_up_sync(0xffffffffu, x, d), ys = __shfl_up_sync(0xffffffffu, y, d), zs = __shfl_up_sync(0xffffffffu, z, d);
-            int os = __shfl_up_sync(0xffffffffu, ow, d);
-            if (l >= d && os == ow) { x += xs; y += ys; z += zs; }
-        }
-        int on = __shfl_down_sync(0xffffffffu, ow, 1);
-        if (ow >= 0 && (l == 31 || on != ow)) { atomicAdd(&f[ow].x, x); atomicAdd(&f[ow].y, y); atomicAdd(&f[ow].z, z); }
-    }
+__global__ void sumSlotsChunk(int nslots, const float4* slot, float4* f) {
+    const int b0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * SCH;
+    if (b0 < nslots) sumChunk(b0, nslots, slot, f);
 }
 
 }  // namespace omm

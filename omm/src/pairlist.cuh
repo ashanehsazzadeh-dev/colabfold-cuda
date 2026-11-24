@@ -387,8 +387,9 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
 // of their slj.x flipped: their charge and LJ read as zero there) and their pairs computed here directly, a warp an atom,
 // from the columns. Every pair without such an atom still meets the list's condition. A step that relists has none.
 constexpr int EXCAP = 4096;   // the most overflow atoms a step can hold (the cap in use, chosen by timing, is at most this)
-__global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* slj) {
+__global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* slj, int* zero = nullptr) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x, count = flags[1];
+    if (t == 0 && zero) *zero = 0;   // (overflowForces' atom counter, before it starts)
     if (flags[0] || count > cap || t >= count) return;
     float2* p = slj + inv[flags[2 + t]];
     p->x = __uint_as_float(__float_as_uint(p->x) ^ 0x80000000u);
@@ -508,14 +509,21 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
     if (l == 0) { atomicAdd(&force[si].x, fx); atomicAdd(&force[si].y, fy); atomicAdd(&force[si].z, fz); }
 }
 template <class R = float>
-__global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, DirectArgs A, const int* inv, typename V4<R>::t* force, const int* skip) {
+__global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, DirectArgs A, const int* inv, typename V4<R>::t* force, const int* skip, int* work) {
     if (skip && *skip) return;   // (the pairs are the all-pairs fallback's this evaluation: allpairs.cuh)
     const int count = flags[1];
     __shared__ int rEnd[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
-    const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (flags[0] || count > cap || w >= count) return;
+    if (flags[0] || count > cap) return;
+    // a warp takes the next atom from the counter, on a grid of a few blocks an SM: every block is resident at once, so
+    // the pair kernel, submitted after this one, runs beside it (a warp an atom on a grid of cap warps did not fit at
+    // once past ~2,000 atoms, and the pair kernel waited behind its blocks)
     double e = 0;
-    directPairs<false, 0, R>(A, inv[flags[2 + w]], rEnd, rS0, rN0, rS1, force, e);
+    for (;;) {
+        int w = 0; if ((threadIdx.x & 31) == 0) w = atomicAdd(work, 1); w = __shfl_sync(0xffffffffu, w, 0);
+        if (w >= count) break;
+        directPairs<false, 0, R>(A, inv[flags[2 + w]], rEnd, rS0, rN0, rS1, force, e);
+        __syncwarp();
+    }
 }
 
 // exception partners in slot numbers (per rebuild), and each slot's lowest and highest partner slot: a list build skips

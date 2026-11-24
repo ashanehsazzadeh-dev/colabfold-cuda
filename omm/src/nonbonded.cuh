@@ -39,12 +39,13 @@ namespace omm {
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
 constexpr int PBINS = 256;   // the momentum's bins (integrate.cuh)
-struct StepStart { int* clear; unsigned long long* step; double* Ptot; int* work = nullptr; double* Pbins = nullptr; };   // the step's bookkeeping, done by thread 0 (clear:
+struct StepStart { int* clear; unsigned long long* step; double* Ptot; int* work = nullptr; double* Pbins = nullptr; int* work2 = nullptr; };   // the step's bookkeeping, done by thread 0 (clear:
                                                                               // the relist flag and the overflow count)
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
                             float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
     if (s == 0 && ss.work) ss.work[0] = ss.work[1] = 0;   // the list kernels' group counters, for a relist this step
+    if (s == 0 && ss.work2) ss.work2[0] = ss.work2[1] = ss.work2[2] = 0;   // (the caller's own: omm-md's bonded kernels')
     if (s == 0 && ss.step) { ss.clear[0] = ss.clear[1] = 0; *ss.step += 1; }
     if (ss.Pbins && blockIdx.x == 0) {   // the last step's momentum: its bins summed (a thread a bin) and zeroed for this step's
         __shared__ double sh[8][3];
@@ -197,6 +198,7 @@ struct Nonbonded {
         for (cudaEvent_t e : {evFork, evMesh, evExc, evFlip, evOvf}) if (e) cudaEventDestroy(e);
     }
     NonbondedParams prm;
+    int* ovWork = nullptr; int ovBlocks = 0;   // overflowForces' atom counter and grid (4 blocks an SM)
     int lb1 = 0, lb2 = 0; int* work = nullptr; bool fetch = false;   // the list kernels' grids (as many blocks as the device holds) and their group counters
     int nm[3] = {0, 0, 0}; size_t ngrid = 0;
     std::unique_ptr<Prolate> winP, splitP;       // the window and the split (setBox recomputes the influence function from them)
@@ -542,6 +544,7 @@ struct Nonbonded {
             fetch = full > std::min(sms * o1, sms * o2);            // the counters only where the grid would not fit at once
             lb1 = fetch ? sms * o1 : full; lb2 = fetch ? sms * o2 : full;
             CK(dmalloc(&work, 8)); CK(cudaMemset(work, 0, 8));
+            CK(dmalloc(&ovWork, 4)); CK(cudaMemset(ovWork, 0, 4)); ovBlocks = 4 * sms;
         }
         if (meshOn() && !p.dbl) {
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
@@ -780,9 +783,9 @@ struct Nonbonded {
         if (direct) {
         if (beforePairs) beforePairs(st);
         if (overflow) {
-            flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj);
+            flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj, ovWork);
             CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));
-            overflowForces<<<(ovCap * 32 + 127) / 128, 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslot, fallback);
+            overflowForces<<<std::min((ovCap * 32 + 127) / 128, ovBlocks), 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslot, fallback, ovWork);
             CK(cudaEventRecord(evOvf, sOvf));
         }
         pairs(withEnergy, st);
@@ -836,9 +839,9 @@ struct Nonbonded {
         if (direct) {
             if (beforePairs) beforePairs(st);
             if (overflow) {
-                flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj);
+                flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj, ovWork);
                 CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));
-                overflowForces<double><<<(ovCap * 32 + 127) / 128, 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslotD, fallback);
+                overflowForces<double><<<std::min((ovCap * 32 + 127) / 128, ovBlocks), 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslotD, fallback, ovWork);
                 CK(cudaEventRecord(evOvf, sOvf));
             }
             const int gb = (maxGroups * 32 + 127) / 128;
