@@ -20,14 +20,17 @@
 
 namespace omm {
 
-struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; const double4* posD = nullptr; int S = 1; };
+struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; const double4* posD = nullptr; int S = 1; FixedOut fo = FixedOut{}; };
 template <class R> __device__ __forceinline__ typename V4<R>::t apPos(const AllPairArgs& A, int i);
 template <> __device__ __forceinline__ float4 apPos<float>(const AllPairArgs& A, int i) { return A.pos[i]; }
 template <> __device__ __forceinline__ double4 apPos<double>(const AllPairArgs& A, int i) { return A.posD[i]; }
 // the pairs of the tile pairs this warp takes (warp w of nw, striding), their energy into e. smp/sml: the warp's 32 j
 // atoms in shared memory (a lane reads atom (l + k) & 31 at step k: distinct, no conflicts), so only the j forces rotate
 // round the warp (3 shuffles a step, not 9)
-template <bool ENERGY, bool CUT, class R = float>
+// TILES: the cutoff's tile paths - a tile pair wholly past the cutoff skipped, and a common tile with only the distance
+// tested; off in the list kernel's fallback (groupForcesT's FB, rarely taken), whose registers they would otherwise be:
+// whole DHFR CutoffNonPeriodic under omm's integrator 1550 -> 1460-1490 ns/day with them in, inlined or called
+template <bool ENERGY, bool CUT, class R = float, bool TILES = true>
 __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, long long nw, typename V4<R>::t* smp, float2* sml, typename V4<R>::t* force, double& e) {
     using V = typename V4<R>::t; const auto& C = Cst<R>::c(); constexpr int NG = Cst<R>::NG;
     const int l = threadIdx.x & 31, T = A.T, n = A.n;
@@ -56,16 +59,56 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
         const bool iv = i < n;
         V pi = iv ? apPos<R>(A, i) : V4<R>::make(0, 0, 0, 0); const float2 li = iv ? A.lj[i] : make_float2(0.f, 0.f);
         pi.w *= C.k_coul;
+        // (with a cutoff: the i tile's bounding box, so a j tile wholly past the cutoff from it is skipped - warp-uniform)
+        R ilo[3], ihi[3];
+        if (CUT && TILES) {
+            const R c[3] = {pi.x, pi.y, pi.z};
+            for (int d = 0; d < 3; d++) {
+                R lo = iv ? c[d] : R(3e38), hi = iv ? c[d] : R(-3e38);
+                for (int o = 16; o; o >>= 1) { lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, o)); hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o)); }
+                ilo[d] = lo; ihi[d] = hi;
+            }
+        }
         R fix = 0, fiy = 0, fiz = 0;
         for (int tj = tjA; tj < tjB; tj++) {
         const int j0 = tj * 32 + l; const bool jv = j0 < n;
         __syncwarp();
         smp[l] = jv ? apPos<R>(A, j0) : V4<R>::make(0, 0, 0, 0); sml[l] = jv ? A.lj[j0] : make_float2(0.f, 0.f);
         __syncwarp();
+        if (CUT && TILES) {
+            const V pj = smp[l]; const R c[3] = {pj.x, pj.y, pj.z}; R g2 = 0;
+            for (int d = 0; d < 3; d++) {
+                R lo = jv ? c[d] : R(3e38), hi = jv ? c[d] : R(-3e38);
+                for (int o = 16; o; o >>= 1) { lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, o)); hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o)); }
+                const R gap = max(R(0), max(lo - ihi[d], ilo[d] - hi)); g2 += gap * gap;
+            }
+            if (g2 >= C.rc2) continue;   // (no pair of the two tiles within the cutoff: nothing to add, no force to land)
+        }
         const int ex = A.excIdx[(size_t)ti * T + tj];
         const unsigned mask = ex >= 0 ? A.excMask[(size_t)ex * 32 + l] : 0u;
         const unsigned jvalid = __ballot_sync(0xffffffffu, jv);   // (a padded j is never computed)
         R fjx = 0, fjy = 0, fjz = 0;
+        if (CUT && TILES && ex < 0 && ti != tj && jvalid == 0xffffffffu && iv) {
+            // (the same tile within a cutoff: only the distance tested - the reaction field's polynomial, the LJ switch)
+            for (int k = 0; k < 32; k++) {
+                const int jl = (l + k) & 31;
+                const V pj = smp[jl]; const float2 lq = sml[jl];
+                const R dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z, d2 = dx * dx + dy * dy + dz * dz;
+                const bool on = d2 < C.rc2;
+                const R r2 = on ? d2 : R(1), ir = rsq<R>(r2), ir2 = ir * ir, qq = on ? pi.w * pj.w : R(0), u = r2 * C.inv_rc2;
+                R fr = qq * (ir * ir2 + hornerT<NG - 1>(C.dpgs, u));
+                if (ENERGY) e += (double)(qq * (ir - hornerT<NG>(C.pg, u) * C.inv_rc));
+                const R ep24 = on ? R(li.y) * R(lq.y) : R(0);
+                const R sg = R(li.x) + R(lq.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
+                R elj = (R(1) / R(6)) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (R(2) * sr6 - R(1)) * ir2;
+                ljSwitchT<R>(r2, ir, elj, frlj);
+                if (ENERGY) e += (double)elj;
+                fr += frlj;
+                fix += fr * dx; fiy += fr * dy; fiz += fr * dz; fjx -= fr * dx; fjy -= fr * dy; fjz -= fr * dz;
+                const int src = (l + 1) & 31;
+                fjx = __shfl_sync(0xffffffffu, fjx, src); fjy = __shfl_sync(0xffffffffu, fjy, src); fjz = __shfl_sync(0xffffffffu, fjz, src);
+            }
+        } else
         if (!CUT && ex < 0 && ti != tj && jvalid == 0xffffffffu && iv) {
             // (the common tile: off the diagonal, no exclusion, every atom real - no per-pair test at all)
             for (int k = 0; k < 32; k++) {
@@ -105,9 +148,15 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
             const int src = (l + 1) & 31;
             fjx = __shfl_sync(0xffffffffu, fjx, src); fjy = __shfl_sync(0xffffffffu, fjy, src); fjz = __shfl_sync(0xffffffffu, fjz, src);
         }
-        if (jv) { const int b = A.inv ? A.inv[j0] : j0; atomicAdd(&force[b].x, fjx); atomicAdd(&force[b].y, fjy); atomicAdd(&force[b].z, fjz); }
+        if (jv) {
+            if (A.fo.f) addFixed(A.fo.f, A.fo.map[j0], A.fo.pad, fjx, fjy, fjz);
+            else { const int b = A.inv ? A.inv[j0] : j0; atomicAdd(&force[b].x, fjx); atomicAdd(&force[b].y, fjy); atomicAdd(&force[b].z, fjz); }
         }
-        if (iv) { const int a = A.inv ? A.inv[i] : i; atomicAdd(&force[a].x, fix); atomicAdd(&force[a].y, fiy); atomicAdd(&force[a].z, fiz); }
+        }
+        if (iv) {
+            if (A.fo.f) addFixed(A.fo.f, A.fo.map[i], A.fo.pad, fix, fiy, fiz);
+            else { const int a = A.inv ? A.inv[i] : i; atomicAdd(&force[a].x, fix); atomicAdd(&force[a].y, fiy); atomicAdd(&force[a].z, fiz); }
+        }
     }
 }
 template <bool ENERGY, bool CUT, class R = float>

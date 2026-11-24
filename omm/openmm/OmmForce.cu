@@ -194,6 +194,7 @@ private:
     const OmmNonbondedForce* force = nullptr; const System* system = nullptr;
     std::unique_ptr<omm::Nonbonded> nb;
     float4* posq = nullptr; float* qf = nullptr; int* flags = nullptr;
+    int* oidx = nullptr;   // (each system atom's OpenMM index, from ommIn: the all-pairs path writes OpenMM's buffer itself)
     double4* posqD = nullptr; double* qd = nullptr; std::vector<double> qdh;   // (double precision: positions and charges in double)
     double box[3] = {0, 0, 0}, boxO[3] = {0, 0, 0} /* a triclinic box's off-diagonal */, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0, nexcFree = 0, lastReorderCount = 0; bool rebuildNext = true, virtualSites = false;
     static constexpr int RESORT = 50;
@@ -243,9 +244,10 @@ struct ExtentArgs { unsigned* bbox = nullptr; unsigned* done = nullptr; volatile
 template <typename P>
 __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out,
                       const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits, ExtentArgs X,
-                      double4* outD = nullptr, const double* qd = nullptr) {
+                      double4* outD = nullptr, const double* qd = nullptr, int* oidx = nullptr) {
     unsigned* bbox = X.bbox;
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (oidx && k == 0) flags[0] = flags[1] = 0;   // (the all-pairs path: no ommOut after it to reset them; no list, so nothing counts)
     float drift = 0.f; float lo[3] = {3e38f, 3e38f, 3e38f}, hi[3] = {-3e38f, -3e38f, -3e38f};
     if (k < n) {
         const int a = atomIndex[k]; const P p = pos[k];
@@ -253,6 +255,7 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
         if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
         const float4 pq = make_float4((float)x, (float)y, (float)z, q[a]);
         out[a] = pq;
+        if (oidx) oidx[a] = k;
         if (outD) outD[a] = make_double4(x, y, z, qd[a]);   // (double precision: the positions and charges in double too)
         if (bbox) { lo[0] = hi[0] = pq.x; lo[1] = hi[1] = pq.y; lo[2] = hi[2] = pq.z; }
         if (ref) {
@@ -295,10 +298,9 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 // three read-modify-writes were scattered, 4.4 us of a DHFR step to 2.x); and the next evaluation's relist flag and
 // overflow count zeroed - everything reading them has run (a memset node of its own costs ~4 us of a step in latency)
 template <bool ATOMIC, class F = float4>
-__global__ void ommOut(int n, const int* atomIndex, const int* slotOf, F* fslot, int padded, long long* force, int* flags, bool zero = false) {
+__global__ void ommOut(int n, const int* atomIndex, const int* slotOf, F* fslot, int padded, long long* force, int* flags) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k == 0) flags[0] = flags[1] = 0; if (k >= n) return;
     const int s = slotOf[atomIndex[k]]; const F v = fslot[s];
-    if (zero) { F z{}; fslot[s] = z; }   // (the all-pairs path: no gather clears the slots' forces)
     const long long f[3] = {__double2ll_rn((double)v.x * 4294967296.0), __double2ll_rn((double)v.y * 4294967296.0), __double2ll_rn((double)v.z * 4294967296.0)};
     for (int c = 0; c < 3; c++)
         if (ATOMIC) atomicAdd((unsigned long long*)&force[k + c * padded], (unsigned long long)f[c]);
@@ -393,7 +395,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     }
     shared->links.push_back(&link); shared->generation++; for (OmmLink* o : shared->links) o->nb->sharedConsts = shared->links.size() > 1;
     std::vector<float> q(q0.begin(), q0.end());
-    if (!posq) { CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&qf, n * 4)); CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); }
+    if (!posq) { CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&oidx, n * 4)); CK(cudaMalloc(&qf, n * 4)); CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); }
     CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
     if (prm.dbl) {
         if (!posqD) { CK(cudaMalloc(&posqD, n * sizeof(double4))); CK(cudaMalloc(&qd, n * 8)); }
@@ -450,17 +452,17 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     if (nb->sharedConsts) nb->uploadConsts(st);   // (another omm force in this context: its constants are on the device)
     const float4* ref = rebuild ? nullptr : nb->ref;
     ExtentArgs X; if (bbox) { X.bbox = bbox; X.done = (unsigned*)(bbox + 6); X.ext = extDev; X.limit = extLimit; X.fallback = nb->fallback; }
+    if (nb->prm.allPairs) {   // (all pairs: the short way - no slots, no list; the pair and exception kernels add into
+                              // OpenMM's buffer themselves at each atom's OpenMM index, so no ommOut: 2.7 us of a 2,489-atom
+                              // solute's ~30 us force)
+        if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd, oidx);
+        else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd, oidx);
+        nb->forcesAllPairs(energy, st, posq, posqD, omm::FixedOut{(unsigned long long*)force, oidx, cu.getPaddedNumAtoms()});
+        return;
+    }
     if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
-    if (nb->prm.allPairs) {   // (all pairs: the short way - no slots, one stream)
-        nb->forcesAllPairs(energy, st, posq, posqD);
-        if (nb->prm.dbl) { if (atomicOut) ommOut<true, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags, true);
-                           else ommOut<false, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags, true); }
-        else if (atomicOut) ommOut<true><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags, true);
-        else ommOut<false><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags, true);
-        return;
-    }
     if (rebuild) {   // (a layout that did not fit is not taken: the old one's lists then relisted from where the atoms are)
         nb->rebuild(posq, st); nb->gatherAndClear(posq, nullptr, 0, st);
         nb->beforePairs = [&](cudaStream_t s1) { nb->relistIfNotTaken(posq, s1); };
@@ -563,9 +565,13 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     // could see a layout past its room, and the relists keep the list without one)
     const bool capturing = [&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs != cudaStreamCaptureStatusNone; }();
     bool rebuild = rebuildNext || cu.getAtomsWereReordered() || (++sinceSort >= RESORT);
-    // (before a rebuild outside a capture - positions set from outside may be anywhere - a non-periodic system's positions
-    // checked against its box and its layout's slots, and its engine built again for them if they are past either)
-    if (internalBox && rebuild && [&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs == cudaStreamCaptureStatusNone; }() && outgrown(context)) {
+    // (before a rebuild after a jump outside a capture - positions set from outside may be anywhere - a non-periodic
+    // system's positions checked against its box and its layout's slots, and its engine built again for them if they are
+    // past either. Only after a jump: the check downloads every position, and on every routine re-sort under OpenMM's
+    // integrator - every ~10 steps - it was most of a small system's step (a 1,692-atom droplet 113 us against stock's
+    // 49); a routine re-sort has the device's own checks - the extent each evaluation (wantsGrowth) and a layout past
+    // its room not taken (layoutCommit))
+    if (internalBox && rebuild && rebuildNext && [&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs == cudaStreamCaptureStatusNone; }() && outgrown(context)) {
         setup(context); CK(cudaStreamSynchronize(st));
         pos = (const void*)cu.getPosq().getDevicePointer();
     }

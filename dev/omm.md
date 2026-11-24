@@ -760,10 +760,43 @@ fallback were a kernel each (4 and 2.7 us of a 97 us step) and are folded in.
   225 Gpair/s large, 112 small, so the chain is not what bounds it. Occupancy 40 / 48 / 64 warps an SM: the same. The
   small kernel is one wave of 3,081 tile pairs at ~1,660 instructions each, issuing every ~9 cycles.
 
-Now, in ns/day (stock / omm's force under OpenMM's integrator / with omm's): solute NoCutoff 2958 / 2761 / 3156,
-CutoffNonPeriodic 2895 / 2582 / 3276; whole NoCutoff 154 / 156 / 162, CutoffNonPeriodic 929 / 909 / 1584. The solute's
-force under OpenMM's integrator is still ~4 us a step over stock's (29.8 against 25.5 us, of a 34 us step without it).
-NVE drift on the solute varies run to run: -1.0 to +7.5 kJ/mol/ps over four runs of NoCutoff (stock +4.4).
+Then three more, and a regression found on the way.
+- *The all-pairs path writes OpenMM's buffer itself.* The pair and exception kernels add 32.32 fixed point at each
+  atom's OpenMM index (ommIn writes the map), so ommOut is gone - 2.7 us of the solute's ~30 us force. The sum is now
+  also deterministic.
+- *A CutoffNonPeriodic tile pair wholly past the cutoff* (the two tiles' boxes, by warp reductions) is skipped. A tile
+  with neither diagonal, exclusion nor padding tests only the distance. This is worth ~1 us on the compact solute and
+  nothing on a droplet: a solvent box's waters are not in spatial order, so every tile spans the droplet.
+- *The list path's host check only after a jump.* Every re-sort outside a capture called outgrown(), which downloads
+  every position (context.getPositions). Under OpenMM's integrator that came every ~10 steps. Whole DHFR
+  CutoffNonPeriodic under OpenMM's integrator went 917 -> 1150 ns/day (stock 940). A routine re-sort keeps the device's
+  checks: the extent each evaluation and layoutCommit.
+- *Regression:* those two cutoff tile paths, compiled into the list kernel's fallback (groupForcesT's FB, which inlines
+  the all-pairs body), cost whole DHFR CutoffNonPeriodic under omm's integrator 1550 -> 1460-1490 ns/day. The
+  slowdown was spread over every kernel in the profile and showed in interleaved A/B, alternating two plugin builds in
+  one sitting. Calling the fallback through __noinline__ (an 88-byte stack frame) recovered only half. They are behind
+  a template flag now, off in the fallback; 1541-1559 against 1550-1553.
+
+Now, in ns/day (stock / omm's force under OpenMM's integrator / with omm's):
+
+| system | stock | omm, OpenMM's integrator | omm, omm's integrator |
+|---|---:|---:|---:|
+| solute NoCutoff | 2967 | 3038 | 4659 |
+| solute CutoffNonPeriodic | 2878 | 2820 | 4197 |
+| whole NoCutoff | 154 | 152 | 159 |
+| whole CutoffNonPeriodic | 940 | 1150 | 1570 |
+| whole CutoffPeriodic | 877 | 1164 | 1554 |
+
+The solute's CutoffNonPeriodic force under OpenMM's integrator is 26.8 us against stock's 26.0. The remainder is ommIn
+(2.5 us), which gathers positions into system order and has no inverse map from OpenMM to fold it into. Its pair kernel
+takes stock's time to the 0.02 us.
+
+A list in an internal box is a poor shape for an evaporating droplet: hot molecules leaving keep the groups sparse
+and the list rebuilding every step. A 1,692-atom TIP3P droplet on the list was 105 us a step against stock's 49. The
+5,000-atom crossover keeps such systems on all pairs.
+
+NVE drift under omm's integrator over eight velocity seeds (solute NoCutoff, 4 ps): stock -7.6 to +22.5 kJ/mol/ps,
+omm under OpenMM's integrator -2.8 to +9.5, under omm's -1.9 to +12.8.
 
 **Triclinic boxes** (2026-11-24). OpenMM's reduced form (a along x, b in x y; |b_x|, |c_x| <= a_x/2, |c_y| <= b_y/2).
 Everything the engine lays out is in fractional coordinates now: columns are ranges of (f_x, f_y), a slot's position

@@ -573,7 +573,7 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
         if (*skip) {
             __shared__ V apP[4][32]; __shared__ float2 apL[4][32];
             const int wl = threadIdx.x >> 5; double e = 0;
-            allPairBody<ENERGY, true, R>(ap, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, apP[wl], apL[wl], force, e);
+            allPairBody<ENERGY, true, R, false>(ap, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, apP[wl], apL[wl], force, e);
             if (ENERGY) { for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o); if ((threadIdx.x & 31) == 0) atomicAdd(energy, e); }
             return;
         }

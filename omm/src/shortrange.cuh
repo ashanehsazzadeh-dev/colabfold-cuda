@@ -139,9 +139,19 @@ __device__ __forceinline__ float3 lattice(float i, float j, float k) {
 // through inv.
 // with LJPME (sc6: each slot's c), the dispersion mesh's share of the pair given back the same way: + c_i c_j g(beta r)/r^6
 // (the polynomial inside the cutoff, the function itself past it: beta = ljBeta)
+// a force straight into OpenMM's buffer: 32.32 fixed point, x, y, z blocks pad apart, at OpenMM's index k (the
+// all-pairs path in OpenMM: no slots to gather from, so no kernel after the pair kernels)
+__device__ __forceinline__ void addFixed(unsigned long long* out, int k, int pad, double x, double y, double z) {
+    atomicAdd(out + k, (unsigned long long)__double2ll_rn(x * 4294967296.0));
+    atomicAdd(out + k + pad, (unsigned long long)__double2ll_rn(y * 4294967296.0));
+    atomicAdd(out + k + 2 * pad, (unsigned long long)__double2ll_rn(z * 4294967296.0));
+}
+struct FixedOut { unsigned long long* f = nullptr; const int* map = nullptr; int pad = 0; };   // (map: a system atom's OpenMM index)
+
 template <class R = float>
 __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const float4* eprm, const int* inv,
-                                const typename V4<R>::t* spos, const int4* img, typename V4<R>::t* force, double* energy, const float* sc6 = nullptr, float ljBeta = 0.f) {
+                                const typename V4<R>::t* spos, const int4* img, typename V4<R>::t* force, double* energy, const float* sc6 = nullptr, float ljBeta = 0.f,
+                                FixedOut fo = FixedOut{}) {
     const auto& C = Cst<R>::c(); constexpr int NG = Cst<R>::NG, N6 = Cst<R>::N6;
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     R en = 0;
@@ -177,8 +187,11 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
         }
         const R fx = fr * dx, fy = fr * dy, fz = fr * dz;
         en = ee;
-        atomicAdd(&force[a].x, fx); atomicAdd(&force[a].y, fy); atomicAdd(&force[a].z, fz);
-        atomicAdd(&force[b].x, -fx); atomicAdd(&force[b].y, -fy); atomicAdd(&force[b].z, -fz);
+        if (fo.f) { addFixed(fo.f, fo.map[ei[e]], fo.pad, fx, fy, fz); addFixed(fo.f, fo.map[ej[e]], fo.pad, -fx, -fy, -fz); }
+        else {
+            atomicAdd(&force[a].x, fx); atomicAdd(&force[a].y, fy); atomicAdd(&force[a].z, fz);
+            atomicAdd(&force[b].x, -fx); atomicAdd(&force[b].y, -fy); atomicAdd(&force[b].z, -fz);
+        }
     }
     if (energy) {
         double ed = en;
