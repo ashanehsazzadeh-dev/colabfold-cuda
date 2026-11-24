@@ -300,7 +300,9 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
     if (integ.positionsChanged) warm = 0;
     if (integ.parametersChanged) { dropGraphs(); warm = 0; }   // (direct steps first: a force takes new values on a step it is called on)
     integ.positionsChanged = integ.parametersChanged = false;
-    { const long long t = context.getStepCount(); CK(cudaMemcpyAsync(ctxStep, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
+    // (the noise's counter is the context's step count too: a checkpoint restores that, so a run loaded from one replays
+    // the same noise - a counter of the integrator's own, from 0, drew a different stream: 0.11 nm apart in 200 steps)
+    { const long long t = context.getStepCount(); CK(cudaMemcpyAsync(ctxStep, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyAsync(stepCount, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
     while (steps > 0) {
         const void* pos = (const void*)cu.getPosq().getDevicePointer(); const void* frc = (const void*)cu.getLongForceBuffer().getDevicePointer();
         if (pos != gPos || frc != gForce) { dropGraphs(); gPos = pos; gForce = frc; }

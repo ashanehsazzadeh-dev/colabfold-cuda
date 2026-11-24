@@ -442,6 +442,14 @@ if want('reference'):
         es.append(c.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); del c
     report('reference', abs(es[1] - es[0]) < 1e-6 * abs(es[0]), f'Reference platform, switch and offsets at lambda 0.2: {es[1]:.4f} against stock {es[0]:.4f}')
 
+if want('opencl'):
+    # on OpenCL (any platform but CUDA) omm's force is OpenMM's own kernel: against stock there
+    OCL = mm.Platform.getPlatformByName('OpenCL'); es = []
+    for omm in (False, True):
+        s = mm.XmlSerializer.clone(S0); s = withOmm(s) if omm else s
+        c = mm.Context(s, mm.VerletIntegrator(0.001), OCL); c.setPositions(POS); es.append(c.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); del c
+    report('opencl', abs(es[1] - es[0]) < 1e-6 * abs(es[0]), f'OpenCL platform: {es[1]:.4f} against stock {es[0]:.4f}')
+
 if want('serialize'):
     # a switched omm force through XML and back: the same forces
     om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); nb2.setUseSwitchingFunction(True); nb2.setSwitchingDistance(0.8)

@@ -784,3 +784,11 @@ two contexts on one card): five evaluations 3.12e-4 each, 100 steps of OpenMM's 
 split is its own, so it reads them as the accuracy they imply, OpenMM's NonbondedForceImpl::calcPMEParameters inverted
 - 0.5 exp(-(alpha rc)^2) for alpha and (2 alpha L / 3 n)^5 for each grid, the coarser - and holds its forces under it
 (3.2 /nm with 72 points: 2.1e-4 implied, 1.2e-4 measured), refusing what it cannot reach (3.5 /nm, 128 points: 2.5e-5).
+
+**Two more gaps, from a sweep for what was left** (2026-11-24). omm's integrator drew its noise from a counter of its own,
+from 0, which a checkpoint does not hold: three runs loaded from one checkpoint ended 0.11 nm apart after 200 steps. The
+counter is the context's step count now (which the checkpoint restores): 1.05e-5 nm apart, stock's integrator and force
+2.7e-5. And the stock-kernel fallback was registered for Reference and CPU only, so a System with omm's force could not
+be made on OpenCL; it is registered for every platform but CUDA now. Checked and not gaps: OpenMM 8.4's NonbondedForce has
+no parameter derivatives; the anisotropic, membrane and flexible barostats run with omm's force (volumes and energies
+stock's after 6 ps); a double-precision context gets omm's float forces (7e-5 at 1e-4, stock's double 1.3e-4).

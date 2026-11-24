@@ -50,7 +50,11 @@ NonbondedForce can be set to:
   setIncludeDirectSpace (below);
 - any number of contexts a process and of omm forces a context (two in one context share its device constants, each
   putting its own back at the start of its evaluation), and a context over several GPUs (DeviceIndex "0,1": omm's force
-  on the first, which OpenMM sums the others' forces into; omm's integrator takes one GPU).
+  on the first, which OpenMM sums the others' forces into; omm's integrator takes one GPU);
+- every platform: on CUDA omm's kernels, elsewhere (Reference, CPU, OpenCL) OpenMM's own NonbondedForce kernel.
+
+omm computes in float whatever precision the context asks for: its forces are as accurate in a double-precision
+context as in a mixed one (7e-5 at a 1e-4 tolerance, where stock's double is 1.3e-4), and no more.
 
 ```python
 integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=

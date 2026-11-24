@@ -167,6 +167,22 @@ if want('box-keep'):
         worst = max(worst, d); wctl = max(wctl, dc); msg.append(f'{sc}{"" if affine else " fixed"}: {d:.4f}')
     report('box-keep', worst < 4 * wctl + 0.01, f'forces on the kept list after a box change against a rebuilt one, largest atom difference kJ/mol/nm {", ".join(msg)}; rebuilt against rebuilt {wctl:.4f}')
 
+if want('checkpoint'):
+    # a run loaded from a checkpoint replays: three runs of 200 steps from one, pairwise (the noise's counter is the
+    # context's step count, which the checkpoint holds; before, the integrator's own counter drew another stream, 0.11 nm
+    # apart) - against stock's integrator and force replaying the same way
+    def replays(omm):
+        s, POS1 = (build() if omm else systems.make(a.system, 0.9, 5e-4, None, None)[:2])
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=3) if omm else mm.LangevinMiddleIntegrator(300, 1, 0.002)
+        if not omm: integ.setRandomNumberSeed(3)
+        c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(POS1); c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(50)
+        ck = c.createCheckpoint(); xs = []
+        for r in range(3): c.loadCheckpoint(ck); integ.step(200); xs.append(c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer))
+        del c, integ
+        return max(np.sqrt(((xs[i] - xs[i + 1]) ** 2).sum(1).mean()) for i in range(2))
+    d, ds = replays(True), replays(False)
+    report('checkpoint', d < 10 * max(ds, 1e-6), f'three runs of 200 steps from one checkpoint, furthest apart {d:.2e} nm (stock\'s integrator and force: {ds:.2e})')
+
 if want('seed'):
     # seed 0 is OpenMM's "a fresh seed each context": two contexts must not take the same trajectory
     xs = []

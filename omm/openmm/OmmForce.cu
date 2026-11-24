@@ -129,7 +129,7 @@ static OmmShared& ommSharedOf(const CudaContext& cu) {
     auto& p = ommShared[&cu]; if (!p) p = std::make_unique<OmmShared>(); return *p;
 }
 
-// ---- the kernels: omm's on CUDA; elsewhere (the Reference and CPU platforms - OpenMM's minimizer moves to Reference when
+// ---- the kernels: omm's on CUDA; elsewhere (Reference, CPU, OpenCL - OpenMM's minimizer moves to Reference when
 // forces are too large for mixed precision, a clashing start) OpenMM's own NonbondedForce kernel for the same parameters
 class OmmNonbondedKernel : public KernelImpl {
 public:
@@ -624,7 +624,7 @@ extern "C" OPENMM_EXPORT void registerKernelFactories() {
         Platform& p = Platform::getPlatform(i);
         if (p.getName() == "CUDA") { p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory());
                                     p.registerKernelFactory(ApplyMonteCarloBarostatKernel::Name(), new OmmKernelFactory()); }   // (OmmBarostat.cuh)
-        if (p.getName() == "Reference" || p.getName() == "CPU") p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmDelegateFactory());
+        if (p.getName() != "CUDA") p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmDelegateFactory());   // (Reference, CPU, OpenCL, HIP...: OpenMM's own kernel)
     }
     SerializationProxy::registerProxy(typeid(OmmNonbondedForce), new OmmNonbondedForceProxy());
     SerializationProxy::registerProxy(typeid(OmmLangevinMiddleIntegrator), new OmmLangevinMiddleIntegratorProxy());
