@@ -65,10 +65,10 @@ __global__ void scatterByColumn(int n, const unsigned* key, const int* colStart,
     bkey[at] = k; border[at] = i;
 }
 constexpr int COLMAX = 2048;   // (a column's atoms, sorted in shared memory: 16 KB)
-__global__ void sortColumns(const int* colStart, const int* colCount, const unsigned* bkey, const int* border, unsigned* skey, int* order, int* overflow) {
+__global__ void sortColumns(const int* colStart, const int* colCount, const unsigned* bkey, const int* border, unsigned* skey, int* order, int* overflow, int* good) {
     __shared__ unsigned k[COLMAX]; __shared__ int o[COLMAX];
     const int col = blockIdx.x, s0 = colStart[col], m = colCount[col];
-    if (m > COLMAX) { if (threadIdx.x == 0) atomicMax(overflow, 200000 + m); return; }
+    if (m > COLMAX) { if (threadIdx.x == 0) { atomicMax(overflow, 200000 + m); good[0] = 0; good[1] = 1; } return; }   // (the layout not taken: layoutCommit)
     for (int i = threadIdx.x; i < m; i += blockDim.x) { k[i] = bkey[s0 + i]; o[i] = border[s0 + i]; }
     __syncthreads();
     for (int i = threadIdx.x; i < m; i += blockDim.x) {
@@ -96,14 +96,27 @@ __global__ void layoutColumns(int ncols, const int* colStart, const int* count, 
     }
     padded[col] = (off + GS - 1) & ~(GS - 1);
 }
-__global__ void columnEnds(int ncols, const int* start, const int* padded, int* end, int maxSlots, int* overflow) {
+__global__ void columnEnds(int ncols, const int* start, const int* padded, int* end, int maxSlots, int* overflow, int* good) {
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ncols) return;
     end[i] = start[i] + padded[i];
-    if (end[i] > maxSlots) atomicMax(overflow, 500000);
+    if (end[i] > maxSlots) { atomicMax(overflow, 500000); end[i] = maxSlots; good[0] = 0; good[1] = 1; }   // (the layout not taken: layoutCommit)
 }
 // slot of each sorted atom: its column's padded start + its place in the column's layout (layoutColumns)
+// A rebuild is computed into scratch (the keys, the columns' padded starts and ends) and taken - the slots cleared and
+// placed - only if it fits: a column past what its sort takes, or the slots past their room, leave good 0 and the old
+// layout in place (good[1] set: the evaluation relists from it), until the host builds the engine for the new one. (Inside a graph -
+// a re-sort omm's integrator replays - nothing else could see it before the forces.)
+__global__ void layoutCommit(int ncols, int maxSlots, const int* good, const int* startN, const int* endN, int* start, int* end,
+                             int* slotAtom, float4* spos, float2* slj, float* sc6, unsigned* maxHz, unsigned* driftBits, int* work) {
+    if (!*good) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < ncols) { start[i] = startN[i]; end[i] = endN[i]; }
+    if (i < maxSlots) { slotAtom[i] = -1; spos[i] = make_float4(0.f, 0.f, 0.f, 0.f); slj[i] = make_float2(0.f, 0.f); if (sc6) sc6[i] = 0.f; }
+    if (i == 0) { *maxHz = 0; *driftBits = 0; work[0] = work[1] = 0; }
+}
 __global__ void placeSlots(int n, const unsigned* skey, const int* order, const int* slotOff, const int* colPadStart, int maxSlots,
-                           const float4* pos, const float2* lj, float4* spos, float2* slj, int* inv, int* slotAtom) {
+                           const float4* pos, const float2* lj, float4* spos, float2* slj, int* inv, int* slotAtom, const int* when = nullptr) {
+    if (when && !*when) return;
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= n) return;
     int col = (int)(skey[s] >> 16), slot = colPadStart[col] + slotOff[s];
     if (slot >= maxSlots) return;     // columnEnds raised the overflow
@@ -118,9 +131,10 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
 // ...and each slot's build record, brec: its position and half skin (negative: no atom) - one load where the list build
 // read the slot's atom, position and half skin from three arrays
 __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, const float* shalf, float4* brec, float4* bc, float4* bh,
-                           const int* when, unsigned* maxHz, float* sortZ) {
+                           const int* when, unsigned* maxHz, float* sortZ, int* govf = nullptr) {
     if (when && !*when) return;
     int g = blockIdx.x * blockDim.x + threadIdx.x; if (g >= ngroups) return;
+    if (govf) { govf[g] = 0; if (g == 0) govf[ngroups] = 0; }   // (a new list: no group overflowed yet)
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, x0[3]; bool first = true;
     for (int a = 0; a < GS; a++) {
         int s = g * GS + a; if (slotAtom[s] < 0) { brec[s] = make_float4(0.f, 0.f, 0.f, -1.f); continue; }
@@ -136,13 +150,15 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
     atomicMax(maxHz, __float_as_uint(0.5f * (hi[2] - lo[2])));
     if (sortZ) { float z = 0.5f * (lo[2] + hi[2]); sortZ[g] = z - PC.L[2] * floorf(z * PC.invL[2]); }
 }
-__global__ void slotHalfSkin(int n, const int* inv, const float* halfSkin, float* shalf) {
+__global__ void slotHalfSkin(int n, const int* inv, const float* halfSkin, float* shalf, const int* when = nullptr) {
+    if (when && !*when) return;
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) shalf[inv[a]] = halfSkin[a];
 }
 // at the re-sort, each column's z bins: zbin[col * NZB + b] = the first group of the column whose sortZ >= b L / NZB, so
 // a search for a z is one lookup and a step or two, not a binary search of dependent loads
 constexpr int NZB = 32;
-__global__ void columnZBins(int ncols, const int* colPadStart, const int* colPadEnd, const float* sortZ, int* zbin) {
+__global__ void columnZBins(int ncols, const int* colPadStart, const int* colPadEnd, const float* sortZ, int* zbin, const int* when = nullptr) {
+    if (when && !*when) return;
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ncols * NZB) return;
     const int col = i / NZB, b = i % NZB, g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
     const float z = b * PC.L[2] / NZB;
@@ -165,9 +181,12 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                            const int* colPadStart, const int* colPadEnd, const float4* spos, const float4* brec, const int* slotAtom, const int* inv,
                            const int* exStart, const int* exSlot, const int2* exRange, const int2* exGroup, const unsigned long long* exBloom,
                            int* list, Mask* lexcl, int* llen, int* overflow, bool half,
-                           const int* when, unsigned long long* counter, int* work) {
+                           const int* when, unsigned long long* counter, int* work, int* govf = nullptr) {
+    // (govf: a group whose candidates or list overflowed its room - its pairs computed directly, groupForcesT - with the
+    // list of them after the groups (govf[ngroups] the count, then the groups) and the room it wanted (govf[2 ngroups + 1]:
+    // the host grows the list at a check). Cleared at each build: groupBoxes)
     if (when && !*when) return;
-    colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
+    colwx = PC.colw[0]; colwy = PC.colw[1]; reach = PC.reach;   // (the arguments are the box's and skins' at capture)
     if (PH == 2 && counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
     const float slack = __uint_as_float(*driftBits);
@@ -278,7 +297,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         }
         __syncwarp();
     }
-    if (nc > GCAP) { if (l == 0) atomicMax(overflow, 100000 + nc); nc = GCAP; }
+    if (nc > GCAP) { if (l == 0) { if (atomicExch(govf + g, 1) == 0) govf[ngroups + 1 + atomicAdd(govf + ngroups, 1)] = g; } nc = GCAP; }
     __syncwarp();
     if (l == 0) gnc[g] = nc;
     continue;
@@ -355,7 +374,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         }
         count += __popc(b);
     }
-    if (l == 0) { llen[g] = min(count, PC.lcap); if (count > PC.lcap) atomicMax(overflow, count); }
+    if (l == 0) { llen[g] = min(count, PC.lcap);
+                  if (count > PC.lcap) { atomicMax(govf + 2 * ngroups + 1, count); if (atomicExch(govf + g, 1) == 0) govf[ngroups + 1 + atomicAdd(govf + ngroups, 1)] = g; } }
     }
 }
 
@@ -372,21 +392,24 @@ __global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* 
     float2* p = slj + inv[flags[2 + t]];
     p->x = __uint_as_float(__float_as_uint(p->x) ^ 0x80000000u);
 }
-__global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, int ncx, int ncy, float colwx, float colwy,
-        const unsigned* driftBits, const unsigned* maxHz, const float* sortZ, const int* zbin, const int* colPadStart,
-        const int* colPadEnd, const float4* spos, const float2* slj, const int* slotAtom, const int* inv,
-        const int* exStart, const int* exList, float4* force, const int* skip, const float* sc6 = nullptr) {
-    if (skip && *skip) return;   // (the pairs are the all-pairs fallback's this evaluation: allpairs.cuh)
-    const int count = flags[1];
-    colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
-    __shared__ int rEnd[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
-    const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, l = threadIdx.x & 31, wl = threadIdx.x >> 5;
-    if (flags[0] || count > cap || w >= count) return;
-    const int i = flags[2 + w], si = inv[i];
-    const float4 c = spos[si]; const float qi = c.w * PC.k_coul; const float2 li = slj[si];
-    const float sgi = fabsf(li.x);                       // (its sign is the overflow mark)
-    const int e0 = exStart[i], e1 = exStart[i + 1];
-    const float slack = __uint_as_float(*driftBits), rc = PC.rc;
+// Direct pairs: an atom's pairs within the cutoff found from the columns, not a list - the overflow atoms' (above) and an
+// overflowed group's (a list past its room: the group's atoms against the slots its half of the list would have held).
+// MODE 0: overflow atom i (slot si) - every partner but another overflow atom of lower index (that one takes the pair);
+// MODE 1: atom of overflowed group g - the partners in later groups, and in g those of lower slot (the half list's rule),
+// skipping overflow atoms (theirs). Forces on both atoms; with ENERGY the pairs' energy into e (OpenMM's terms: the
+// split's Coulomb, the LB LJ switched, LJPME's share and shift).
+struct DirectArgs {
+    int ncx, ncy; const unsigned* driftBits; const unsigned* maxHz; const float* sortZ; const int* zbin; const int* colPadStart; const int* colPadEnd;
+    const float4* spos; const float2* slj; const int* slotAtom; const int* exStart; const int* exList; const float* sc6;
+};
+template <bool ENERGY, int MODE>
+__device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*rS0)[32], int (*rN0)[32], int (*rS1)[32], float4* force, double& e) {
+    const int l = threadIdx.x & 31, wl = threadIdx.x >> 5, ncx = A.ncx, ncy = A.ncy, i = A.slotAtom[si];
+    const float colwx = PC.colw[0], colwy = PC.colw[1];
+    const float4 c = A.spos[si]; const float qi = c.w * PC.k_coul; const float2 li = A.slj[si];
+    const float sgi = fabsf(li.x); const float ci6 = A.sc6 ? A.sc6[si] : 0.f;   // (sigma's sign is the overflow mark)
+    const int e0 = A.exStart[i], e1 = A.exStart[i + 1], g = si / GS;
+    const float slack = __uint_as_float(*A.driftBits), rc = PC.rc;
     const float rfx = (rc + slack) * PC.gfx, rfy = (rc + slack) * PC.gfy;
     const int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;
     float3 fc = fractional(c.x, c.y, c.z); fc.x -= floorf(fc.x); fc.y -= floorf(fc.y);
@@ -395,7 +418,7 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
     // columns a side left an even count's opposite column unvisited, a 2 nm box's pairs one column apart across it)
     const int sidex = min(2 * mx + 1, ncx), sidey = min(2 * my + 1, ncy), ncand = sidex * sidey;
     const int x0 = 2 * mx + 1 >= ncx ? 0 : ccx - mx, y0 = 2 * my + 1 >= ncy ? 0 : ccy - my;
-    const float zreach = rc + __uint_as_float(*maxHz) + slack;
+    const float zreach = rc + __uint_as_float(*A.maxHz) + slack;
     float fx = 0.f, fy = 0.f, fz = 0.f;
     for (int c0 = 0; c0 < ncand; c0 += 32) {
         const int ci = c0 + l;
@@ -413,10 +436,10 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
                 near = fabsf(ux - rintf(ux)) - 0.5f / ncx < rfx && fabsf(uy - rintf(uy)) - 0.5f / ncy < rfy;
             }
             if (near) {
-                const int col = cx * ncy + cy, g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
+                const int col = cx * ncy + cy, g0 = A.colPadStart[col] / GS, g1 = A.colPadEnd[col] / GS;
                 auto lower = [&](float z) {
-                    int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB))), a = zbin[col * NZB + bb];
-                    while (a < g1 && sortZ[a] < z) a++;
+                    int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB))), a = A.zbin[col * NZB + bb];
+                    while (a < g1 && A.sortZ[a] < z) a++;
                     return a;
                 };
                 const float lo = c.z - zreach, hi = c.z + zreach;
@@ -445,24 +468,30 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
             for (int step = 16; step; step >>= 1) if (rEnd[wl][o + step - 1] <= it) o += step;
             const int off = it - (o ? rEnd[wl][o - 1] : 0), k0 = rN0[wl][o];
             const int sl = off < k0 ? rS0[wl][o] + off : rS1[wl][o] + off - k0;
-            const int j = slotAtom[sl];
+            const int j = A.slotAtom[sl];
             if (j < 0 || j == i) continue;
-            const float4 pj = spos[sl];
+            if (MODE == 1 && !(sl / GS > g || (sl / GS == g && sl < si))) continue;   // (the half list's own)
+            const float2 lj = A.slj[sl];
+            if (__float_as_uint(lj.x) >> 31) { if (MODE == 1 || j < i) continue; }   // (an overflow atom's: its own)
+            const float4 pj = A.spos[sl];
             float dx = c.x - pj.x, dy = c.y - pj.y, dz = c.z - pj.z; wrap3(dx, dy, dz);
             const float r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= PC.rc2) continue;
-            const float2 lj = slj[sl];
-            if ((__float_as_uint(lj.x) >> 31) && j < i) continue;   // both overflow: the pair once, by the lower index
             bool ex = false;
-            for (int e = e0; e < e1; e++) ex |= exList[e] == j;
+            for (int q = e0; q < e1; q++) ex |= A.exList[q] == j;
             if (ex) continue;
-            const float ir = rsqrtf(r2), ir2 = ir * ir, u = r2 * PC.inv_rc2;
-            float fr = qi * pj.w * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u));
+            const float ir = rsqrtf(r2), ir2 = ir * ir, u = r2 * PC.inv_rc2, qq = qi * pj.w;
+            float fr = qq * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u));
+            if (ENERGY) e += (double)(qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc));
             const float ep24 = li.y * lj.y;
             if (ep24 != 0.f) {
                 const float sg = sgi + fabsf(lj.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
                 float elj = (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (2.f * sr6 - 1.f) * ir2; ljSwitch(r2, ir, elj, frlj); fr += frlj;
-                if (sc6) fr += sc6[si] * sc6[sl] * horner<NP6 - 1>(PC.dp6s, u);   // (LJPME's share of the pair)
+                if (ENERGY) e += (double)elj;
+                if (A.sc6) {   // (LJPME's share of the pair, and its shift)
+                    const float c6 = ci6 * A.sc6[sl]; fr += c6 * horner<NP6 - 1>(PC.dp6s, u);
+                    if (ENERGY) { const float sc2 = sg * sg * PC.inv_rc2, s6 = sc2 * sc2 * sc2; e += (double)(c6 * (horner<NP6>(PC.p6, u) - PC.inv_rc6) - (1.f / 6.f) * ep24 * (s6 * s6 - s6)); }
+                }
             }
             fx += fr * dx; fy += fr * dy; fz += fr * dz;
             atomicAdd(&force[sl].x, -fr * dx); atomicAdd(&force[sl].y, -fr * dy); atomicAdd(&force[sl].z, -fr * dz);
@@ -471,6 +500,15 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
     }
     for (int o = 16; o; o >>= 1) { fx += __shfl_xor_sync(0xffffffffu, fx, o); fy += __shfl_xor_sync(0xffffffffu, fy, o); fz += __shfl_xor_sync(0xffffffffu, fz, o); }
     if (l == 0) { atomicAdd(&force[si].x, fx); atomicAdd(&force[si].y, fy); atomicAdd(&force[si].z, fz); }
+}
+__global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, DirectArgs A, const int* inv, float4* force, const int* skip) {
+    if (skip && *skip) return;   // (the pairs are the all-pairs fallback's this evaluation: allpairs.cuh)
+    const int count = flags[1];
+    __shared__ int rEnd[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
+    const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (flags[0] || count > cap || w >= count) return;
+    double e = 0;
+    directPairs<false, 0>(A, inv[flags[2 + w]], rEnd, rS0, rN0, rS1, force, e);
 }
 
 // exception partners in slot numbers (per rebuild), and each slot's lowest and highest partner slot: a list build skips
@@ -482,7 +520,8 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
 // (exBloom: bit (group % 64) set for each partner's group - one load says "certainly no partner in this group" for
 // nearly every candidate, where the slot range of the partners, wide for a lipid or a protein atom, let most through)
 __global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot, int2* exRange,
-                               int2* exGroup, unsigned long long* exBloom, int* overflow) {
+                               int2* exGroup, unsigned long long* exBloom, int* overflow, const int* when = nullptr) {
+    if (when && !*when) return;
     int o = blockIdx.x * blockDim.x + threadIdx.x; if (o >= n) return;
     int lo = 0x7fffffff, hi = -1, ng = 0;
     int2 grp[EXG];
@@ -519,7 +558,8 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 template <bool ENERGY, bool FB = false, bool LJP = false>
 __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
                                                     const float4* spos, const float2* slj, const int* slotAtom,
-                                                    float4* force, double* energy, const int* skip, AllPairArgs ap = AllPairArgs{}, const float* sc6 = nullptr) {
+                                                    float4* force, double* energy, const int* skip, AllPairArgs ap = AllPairArgs{}, const float* sc6 = nullptr,
+                                                    const int* govf = nullptr, const DirectArgs* da = nullptr) {
     if constexpr (FB) {
         if (*skip) {
             __shared__ float4 apP[4][32]; __shared__ float2 apL[4][32];
@@ -545,6 +585,20 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
     }
     __syncthreads();
     if (g >= ngroups) return;
+    if (govf && govf[g]) {   // (its list past its room: its atoms' pairs from the columns instead - the half the list held - by
+                             // the group's first warp, OpenMM's terms the same; the host grows the list at a check)
+        __shared__ int rE[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
+        if (c0 == 0) {
+            double ed = 0;
+            for (int a = 0; a < GS; a++) {
+                const int si = g * GS + a;
+                if (slotAtom[si] < 0 || (__float_as_uint(slj[si].x) >> 31)) continue;   // (an overflow atom: overflowForces')
+                directPairs<ENERGY, 1>(*da, si, rE, rS0, rN0, rS1, force, ed);
+            }
+            if (ENERGY) { for (int o = 16; o; o >>= 1) ed += __shfl_xor_sync(0xffffffffu, ed, o); if (l == 0) atomicAdd(energy, ed); }
+        }
+        return;
+    }
     const int len = min(llen[g], c0 + chunk);
     if (c0 >= len) return;
     const int* L_ = list + (size_t)g * PC.lcap; const Mask* E_ = lexcl + (size_t)g * PC.lcap;

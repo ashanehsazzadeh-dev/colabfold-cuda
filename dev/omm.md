@@ -807,3 +807,23 @@ exceptions left (every one between atoms SETTLE holds), a zero-block launch, whi
 nm water box 7.5e-5 and +0.33 kJ/mol, and 2000 steps under omm's integrator; DHFR tiled 1x1x10 (235,580 atoms, 62 nm tall)
 3.46e-4, 6x6x1 (848,088, 37 nm square) 3.48e-4; a box squeezed under twice the cutoff between steps raises. DHFR,
 ApoA1, STMV speed and accuracy unchanged.
+
+**No evaluation wrong for want of room** (2026-11-25). The engine's rooms - a group's list (lcap), a group's candidate
+groups (GCAP), a spread tile (tileW), a column's sort (COLMAX), the slots (maxSlots) - were checked every 100 calls
+(every 4 graphs under omm's integrator) and an overflow ended the run; in between, forces were wrong. Each is
+self-correcting now, inside the evaluation that meets it: a group whose candidates or list overflow is marked (buildLists)
+and its half of the pairs computed from the columns by the pair kernel's own warp (directPairs - the overflow atoms' path,
+generalised: OpenMM's terms with energy), and the host grows the lists at the next check (stale until rebuilt: the
+force rebuilds, omm's integrator steps directly and captures again); a spread tile past its room is listed and spread
+by spreadSpill (one block a pass, returning at once with none: inside spreadTile its registers took the kernel from 32
+to 64 and ApoA1 lost 18%; in passes over the tile, spills cost 2%; 32 blocks cost DHFR 1.5%, one block 0.7%); a re-sort
+computes its layout into scratch and takes it only if it fits (layoutCommit) - else the old layout stays, relisted
+from where the atoms are, and the engine is built again at the next check; after a jump (a box changed, positions set)
+the host checks the layout before the forces, the old one being no guide then. Re-sorts stay inside omm's integrator's
+graphs (keeping them out cost ApoA1 18%: atoms drifting from their columns). And a barostat squeezing a small box: the
+list's reach is a device constant now, the skins cut to fit (a tenth to spare) as the box narrows and grown back as it
+widens; only past twice the cutoff (stock's bound) is it refused. test_parity.py overflow: a 0.8 nm skin set at a third
+of the density, then the density restored - 944 groups past their room, 2.84e-4 in that evaluation, the list grown to
+3936 and 2.84e-4 in the next; a shear (x moved 0.4 sin(2 pi z / L)) past the spread tile's room 1.7e-4; slabs (0.3 nm, 0.6
+apart) past the slots at a rebuild 1.3e-5; the 2.0 nm water box squeezed to 1.86 7.9e-5. Speed: DHFR 1475 / 1092 (omm's
+integrator / OpenMM's), ApoA1 506 / 421, STMV 53.0.

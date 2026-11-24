@@ -343,7 +343,10 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             // (the barostat's calls for these steps: each only counts - the next that moves is this run's next step)
             if (baro) { bool invalid = false; for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len; }
             // (the force's flags - a list or spread tile past its room - every few graphs: a synchronisation, ~0.1% of the run)
-            if (!shared->links.empty() && ++launches % 4 == 0) { CK(cudaStreamSynchronize(gs)); for (OmmLink* l : shared->links) l->nb->checkFlags("OmmLangevinMiddleIntegrator"); }
+            if (!shared->links.empty() && ++launches % 4 == 0) {
+                CK(cudaStreamSynchronize(gs));
+                for (OmmLink* l : shared->links) { l->nb->checkFlags("OmmLangevinMiddleIntegrator"); if (l->nb->listsStale) { shared->generation++; warm = 0; } }   // (a list grown: steps taken directly, the force rebuilding it, graphs captured again)
+            }
             context.setTime(context.getTime() + len * dt); context.setStepCount(context.getStepCount() + len); steps -= len;
             cu.reorderAtoms(); if (cu.getAtomsWereReordered()) { relabel(st); warm = 0; }
             for (OmmLink* l : shared->links) *l->seenReorder = cu.getStepsSinceReorder() - 1;   // (as the run's last step would have left it: OmmForce.cu)

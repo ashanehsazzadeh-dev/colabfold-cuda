@@ -59,7 +59,7 @@ constexpr int SPCH = 96;    // (128: 9.2 KB of staging, and three blocks an SM o
 constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
 template <int P>
 __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
-                                                  const float4* spos, const int* slotAtom, float* grid, int* overflow, const float* wt = nullptr) {
+                                                  const float4* spos, const int* slotAtom, float* grid, int* overflow, const float* wt, int* spill) {
     // (wt: each slot's weight in place of its charge - LJPME's dispersion mesh spreads c = 2 sqrt(eps) sigma^3)
     extern __shared__ float tile[];                       // TW x TW x zs, [x][y][z]: rows zs = n | 1 long (odd: an even
                                                           // row put an atom's 25 lines in 2 banks at n = 80, 4 at 40)
@@ -91,7 +91,13 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     __syncthreads();
     if (hi[0] < lo[0]) return;                            // no charged atom
     const int zs = n | 1, bx = lo[0], by = lo[1], Wx = hi[0] - bx + P, Wy = hi[1] - by + P, cells = Wx * Wy * zs;
-    if (Wx > TW || Wy > TW) { if (threadIdx.x == 0) atomicMax(overflow, 300000 + max(Wx, Wy)); return; }
+    if (Wx > TW || Wy > TW) {   // (its atoms drifted wider than the tile's room since the re-sort: the tile listed for
+                                // spreadSpill, which spreads it straight into the mesh - here, its registers would be this
+                                // kernel's and cost the common case a fifth of its occupancy; in passes over the tile, its
+                                // loop's spills 2% of an ApoA1 step - and the host told: it re-sorts)
+        if (threadIdx.x == 0) { atomicMax(overflow, 300000 + max(Wx, Wy)); spill[1 + atomicAdd(spill, 1)] = blockIdx.x; }
+        return;
+    }
     for (int i = threadIdx.x; i < cells; i += blockDim.x) reinterpret_cast<int*>(tile)[i] = 0;
     const int per = blockDim.x / (P * P), lk = threadIdx.x / (P * P), lline = threadIdx.x - lk * (P * P), la = lline / P, lb = lline - la * P;
     for (int base = 0; base < total; base += SPCH) {
@@ -134,6 +140,35 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         const int* in = reinterpret_cast<const int*>(tile) + line * zs;
         for (int lz = threadIdx.x & 31; lz < n; lz += 32) { const int vi = in[lz]; if (vi != 0) atomicAdd(out + lz, vi * (1.f / TILE_FIX)); }
     }
+}
+
+// the tiles spreadTile found past their room: their atoms spread straight into the mesh (global atomics), one block
+// (launched every pass, it returns at once when there are none: a block, not more - DHFR's step paid 1.5% for 32), the
+// count reset after
+template <int P>
+__global__ void __launch_bounds__(256) spreadSpill(int ncx, int ncy, int cg, const int* colPadStart, const int* colPadEnd,
+                                                   const float4* spos, const int* slotAtom, float* grid, const float* wt, int* spill) {
+    const int count = spill[0], n = MC.n[2], ngy = (ncy + cg - 1) / cg;
+    for (int k = 0; k < count; k++) {
+        const int tile = spill[1 + k], gx = tile / ngy, gy = tile % ngy, cx1 = min(ncx, gx * cg + cg), cy1 = min(ncy, gy * cg + cg);
+        for (int cx = gx * cg; cx < cx1; cx++) for (int cy = gy * cg; cy < cy1; cy++) {
+            const int c = cx * ncy + cy;
+            for (int s = colPadStart[c] + threadIdx.x; s < colPadEnd[c]; s += blockDim.x) {
+                if (slotAtom[s] < 0) continue;
+                const float4 p = spos[s]; const float w = wt ? wt[s] : p.w; if (w == 0.f) continue;
+                const float3 t = meshT(p);
+                int mx, my, mz; float wx[P], wy[P], wz[P], d[P];
+                windowAxis<P>(t.x, 0, mx, wx, d); windowAxis<P>(t.y, 1, my, wy, d); windowAxis<P>(t.z, 2, mz, wz, d);
+                for (int a = 0; a < P; a++) for (int b = 0; b < P; b++) {
+                    float* row = grid + ((size_t)wrapIndex(mx + a, 0) * MC.n[1] + wrapIndex(my + b, 1)) * n;
+                    const float v = w * wx[a] * wy[b];
+                    for (int cc = 0; cc < P; cc++) atomicAdd(row + wrapIndex(mz + cc, 2), v * wz[cc]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) spill[0] = 0;
 }
 
 // the half spectrum (n x n x (n/2+1)): multiply by G; with energy, also sum 1/2 G |B|^2 (interior kz counted twice)

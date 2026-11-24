@@ -27,6 +27,8 @@ struct PairConsts {
     float inv_rc6;                                // over r), and its energy is shifted by OpenMM's - its LB LJ and C6/rc^6 at the cutoff
     float pg[NPG], dpg[NPG];                      // Pg and dPg/du, lowest first
     float inv_rc2, dpgs[NPG];                     // 1/rc^2; dPg/du times 2/rc^3 (the pair kernel's force term, folded)
+    float reach;                                  // the list's reach: the cutoff and the larger skin (read at run time: a
+                                                  // barostat squeezing a small box shrinks the skins under a captured graph)
     int lcap;                                     // a group's list room (entries; the list's stride): setSkins
     float colw[2];                                // the columns' widths along x and y (they follow the box: setBox; read at run time
                                                   // so a captured graph survives a box change)

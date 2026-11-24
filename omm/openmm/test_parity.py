@@ -455,6 +455,15 @@ if want('sizes'):
     c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(m.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 200); integ.step(2000)
     T = (2 * c.getState(getEnergy=True).getKineticEnergy() / (s.getNumParticles() * 3 - s.getNumConstraints() - 3) / (u.MOLAR_GAS_CONSTANT_R)).value_in_unit(u.kelvin); del c, integ
     report('sizes small box run', 250 < T < 350, f"omm's integrator, 2000 steps in the 2.0 nm box: temperature {T:.0f} K")
+    # squeezed to 1.86 nm (stock's bound: twice the 0.9 nm cutoff) and back between evaluations: the skins cut to fit
+    om = withOmm(mm.XmlSerializer.clone(W)); ref = mm.XmlSerializer.clone(W); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6)
+    co = mm.Context(om, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed'}); cr = mm.Context(ref, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'double'})
+    X = np.array(m.positions.value_in_unit(u.nanometer)); msg, worst = [], 0.0
+    for f in (1.0, 0.93, 1.0):
+        for c in (co, cr): c.setPeriodicBoxVectors(mm.Vec3(2 * f, 0, 0), mm.Vec3(0, 2 * f, 0), mm.Vec3(0, 0, 2 * f)); c.setPositions(X * f * u.nanometer)
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'x{f:g} {rel:.2e} {E - Er:+.2f}')
+    del co, cr
+    report('sizes squeeze', worst < 5e-4, 'the 2.0 nm box squeezed to 1.86 and back (forces rel RMS, energy diff): ' + '; '.join(msg))
     for dims, tol in (((1, 1, 10), 1e-5), ((6, 6, 1), 3e-5)):
         Tsys, TP = tiled(*dims)
         ref = mm.XmlSerializer.clone(Tsys); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(tol); Fr, Er = state(ref, 'double', TP)
@@ -472,6 +481,30 @@ if want('errors'):
     except Exception as ex: msg = str(ex)
     del c, integ
     report('errors', 'box' in msg, f'raised: {msg[:120]}')
+
+if want('overflow'):
+    # nothing an evaluation finds past its room makes it wrong: each against stock at the same positions -
+    # a list past its room (a 0.8 nm skin set at a third of the density, the density then 3.4x: the overflowed groups'
+    # pairs computed directly, and the next evaluation's list grown); a spread tile past its room (every atom moved up to
+    # 0.4 nm, far past its column: spread straight into the mesh); a layout past its slots at a rebuild (the system cut
+    # into 0.3 nm slabs 0.6 nm apart: groups close early at every gap - the engine built again for it)
+    # (each a deformation without close contacts: the comparison is of forces, not of overlaps)
+    bv = [v.value_in_unit(u.nanometer) for v in S0.getDefaultPeriodicBoxVectors()]; L = np.array([bv[0][0], bv[1][1], bv[2][2]])
+    X = np.array(POS.value_in_unit(u.nanometer)); rng = np.random.default_rng(5)
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); nb.setUseDispersionCorrection(False)
+    om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); nb2.setUseDispersionCorrection(False); om.addForce(omm_openmm.NonbondedForce(nb2, skin=0.8, skin_h=0.8)); om.removeForce(j)
+    cr = mm.Context(ref, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'double'}); co = mm.Context(om, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed'})
+    def at(box, P, name):
+        for c in (cr, co): c.setPeriodicBoxVectors(mm.Vec3(box[0], 0, 0), mm.Vec3(0, box[1], 0), mm.Vec3(0, 0, box[2])); c.setPositions(P * u.nanometer)
+        out = []
+        for k in range(2):
+            Fr, Er = fe(cr); F, E = fe(co); out.append((np.linalg.norm(F - Fr) / np.linalg.norm(Fr), E - Er))
+        report(f'overflow {name}', all(r < 5e-4 and abs(d) < 5 for r, d in out), '; '.join(f'{r:.2e} {d:+.2f}' for r, d in out) + ' (forces rel RMS, energy diff: the evaluation, the next)')
+    f = 1.5; at(L * f, X * f, 'setup')                    # (the engine set up at a third of the density)
+    at(L, X, 'list')
+    T = X.copy(); T[:, 0] += 0.4 * np.sin(2 * np.pi * X[:, 2] / L[2]); at(L, T, 'tile')   # (a shear: columns' atoms spread in x)
+    Z = X.copy(); Z[:, 2] = np.floor(Z[:, 2] / 0.3) * 0.9 + np.mod(Z[:, 2], 0.3); at(L * np.array([1, 1, 3]), Z, 'slabs')
+    del cr, co
 
 if want('reference'):
     # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and

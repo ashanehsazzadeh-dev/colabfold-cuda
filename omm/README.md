@@ -53,8 +53,11 @@ NonbondedForce can be set to:
   on the first, which OpenMM sums the others' forces into; omm's integrator takes one GPU);
 - every platform: on CUDA omm's kernels, elsewhere (Reference, CPU, OpenCL) OpenMM's own NonbondedForce kernel;
 - boxes from twice the cutoff across (the list's skins cut to fit a small one) to ~115 nm square and ~100 nm tall
-  (DHFR tiled to 850k atoms and to 62 nm tall: 3.5e-4); an error - a limit passed - is an OpenMMException, never the
-  process ended.
+  (DHFR tiled to 850k atoms and to 62 nm tall: 3.5e-4), a barostat squeezing a small box to twice the cutoff (the
+  skins cut to fit as it goes); an error - a limit passed - is an OpenMMException, never the process ended;
+- nothing an evaluation finds past its room makes it wrong: a group's list past its room has its pairs computed
+  directly (and the list grown at the next check), a spread tile past its room is spread straight into the mesh, a
+  re-sort whose layout does not fit is not taken (the old layout relisted) and the engine is built again for it.
 
 omm computes in float whatever precision the context asks for: its forces are as accurate in a double-precision
 context as in a mixed one (7e-5 at a 1e-4 tolerance, where stock's double is 1.3e-4), and no more.
