@@ -20,17 +20,22 @@
 
 namespace omm {
 
-struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; const double4* posD = nullptr; int S = 1; FixedOut fo = FixedOut{}; };
-template <class R> __device__ __forceinline__ typename V4<R>::t apPos(const AllPairArgs& A, int i);
-template <> __device__ __forceinline__ float4 apPos<float>(const AllPairArgs& A, int i) { return A.pos[i]; }
-template <> __device__ __forceinline__ double4 apPos<double>(const AllPairArgs& A, int i) { return A.posD[i]; }
+struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; const double4* posD = nullptr; int S = 1; FixedOut fo = FixedOut{};
+                     const float* q = nullptr; };   // (q: the charges apart, pos's w unread - OpenMM's own positions read directly)
+// QS: the charges from q, not pos's w (OpenMM's positions read where they are) - a variant of its own, compiled only
+// into the all-pairs kernels: a runtime test in every position read, inlined into the list kernel's fallback too, cost
+// whole DHFR CutoffNonPeriodic 5% and the all-pairs kernel on 23,558 atoms 2%
+template <class R, bool QS = false> __device__ __forceinline__ typename V4<R>::t apPos(const AllPairArgs& A, int i);
+template <> __device__ __forceinline__ float4 apPos<float, false>(const AllPairArgs& A, int i) { return A.pos[i]; }
+template <> __device__ __forceinline__ float4 apPos<float, true>(const AllPairArgs& A, int i) { float4 p = A.pos[i]; p.w = A.q[i]; return p; }
+template <> __device__ __forceinline__ double4 apPos<double, false>(const AllPairArgs& A, int i) { return A.posD[i]; }
 // the pairs of the tile pairs this warp takes (warp w of nw, striding), their energy into e. smp/sml: the warp's 32 j
 // atoms in shared memory (a lane reads atom (l + k) & 31 at step k: distinct, no conflicts), so only the j forces rotate
 // round the warp (3 shuffles a step, not 9)
 // TILES: the cutoff's tile paths - a tile pair wholly past the cutoff skipped, and a common tile with only the distance
 // tested; off in the list kernel's fallback (groupForcesT's FB, rarely taken), whose registers they would otherwise be:
 // whole DHFR CutoffNonPeriodic under omm's integrator 1550 -> 1460-1490 ns/day with them in, inlined or called
-template <bool ENERGY, bool CUT, class R = float, bool TILES = true>
+template <bool ENERGY, bool CUT, class R = float, bool TILES = true, bool QS = false>
 __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, long long nw, typename V4<R>::t* smp, float2* sml, typename V4<R>::t* force, double& e) {
     using V = typename V4<R>::t; const auto& C = Cst<R>::c(); constexpr int NG = Cst<R>::NG;
     const int l = threadIdx.x & 31, T = A.T, n = A.n;
@@ -57,7 +62,7 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
         }
         const int i = ti * 32 + l;
         const bool iv = i < n;
-        V pi = iv ? apPos<R>(A, i) : V4<R>::make(0, 0, 0, 0); const float2 li = iv ? A.lj[i] : make_float2(0.f, 0.f);
+        V pi = iv ? apPos<R, QS>(A, i) : V4<R>::make(0, 0, 0, 0); const float2 li = iv ? A.lj[i] : make_float2(0.f, 0.f);
         pi.w *= C.k_coul;
         // (with a cutoff: the i tile's bounding box, so a j tile wholly past the cutoff from it is skipped - warp-uniform)
         R ilo[3], ihi[3];
@@ -73,7 +78,7 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
         for (int tj = tjA; tj < tjB; tj++) {
         const int j0 = tj * 32 + l; const bool jv = j0 < n;
         __syncwarp();
-        smp[l] = jv ? apPos<R>(A, j0) : V4<R>::make(0, 0, 0, 0); sml[l] = jv ? A.lj[j0] : make_float2(0.f, 0.f);
+        smp[l] = jv ? apPos<R, QS>(A, j0) : V4<R>::make(0, 0, 0, 0); sml[l] = jv ? A.lj[j0] : make_float2(0.f, 0.f);
         __syncwarp();
         if (CUT && TILES) {
             const V pj = smp[l]; const R c[3] = {pj.x, pj.y, pj.z}; R g2 = 0;
@@ -149,22 +154,22 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
             fjx = __shfl_sync(0xffffffffu, fjx, src); fjy = __shfl_sync(0xffffffffu, fjy, src); fjz = __shfl_sync(0xffffffffu, fjz, src);
         }
         if (jv) {
-            if (A.fo.f) addFixed(A.fo.f, A.fo.map[j0], A.fo.pad, fjx, fjy, fjz);
+            if (A.fo.f) addFixed(A.fo.f, A.fo.map ? A.fo.map[j0] : j0, A.fo.pad, fjx, fjy, fjz);
             else { const int b = A.inv ? A.inv[j0] : j0; atomicAdd(&force[b].x, fjx); atomicAdd(&force[b].y, fjy); atomicAdd(&force[b].z, fjz); }
         }
         }
         if (iv) {
-            if (A.fo.f) addFixed(A.fo.f, A.fo.map[i], A.fo.pad, fix, fiy, fiz);
+            if (A.fo.f) addFixed(A.fo.f, A.fo.map ? A.fo.map[i] : i, A.fo.pad, fix, fiy, fiz);
             else { const int a = A.inv ? A.inv[i] : i; atomicAdd(&force[a].x, fix); atomicAdd(&force[a].y, fiy); atomicAdd(&force[a].z, fiz); }
         }
     }
 }
-template <bool ENERGY, bool CUT, class R = float>
+template <bool ENERGY, bool CUT, class R = float, bool QS = false>
 __global__ void __launch_bounds__(128) allPairForces(AllPairArgs A, typename V4<R>::t* force, double* energy) {
     __shared__ typename V4<R>::t smp[4][32]; __shared__ float2 sml[4][32];
     const int wl = threadIdx.x >> 5;
     double e = 0;   // (in double: a whole system's energy, ~1e5 kJ/mol over ~1e8 pairs)
-    allPairBody<ENERGY, CUT, R>(A, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, smp[wl], sml[wl], force, e);
+    allPairBody<ENERGY, CUT, R, true, QS>(A, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, smp[wl], sml[wl], force, e);
     if (ENERGY) {
         for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
         if ((threadIdx.x & 31) == 0) atomicAdd(energy, e);

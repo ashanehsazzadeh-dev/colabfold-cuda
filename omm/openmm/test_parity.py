@@ -16,6 +16,13 @@ def report(name, ok, msg):
     print(f'{name:<22} {"ok  " if ok else "FAIL"} {msg}', flush=True)
     if not ok: fails.append(name)
 def want(name): return not a.only or name in a.only.split(',')
+# an NVE run's drift (the slope of the total energy, 20 samples dt ps apart) against stock's: past three times stock's
+# and past what the fit itself can tell from zero - 4 standard errors of a slope through samples scattered by fo (a
+# fixed 20 kJ/mol/ps was 2 of them on DHFR with LJPME, whose fluctuation is ~50, and failed one run in ~10 by chance:
+# stock's own drift there ranges -5.5 to +14.4 over runs) - or 20, whichever is largest; a broken force drifts by hundreds
+def driftOk(do, fo, ds, fs, dt):
+    t = np.arange(20) * dt; se = max(fo, fs) / np.sqrt(((t - t.mean()) ** 2).sum())
+    return abs(do) < max(3 * abs(ds), 20, 4 * se) and fo < 3 * max(fs, 1)
 
 S0, POS, _ = systems.make(a.system, 0.9, 5e-4, None, None)
 def nbOf(s): return next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
@@ -228,6 +235,39 @@ if want('cutoff-nonperiodic'):
         Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'x{scale:g} {rel:.2e} {E - Er:+.2f}')
     del cr, co
     report('cutoff-nonperiodic grow', worst < 1e-4, 'spread threefold and back (forces rel RMS, energy diff): ' + '; '.join(msg))
+    # OpenMM's atom order: the all-pairs path reads OpenMM's positions where they are when its order is the system's,
+    # which it keeps unless its own nonbonded utilities have a cutoff - a CustomNonbondedForce with one (zero energy)
+    # makes OpenMM reorder (CutoffNonPeriodic only: OpenMM's nonbonded forces must agree on a cutoff, and the custom
+    # force has the NonbondedForce's). Each way, 1000 steps under OpenMM's integrator (its graphs), then the forces where the atoms
+    # are against stock's there; and the temperature, which a force landing on the wrong atoms would not leave at 300 K
+    # (the reordering case on a TIP3P droplet: OpenMM reorders whole molecules, and the solute is one)
+    import openmm.app as app
+    ffw = app.ForceField('amber14-all.xml', 'amber14/tip3p.xml'); mw = app.Modeller(app.Topology(), [])
+    mw.addSolvent(ffw, boxSize=mm.Vec3(2.6, 2.6, 2.6) * u.nanometer)
+    DROP = ffw.createSystem(mw.topology, nonbondedMethod=app.CutoffNonPeriodic, nonbondedCutoff=1.0 * u.nanometer, constraints=app.HBonds)
+    for method, mname in ((NC, 'no-cutoff'), (CNP, 'cutoff-nonperiodic')):
+        for reorder in ((False, True) if method == CNP else (False,)):
+            base, bpos = (DROP, mw.positions) if reorder else (V, VPOS)
+            def build(omm):
+                s2 = mm.XmlSerializer.clone(base); _, nb3 = nbOf(s2); nb3.setNonbondedMethod(method)
+                if reorder:
+                    cn = mm.CustomNonbondedForce('0*r'); cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffNonPeriodic); cn.setCutoffDistance(nb3.getCutoffDistance())
+                    for _ in range(s2.getNumParticles()): cn.addParticle([])
+                    for e in range(nb3.getNumExceptions()): cn.addExclusion(*nb3.getExceptionParameters(e)[:2])   # (OpenMM: identical exclusions)
+                    s2.addForce(cn)
+                if omm: withOmm(s2)
+                return s2
+            so, sr = build(True), build(False)
+            integ = mm.LangevinMiddleIntegrator(300, 1, 0.002); co = mm.Context(so, integ, CUDA, {'Precision': 'mixed'}); co.setPositions(bpos)
+            mm.LocalEnergyMinimizer.minimize(co, 10, 100); co.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(1000)
+            st = co.getState(getPositions=True, getEnergy=True); P = st.getPositions()
+            dof = 3 * so.getNumParticles() - so.getNumConstraints() - 3
+            T = (2 * st.getKineticEnergy() / (dof * u.MOLAR_GAS_CONSTANT_R)).value_in_unit(u.kelvin)
+            cr = mm.Context(sr, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'double'}); cr.setPositions(P)
+            Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
+            del co, cr, integ
+            report(f'nonperiodic order {mname}{" reordered" if reorder else ""}', rel < 1e-4 and abs(E - Er) < 0.5 and 270 < T < 330,
+                   f"1000 steps of OpenMM's integrator{' (a 1,692-atom droplet, OpenMM reordering: a CustomNonbondedForce with a cutoff)' if reorder else ''}: forces rel RMS {rel:.2e}, energy diff {E - Er:+.2f}, {T:.0f} K")
 if want('nonperiodic-run'):
     # dynamics under omm's integrator (graphs), no friction: the total energy's drift and fluctuation over 2000 steps
     # (2 fs) against stock's integrator with stock's force, each method
@@ -243,7 +283,7 @@ if want('nonperiodic-run'):
         fit = np.polyfit(t, es, 1); return fit[0], (es - np.polyval(fit, t)).std()
     for method, name in ((NC, 'no-cutoff'), (CNP, 'cutoff-nonperiodic')):
         (ds, fs), (do, fo) = run(method, False), run(method, True)
-        report(f'nonperiodic-run {name}', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
+        report(f'nonperiodic-run {name}', driftOk(do, fo, ds, fs, 0.2), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
 
 if want('triclinic') and a.system == 'dhfr':
     # triclinic boxes - OpenMM's Modeller's rhombic dodecahedron and truncated octahedron around DHFR (tools/systems.py):
@@ -302,7 +342,7 @@ if want('ljpme'):
             integ.step(100); st = c.getState(getEnergy=True); es.append((st.getPotentialEnergy() + st.getKineticEnergy()).value_in_unit(u.kilojoule_per_mole))
         del c, integ; es = np.array(es); t = np.arange(len(es)) * 0.2; fit = np.polyfit(t, es, 1); return fit[0], (es - np.polyval(fit, t)).std()
     (ds, fs), (do, fo) = run(False), run(True)
-    report('ljpme run', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
+    report('ljpme run', driftOk(do, fo, ds, fs, 0.2), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
 
 if want('groups'):
     # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the
@@ -345,7 +385,7 @@ if want('mts'):
         del c, integ; es = np.array(es); t = np.arange(len(es)) * 0.4   # ps
         return np.polyfit(t, es, 1)[0], (es - np.polyval(np.polyfit(t, es, 1), t)).std()
     (ds, fs), (do, fo) = run(False), run(True)
-    report('mts', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f'NVE, reciprocal at 4 fs, the rest at 2: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})')
+    report('mts', driftOk(do, fo, ds, fs, 0.4), f'NVE, reciprocal at 4 fs, the rest at 2: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})')
 
 if want('contexts'):
     # more than one context in a process (OpenMM gives each its own CUDA context, the engine's constants with it): the

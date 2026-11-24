@@ -36,6 +36,10 @@ namespace OmmPlugin {
 // than the list in an internal box: measured on water droplets on an A100 (mixed, us a LangevinMiddle step, all pairs
 // against the list): 774 atoms 46 / 91, 1,692 56 / 105, 3,222 74 / 115, 5,310 132 / 129, 8,301 229 / 133
 static constexpr int CNP_ALLPAIRS_MAX = 5000;
+// the all-pairs path reads OpenMM's positions where they are (no ommIn) up to this many atoms: ommIn is 2.5 us of a
+// 2,489-atom solute's ~26 us force, and past here the kernel reading charges from the positions' w is the faster
+// (23,558 atoms NoCutoff 152 against 148 ns/day the other way)
+static constexpr int DIRECT_ORDER_MAX = 5000;
 
 // ---- the force
 // omm's split (c), window (P points an axis, shape c1) for an Ewald error tolerance: the cheapest measured to keep the
@@ -195,6 +199,7 @@ private:
     std::unique_ptr<omm::Nonbonded> nb;
     float4* posq = nullptr; float* qf = nullptr; int* flags = nullptr;
     int* oidx = nullptr;   // (each system atom's OpenMM index, from ommIn: the all-pairs path writes OpenMM's buffer itself)
+    int orderIdentity = -1;   // (OpenMM's atom order the system's: 1, not: 0, unknown: -1 - checked at a reorder, outside captures)
     double4* posqD = nullptr; double* qd = nullptr; std::vector<double> qdh;   // (double precision: positions and charges in double)
     double box[3] = {0, 0, 0}, boxO[3] = {0, 0, 0} /* a triclinic box's off-diagonal */, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0, nexcFree = 0, lastReorderCount = 0; bool rebuildNext = true, virtualSites = false;
     static constexpr int RESORT = 50;
@@ -397,6 +402,11 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     std::vector<float> q(q0.begin(), q0.end());
     if (!posq) { CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&oidx, n * 4)); CK(cudaMalloc(&qf, n * 4)); CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); }
     CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
+    {   // (OpenMM's atom order now - setup runs outside any capture: a graph captured before the first direct evaluation
+        // still finds it known; evaluate)
+        std::vector<int> ix(n); CK(cudaMemcpy(ix.data(), (const void*)cu.getAtomIndexArray().getDevicePointer(), n * 4, cudaMemcpyDeviceToHost));
+        orderIdentity = 1; for (int k = 0; k < n; k++) if (ix[k] != k) { orderIdentity = 0; break; }
+    }
     if (prm.dbl) {
         if (!posqD) { CK(cudaMalloc(&posqD, n * sizeof(double4))); CK(cudaMalloc(&qd, n * 8)); }
         CK(cudaMemcpy(qd, q0.data(), n * 8, cudaMemcpyHostToDevice)); nb->sysPosD = posqD;
@@ -455,6 +465,25 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     if (nb->prm.allPairs) {   // (all pairs: the short way - no slots, no list; the pair and exception kernels add into
                               // OpenMM's buffer themselves at each atom's OpenMM index, so no ommOut: 2.7 us of a 2,489-atom
                               // solute's ~30 us force)
+        // (and with OpenMM's atoms in the system's own order, its positions are read where they are, the charges apart:
+        // no ommIn, 2.5 us of a 2,489-atom solute's step. OpenMM reorders atoms only for a cutoff of its own nonbonded
+        // utilities (ComputeContext::reorderAtoms), which a system whose only nonbonded force is this one without
+        // periodicity does not have: then the order, checked on the host once outside a capture, holds in every graph
+        // after - OpenMM's integrator captures its steps too. With such a cutoff, checked at each reorder and never
+        // captured: a graph replayed across a reorder would read the old order)
+        cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
+        const bool canReorder = cu.getNonbondedUtilities().getUseCutoff();
+        if (!multiDevice && !cu.getUseDoublePrecision() && n <= DIRECT_ORDER_MAX) {
+            if (cs == cudaStreamCaptureStatusNone && (orderIdentity < 0 || cu.getAtomsWereReordered())) {
+                std::vector<int> ix(n); CK(cudaMemcpyAsync(ix.data(), atomIndex, n * 4, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
+                orderIdentity = 1; for (int k = 0; k < n; k++) if (ix[k] != k) { orderIdentity = 0; break; }
+            }
+            if (cs != cudaStreamCaptureStatusNone && canReorder) orderIdentity = -1;
+            if (orderIdentity == 1) {
+                nb->forcesAllPairs(energy, st, (const float4*)pos, nullptr, omm::FixedOut{(unsigned long long*)force, nullptr, cu.getPaddedNumAtoms()}, qf);
+                return;
+            }
+        }
         if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd, oidx);
         else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd, oidx);
         nb->forcesAllPairs(energy, st, posq, posqD, omm::FixedOut{(unsigned long long*)force, oidx, cu.getPaddedNumAtoms()});

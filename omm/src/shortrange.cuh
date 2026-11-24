@@ -146,7 +146,7 @@ __device__ __forceinline__ void addFixed(unsigned long long* out, int k, int pad
     atomicAdd(out + k + pad, (unsigned long long)__double2ll_rn(y * 4294967296.0));
     atomicAdd(out + k + 2 * pad, (unsigned long long)__double2ll_rn(z * 4294967296.0));
 }
-struct FixedOut { unsigned long long* f = nullptr; const int* map = nullptr; int pad = 0; };   // (map: a system atom's OpenMM index)
+struct FixedOut { unsigned long long* f = nullptr; const int* map = nullptr; int pad = 0; };   // (map: a system atom's OpenMM index; none: the same)
 
 template <class R = float>
 __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const float4* eprm, const int* inv,
@@ -187,7 +187,7 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
         }
         const R fx = fr * dx, fy = fr * dy, fz = fr * dz;
         en = ee;
-        if (fo.f) { addFixed(fo.f, fo.map[ei[e]], fo.pad, fx, fy, fz); addFixed(fo.f, fo.map[ej[e]], fo.pad, -fx, -fy, -fz); }
+        if (fo.f) { addFixed(fo.f, fo.map ? fo.map[ei[e]] : ei[e], fo.pad, fx, fy, fz); addFixed(fo.f, fo.map ? fo.map[ej[e]] : ej[e], fo.pad, -fx, -fy, -fz); }
         else {
             atomicAdd(&force[a].x, fx); atomicAdd(&force[a].y, fy); atomicAdd(&force[a].z, fz);
             atomicAdd(&force[b].x, -fx); atomicAdd(&force[b].y, -fy); atomicAdd(&force[b].z, -fz);

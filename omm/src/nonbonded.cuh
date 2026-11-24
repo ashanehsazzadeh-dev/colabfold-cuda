@@ -846,15 +846,18 @@ struct Nonbonded {
     // stream, from the caller's system-order positions (posq; posqD in double) - no slots to gather into; the forces into
     // fslot (fslotD), which the caller reads and zeroes (ommOut)
     // fo: the forces straight into a caller's fixed-point buffer (OpenMM's) rather than the slots
-    void forcesAllPairs(bool withEnergy, cudaStream_t st, const float4* posq, const double4* posqD, FixedOut fo = FixedOut{}) {
+    void forcesAllPairs(bool withEnergy, cudaStream_t st, const float4* posq, const double4* posqD, FixedOut fo = FixedOut{}, const float* qSep = nullptr) {
         if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
         double* en = withEnergy ? energy : nullptr;
         // (the exceptions beside the pairs, on a stream of their own: in series they added their 6.5 us to the pairs')
         if (nexc) { CK(cudaEventRecord(evFork, st)); CK(cudaStreamWaitEvent(sExc, evFork, 0)); }
         if (!prm.dbl) {
             if (nexc) exceptionForces<float><<<(nexc + 255) / 256, 256, 0, sExc>>>(nexc, ei, ej, eprm, inv, posq, img, fslot, en, nullptr, 0.f, fo);
-            const AllPairArgs A{n, T, posq, lj, excIdx, excMask, nullptr, nullptr, apRun, fo};
-            if (prm.allPairsCut) { if (withEnergy) allPairForces<true, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); else allPairForces<false, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); }
+            const AllPairArgs A{n, T, posq, lj, excIdx, excMask, nullptr, nullptr, apRun, fo, qSep};
+            if (qSep) {
+                if (prm.allPairsCut) { if (withEnergy) allPairForces<true, true, float, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); else allPairForces<false, true, float, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); }
+                else { if (withEnergy) allPairForces<true, false, float, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); else allPairForces<false, false, float, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); }
+            } else if (prm.allPairsCut) { if (withEnergy) allPairForces<true, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); else allPairForces<false, true><<<apGrid, 128, 0, st>>>(A, fslot, energy); }
             else { if (withEnergy) allPairForces<true, false><<<apGrid, 128, 0, st>>>(A, fslot, energy); else allPairForces<false, false><<<apGrid, 128, 0, st>>>(A, fslot, energy); }
         } else {
             if (nexc) exceptionForces<double><<<(nexc + 255) / 256, 256, 0, sExc>>>(nexc, ei, ej, eprm, inv, posqD, img, fslotD, en, nullptr, 0.f, fo);

@@ -781,22 +781,36 @@ Now, in ns/day (stock / omm's force under OpenMM's integrator / with omm's):
 
 | system | stock | omm, OpenMM's integrator | omm, omm's integrator |
 |---|---:|---:|---:|
-| solute NoCutoff | 2967 | 3038 | 4659 |
-| solute CutoffNonPeriodic | 2878 | 2820 | 4197 |
+| solute NoCutoff | 2952 | 3095 | 4857 |
+| solute CutoffNonPeriodic | 2863 | 2853 | 4370 |
 | whole NoCutoff | 154 | 152 | 159 |
 | whole CutoffNonPeriodic | 940 | 1150 | 1570 |
 | whole CutoffPeriodic | 877 | 1164 | 1554 |
 
-The solute's CutoffNonPeriodic force under OpenMM's integrator is 26.8 us against stock's 26.0. The remainder is ommIn
-(2.5 us), which gathers positions into system order and has no inverse map from OpenMM to fold it into. Its pair kernel
-takes stock's time to the 0.02 us.
+*OpenMM's positions where they are.* That was 26.8 us against stock's 26.0 for the solute's CutoffNonPeriodic force,
+the difference ommIn (2.5 us), which gathers positions into system order. OpenMM keeps the system's own atom order
+unless its own nonbonded utilities have a cutoff: ComputeContext::reorderAtoms, measured here. So with that order
+(checked in setup, which no capture contains, and again at each reorder outside a capture), the all-pairs kernels
+read OpenMM's posq directly, the charges from their own array, up to 5,000 atoms. OpenMM 8.4's own integrator
+captures its steps too, so the captured graphs need the order known before the first capture. With a cutoff in
+OpenMM's utilities a capture never takes this path, since a graph replayed across a reorder would read the old
+order. test_parity.py's "nonperiodic order" covers it, including a TIP3P droplet that OpenMM does reorder (a
+zero-energy CustomNonbondedForce with a cutoff): forces 1.0e-6 from stock's after 1000 steps. The solute's force is
+now 25.2 us against stock's 25.3 (NoCutoff 21.1 against 23.8).
+Two measured costs shaped it, both found by interleaved A/B:
+- A runtime test for the separate charges in every position read cost whole DHFR CutoffNonPeriodic 5%, through the
+  list kernel's inlined fallback, and NoCutoff on 23,558 atoms 2%. It is a compile-time variant now (QS), instantiated
+  only in the all-pairs kernels.
+- Past 5,000 atoms the kernel reading the charge from w is the faster, so ommIn stays there.
 
 A list in an internal box is a poor shape for an evaporating droplet: hot molecules leaving keep the groups sparse
 and the list rebuilding every step. A 1,692-atom TIP3P droplet on the list was 105 us a step against stock's 49. The
 5,000-atom crossover keeps such systems on all pairs.
 
 NVE drift under omm's integrator over eight velocity seeds (solute NoCutoff, 4 ps): stock -7.6 to +22.5 kJ/mol/ps,
-omm under OpenMM's integrator -2.8 to +9.5, under omm's -1.9 to +12.8.
+omm under OpenMM's integrator -2.8 to +9.5, under omm's -1.9 to +12.8. The suite's NVE gates (nonperiodic-run, ljpme
+run, mts) bound the drift by four standard errors of the fitted slope as well as by 20 kJ/mol/ps and three times
+stock's. A fixed 20 was two standard errors on DHFR with LJPME (fluctuation ~50) and failed about one run in ten.
 
 **Triclinic boxes** (2026-11-24). OpenMM's reduced form (a along x, b in x y; |b_x|, |c_x| <= a_x/2, |c_y| <= b_y/2).
 Everything the engine lays out is in fractional coordinates now: columns are ranges of (f_x, f_y), a slot's position
