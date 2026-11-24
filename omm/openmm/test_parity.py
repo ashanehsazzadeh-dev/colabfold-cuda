@@ -53,6 +53,110 @@ if want('switching'):
     F1, E1 = state(off, 'double'); F2, E2 = state(on, 'double')
     print(f'{"":<22}      (the switch at 0.75 itself: forces {np.linalg.norm(F2 - F1) / np.linalg.norm(F1):.2e} relative, energy {E2 - E1:+.1f} kJ/mol)')
 
+def withOmm(s):
+    """s with its NonbondedForce as omm's (and that omm force)"""
+    j, nb = nbOf(s); f = omm_openmm.NonbondedForce(nb); s.addForce(f); s.removeForce(j); return s
+
+def alchemical(nb, atoms, lam=0.5):
+    """an alchemical-style region: a global 'lambda' scaling the atoms' charges and LJ (and their exceptions') off"""
+    nb.addGlobalParameter('lambda', lam)
+    for i in atoms:
+        q, sg, ep = nb.getParticleParameters(i)
+        nb.addParticleParameterOffset('lambda', i, -q, 0.0, -ep)
+    ins = set(atoms)
+    for k in range(nb.getNumExceptions()):
+        i, j, qq, sg, ep = nb.getExceptionParameters(k)
+        if i in ins or j in ins: nb.addExceptionParameterOffset('lambda', k, -qq, 0.0, -ep)
+
+def ctxOf(s, prec):
+    c = mm.Context(s, mm.VerletIntegrator(0.001), CUDA, {'Precision': prec}); c.setPositions(POS); return c
+def fe(c):
+    st = c.getState(getForces=True, getEnergy=True)
+    return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+
+if want('offsets'):
+    # global parameters and parameter offsets (OpenMM's alchemical mechanism): the first 300 atoms' charges and LJ scaled
+    # off by lambda - at its default, and after Context.setParameter (0.2, 1, 0): omm against OpenMM, each value
+    atoms = list(range(300))
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); alchemical(nb, atoms)
+    om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); alchemical(nb2, atoms); withOmm(om)
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed'); worst, msg, e0 = 0.0, [], None
+    for lam in (None, 0.2, 1.0, 0.0):
+        if lam is not None: cr.setParameter('lambda', lam); co.setParameter('lambda', lam)
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
+        worst = max(worst, rel); msg.append(f'{0.5 if lam is None else lam}: {rel:.2e} {E - Er:+.2f}')
+        if lam == 1.0: e1 = Er
+        if lam == 0.0: e0 = Er
+    del cr, co
+    report('offsets', worst < 5e-4, f'lambda -> forces rel RMS, energy diff kJ/mol: {"; ".join(msg)} (the region off against on: {e1 - e0:+.1f} kJ/mol)')
+
+if want('update'):
+    # updateParametersInContext: charges halved on 200 atoms and an exception changed in a live context - omm against
+    # OpenMM updated alike (Python: omm_openmm.updateParametersInContext with the changed NonbondedForce)
+    def change(nb):
+        for i in range(1000, 1200):
+            q, sg, ep = nb.getParticleParameters(i); nb.setParticleParameters(i, 0.5 * q, sg, ep)
+        i, j, qq, sg, ep = nb.getExceptionParameters(10); nb.setExceptionParameters(10, i, j, 0.5 * qq, sg, 2 * ep)
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6)
+    om = mm.XmlSerializer.clone(S0); _, src = nbOf(om); src = mm.XmlSerializer.clone(src); withOmm(om)
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed'); F0, E0 = fe(cr)
+    change(nb); nb.updateParametersInContext(cr); change(src); omm_openmm.updateParametersInContext(src, co)
+    Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
+    del cr, co
+    report('update', rel < 5e-4 and abs(E - Er) < 5, f'forces rel RMS {rel:.2e}, energy diff {E - Er:+.2f} kJ/mol (the update moved the energy {Er - E0:+.1f})')
+
+if want('update-graph'):
+    # the same mid-run under omm's integrator, whose graphs replay the force without calling it: 60 steps, the update,
+    # 60 more - against 60 steps from the same state in a context made with the new parameters (zero friction: the same
+    # dynamics), the control two such fresh runs
+    def change(nb):
+        for i in range(1000, 1200):
+            q, sg, ep = nb.getParticleParameters(i); nb.setParticleParameters(i, 0.5 * q, sg, 0.8 * ep)
+    def run(s, state, steps, src=None):
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'})
+        c.setState(state) if state is not None else (c.setPositions(POS), c.setVelocitiesToTemperature(300 * u.kelvin, 1))
+        integ.step(60)
+        st = c.getState(getPositions=True, getVelocities=True)
+        if src is not None: change(src); omm_openmm.updateParametersInContext(src, c); integ.step(steps)
+        x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ
+        return st, x
+    sA = mm.XmlSerializer.clone(S0); _, srcA = nbOf(sA); srcA = mm.XmlSerializer.clone(srcA); withOmm(sA)
+    st, xA = run(sA, None, 60, srcA)
+    sB = mm.XmlSerializer.clone(S0); _, nbB = nbOf(sB); change(nbB); withOmm(sB)
+    _, xB = run(sB, st, 0); _, xC = run(sB, st, 0)
+    d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
+    report('update-graph', d < 10 * max(ctl, 1e-6), f'updated after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made with the new parameters (control {ctl:.2e})')
+
+if want('offsets-graph'):
+    # Context.setParameter partway through a run under omm's integrator (its graphs dropped, direct steps first, the new
+    # values taken then): 60 steps at lambda 0.5, set to 0.2, 60 more - against 60 steps from the same state in a context
+    # made with lambda 0.2 as its default
+    def run(lam, state, set_to=None):
+        s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); alchemical(nb, list(range(300)), lam); withOmm(s)
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'})
+        c.setState(state) if state is not None else (c.setPositions(POS), c.setVelocitiesToTemperature(300 * u.kelvin, 1))
+        if set_to is not None: integ.step(60); st = c.getState(getPositions=True, getVelocities=True); c.setParameter('lambda', set_to)
+        else: st = None
+        integ.step(60); x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ
+        return st, x
+    st, xA = run(0.5, None, 0.2)
+    _, xB = run(0.2, st); _, xC = run(0.2, st)
+    d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
+    report('offsets-graph', d < 10 * max(ctl, 1e-6), f'lambda set after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made at that lambda (control {ctl:.2e})')
+
+if want('reference'):
+    # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and
+    # the switch included: against stock on the same platform, after a setParameter
+    REF = mm.Platform.getPlatformByName('Reference')
+    def mk(omm):
+        s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); nb.setUseSwitchingFunction(True); nb.setSwitchingDistance(0.8); alchemical(nb, list(range(300)))
+        return withOmm(s) if omm else s
+    es = []
+    for omm in (False, True):
+        c = mm.Context(mk(omm), mm.VerletIntegrator(0.001), REF); c.setPositions(POS); c.setParameter('lambda', 0.2)
+        es.append(c.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); del c
+    report('reference', abs(es[1] - es[0]) < 1e-6 * abs(es[0]), f'Reference platform, switch and offsets at lambda 0.2: {es[1]:.4f} against stock {es[0]:.4f}')
+
 if want('serialize'):
     # a switched omm force through XML and back: the same forces
     om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); nb2.setUseSwitchingFunction(True); nb2.setSwitchingDistance(0.8)

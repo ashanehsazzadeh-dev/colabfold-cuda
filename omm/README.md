@@ -63,7 +63,11 @@ beside):
 
 Below 1e-4 it is refused (omm's float mesh bottoms out near 7e-5); so are a separate reciprocal-space force group and
 no direct space. OpenMM's LJ switching function is taken as OpenMM computes it (and its dispersion correction through
-the switch). `openmm/test_parity.py` holds each NonbondedForce setting omm takes to stock OpenMM's PME in double.
+the switch). So are global parameters and parameter offsets (alchemical regions: Context.setParameter between steps,
+under omm's integrator too), with OpenMM's own rule for the dispersion correction - kept at the parameters the context
+was made with through setParameter, recomputed on an update - and NonbondedForce's updateParametersInContext: in
+Python, change the NonbondedForce omm's was made from and call `omm_openmm.updateParametersInContext(force, context)`.
+`openmm/test_parity.py` holds each NonbondedForce setting omm takes to stock OpenMM's PME in double.
 
 ## omm-md
 

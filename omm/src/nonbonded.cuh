@@ -56,6 +56,12 @@ __global__ void recordImages(int nslots, const int* slotAtom, const float4* posq
     img[s] = make_int4((int)floorf(p.x * PC.invL[0]), (int)floorf(p.y * PC.invL[1]), (int)floorf(p.z * PC.invL[2]), 0);
     ref[a] = p;
 }
+// new LJ parameters into the slots' copy (placeSlots' at a rebuild), its sign - the overflow path's mark - kept
+__global__ void slotLJ(int n, const int* inv, const float2* lj, float2* slj) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
+    float2* p = slj + inv[a]; const float2 v = lj[a];
+    p->x = __uint_as_float(__float_as_uint(v.x) | (__float_as_uint(p->x) & 0x80000000u)); p->y = v.y;
+}
 // the largest squared displacement since the rebuild, over a bound: a flag (the list is no longer good)
 __global__ void displacementCheck(int n, const float4* posq, const float4* ref, float limit2, int* flag) {
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
@@ -116,7 +122,7 @@ struct Nonbonded {
     void allocLists() { if (list) { CK(cudaFree(list)); CK(cudaFree(lexcl)); } const size_t m = prm.sorted ? 1 : (size_t)maxGroups * lcap; CK(cudaMalloc(&list, m * 4)); CK(cudaMalloc(&lexcl, m * sizeof(Mask))); }
     float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr; float4* brec = nullptr;   // a half skin an atom; by slot; the slots' build records (groupBoxes)
-    double box[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0;
+    double box[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0, chi0 = 0;
     // device
     float2* lj = nullptr; float4* eprm = nullptr; int *ei = nullptr, *ej = nullptr, *exStart = nullptr, *exList = nullptr;
     int *idx = nullptr, *order = nullptr, *inv = nullptr;
@@ -288,9 +294,7 @@ struct Nonbonded {
             CK(cudaMalloc(&dQuad, 2 * nquad * sizeof(double))); CK(cudaMemcpy(dQuad, qa.data(), nquad * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dQuad + nquad, qx.data(), nquad * 8, cudaMemcpyHostToDevice));
             CK(cudaMalloc(&dW1, (size_t)(nm[0] + nm[1] + nm[2]) * sizeof(double)));
         }
-        double qs = 0, q2 = 0; for (double v : hs.q) { qs += v; q2 += v * v; }
-        qsum = qs;
-        eSelf = -138.935456 * S.chi(0) / rc * q2;
+        chi0 = S.chi(0); chargeTotals(hs.q);
         CK(cudaMalloc(&grid, ngrid * 4)); CK(cudaMalloc(&G, nspec * 4)); CK(cudaMalloc(&spec, nspec * sizeof(cufftComplex)));
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
         {
@@ -365,8 +369,31 @@ struct Nonbonded {
         CK(cudaGetLastError());
         eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
     }
+    // what follows the charges: their sum (the neutralising background's energy, setBox) and the self energy
+    void chargeTotals(const std::vector<double>& q) {
+        double qs = 0, q2 = 0; for (double v : q) { qs += v; q2 += v * v; }
+        qsum = qs; eSelf = -138.935456 * chi0 / rc * q2;
+    }
+    // new parameters for the same atoms and exceptions (a NonbondedForce's offsets at new global values, or its parameters
+    // updated in a context): the LJ and exception parameters on st, and into the slots now (a captured graph's next
+    // replay reads them: nothing has to be rebuilt), the charge totals; the charges themselves are the caller's (posq's w)
+    void setParameters(const std::vector<double>& q, const std::vector<double>& sig, const std::vector<double>& eps,
+                       const std::vector<double>& eqq, const std::vector<double>& esig, const std::vector<double>& eeps, cudaStream_t st) {
+        hostLJ.resize(n); hostE.resize(nexc);
+        for (int i = 0; i < n; i++) hostLJ[i] = make_float2(0.5 * sig[i], std::sqrt(24 * eps[i]));
+        for (int e = 0; e < nexc; e++) hostE[e] = make_float4(eqq[e], esig[e], eeps[e], 0);
+        CK(cudaMemcpyAsync(lj, hostLJ.data(), n * sizeof(float2), cudaMemcpyHostToDevice, st));
+        if (nexc) CK(cudaMemcpyAsync(eprm, hostE.data(), nexc * sizeof(float4), cudaMemcpyHostToDevice, st));
+        if (!sorted && listBuilt) slotLJ<<<(n + 255) / 256, 256, 0, st>>>(n, inv, lj, slj);   // (the sorted layout copies them every step)
+        CK(cudaStreamSynchronize(st)); CK(cudaGetLastError());   // (from host buffers the next call refills)
+        chargeTotals(q);
+        eBg = -138.935456 * qsum * qsum / (2 * box[0] * box[1] * box[2]) * 2 * M_PI * rc * rc * splitP->x2();
+    }
+    std::vector<float2> hostLJ; std::vector<float4> hostE;
+    bool listBuilt = false;
     void rebuild(const float4* posq, cudaStream_t st) {
         if (sorted) { sortStep(posq, st); return; }
+        listBuilt = true;
         CK(cudaMemsetAsync(colCount, 0, ncols * 4, st)); CK(cudaMemsetAsync(slotAtom, 0xff, maxSlots * 4, st));
         CK(cudaMemsetAsync(spos, 0, maxSlots * sizeof(float4), st)); CK(cudaMemsetAsync(slj, 0, maxSlots * sizeof(float2), st));
         columnKeys<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ncx, ncy, colwx, colwy, ckey, idx, colCount);

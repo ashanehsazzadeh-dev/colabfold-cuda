@@ -20,6 +20,18 @@ public:
     // the parameters (as NonbondedForce holds them)
     double cutoff = 1.0, ewaldTolerance = 5e-4; bool dispersionCorrection = true; int method = OpenMM::NonbondedForce::PME;
     bool useSwitching = false; double switchingDistance = -1;   // (OpenMM's LJ switching function)
+    // OpenMM's global parameters and parameter offsets (a particle's or exception's parameters plus value times scale)
+    struct Offset { int param, index; double q, sig, eps; };
+    std::vector<std::string> globalNames; std::vector<double> globalDefaults;
+    std::vector<Offset> particleOffsets, exceptionOffsets;
+    // the parameters changed in this force (q, sig, eps, the exceptions' - the same atoms and exception pairs) into a
+    // context it is in, as NonbondedForce::updateParametersInContext
+    void updateParametersInContext(OpenMM::Context& context);
+    // the same from the NonbondedForce this one stands in for, changed (Python: omm_openmm.updateParametersInContext)
+    static void updateFromNonbondedForce(const OpenMM::NonbondedForce& changed, OpenMM::Context& context);
+private:
+    void updateContextsForce(OpenMM::Context& context) const;   // (this force's values into the context's omm force)
+public:
     std::vector<double> q, sig, eps;
     std::vector<int> ei, ej; std::vector<double> eqq, esig, eeps;
 protected:

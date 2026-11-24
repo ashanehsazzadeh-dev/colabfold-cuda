@@ -295,7 +295,7 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
     Vec3 bx[3]; context.getPeriodicBoxVectors(bx[0], bx[1], bx[2]);
     if (bx[0] != seenBox[0] || bx[1] != seenBox[1] || bx[2] != seenBox[2]) { warm = 0; if (!boxInGraphs) dropGraphs(); }
     if (integ.positionsChanged) warm = 0;
-    if (integ.parametersChanged) dropGraphs();
+    if (integ.parametersChanged) { dropGraphs(); warm = 0; }   // (direct steps first: a force takes new values on a step it is called on)
     integ.positionsChanged = integ.parametersChanged = false;
     { const long long t = context.getStepCount(); CK(cudaMemcpyAsync(ctxStep, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
     while (steps > 0) {

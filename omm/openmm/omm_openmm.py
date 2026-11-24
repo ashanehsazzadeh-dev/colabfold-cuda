@@ -5,8 +5,9 @@
     i, nb = next((i, f) for i, f in enumerate(system.getForces()) if isinstance(f, openmm.NonbondedForce))
     system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 
-The NonbondedForce (PME, a rectangular box, no switching function) is replaced by omm's ESP electrostatics with the
-same LJ and exceptions. Integrators, constraints, barostats and the other forces are OpenMM's own. skin, skin_h (nm) and
+The NonbondedForce (PME or Ewald, a rectangular box; its switching function, global parameters and offsets, Ewald error
+tolerance down to 1e-4 taken as OpenMM takes them) is replaced by omm's ESP electrostatics with the same LJ and
+exceptions; omm_openmm.updateParametersInContext(nonbondedForce, context) after changing that NonbondedForce. Integrators, constraints, barostats and the other forces are OpenMM's own. skin, skin_h (nm) and
 overflow (atoms) tune omm's pair list; left out, they are chosen from the system's size. One such force per process.
 """
 import os, re
@@ -34,6 +35,17 @@ def NonbondedForce(force, skin=None, skin_h=None, overflow=None):
              f' ommOverflow="{-1 if overflow is None else int(overflow)}"')
     head = head.replace('type="OmmNonbondedForce"', 'type="OmmNonbondedForce"' + extra, 1)
     return openmm.XmlSerializer.deserialize(head)
+
+def updateParametersInContext(force, context):
+    """after changing `force` - the openmm.NonbondedForce an omm force in `context` was made from (its particles' and
+    exceptions' parameters, its offsets' scales) - the new values into the context, as NonbondedForce's own
+    updateParametersInContext (the same particles, exception pairs and offsets' targets)"""
+    import ctypes
+    load()
+    lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
+    err = ctypes.create_string_buffer(1024)
+    if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err)):
+        raise openmm.OpenMMException(err.value.decode())
 
 def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5):
     """omm's LangevinMiddle integrator: OpenMM's scheme, its update fused into one kernel a constraint cluster (waters,

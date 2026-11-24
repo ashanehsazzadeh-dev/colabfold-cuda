@@ -645,3 +645,20 @@ layout's (shortrange.cuh's ljSwitch: fr S - E S' / r); the dispersion correction
 switched at 0.75 and 0.85 nm, with and without the correction: forces 3.12e-4 and energy +0.59 kJ/mol from OpenMM's
 PME in double - the default's numbers exactly, where the switch itself moves the energy 19 kJ/mol. Off, the branch costs
 nothing measurable (1501 ns/day). openmm/test_parity.py: setting by setting against stock OpenMM.
+
+**Global parameters, parameter offsets, updateParametersInContext** (2026-11-24): OpenMM's alchemical mechanism - a
+particle's charge, sigma and epsilon (and an exception's) plus a context parameter times a scale - taken as OpenMM
+takes it: at a new value the effective parameters go to the device (the charges, the LJ - and into the slots' copy at
+once, so a captured graph's next replay reads them; omm's integrator takes direct steps after setParameter anyway, so
+the force sees the change on a step it is called on), with the self and background energies. The dispersion correction
+follows OpenMM's rule, which this measured: through setParameter OpenMM keeps the one computed at the context's
+creation (its offsets at their defaults: from 0.2 to 1.0 on DHFR's 300-atom region the energy sits 78.7 kJ/mol off a
+fresh context's - exactly disp(0.2) - disp(1.0)), and updateParametersInContext recomputes it. omm did the physical
+thing first and differed from stock by that; it does OpenMM's now. updateParametersInContext the same way, applied at
+once (a run of graphs reads the device); from Python through a C entry point taking the changed NonbondedForce and the
+Context as SWIG pointers (omm_openmm.updateParametersInContext - there is no Python class for omm's force). Held: an
+update before the first evaluation (the engine's setup read the context's copy of the force and lost it - the
+parameters are held from initialize now). test_parity.py: lambda 0.5 / 0.2 / 1 / 0 against stock at 3.1e-4 and +0.6
+kJ/mol each; an update 3.1e-4 and +0.62 (it moved the energy 3646); a setParameter and an update partway through a run
+under omm's integrator 2.5e-7 nm from a context made with the new values (control 2.3e-7); the Reference platform's
+delegate exact.
