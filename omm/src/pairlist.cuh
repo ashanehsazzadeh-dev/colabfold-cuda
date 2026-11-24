@@ -42,7 +42,8 @@ constexpr int LCAP = 1536;        // list entries a group at least (the room is 
                                   // a fold past it fails loudly)
 constexpr int EXG = 16;           // (group, mask) pairs of exception partners a slot holds (slotExclusions)
 
-// column key: column id in the high 12 bits, z quantised in the low 20 (one 32-bit radix sort: half the passes of 64)
+// column key: column id in the high 16 bits (65536 columns: a box ~115 nm square at 0.45 nm), z quantised in the low 16
+// (L/65536: it orders a column's atoms, and finds its gaps - layoutColumns - to picometres)
 __global__ void columnKeys(int n, const float4* pos, int ncx, int ncy, float colwx, float colwy, unsigned* key, int* idx, int* colCount) {
     colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
@@ -50,8 +51,8 @@ __global__ void columnKeys(int n, const float4* pos, int ncx, int ncy, float col
     float3 f = fractional(p.x, p.y, p.z); f.x -= floorf(f.x); f.y -= floorf(f.y); f.z -= floorf(f.z);
     int cx = min(ncx - 1, max(0, (int)(f.x * ncx))), cy = min(ncy - 1, max(0, (int)(f.y * ncy)));
     int col = cx * ncy + cy;
-    unsigned zq = min(1048575u, (unsigned)(f.z * 1048576.f));
-    key[i] = ((unsigned)col << 20) | zq; idx[i] = i;
+    unsigned zq = min(65535u, (unsigned)(f.z * 65536.f));
+    key[i] = ((unsigned)col << 16) | zq; idx[i] = i;
     atomicAdd(&colCount[col], 1);
 }
 // the slot order without a radix sort: atoms counted into columns (columnKeys), scattered by column (an atomic cursor a
@@ -59,11 +60,11 @@ __global__ void columnKeys(int n, const float4* pos, int ncx, int ncy, float col
 // was 4 passes of ~14 us on 23,558 keys.
 __global__ void scatterByColumn(int n, const unsigned* key, const int* colStart, int* cursor, unsigned* bkey, int* border) {
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
-    unsigned k = key[i]; int col = (int)(k >> 20);
+    unsigned k = key[i]; int col = (int)(k >> 16);
     int at = colStart[col] + atomicAdd(&cursor[col], 1);
     bkey[at] = k; border[at] = i;
 }
-constexpr int COLMAX = 1024;
+constexpr int COLMAX = 2048;   // (a column's atoms, sorted in shared memory: 16 KB)
 __global__ void sortColumns(const int* colStart, const int* colCount, const unsigned* bkey, const int* border, unsigned* skey, int* order, int* overflow) {
     __shared__ unsigned k[COLMAX]; __shared__ int o[COLMAX];
     const int col = blockIdx.x, s0 = colStart[col], m = colCount[col];
@@ -83,11 +84,11 @@ __global__ void sortColumns(const int* colStart, const int* colCount, const unsi
 // slotOff[s], each sorted atom's slot in its column, and padded[col], the column's slots (a multiple of GS).
 constexpr float ZGAP = 0.6f, ZSPAN = 1.5f;
 __global__ void layoutColumns(int ncols, const int* colStart, const int* count, const unsigned* skey, float zscale, int* padded, int* slotOff) {
-    zscale = PC.L[2] * (1.f / 1048576.f);   // (the argument is the box's at capture)
+    zscale = PC.L[2] * (1.f / 65536.f);   // (the argument is the box's at capture)
     int col = blockIdx.x * blockDim.x + threadIdx.x; if (col >= ncols) return;
     int off = 0, k = 0; float z0 = 0.f, zp = 0.f;
     for (int s = colStart[col], e = s + count[col]; s < e; s++) {
-        const float z = (skey[s] & 0xFFFFFu) * zscale;
+        const float z = (skey[s] & 0xFFFFu) * zscale;
         if (k == GS) k = 0;
         else if (k > 0 && (z - zp > ZGAP || z - z0 > ZSPAN)) { off += GS - k; k = 0; }
         if (k == 0) z0 = z;
@@ -104,7 +105,7 @@ __global__ void columnEnds(int ncols, const int* start, const int* padded, int* 
 __global__ void placeSlots(int n, const unsigned* skey, const int* order, const int* slotOff, const int* colPadStart, int maxSlots,
                            const float4* pos, const float2* lj, float4* spos, float2* slj, int* inv, int* slotAtom) {
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= n) return;
-    int col = (int)(skey[s] >> 20), slot = colPadStart[col] + slotOff[s];
+    int col = (int)(skey[s] >> 16), slot = colPadStart[col] + slotOff[s];
     if (slot >= maxSlots) return;     // columnEnds raised the overflow
     int i = order[s]; float4 p = pos[i];
     const float3 f = fractional(p.x, p.y, p.z), t = lattice(floorf(f.x), floorf(f.y), floorf(f.z));   // (into the cell)
@@ -198,14 +199,16 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     // y and z too)
     const float rfx = (reach + slack) * PC.gfx + h.x * PC.invL[0] + h.y * fabsf(PC.m10) + h.z * fabsf(PC.m20), rfy = (reach + slack) * PC.gfy + h.y * PC.invL[1] + h.z * fabsf(PC.m21);
     int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;   // columns either side worth visiting
-    mx = min(mx, (ncx - 1) / 2); my = min(my, (ncy - 1) / 2);
     float3 fc = fractional(c.x, c.y, c.z); fc.x -= floorf(fc.x); fc.y -= floorf(fc.y);
     int ccx = min(ncx - 1, max(0, (int)(fc.x * ncx))), ccy = min(ncy - 1, max(0, (int)(fc.y * ncy)));
     // phase 1, a lane a neighbouring column: its groups run in z order (slots are z-sorted in a column at the re-sort,
     // and groups are 8 consecutive slots), so the groups whose z can reach this box are one or two runs - found by binary
     // search on the group centres (padded by the largest half-extent and the drift) - and only those are box-tested.
     // (A warp walking 81 columns one by one, testing every group of each, was most of the build.)
-    const int sidey = 2 * my + 1, ncand = (2 * mx + 1) * sidey;
+    // (each column once: a reach spanning the box takes all of them - a small box's; capping the reach at (n - 1) / 2
+    // columns a side left an even count's opposite column unvisited, a 2 nm box's pairs one column apart across it)
+    const int sidex = min(2 * mx + 1, ncx), sidey = min(2 * my + 1, ncy), ncand = sidex * sidey;
+    const int x0 = 2 * mx + 1 >= ncx ? 0 : ccx - mx, y0 = 2 * my + 1 >= ncy ? 0 : ccy - my;
     // a group within reach now has its centre within reach + both half-heights of ours, and its centre at the re-sort
     // within that plus its drift since (sortZ is the re-sort's: monotonic along the column, unlike the centres now)
     const float zreach = reach + h.z + __uint_as_float(*maxHz) + slack;
@@ -213,7 +216,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         int ci = c0 + l, found = 0, qs[2] = {0, 0}, qe[2] = {0, 0};
         int col = -1;
         if (ci < ncand) {
-            int cx = ccx + ci / sidey - mx, cy = ccy + ci % sidey - my;
+            int cx = x0 + ci / sidey, cy = y0 + ci % sidey;
             cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
             bool near;
             if (!PC.tric) {   // (a rectangular box: the column against the box as a circle in x y)
@@ -385,17 +388,20 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
     const int e0 = exStart[i], e1 = exStart[i + 1];
     const float slack = __uint_as_float(*driftBits), rc = PC.rc;
     const float rfx = (rc + slack) * PC.gfx, rfy = (rc + slack) * PC.gfy;
-    const int mx = min((int)ceilf(rfx * ncx) + 1, (ncx - 1) / 2), my = min((int)ceilf(rfy * ncy) + 1, (ncy - 1) / 2);
+    const int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;
     float3 fc = fractional(c.x, c.y, c.z); fc.x -= floorf(fc.x); fc.y -= floorf(fc.y);
     const int ccx = min(ncx - 1, max(0, (int)(fc.x * ncx))), ccy = min(ncy - 1, max(0, (int)(fc.y * ncy)));
-    const int sidey = 2 * my + 1, ncand = (2 * mx + 1) * sidey;
+    // (each column once: a reach spanning the box takes all of them - a small box's; capping the reach at (n - 1) / 2
+    // columns a side left an even count's opposite column unvisited, a 2 nm box's pairs one column apart across it)
+    const int sidex = min(2 * mx + 1, ncx), sidey = min(2 * my + 1, ncy), ncand = sidex * sidey;
+    const int x0 = 2 * mx + 1 >= ncx ? 0 : ccx - mx, y0 = 2 * my + 1 >= ncy ? 0 : ccy - my;
     const float zreach = rc + __uint_as_float(*maxHz) + slack;
     float fx = 0.f, fy = 0.f, fz = 0.f;
     for (int c0 = 0; c0 < ncand; c0 += 32) {
         const int ci = c0 + l;
         int q0 = 0, q1 = 0, r0 = 0, r1 = 0;
         if (ci < ncand) {
-            int cx = ccx + ci / sidey - mx, cy = ccy + ci % sidey - my;
+            int cx = x0 + ci / sidey, cy = y0 + ci % sidey;
             cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
             bool near;
             if (!PC.tric) {

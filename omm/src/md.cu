@@ -26,7 +26,7 @@
 
 using namespace omm;
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     std::string sys_path; NonbondedParams prm;
     bool autoSkin = true, autoCap = true;   // chosen by timing unless given: the skins (--skin, --skin-h), the overflow cap (--overflow)
     int ovCap = 0;
@@ -386,4 +386,8 @@ int main(int argc, char** argv) {
     printf("%lld steps in %.2f s: %.1f us a step, %.1f ns/day; the list rebuilt %llu times (every %.1f steps)\n",
            timed, wall, wall / timed * 1e6, timed * dt * 1e-3 * 86400 / wall, hr, (double)done / std::max(1ull, hr));
     return 0;
+}
+
+int main(int argc, char** argv) {   // (the engine's errors are exceptions: stop with the message)
+    try { return run(argc, argv); } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
 }

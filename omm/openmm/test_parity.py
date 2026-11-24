@@ -429,6 +429,50 @@ if want('pme-parameters'):
     except Exception as ex: refused = str(ex)
     report('pme-parameters past', 'good to ~1e-4 at best' in refused, f'refused: {refused[:140]}')
 
+def tiled(nx, ny, nz):
+    """the system's NonbondedForce tiled nx x ny x nz box lengths (a rectangular box), the rest of the System dropped"""
+    bv = [v.value_in_unit(u.nanometer) for v in S0.getDefaultPeriodicBoxVectors()]; L = [bv[0][0], bv[1][1], bv[2][2]]
+    _, nb0 = nbOf(S0); n0 = S0.getNumParticles(); X = np.array(POS.value_in_unit(u.nanometer))
+    s = mm.System(); s.setDefaultPeriodicBoxVectors(mm.Vec3(nx * L[0], 0, 0), mm.Vec3(0, ny * L[1], 0), mm.Vec3(0, 0, nz * L[2]))
+    nb = mm.NonbondedForce(); nb.setNonbondedMethod(nb0.getNonbondedMethod()); nb.setCutoffDistance(nb0.getCutoffDistance()); nb.setUseDispersionCorrection(False)
+    P = []; prm = [nb0.getParticleParameters(i) for i in range(n0)]; exc = [nb0.getExceptionParameters(k) for k in range(nb0.getNumExceptions())]
+    for t, (i, j, k) in enumerate((i, j, k) for i in range(nx) for j in range(ny) for k in range(nz)):
+        for a in range(n0): s.addParticle(S0.getParticleMass(a)); nb.addParticle(*prm[a])
+        for e in exc: nb.addException(e[0] + t * n0, e[1] + t * n0, *e[2:])
+        P.append(X + np.array([i * L[0], j * L[1], k * L[2]]))
+    s.addForce(nb); return s, np.concatenate(P) * u.nanometer
+
+if want('sizes'):
+    # boxes at omm's old limits, which stock takes: a box 2.0 nm across at a 0.9 nm cutoff (omm's list wanted twice the
+    # cutoff and skin; the skins are cut to fit now), and DHFR tiled 62 nm tall (a column held 1024 atoms at most) and
+    # 37 nm square, 850k atoms (4096 columns at most)
+    import openmm.app as app
+    ff = app.ForceField('amber14-all.xml', 'amber14/tip3p.xml'); m = app.Modeller(app.Topology(), [])
+    m.addSolvent(ff, boxSize=mm.Vec3(2.0, 2.0, 2.0) * u.nanometer)
+    W = ff.createSystem(m.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds)
+    compare('sizes small box', lambda nb: None, base=W, pos=m.positions)
+    s = withOmm(mm.XmlSerializer.clone(W)); integ = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=1)
+    c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(m.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 200); integ.step(2000)
+    T = (2 * c.getState(getEnergy=True).getKineticEnergy() / (s.getNumParticles() * 3 - s.getNumConstraints() - 3) / (u.MOLAR_GAS_CONSTANT_R)).value_in_unit(u.kelvin); del c, integ
+    report('sizes small box run', 250 < T < 350, f"omm's integrator, 2000 steps in the 2.0 nm box: temperature {T:.0f} K")
+    for dims, tol in (((1, 1, 10), 1e-5), ((6, 6, 1), 3e-5)):
+        Tsys, TP = tiled(*dims)
+        ref = mm.XmlSerializer.clone(Tsys); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(tol); Fr, Er = state(ref, 'double', TP)
+        om = withOmm(mm.XmlSerializer.clone(Tsys)); F, E = state(om, 'mixed', TP)
+        rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
+        report(f'sizes tiled {"x".join(map(str, dims))}', rel < 5e-4, f'{Tsys.getNumParticles()} atoms: forces rel RMS {rel:.2e} against stock at {tol:g}, energy diff {E - Er:+.1f} of {Er:.0f}')
+
+if want('errors'):
+    # the engine's errors reach Python as OpenMM's exceptions, and the process goes on: the box squeezed under twice the
+    # cutoff between steps (stock refuses it too)
+    s = withOmm(mm.XmlSerializer.clone(S0)); integ = mm.VerletIntegrator(0.001); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(POS)
+    c.getState(getForces=True); bv = S0.getDefaultPeriodicBoxVectors()
+    c.setPeriodicBoxVectors(bv[0] * 0.28, bv[1], bv[2])
+    try: c.getState(getForces=True); msg = ''
+    except Exception as ex: msg = str(ex)
+    del c, integ
+    report('errors', 'box' in msg, f'raised: {msg[:120]}')
+
 if want('reference'):
     # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and
     # the switch included: against stock on the same platform, after a setParameter

@@ -23,10 +23,18 @@ constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
 #include <cmath>
 #include <functional>
 #include <cstdio>
+#include <cstdarg>
+#include <stdexcept>
 
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); exit(1); } } while (0)
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) omm::fail("%s:%d %s: %s", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); } while (0)
 
 namespace omm {
+
+// the engine's errors (a limit passed, a CUDA call failed) as exceptions: the OpenMM plugin hands them on as OpenMM's,
+// omm-md stops with the message
+[[noreturn]] inline void fail(const char* fmt, ...) {
+    char b[1024]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a); throw std::runtime_error(b);
+}
 
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
@@ -277,16 +285,16 @@ struct Nonbonded {
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
         for (int k = 0; k < 3; k++) { box[k] = hs.box[k]; off[k] = hs.boxOff[k]; }   // (OpenMM's reduced form: a along x, b in x y)
-        if (p.sorted && triclinic()) { fprintf(stderr, "omm: the sorted layout takes a rectangular box\n"); exit(1); }
+        if (p.sorted && triclinic()) { omm::fail("omm: the sorted layout takes a rectangular box"); }
 
-        if (p.P != 5 && p.P != 6) { fprintf(stderr, "omm: the window takes 5 or 6 points, not %d\n", p.P); exit(1); }
+        if (p.P != 5 && p.P != 6) { omm::fail("omm: the window takes 5 or 6 points, not %d", p.P); }
         Prolate S(p.c, 48, p.degree);
         auto pg = S.pg();
-        if ((int)pg.size() != NPG) { fprintf(stderr, "omm: --degree must be %d (the kernels' NPG - 1)\n", NPG - 1); exit(1); }
+        if ((int)pg.size() != NPG) { omm::fail("omm: --degree must be %d (the kernels' NPG - 1)", NPG - 1); }
         PairConsts pc{};
         pc.rc = rc; pc.rc2 = rc * rc; pc.inv_rc = 1 / rc; pc.two_inv_rc3 = 2 / (rc * rc * rc); pc.k_coul = 138.935456f;
         if (p.switchDist >= 0) {
-            if (p.switchDist >= rc) { fprintf(stderr, "omm: the switching distance %.4f nm is not under the cutoff %.4f\n", p.switchDist, rc); exit(1); }
+            if (p.switchDist >= rc) { omm::fail("omm: the switching distance %.4f nm is not under the cutoff %.4f", p.switchDist, rc); }
             pc.swOn = 1; pc.rsw = (float)p.switchDist; pc.invSw = (float)(1 / (rc - p.switchDist));
         }
         for (int k = 0; k < 3; k++) { pc.L[k] = hs.box[k]; pc.invL[k] = 1 / hs.box[k]; }
@@ -319,7 +327,7 @@ struct Nonbonded {
           for (int e = 0; e < nexc; e++) { exL[fill[hs.ei[e]]++] = hs.ej[e]; exL[fill[hs.ej[e]]++] = hs.ei[e]; } }
         auto up = [this](auto*& d, const auto& v) { CK(dmalloc(&d, v.size() * sizeof(v[0]))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice)); };
         up(lj, hlj); up(eprm, heprm); up(ei, hs.ei); up(ej, hs.ej); up(exStart, exS); up(exList, exL);
-        if (p.ljpme) { if (p.sorted || p.allPairs || p.internalBox) { fprintf(stderr, "omm: LJPME takes the periodic pair list\n"); exit(1); } c6Totals(hs.sig, hs.eps); up(c6, hostC6); }
+        if (p.ljpme) { if (p.sorted || p.allPairs || p.internalBox) { omm::fail("omm: LJPME takes the periodic pair list"); } c6Totals(hs.sig, hs.eps); up(c6, hostC6); }
         if (p.allPairs) {   // a slot an atom, in system order, at its own position (no image): the exception kernel and the
                             // step's gather work unchanged; the pairs are allPairForces'
             maxSlots = n; T = (n + 31) / 32;
@@ -335,11 +343,21 @@ struct Nonbonded {
             return;
         }
 
-        ncx = std::max(1, (int)(box[0] / p.colw)); ncy = std::max(1, (int)(box[1] / p.colw)); colwx = box[0] / ncx; colwy = box[1] / ncy;
-        ncols = ncx * ncy;
+        // the columns: p.colw wide - wider if a box is past the sort key's 65536 columns, narrower if its fullest column at
+        // the start holds over half what a column's sort takes (COLMAX: a box ~100 nm tall at 0.45 nm)
+        { double cw = p.colw;
+          auto layoutOf = [&](double w) { ncx = std::max(1, (int)(box[0] / w)); ncy = std::max(1, (int)(box[1] / w)); colwx = box[0] / ncx; colwy = box[1] / ncy; ncols = ncx * ncy; };
+          layoutOf(cw); while (ncols > 65536) { cw *= 1.05; layoutOf(cw); }
+          for (int it = 0;; it++) {
+              std::vector<std::vector<float>> cz; earlySlots(hs.pos, &cz); size_t most = 0; for (auto& v : cz) most = std::max(most, v.size());
+              if (most <= COLMAX / 2) break;
+              layoutOf(cw * 0.9);
+              if (ncols > 65536 || it > 60) omm::fail("omm: the box is too tall for its columns (%zu atoms in one at %.3f nm wide, past %d; narrower ones would be past 65536)", most, cw, COLMAX / 2);
+              cw *= 0.9;
+          } }
         CK(dmalloc(&halfSkin, n * 4));
         setSkins(hs, p.skin, p.skinH);
-        if (ncols > 4096) { fprintf(stderr, "omm: %d columns, past the sort key's 12 bits\n", ncols); exit(1); }
+        if (ncols > 65536) omm::fail("omm: %d columns, past the sort key's 16 bits", ncols);
         {   // the slots: every column padded to whole groups, and room for groups closed early at gaps (layoutColumns) - twice
             // what the starting positions need, and 8 groups more (the per-group grids are sized from it: n / 32 spare, or 64 groups, was 2-3 us
             // of DHFR's 100)
@@ -348,9 +366,9 @@ struct Nonbonded {
             if (p.sorted) {   // a column's cap: its fullest at the start, a quarter more and 32, in whole groups
                 size_t most = 0; for (auto& v : cz) most = std::max(most, v.size());
                 cap = ((int)(1.25 * most) + 32 + 31) / 32 * 32;
-                if (cap > SCAPP) { fprintf(stderr, "omm: a column holds %zu atoms at the start; the sorted layout takes columns of at most %d (narrower columns: --col)\n", most, SCAPP * 4 / 5 - 32); exit(1); }
+                if (cap > SCAPP) { omm::fail("omm: a column holds %zu atoms at the start; the sorted layout takes columns of at most %d (narrower columns: --col)", most, SCAPP * 4 / 5 - 32); }
                 maxSlots = ncols * cap; maxGroups = maxSlots / GS;
-                if (maxSlots >= (1 << 24)) { fprintf(stderr, "omm: the sorted layout takes at most 2^24 slots (%d)\n", maxSlots); exit(1); }
+                if (maxSlots >= (1 << 24)) { omm::fail("omm: the sorted layout takes at most 2^24 slots (%d)", maxSlots); }
             }
         }
         CK(dmalloc(&idx, n * 4)); CK(dmalloc(&order, n * 4)); CK(dmalloc(&inv, n * 4));
@@ -373,13 +391,13 @@ struct Nonbonded {
         if (p.sorted) {
             sorted = true;
             Rcol = (int)std::ceil(rc / std::min(colwx, colwy)) + 1;
-            if (ncx < 2 * Rcol + 1 || ncy < 2 * Rcol + 1) { fprintf(stderr, "omm: the sorted layout needs at least %d columns a side (%d x %d)\n", 2 * Rcol + 1, ncx, ncy); exit(1); }
-            if (box[2] < 2 * rc + 1.0) { fprintf(stderr, "omm: the sorted layout needs the box at least 2 x cutoff + 1 nm tall\n"); exit(1); }
+            if (ncx < 2 * Rcol + 1 || ncy < 2 * Rcol + 1) { omm::fail("omm: the sorted layout needs at least %d columns a side (%d x %d)", 2 * Rcol + 1, ncx, ncy); }
+            if (box[2] < 2 * rc + 1.0) { omm::fail("omm: the sorted layout needs the box at least 2 x cutoff + 1 nm tall"); }
             // the exclusion masks: bit d - 1 of exm[a] for the exception (a, a + d)
             std::vector<unsigned long long> hm(n, 0ull);
             for (int e = 0; e < nexc; e++) {
                 const int a = std::min(hs.ei[e], hs.ej[e]), d = std::abs(hs.ei[e] - hs.ej[e]);
-                if (d < 1 || d > 64) { fprintf(stderr, "omm: the sorted layout takes exceptions within 64 atoms in index; atoms %d and %d are %d apart\n", hs.ei[e], hs.ej[e], d); exit(1); }
+                if (d < 1 || d > 64) { omm::fail("omm: the sorted layout takes exceptions within 64 atoms in index; atoms %d and %d are %d apart", hs.ei[e], hs.ej[e], d); }
                 hm[a] |= 1ull << (d - 1);
             }
             up(exm, hm);
@@ -438,7 +456,7 @@ struct Nonbonded {
         chi0 = S.chi(0); chargeTotals(hs.q);
         CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, nspec * 4)); CK(dmalloc(&spec, nspec * sizeof(cufftComplex)));
         if (p.ljpme) { CK(dmalloc(&grid6, ngrid * 4)); CK(dmalloc(&G6, nspec * 4)); CK(dmalloc(&spec6, nspec * sizeof(cufftComplex))); }
-        if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
+        if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { omm::fail("omm: cuFFT plan"); }
         } else { chi0 = 0; chargeTotals(hs.q); }
         {
             int dev = 0, sms = 0, o1 = 0, o2 = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
@@ -453,7 +471,7 @@ struct Nonbonded {
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
         tileW = tileAcross(p.P);
         tileBytes = (size_t)tileW * tileW * (nm[2] | 1) * 4;
-        if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB\n", tileBytes, nm[2], tileW); exit(1); }
+        if (tileBytes > 160 * 1024) { omm::fail("omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB", tileBytes, nm[2], tileW); }
         for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
@@ -467,7 +485,7 @@ struct Nonbonded {
     // a captured graph holds the reach, so capture again after a change.
     void setSkins(const HostSystem& hs, double skin, double skinH) {
         prm.skin = skin; prm.skinH = skinH;
-        for (int k = 0; k < 3; k++) if (width(k) < 2 * (rc + std::max(skin, skinH))) { fprintf(stderr, "omm: the box is %.3f nm across along axis %d, under twice the cutoff and skin\n", width(k), k); exit(1); }
+        for (int k = 0; k < 3; k++) if (width(k) < 2 * (rc + std::max(skin, skinH))) { omm::fail("omm: the box is %.3f nm across along axis %d, under twice the cutoff and skin", width(k), k); }
         reach = rc + std::max(skin, skinH);
         // a group's list room from the density: the atoms within reach of a group (its 8 atoms span ~0.36 nm) at the
         // system's mean density, with 35% for denser places (DHFR's lists peak near 1170 at 0.06 / 0.17 nm skins; a
@@ -492,8 +510,8 @@ struct Nonbonded {
     void setBox(const double* b, cudaStream_t st = 0, const double* o = nullptr) {   // (on st: ordered after the work before it, no synchronisation)
         if (prm.allPairs) return;
         for (int k = 0; k < 3; k++) { box[k] = b[k]; off[k] = o ? o[k] : 0; }
-        if (sorted && triclinic()) { fprintf(stderr, "omm: the sorted layout takes a rectangular box\n"); exit(1); }
-        for (int k = 0; k < 3; k++) if (width(k) < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm across along axis %d, under twice the cutoff and skin\n", width(k), k); exit(1); }
+        if (sorted && triclinic()) { omm::fail("omm: the sorted layout takes a rectangular box"); }
+        for (int k = 0; k < 3; k++) if (width(k) < 2 * (rc + std::max(prm.skin, prm.skinH))) { omm::fail("omm: the box is %.3f nm across along axis %d, under twice the cutoff and skin", width(k), k); }
         float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
         colwx = box[0] / ncx; colwy = box[1] / ncy;
         // (the mirror changes under work still queued that may read it - an upload a shared context's evaluation
@@ -511,7 +529,7 @@ struct Nonbonded {
         mc.tm[0] = nm[0] / box[0]; mc.tm[1] = nm[0] * m10(); mc.tm[2] = nm[1] / box[1]; mc.tm[3] = nm[0] * m20(); mc.tm[4] = nm[1] * m21(); mc.tm[5] = nm[2] / box[2];
         CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
         const int tw = tileAcross(prm.P);
-        if (tw > tileW) { fprintf(stderr, "omm: the box changed shape too far for the spread tile (%d points across, room for %d)\n", tw, tileW); exit(1); }
+        if (tw > tileW) { omm::fail("omm: the box changed shape too far for the spread tile (%d points across, room for %d)", tw, tileW); }
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
         // so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of host before)
         if (chiW.empty()) for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const int f = m <= nm[k] / 2 ? m : m - nm[k]; chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k])); }
@@ -561,7 +579,7 @@ struct Nonbonded {
         CK(cudaMemsetAsync(colCursor, 0, ncols * 4, st));
         scatterByColumn<<<(n + 255) / 256, 256, 0, st>>>(n, ckey, colStart, colCursor, bkey, border);
         sortColumns<<<ncols, 256, 0, st>>>(colStart, colCount, bkey, border, cskey, order, ovf);
-        layoutColumns<<<(ncols + 127) / 128, 128, 0, st>>>(ncols, colStart, colCount, cskey, (float)(box[2] / 1048576.0), colPad, slotOff);
+        layoutColumns<<<(ncols + 127) / 128, 128, 0, st>>>(ncols, colStart, colCount, cskey, (float)(box[2] / 65536.0), colPad, slotOff);
         tb = tmpb; cub::DeviceScan::ExclusiveSum(tmp, tb, colPad, colPadStart, ncols, st);
         columnEnds<<<(ncols + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPad, colPadEnd, maxSlots, ovf);
         placeSlots<<<(n + 255) / 256, 256, 0, st>>>(n, cskey, order, slotOff, colPadStart, maxSlots, posq, lj, spos, slj, inv, slotAtom);
@@ -650,7 +668,7 @@ struct Nonbonded {
         }
         CK(cudaEventRecord(evMesh, sMesh));
         // the exceptions, and whatever the caller hangs on that stream (extra)
-        if (exceptionsHere && direct) exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, spos, img, fslot, withEnergy ? energy : nullptr, sc6, (float)prm.ljBeta);
+        if (exceptionsHere && direct && excNow() > 0) exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, spos, img, fslot, withEnergy ? energy : nullptr, sc6, (float)prm.ljBeta);
         if (extra) extra(sExc);
         CK(cudaEventRecord(evExc, sExc));
         // the pairs (and, without them, no relist: the next evaluation that takes them finds the same atoms past their
@@ -710,14 +728,14 @@ struct Nonbonded {
     void checkFlags(const char* where) {
         int a = 0, b = 0;
         CK(cudaMemcpy(&a, ovf, 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&b, spov, 4, cudaMemcpyDeviceToHost));
-        if (a >= 800000) { fprintf(stderr, "omm (%s): a column takes %d atoms, past its %d (the sorted layout: narrower columns, --col)\n", where, a - 800000, cap); exit(1); }
-        if (a >= 700000) { fprintf(stderr, "omm (%s): %d atoms moved into one column in a step, past %d\n", where, a - 700000, SINB); exit(1); }
-        if (a >= 500000) { fprintf(stderr, "omm (%s): the columns need more slots than the %d allocated (many gaps in z: groups closed early)\n", where, maxSlots); exit(1); }
-        if (a >= 400000) { fprintf(stderr, "omm (%s): an atom's exception partners span more than %d groups\n", where, EXG); exit(1); }
-        if (a >= 200000) { fprintf(stderr, "omm (%s): a column holds %d atoms, past %d\n", where, a - 200000, COLMAX); exit(1); }
-        if (a >= 100000) { fprintf(stderr, "omm (%s): a group has %d candidate groups, past %d\n", where, a - 100000, GCAP); exit(1); }
-        if (a) { fprintf(stderr, "omm (%s): a group's list needs %d entries, past %d\n", where, a, lcap); exit(1); }
-        if (b >= 300000) { fprintf(stderr, "omm (%s): a spread tile is %d mesh points wide, past %d (atoms drifted too far from their column: re-sort more often)\n", where, b - 300000, tileW); exit(1); }
+        if (a >= 800000) { omm::fail("omm (%s): a column takes %d atoms, past its %d (the sorted layout: narrower columns, --col)", where, a - 800000, cap); }
+        if (a >= 700000) { omm::fail("omm (%s): %d atoms moved into one column in a step, past %d", where, a - 700000, SINB); }
+        if (a >= 500000) { omm::fail("omm (%s): the columns need more slots than the %d allocated (many gaps in z: groups closed early)", where, maxSlots); }
+        if (a >= 400000) { omm::fail("omm (%s): an atom's exception partners span more than %d groups", where, EXG); }
+        if (a >= 200000) { omm::fail("omm (%s): a column holds %d atoms, past %d", where, a - 200000, COLMAX); }
+        if (a >= 100000) { omm::fail("omm (%s): a group has %d candidate groups, past %d", where, a - 100000, GCAP); }
+        if (a) { omm::fail("omm (%s): a group's list needs %d entries, past %d", where, a, lcap); }
+        if (b >= 300000) { omm::fail("omm (%s): a spread tile is %d mesh points wide, past %d (atoms drifted too far from their column: re-sort more often)", where, b - 300000, tileW); }
 
     }
 };

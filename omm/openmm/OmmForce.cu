@@ -158,8 +158,15 @@ public:
     CalcOmmNonbondedKernel(std::string name, const Platform& platform, CudaContext& cu, bool multiDevice = false) : OmmNonbondedKernel(name, platform), cu(cu), multiDevice(multiDevice) {}
     ~CalcOmmNonbondedKernel();
     void initialize(const System& system, const OmmNonbondedForce& force) override;
-    double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) override;
-    void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) override;
+    // (the engine's errors - a limit passed - handed on as OpenMM's: an exception, never the process ended)
+    double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) override {
+        try { return executeIn(context, includeForces, includeEnergy, includeDirect, includeReciprocal); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); }
+    }
+    void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) override {
+        try { copyParametersIn(context, force); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); }
+    }
+    double executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal);
+    void copyParametersIn(ContextImpl& context, const OmmNonbondedForce& force);
 private:
     void setup(ContextImpl& context);
     // the parameters as the force holds them (copyParametersToContext replaces them), the exceptions in the engine's
@@ -321,6 +328,20 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     const bool small = n < 50000, mid = n < 200000;
     prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
     prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
+    // (a small box: the list's reach, the cutoff and the larger skin, under half its width - OpenMM's own bound is the
+    // cutoff alone - so the skins chosen here are cut to fit, a tenth to spare for a barostat's squeeze; given ones that
+    // do not fit are refused)
+    if (periodic) {
+        const double bx = hs.boxOff[0], cx = hs.boxOff[1], cy = hs.boxOff[2], A = hs.box[0], B = hs.box[1], C = hs.box[2];
+        const double m10 = -bx / (A * B), m20 = (bx * cy - B * cx) / (A * B * C), m21 = -cy / (B * C);
+        const double w = std::min({1 / std::sqrt(1 / (A * A) + m10 * m10 + m20 * m20), 1 / std::sqrt(1 / (B * B) + m21 * m21), C});
+        const double room = 0.9 * (w / 2 - force->cutoff);
+        if (std::max(prm.skin, prm.skinH) > room) {
+            if (force->skin >= 0 || force->skinH >= 0) throw OpenMMException("OmmNonbondedForce: the given skins (" + std::to_string(prm.skin) + ", " + std::to_string(prm.skinH) + " nm) do not fit a box " + std::to_string(w) + " nm across with a " + std::to_string(force->cutoff) + " nm cutoff (the cutoff and skin must be under half its width: at most " + std::to_string(room) + ")");
+            if (room < 0.005) throw OpenMMException("OmmNonbondedForce: the box (" + std::to_string(w) + " nm across) leaves no room for a pair list's skin beyond twice the " + std::to_string(force->cutoff) + " nm cutoff");
+            prm.skin = std::min(prm.skin, room); prm.skinH = std::min(prm.skinH, room);
+        }
+    }
     cap = force->overflowCap >= 0 ? force->overflowCap : (small ? 0 : mid ? 1024 : omm::EXCAP);
     if (cap > omm::EXCAP) throw OpenMMException("OmmNonbondedForce: the overflow cap is at most " + std::to_string(omm::EXCAP));
     if (prm.allPairs) cap = 0;
@@ -375,7 +396,7 @@ void CalcOmmNonbondedKernel::applyParameters(ContextImpl& context, cudaStream_t 
 }
 // NonbondedForce::updateParametersInContext's contract: the same particles, exception pairs and offsets' targets, new
 // values - applied now (a run of omm's integrator's graphs reads them from the device without calling the force)
-void CalcOmmNonbondedKernel::copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& f) {
+void CalcOmmNonbondedKernel::copyParametersIn(ContextImpl& context, const OmmNonbondedForce& f) {
     if ((int)f.q.size() != n || f.ei.size() != force->ei.size())
         throw OpenMMException("OmmNonbondedForce: updateParametersInContext cannot change the number of particles or exceptions (" + std::to_string(f.q.size()) + " particles and " +
                               std::to_string(f.ei.size()) + " exceptions against " + std::to_string(n) + " and " + std::to_string(force->ei.size()) + ")");
@@ -436,7 +457,7 @@ double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
                               " relative; omm's are good to ~1e-4 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-4 or looser");
     return tol;
 }
-double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
+double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
     const int parts = (includeDirect ? 1 : 0) | (includeReciprocal ? 2 : 0);
     if (!parts) return 0;
     if (multiDevice) cu.getWorkThread().flush();

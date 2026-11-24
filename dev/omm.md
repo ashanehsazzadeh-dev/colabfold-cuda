@@ -792,3 +792,18 @@ counter is the context's step count now (which the checkpoint restores): 1.05e-5
 be made on OpenCL; it is registered for every platform but CUDA now. Checked and not gaps: OpenMM 8.4's NonbondedForce has
 no parameter derivatives; the anisotropic, membrane and flexible barostats run with omm's force (volumes and energies
 stock's after 6 ps); a double-precision context gets omm's float forces (7e-5 at 1e-4, stock's double 1.3e-4).
+
+**Sizes, and errors as exceptions** (2026-11-24). Every engine error ended the process (exit(1): a Jupyter kernel gone);
+they are exceptions now (omm::fail, the CUDA check too), handed on by the plugin as OpenMMException and caught by
+omm-md's main. And three limits stock does not have: a box under twice the cutoff and skin (2.14 nm at a 0.9 nm
+cutoff; stock takes 1.8) - the skins chosen are cut to fit, a tenth to spare, and given ones that do not fit are refused;
+4096 columns (the sort key's 12 bits: ~29 nm square) - 16 bits now, z quantised to L/65536 (it orders a column and finds
+its gaps), and wider columns past 65536; 1024 atoms a column (~50 nm of water) - COLMAX 2048, and narrower columns if
+the fullest at the start holds over half. Testing the small box found a bug: the column search capped its reach at
+(n - 1)/2 columns a side, so a box of an even count of columns (a 2 nm box: 4) never visited the opposite one - pairs
+one column apart across the box missed, forces 2.5e-3 and -29 kJ/mol off; each column once now, all of them when the
+reach spans the box (large boxes visit the same set as before). And a water box's dynamics-only evaluation has no
+exceptions left (every one between atoms SETTLE holds), a zero-block launch, which broke the integrator's capture. 2.0
+nm water box 7.5e-5 and +0.33 kJ/mol, and 2000 steps under omm's integrator; DHFR tiled 1x1x10 (235,580 atoms, 62 nm tall)
+3.46e-4, 6x6x1 (848,088, 37 nm square) 3.48e-4; a box squeezed under twice the cutoff between steps raises. DHFR,
+ApoA1, STMV speed and accuracy unchanged.

@@ -144,6 +144,7 @@ public:
     ~IntegrateOmmLangevinMiddleKernel() { for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); }
     void initialize(const System& system, const OmmLangevinMiddleIntegrator& integ);
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
+    void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
 private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured);
@@ -285,6 +286,9 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
 }
 
 void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps) {
+    try { executeIn(context, integ, steps); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmLangevinMiddleIntegrator: ") + e.what()); }
+}
+void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps) {
     cu.pushAsCurrent();
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();

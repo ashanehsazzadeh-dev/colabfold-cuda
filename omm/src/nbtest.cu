@@ -18,7 +18,7 @@ __global__ void toPosq(int n, const double* pos, const double* q, float4* posq) 
     posq[i] = make_float4(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2], q[i]);
 }
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     std::string sys_path, out; NonbondedParams prm; bool shortOnly = false; int reps = 200; double scale = 1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -92,4 +92,8 @@ int main(int argc, char** argv) {
     CK(cudaEventRecord(t1, s2)); CK(cudaEventSynchronize(t1)); float mp; CK(cudaEventElapsedTime(&mp, t0, t1));
     printf("nonbonded step (graph, forces only) %.1f us; pair kernel alone %.1f us; rebuild %.1f us\n", ms / reps * 1e3, mp / reps * 1e3, mr / 20 * 1e3);
     return 0;
+}
+
+int main(int argc, char** argv) {   // (the engine's errors are exceptions: stop with the message)
+    try { return run(argc, argv); } catch (std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
 }
