@@ -772,3 +772,15 @@ alpha (setLJPMEParameters) omm takes it: +1.9 kJ/mol and 3.1e-4 from stock at th
 given alpha, exceptions at the nearest image, the reciprocal group (sums to the whole at 1e-7), offsets, both triclinic
 boxes (3.1e-4, 3.2e-4), NVE. ns/day stock / omm's force / with omm's integrator: DHFR 475 / 870 / 1105, ApoA1 177 / 360 /
 417.
+
+**Several GPUs a context, and given PME parameters** (2026-11-24). A context over several devices (DeviceIndex "0,1"):
+omm's force runs on the first device's CudaContext, whose force buffer OpenMM's multi-device kernel sums the others'
+into after the forces are computed. The one hazard is ordering: OpenMM clears each device's buffer on that device's own
+work thread while omm's force is called on the context's thread, so a force added before the clear would be lost - the
+force flushes the first device's work thread first (and the sum, issued on that thread afterwards, is ordered after
+the force's kernels on the same stream). Tested on this one A100 with DeviceIndex "0,0" (OpenMM's multi-device path,
+two contexts on one card): five evaluations 3.12e-4 each, 100 steps of OpenMM's integrator 6.1e-7 nm from one device
+(one against one 6.3e-7); omm's integrator refuses such a context by name. Given PME parameters (setPMEParameters): omm's
+split is its own, so it reads them as the accuracy they imply, OpenMM's NonbondedForceImpl::calcPMEParameters inverted
+- 0.5 exp(-(alpha rc)^2) for alpha and (2 alpha L / 3 n)^5 for each grid, the coarser - and holds its forces under it
+(3.2 /nm with 72 points: 2.1e-4 implied, 1.2e-4 measured), refusing what it cannot reach (3.5 /nm, 128 points: 2.5e-5).

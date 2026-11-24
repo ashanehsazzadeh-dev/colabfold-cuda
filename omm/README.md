@@ -29,16 +29,28 @@ system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 ```
 
 `omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
-system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Every nonbonded method:
-PME and Ewald (omm's mesh); LJPME (the dispersion's long range on a second mesh: DHFR 1105 ns/day against stock's 475,
-forces 3.2e-4 from stock's converged against stock's own 6.3e-4 at the same tolerance); CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with
-its polynomial where the split's is, no mesh); CutoffNonPeriodic (the same, in an internal box no image comes within
-the cutoff of - rebuilt bigger when the atoms spread toward its edge, and an evaluation that finds them past it takes
-every pair within the cutoff directly); NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile). The exact
-methods match stock OpenMM's forces and energy to stock's own mixed-precision error. Any box OpenMM takes - a
-triclinic one too (Modeller's rhombic dodecahedron and truncated octahedron: DHFR at 1479 and 1420 ns/day against
-stock's 697 and 665, PME 3.1-3.2e-4 from stock's in double). Limits: one GPU a context. Any number of contexts a process, and of omm forces a context (two in one context
-share its device constants, each putting its own back at the start of its evaluation).
+system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. It takes everything a
+NonbondedForce can be set to:
+
+- every nonbonded method: PME and Ewald (omm's mesh); LJPME (the dispersion's long range on a second mesh: DHFR 1105
+  ns/day against stock's 475, forces 3.2e-4 from stock's converged against stock's own 6.3e-4 at the same tolerance);
+  CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with its polynomial where the split's is);
+  CutoffNonPeriodic (the same, in an internal box no image comes within the cutoff of - rebuilt bigger when the atoms
+  spread toward its edge, and an evaluation that finds them past it takes every pair within the cutoff directly);
+  NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile). The exact methods match stock's forces and energy
+  to stock's own mixed-precision error;
+- any box OpenMM takes, triclinic too (Modeller's rhombic dodecahedron and truncated octahedron: DHFR at 1479 and 1420
+  ns/day against stock's 697 and 665, PME 3.1-3.2e-4 from stock's in double);
+- the Ewald error tolerance (below), or given PME parameters (setPMEParameters: omm's split is its own, so it takes the
+  accuracy they imply by OpenMM's own rules, alpha = sqrt(-ln(2 tol)) / rc and a grid of 2 alpha L / (3 tol^(1/5)), and
+  refuses past its reach); given LJPME parameters (the alpha, as given);
+- the LJ switching function, the dispersion correction, the reaction field dielectric, exceptions at the atoms' own
+  positions or (setExceptionsUsePeriodicBoundaryConditions) the nearest image;
+- global parameters and parameter offsets, updateParametersInContext (below), a reciprocal-space force group and
+  setIncludeDirectSpace (below);
+- any number of contexts a process and of omm forces a context (two in one context share its device constants, each
+  putting its own back at the start of its evaluation), and a context over several GPUs (DeviceIndex "0,1": omm's force
+  on the first, which OpenMM sums the others' forces into; omm's integrator takes one GPU).
 
 ```python
 integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=

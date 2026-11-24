@@ -58,7 +58,8 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
     // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
-    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald || src.getNonbondedMethod() == NonbondedForce::LJPME) && src.getEwaldErrorTolerance() < 1e-4)
+    double givenAlpha; int gx, gy, gz; src.getPMEParameters(givenAlpha, gx, gy, gz);
+    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald || src.getNonbondedMethod() == NonbondedForce::LJPME) && givenAlpha == 0 && src.getEwaldErrorTolerance() < 1e-4)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce asks for an Ewald error tolerance of " + std::to_string(src.getEwaldErrorTolerance()) +
                               "; omm's forces are good to ~1e-4 relative at best (OpenMM's PME at its default 5e-4: ~5.7e-4) - set the tolerance to 1e-4 or looser to use omm");
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
@@ -83,6 +84,7 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     reciprocalGroup = src.getReciprocalSpaceForceGroup(); includeDirectSpace = src.getIncludeDirectSpace();
     rfDielectric = src.getReactionFieldDielectric(); exceptionsPBC = src.getExceptionsUsePeriodicBoundaryConditions();
     src.getLJPMEParameters(ljAlpha, ljGrid[0], ljGrid[1], ljGrid[2]);
+    src.getPMEParameters(pmeAlpha, pmeGrid[0], pmeGrid[1], pmeGrid[2]);
     setForceGroup(src.getForceGroup());
 }
 NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
@@ -97,6 +99,7 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
     f.setForceGroup(getForceGroup()); f.setReciprocalSpaceForceGroup(reciprocalGroup); f.setIncludeDirectSpace(includeDirectSpace);
     f.setReactionFieldDielectric(rfDielectric); f.setExceptionsUsePeriodicBoundaryConditions(exceptionsPBC);
     f.setLJPMEParameters(ljAlpha, ljGrid[0], ljGrid[1], ljGrid[2]);
+    f.setPMEParameters(pmeAlpha, pmeGrid[0], pmeGrid[1], pmeGrid[2]);
     return f;
 }
 
@@ -152,7 +155,7 @@ private:
 };
 class CalcOmmNonbondedKernel : public OmmNonbondedKernel {
 public:
-    CalcOmmNonbondedKernel(std::string name, const Platform& platform, CudaContext& cu) : OmmNonbondedKernel(name, platform), cu(cu) {}
+    CalcOmmNonbondedKernel(std::string name, const Platform& platform, CudaContext& cu, bool multiDevice = false) : OmmNonbondedKernel(name, platform), cu(cu), multiDevice(multiDevice) {}
     ~CalcOmmNonbondedKernel();
     void initialize(const System& system, const OmmNonbondedForce& force) override;
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) override;
@@ -164,6 +167,7 @@ private:
     std::vector<double> q0, sig0, eps0, eqq0, esig0, eeps0; std::vector<int> excOrder; std::vector<double> applied;
     std::vector<OmmNonbondedForce::Offset> pOff, eOff;
     bool parametersCurrent(ContextImpl& context);
+    double givenAccuracy(const double* box) const;
     void applyParameters(ContextImpl& context, cudaStream_t st);
     CudaContext& cu;
     const OmmNonbondedForce* force = nullptr; const System* system = nullptr;
@@ -179,6 +183,10 @@ private:
     void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3);
     cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
     OmmShared* shared = nullptr; OmmLink link; int seenGeneration = -1;
+    // a context over several GPUs: OpenMM clears each device's force buffer on that device's own thread, which this
+    // force - called on the context's thread - must wait for before it adds into the first device's (and the sum of the
+    // devices' forces, on that thread after, is ordered after this force's kernels on the same stream)
+    bool multiDevice = false;
     // a non-periodic method: no box (periodic: false); with a cutoff (CutoffNonPeriodic), an internal box the list works in
     // - every atom inside its width less the cutoff, so no image of an atom comes within the cutoff of another - its extent
     // tracked each evaluation (bbox, ext: mapped, extLimit) and the engine built again, in a box sized for where the atoms
@@ -305,7 +313,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     hs.full = true; hs.mass.resize(n); for (int i = 0; i < n; i++) hs.mass[i] = system->getParticleMass(i);
     // the list's skins and overflow cap: given, or as omm-md's timing chose them at 2 fs (DHFR / ApoA1 / STMV sizes)
     omm::NonbondedParams prm;
-    accuracyFor(force->ewaldTolerance, prm);
+    accuracyFor(givenAccuracy(hs.box), prm);
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
     prm.reactionField = force->method == NonbondedForce::CutoffPeriodic || internalBox; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC && periodic;
     prm.allPairs = force->method == NonbondedForce::NoCutoff; prm.internalBox = internalBox;
@@ -378,6 +386,7 @@ void CalcOmmNonbondedKernel::copyParametersToContext(ContextImpl& context, const
     q0 = f.q; sig0 = f.sig; eps0 = f.eps; eqq0 = f.eqq; esig0 = f.esig; eeps0 = f.eeps; pOff = f.particleOffsets; eOff = f.exceptionOffsets;
     if (force->dispersionCorrection && force->usesPeriodicBoundaryConditions() && force->method != NonbondedForce::LJPME) dispCoef = NonbondedForceImpl::calcDispersionCorrection(*system, f.toNonbondedForce());
     if (!nb) return;   // (not set up yet: the first evaluation takes them)
+    if (multiDevice) cu.getWorkThread().flush();
     cu.pushAsCurrent(); applyParameters(context, (cudaStream_t)cu.getCurrentStream()); cu.popAsCurrent();
 }
 
@@ -412,9 +421,25 @@ bool CalcOmmNonbondedKernel::outgrown(ContextImpl& context) {
     for (int k = 0; k < 3; k++) if (hi[k] - lo[k] > box[k] - force->cutoff - GROW_SLACK) return true;
     return !nb->layoutFits(x);
 }
+// the tolerance omm holds the forces to: the NonbondedForce's - or, with its PME parameters given (setPMEParameters),
+// the accuracy they imply, by OpenMM's own rules inverted (alpha = sqrt(-ln(2 tol)) / rc, a grid of 2 alpha L / (3
+// tol^(1/5)) points an axis: NonbondedForceImpl::calcPMEParameters) - the coarser of the two; omm's split is its own,
+// so the parameters say how accurate, not how. Past omm's reach (1e-4), refused, as the tolerance is
+double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
+    if (force->pmeAlpha <= 0 || !(force->method == NonbondedForce::PME || force->method == NonbondedForce::Ewald || force->method == NonbondedForce::LJPME)) return force->ewaldTolerance;
+    double tol = 0.5 * std::exp(-std::pow(force->pmeAlpha * force->cutoff, 2));
+    if (force->method != NonbondedForce::Ewald)
+        for (int k = 0; k < 3; k++) if (force->pmeGrid[k] > 0) tol = std::max(tol, std::pow(2 * force->pmeAlpha * box[k] / (3.0 * force->pmeGrid[k]), 5));
+    if (tol < 1e-4)
+        throw OpenMMException("OmmNonbondedForce: the NonbondedForce's PME parameters (alpha " + std::to_string(force->pmeAlpha) + " /nm, grid " + std::to_string(force->pmeGrid[0]) + "x" +
+                              std::to_string(force->pmeGrid[1]) + "x" + std::to_string(force->pmeGrid[2]) + ") ask for forces good to ~" + std::to_string(tol) +
+                              " relative; omm's are good to ~1e-4 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-4 or looser");
+    return tol;
+}
 double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
     const int parts = (includeDirect ? 1 : 0) | (includeReciprocal ? 2 : 0);
     if (!parts) return 0;
+    if (multiDevice) cu.getWorkThread().flush();
     cu.pushAsCurrent();
     if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
@@ -546,8 +571,10 @@ public:
             if (!omm || data.contexts.size() != 1) return new CommonApplyMonteCarloBarostatKernel(name, platform, *data.contexts[0]);
             return createBarostat(name, platform, *data.contexts[0]);
         }
-        if (data.contexts.size() != 1) throw OpenMMException("OmmNonbondedForce: one GPU a context");
-        if (name == OmmNonbondedKernel::Name()) return new CalcOmmNonbondedKernel(name, platform, *data.contexts[0]);
+        // a context over several GPUs (DeviceIndex "0,1"): omm's force on the first, whose force buffer OpenMM sums the
+        // others' into; omm's integrator takes one GPU (OpenMM's integrators take several)
+        if (name == OmmNonbondedKernel::Name()) return new CalcOmmNonbondedKernel(name, platform, *data.contexts[0], data.contexts.size() > 1);
+        if (data.contexts.size() != 1) throw OpenMMException("OmmLangevinMiddleIntegrator: a context on one GPU (this one has " + std::to_string(data.contexts.size()) + "; OpenMM's integrators take several)");
         if (name == "IntegrateOmmLangevinMiddle") return createIntegrator(name, platform, *data.contexts[0]);
         throw OpenMMException("omm: no kernel " + name);
     }

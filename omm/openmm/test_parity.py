@@ -25,12 +25,13 @@ def state(s, prec, pos=POS):
     st = c.getState(getForces=True, getEnergy=True); del c
     return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
 
-def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=None):
+def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=None, refAuto=False):
     """the system with its NonbondedForce changed by change(nbf): stock OpenMM (PME 1e-6, double) against omm (mixed).
     control: a method computed exactly (no mesh) - the bar is stock OpenMM's own in mixed precision against double, twice
     over (float arithmetic, and a pair at the cutoff's edge on one side of it and not the other)"""
     base = S0 if base is None else base; pos = POS if pos is None else pos
     ref = mm.XmlSerializer.clone(base); i, nb = nbOf(ref); change(nb); nb.setEwaldErrorTolerance(1e-6)
+    if refAuto: nb.setPMEParameters(0, 0, 0, 0)   # (the reference converged, whatever omm was given)
     om = mm.XmlSerializer.clone(base); j, nb2 = nbOf(om); change(nb2)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
     Fr, Er = state(ref, 'double', pos); F, E = state(om, 'mixed', pos)
@@ -391,6 +392,42 @@ if want('two-forces'):
     x1 = run(one); x1b = run(one); x2 = run(two)
     d = np.sqrt(((x2 - x1) ** 2).sum(1).mean()); ctl = np.sqrt(((x1b - x1) ** 2).sum(1).mean())
     report('two-forces-run', d < 1e-3 and np.isfinite(x2).all(), f"omm's integrator, 100 steps, the force as two: {d:.2e} nm rms from one force (two runs of one: {ctl:.2e})")
+
+if want('multi-device'):
+    # a context over several GPUs (DeviceIndex "0,0": OpenMM's multi-device path, two contexts on this one GPU): omm's
+    # force on the first device, OpenMM summing the devices' forces into it - against stock on one device, evaluated
+    # repeatedly (a force added before OpenMM's clear of the buffer would be lost on some evaluations, not all); and a
+    # run with OpenMM's integrator against the same on one device; omm's integrator refuses it by name
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); Fr, Er = state(ref, 'double')
+    om = withOmm(mm.XmlSerializer.clone(S0))
+    c = mm.Context(om, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed', 'DeviceIndex': '0,0'}); c.setPositions(POS)
+    rels = []
+    for k in range(5): F, E = fe(c); rels.append(np.linalg.norm(F - Fr) / np.linalg.norm(Fr))
+    del c
+    report('multi-device', max(rels) < 5e-4 and abs(E - Er) < 5, f'DeviceIndex 0,0, five evaluations: forces rel RMS {min(rels):.2e}..{max(rels):.2e}, energy diff {E - Er:+.2f}')
+    def run(dev):
+        integ = mm.LangevinMiddleIntegrator(300, 0, 0.002); props = {'Precision': 'mixed'}
+        if dev: props['DeviceIndex'] = dev
+        c = mm.Context(withOmm(mm.XmlSerializer.clone(S0)), integ, CUDA, props); c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
+        integ.step(100); x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ; return x
+    x1, x1b, x2 = run(None), run(None), run('0,0')
+    d = np.sqrt(((x2 - x1) ** 2).sum(1).mean()); ctl = np.sqrt(((x1b - x1) ** 2).sum(1).mean())
+    report('multi-device run', d < 10 * max(ctl, 1e-6), f"OpenMM's integrator, 100 steps on two devices against one: {d:.2e} nm rms (one against one: {ctl:.2e})")
+    try:
+        mm.Context(withOmm(mm.XmlSerializer.clone(S0)), omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002), CUDA, {'Precision': 'mixed', 'DeviceIndex': '0,0'}); refused = ''
+    except Exception as ex: refused = str(ex)
+    report('multi-device omm integrator', 'one GPU' in refused, f'refused: {refused[:110]}')
+
+if want('pme-parameters'):
+    # PME parameters given (setPMEParameters): omm's split is its own, so it takes the accuracy they imply (OpenMM's own
+    # rules inverted) and holds its forces under it - a coarse grid, a finer one (2.1e-4 implied), and past its reach
+    # (refused, saying so)
+    compare('pme-parameters coarse', lambda nb: nb.setPMEParameters(3.0, 32, 32, 32), refAuto=True)
+    rel, _ = compare('pme-parameters fine', lambda nb: nb.setPMEParameters(3.2, 72, 72, 72), frel=2.1e-4, refAuto=True)
+    try:
+        om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); nb2.setPMEParameters(3.5, 128, 128, 128); withOmm(om); state(om, 'mixed'); refused = ''
+    except Exception as ex: refused = str(ex)
+    report('pme-parameters past', 'good to ~1e-4 at best' in refused, f'refused: {refused[:140]}')
 
 if want('reference'):
     # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and
