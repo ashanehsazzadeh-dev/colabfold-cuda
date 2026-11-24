@@ -82,30 +82,25 @@ static int run(int argc, char** argv) {
     // of their own, numbered atom by atom, and every slot's atom
     struct TermSet {
         TermBases TB{}; int nTerms = 0, nSlots = 0;
-        int* own = nullptr; int4* tl = nullptr; ExceptionTerm* x = nullptr; float4* slot = nullptr;
+        int* tl = nullptr; ExceptionTerm* x = nullptr; float4* slot = nullptr;
         void build(int n, const std::vector<BondTerm>& hb, const std::vector<AngleTerm>& ha, const std::vector<TorsionTerm>& ht,
                    const std::vector<ExceptionTerm>& hx) {
             TB = TermBases{(int)hb.size(), (int)ha.size(), (int)ht.size(), (int)hx.size()};
             nTerms = TB.nb + TB.na + TB.nt + TB.nx;
-            std::vector<int> start(n + 1, 0);
-            auto bump = [&](int a) { start[a + 1]++; };
-            for (auto& t : hb) { bump(t.i); bump(t.j); }
-            for (auto& t : ha) { bump(t.i); bump(t.j); bump(t.k); }
-            for (auto& t : ht) { bump(t.i); bump(t.j); bump(t.k); bump(t.l); }
-            for (auto& t : hx) { bump(t.i); bump(t.j); }
-            for (int i = 0; i < n; i++) start[i + 1] += start[i];
-            nSlots = start[n];
-            std::vector<int> fill(start.begin(), start.end() - 1), owner(nSlots);
-            for (int i = 0; i < n; i++) for (int k = start[i]; k < start[i + 1]; k++) owner[k] = i;
-            std::vector<int4> tslot(nTerms);
-            auto take = [&](int a) { return fill[a]++; };
-            int ti = 0;
-            for (auto& t : hb) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
-            for (auto& t : ha) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), 0);
-            for (auto& t : ht) tslot[ti++] = make_int4(take(t.i), take(t.j), take(t.k), take(t.l));
-            for (auto& t : hx) tslot[ti++] = make_int4(take(t.i), take(t.j), 0, 0);
-            CK(cudaMalloc(&own, std::max(1, nSlots) * 4)); CK(cudaMemcpy(own, owner.data(), nSlots * 4, cudaMemcpyHostToDevice));
-            CK(cudaMalloc(&tl, std::max(1, nTerms) * sizeof(int4))); CK(cudaMemcpy(tl, tslot.data(), nTerms * sizeof(int4), cudaMemcpyHostToDevice));
+            // slots numbered kind by kind, atom by atom within a kind (bonded.cuh)
+            std::vector<int> tslot; nSlots = 0;
+            auto kind = [&](size_t count, int atoms, const std::function<int(size_t, int)>& atomOf) {
+                std::vector<int> start(n + 1, 0);
+                for (size_t t = 0; t < count; t++) for (int k = 0; k < atoms; k++) start[atomOf(t, k) + 1]++;
+                for (int i = 0; i < n; i++) start[i + 1] += start[i];
+                for (size_t t = 0; t < count; t++) for (int k = 0; k < atoms; k++) tslot.push_back(nSlots + start[atomOf(t, k)]++);
+                nSlots += (int)(count * atoms);
+            };
+            kind(hb.size(), 2, [&](size_t t, int k) { return k ? hb[t].j : hb[t].i; });
+            kind(ha.size(), 3, [&](size_t t, int k) { return k == 0 ? ha[t].i : (k == 1 ? ha[t].j : ha[t].k); });
+            kind(ht.size(), 4, [&](size_t t, int k) { return k == 0 ? ht[t].i : (k == 1 ? ht[t].j : (k == 2 ? ht[t].k : ht[t].l)); });
+            kind(hx.size(), 2, [&](size_t t, int k) { return k ? hx[t].j : hx[t].i; });
+            CK(cudaMalloc(&tl, std::max<size_t>(1, tslot.size()) * 4)); CK(cudaMemcpy(tl, tslot.data(), tslot.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMalloc(&x, std::max<size_t>(1, hx.size()) * sizeof(ExceptionTerm))); CK(cudaMemcpy(x, hx.data(), hx.size() * sizeof(ExceptionTerm), cudaMemcpyHostToDevice));
             CK(cudaMalloc(&slot, std::max(1, nSlots) * sizeof(float4)));
         }
@@ -179,7 +174,17 @@ static int run(int argc, char** argv) {
     { std::vector<char> inCl(n, 0); for (auto& C : hc) for (int a = 0; a < C.na; a++) inCl[C.atom[a]] = 1;
       for (int i = 0; i < n; i++) if (!inCl[i]) { Cluster U{}; U.atom[0] = i; U.na = 1; U.nc = 0; U.water = 0; hu.push_back(U); } }
     const int nU = hu.size();
-    Cluster* dU; CK(cudaMalloc(&dU, nU * sizeof(Cluster))); CK(cudaMemcpy(dU, hu.data(), nU * sizeof(Cluster), cudaMemcpyHostToDevice));
+    // (the fused step's own form of them: integrate.cuh's Unit and UnitShape)
+    std::vector<Unit> hUnit(nU); std::vector<UnitShape> hShape;
+    { std::map<std::vector<double>, int> seen;
+      for (int u = 0; u < nU; u++) { const Cluster& C = hu[u]; UnitShape S{}; S.na = C.na; S.nc = C.nc; S.water = C.water; S.dOH = C.dOH; S.dHH = C.dHH;
+        std::vector<double> key = {(double)C.na, (double)C.nc, (double)C.water, C.dOH, C.dHH};
+        for (int k = 0; k < 3; k++) { S.d2[k] = k < C.nc ? C.d2[k] : 0.f; key.push_back(S.d2[k]); }
+        for (int a = 0; a < 4; a++) { S.w[a] = a < C.na && hs.mass[C.atom[a]] > 0 ? 1 / hs.mass[C.atom[a]] : 0; key.push_back(S.w[a]); hUnit[u].atom[a] = C.atom[a < C.na ? a : 0]; }
+        auto it = seen.find(key); if (it == seen.end()) { it = seen.emplace(key, (int)hShape.size()).first; hShape.push_back(S); }
+        hUnit[u].shape = it->second; } }
+    Unit* dU; CK(cudaMalloc(&dU, nU * sizeof(Unit))); CK(cudaMemcpy(dU, hUnit.data(), nU * sizeof(Unit), cudaMemcpyHostToDevice));
+    UnitShape* dShape; CK(cudaMalloc(&dShape, hShape.size() * sizeof(UnitShape))); CK(cudaMemcpy(dShape, hShape.data(), hShape.size() * sizeof(UnitShape), cudaMemcpyHostToDevice));
     Cluster* dC; CK(cudaMalloc(&dC, std::max(1, nCl) * sizeof(Cluster))); CK(cudaMemcpy(dC, hc.data(), nCl * sizeof(Cluster), cudaMemcpyHostToDevice));
 
     // state
@@ -193,7 +198,7 @@ static int run(int argc, char** argv) {
       for (int i = 0; i < n; i++) { hv[i].x -= px / totalMass[0]; hv[i].y -= py / totalMass[0]; hv[i].z -= pz / totalMass[0]; } }
     double3 *x, *xp, *xu, *v; double *dinvm, *dmass, *dq, *mom, *ke, *P; float4 *posq, *f; unsigned long long* step;
     CK(cudaMalloc(&x, n * sizeof(double3))); CK(cudaMalloc(&xp, n * sizeof(double3))); CK(cudaMalloc(&xu, n * sizeof(double3))); CK(cudaMalloc(&v, n * sizeof(double3)));
-    CK(cudaMalloc(&dinvm, n * 8)); CK(cudaMalloc(&dmass, n * 8)); CK(cudaMalloc(&dq, n * 8)); CK(cudaMalloc(&mom, 3 * 8)); CK(cudaMalloc(&P, 6 * 8)); CK(cudaMemset(P, 0, 6 * 8)); CK(cudaMalloc(&ke, 8));
+    CK(cudaMalloc(&dinvm, n * 8)); CK(cudaMalloc(&dmass, n * 8)); CK(cudaMalloc(&dq, n * 8)); CK(cudaMalloc(&mom, 3 * 8)); CK(cudaMalloc(&P, (3 + 4 * PBINS) * 8)); CK(cudaMemset(P, 0, (3 + 4 * PBINS) * 8)); CK(cudaMalloc(&ke, 8));   // (P: the momentum's total, then the bins a step adds into)
     CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&f, n * sizeof(float4))); CK(cudaMalloc(&step, 8)); CK(cudaMemset(step, 0, 8));
     { std::vector<double3> hx(n); std::vector<float4> hp(n);
       for (int i = 0; i < n; i++) { hx[i] = make_double3(hs.pos[3 * i], hs.pos[3 * i + 1], hs.pos[3 * i + 2]); hp[i] = make_float4(hx[i].x, hx[i].y, hx[i].z, hs.q[i]); }
@@ -220,7 +225,7 @@ static int run(int argc, char** argv) {
         const TermSet& T = tsAll;
         if (withEnergy) { CK(cudaMemsetAsync(bondedE, 0, 8, st)); termForces<true><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, bondedE); }
         else termForces<false><<<(T.nTerms + 255) / 256, 256, 0, st>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
-        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st)); sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, st>>>(T.nSlots, T.own, T.slot, f);
+        CK(cudaMemsetAsync(f, 0, n * sizeof(float4), st)); sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, st>>>(T.nSlots, T.slot, f);
         nb.addForces(f, st);
     };
     double* bondedE; CK(cudaMalloc(&bondedE, 8));
@@ -265,19 +270,19 @@ static int run(int argc, char** argv) {
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     nb.rebuild(posq, st);
     for (int s = 0; s < K; s++) {
-        double* Pprev = P + 3 * (s % 2); double* Pnext = P + 3 * ((s + 1) % 2);
+        double* Pprev = P; double* Pnext = P + 3;   // (the last step's total, summed by the gather; this step's bins)
         int* seen = flags + (s + 1) % 2 * FL;     // set by the step before
         int* mine = flags + s % 2 * FL;           // this step's integration sets it; cleared here first
-        nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, Pnext});
+        nb.gatherAndClear(posq, f, n, st, StepStart{mine, step, P, nullptr, P + 3});
         if (s > 0 && !nb.sorted) nb.beforePairs = [&](cudaStream_t s1) { nb.relist(posq, s1, seen, nrebuild); };
         nb.extra = [&](cudaStream_t s2) { const TermSet& T = tsDyn;
                                           termForces<false><<<(T.nTerms + 255) / 256, 256, 0, s2>>>(T.TB, dB, dA, dT, T.x, T.tl, posq, T.slot, nullptr);
-                                          sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.own, T.slot, f); };
+                                          sumSlotsChunk<<<((T.nSlots + SCH - 1) / SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.slot, f); };
         nb.overflow = s > 0 && nb.ovCap > 0 ? seen : nullptr;     // (a graph starts with a rebuild: nothing overflows)
         nb.forces(false, st, true);
         nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
-        StepArgs sa{nU, dU, x, v, dinvm, dmass, dq, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
-                    nb.sortRef, nb.driftBits, nb.halfSkin, nb.ovCap};
+        StepArgs sa{nU, dU, dShape, x, v, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
+                    nb.sortRef, nb.driftBits, nb.ovCap};
         stepUnits<<<(nU + 31) / 32, 32, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));

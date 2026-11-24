@@ -77,11 +77,14 @@ struct ExceptionTerm { int i, j; float qq, sig, eps; };
 struct TermBases { int nb, na, nt, nx; };   // counts of each kind
 
 template <bool ENERGY>
-// tslot: each term's slots, one an atom of it (int4; bonds and exceptions use .x .y, angles .x .y .z) - numbered in the
-// per-atom order, so an atom's slots are contiguous and sumSlots streams them (numbered by term, the sum gathered from
-// all over memory: 76 us on ApoA1)
+// tslot: each term's slots, one an atom of it (2 ints a bond, 3 an angle, 4 a torsion, 2 an exception, each kind after
+// the last) - numbered kind by kind and, within a kind, atom by atom: an atom's slots of a kind are contiguous, so the
+// sum streams them, and a kind's terms write its own stretch of the slots densely (numbered by term, the sum gathered
+// from all over memory: 76 us on ApoA1; numbered atom by atom across the kinds, each kind's terms wrote a strided part
+// of every atom's stretch: termForces 120 -> 107 us on Cellulose). A slot stays a float4: 12-byte slots, unaligned
+// stores, were 137-173 us.
 __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* angles, const TorsionTerm* tors,
-                           const ExceptionTerm* exc, const int4* tslot, const float4* x, float4* slot, double* energy) {
+                           const ExceptionTerm* exc, const int* tslot, const float4* x, float4* slot, double* energy) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     float e = 0.f;
     if (t < T.nb) {
@@ -89,8 +92,8 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         float3 d = dvec(x, b.i, b.j); float r = sqrtf(dot3(d, d)), dr = r - b.r0;
         if (ENERGY) e = 0.5f * b.k * dr * dr;
         float s = -b.k * dr / r;
-        int4 o = tslot[t];
-        slot[o.x] = make_float4(s * d.x, s * d.y, s * d.z, 0.f); slot[o.y] = make_float4(-s * d.x, -s * d.y, -s * d.z, 0.f);
+        const int o0 = tslot[2 * t], o1 = tslot[2 * t + 1];   // (loaded before the stores: the compiler cannot tell the two arrays apart)
+        slot[o0] = make_float4(s * d.x, s * d.y, s * d.z, __int_as_float(b.i)); slot[o1] = make_float4(-s * d.x, -s * d.y, -s * d.z, __int_as_float(b.j));
     } else if ((t -= T.nb) < T.na) {
         AngleTerm a = angles[t];
         float3 v1 = dvec(x, a.i, a.j), v2 = dvec(x, a.k, a.j);
@@ -101,8 +104,8 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         float gi = dE / (l1 * sn), gk = dE / (l2 * sn);
         float3 fi = make_float3(gi * (v2.x / l2 - c * v1.x / l1), gi * (v2.y / l2 - c * v1.y / l1), gi * (v2.z / l2 - c * v1.z / l1));
         float3 fk = make_float3(gk * (v1.x / l1 - c * v2.x / l2), gk * (v1.y / l1 - c * v2.y / l2), gk * (v1.z / l1 - c * v2.z / l2));
-        int4 o = tslot[T.nb + t];
-        slot[o.x] = make_float4(fi.x, fi.y, fi.z, 0.f); slot[o.y] = make_float4(-fi.x - fk.x, -fi.y - fk.y, -fi.z - fk.z, 0.f); slot[o.z] = make_float4(fk.x, fk.y, fk.z, 0.f);
+        const int* o = tslot + 2 * T.nb + 3 * t; const int o0 = o[0], o1 = o[1], o2 = o[2];
+        slot[o0] = make_float4(fi.x, fi.y, fi.z, __int_as_float(a.i)); slot[o1] = make_float4(-fi.x - fk.x, -fi.y - fk.y, -fi.z - fk.z, __int_as_float(a.j)); slot[o2] = make_float4(fk.x, fk.y, fk.z, __int_as_float(a.k));
     } else if ((t -= T.na) < T.nt) {
         TorsionTerm q = tors[t];
         float3 rij = dvec(x, q.i, q.j), rkj = dvec(x, q.k, q.j), rkl = dvec(x, q.k, q.l);
@@ -116,11 +119,11 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         float3 fi = make_float3(-im * m.x, -im * m.y, -im * m.z), fl = make_float3(in_ * nn.x, in_ * nn.y, in_ * nn.z);
         float p = dot3(rij, rkj) / lkj2, rr = dot3(rkl, rkj) / lkj2;
         float3 sv = make_float3(p * fi.x - rr * fl.x, p * fi.y - rr * fl.y, p * fi.z - rr * fl.z);
-        int4 o = tslot[T.nb + T.na + t];
-        slot[o.x] = make_float4(fi.x, fi.y, fi.z, 0.f);
-        slot[o.y] = make_float4(-(fi.x - sv.x), -(fi.y - sv.y), -(fi.z - sv.z), 0.f);
-        slot[o.z] = make_float4(-(fl.x + sv.x), -(fl.y + sv.y), -(fl.z + sv.z), 0.f);
-        slot[o.w] = make_float4(fl.x, fl.y, fl.z, 0.f);
+        const int* o = tslot + 2 * T.nb + 3 * T.na + 4 * t; const int o0 = o[0], o1 = o[1], o2 = o[2], o3 = o[3];
+        slot[o0] = make_float4(fi.x, fi.y, fi.z, __int_as_float(q.i));
+        slot[o1] = make_float4(-(fi.x - sv.x), -(fi.y - sv.y), -(fi.z - sv.z), __int_as_float(q.j));
+        slot[o2] = make_float4(-(fl.x + sv.x), -(fl.y + sv.y), -(fl.z + sv.z), __int_as_float(q.k));
+        slot[o3] = make_float4(fl.x, fl.y, fl.z, __int_as_float(q.l));
     } else if ((t -= T.nt) < T.nx) {
         ExceptionTerm q = exc[t];
         float3 d = dvec(x, q.i, q.j);
@@ -137,54 +140,27 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
             ee += 4.f * q.eps * (sr6 * sr6 - sr6); fr += 24.f * q.eps * (2.f * sr6 * sr6 - sr6) * ir2;
         }
         if (ENERGY) e = ee;
-        int4 o = tslot[T.nb + T.na + T.nt + t];
-        slot[o.x] = make_float4(fr * d.x, fr * d.y, fr * d.z, 0.f); slot[o.y] = make_float4(-fr * d.x, -fr * d.y, -fr * d.z, 0.f);
+        const int* o = tslot + 2 * T.nb + 3 * T.na + 4 * T.nt + 2 * t; const int o0 = o[0], o1 = o[1];
+        slot[o0] = make_float4(fr * d.x, fr * d.y, fr * d.z, __int_as_float(q.i)); slot[o1] = make_float4(-fr * d.x, -fr * d.y, -fr * d.z, __int_as_float(q.j));
     }
     if (ENERGY) {
         for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
         if ((threadIdx.x & 31) == 0) atomicAdd(energy, (double)e);
     }
 }
-// a warp 32 consecutive atoms: their slots (contiguous) read in passes of 32 by the warp - coalesced - and summed by a
-// segmented shuffle reduction keyed on each slot's atom; the last lane of each run adds into the atom's shared sum
-// (runs in one pass are distinct atoms: no conflict). A thread an atom walking its own slots was 45 us on ApoA1.
-__global__ void sumSlotsWarp(int n, const int* start, const int* owner, const float4* slot, float4* f) {
-    __shared__ float acc[4][32][3];
-    const int wl = threadIdx.x >> 5, l = threadIdx.x & 31, a0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 32;
-    acc[wl][l][0] = acc[wl][l][1] = acc[wl][l][2] = 0.f;
-    __syncwarp();
-    if (a0 >= n) return;
-    const int s0 = start[a0], s1 = start[min(n, a0 + 32)];
-    for (int b = s0; b < s1; b += 32) {
-        int k = b + l; bool in = k < s1;
-        float4 g = in ? slot[k] : make_float4(0.f, 0.f, 0.f, 0.f);
-        int o = in ? owner[k] : -1;
-        float x = g.x, y = g.y, z = g.z;
-        // inclusive segmented scan towards higher lanes: lane l adds lane l-d if both belong to one atom
-#pragma unroll
-        for (int d = 1; d < 32; d <<= 1) {
-            float xs = __shfl_up_sync(0xffffffffu, x, d), ys = __shfl_up_sync(0xffffffffu, y, d), zs = __shfl_up_sync(0xffffffffu, z, d);
-            int os = __shfl_up_sync(0xffffffffu, o, d);
-            if (l >= d && os == o) { x += xs; y += ys; z += zs; }
-        }
-        int on = __shfl_down_sync(0xffffffffu, o, 1);
-        if (in && (l == 31 || on != o)) { int t = o - a0; acc[wl][t][0] += x; acc[wl][t][1] += y; acc[wl][t][2] += z; }
-        __syncwarp();
-    }
-    if (a0 + l < n) f[a0 + l] = make_float4(acc[wl][l][0], acc[wl][l][1], acc[wl][l][2], 0.f);
-}
-// balanced: a warp a fixed chunk of SCH slots (whatever atoms they belong to), every load issued before the sums; the
-// last lane of each atom's run in a pass adds it into f atomically (f zeroed beforehand) - about an atomic triple an atom,
-// not a term. (32 atoms a warp left warps with protein atoms looping long after the rest: 42 us on ApoA1.)
+// sumSlotsChunk: a warp a fixed chunk of SCH slots (whatever atoms they belong to), every load issued before the sums,
+// which are a segmented shuffle reduction keyed on each slot's atom; the last lane of each atom's run in a pass adds it
+// into f atomically (f zeroed beforehand) - an atomic triple a run, not a term. (A thread an atom walking its own slots
+// was 45 us on ApoA1; 32 atoms a warp left warps with protein atoms looping long after the rest: 42.)
 constexpr int SCH = 256;
-__global__ void sumSlotsChunk(int nslots, const int* owner, const float4* slot, float4* f) {
+__global__ void sumSlotsChunk(int nslots, const float4* slot, float4* f) {   // (a slot's w: its atom, written with it)
     const int l = threadIdx.x & 31, b0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * SCH;
     if (b0 >= nslots) return;
     float4 g[SCH / 32]; int o[SCH / 32];
 #pragma unroll
     for (int it = 0; it < SCH / 32; it++) {
         int k = b0 + it * 32 + l; bool in = k < nslots;
-        g[it] = in ? __ldg(slot + k) : make_float4(0.f, 0.f, 0.f, 0.f); o[it] = in ? __ldg(owner + k) : -1 - l;
+        g[it] = in ? __ldg(slot + k) : make_float4(0.f, 0.f, 0.f, 0.f); o[it] = in ? __float_as_int(g[it].w) : -1 - l;
     }
 #pragma unroll
     for (int it = 0; it < SCH / 32; it++) {
@@ -198,12 +174,6 @@ __global__ void sumSlotsChunk(int nslots, const int* owner, const float4* slot, 
         int on = __shfl_down_sync(0xffffffffu, ow, 1);
         if (ow >= 0 && (l == 31 || on != ow)) { atomicAdd(&f[ow].x, x); atomicAdd(&f[ow].y, y); atomicAdd(&f[ow].z, z); }
     }
-}
-__global__ void sumSlots(int n, const int* start, const float4* slot, float4* f) {
-    int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
-    float x = 0.f, y = 0.f, z = 0.f;
-    for (int k = start[a]; k < start[a + 1]; k++) { float4 g = slot[k]; x += g.x; y += g.y; z += g.z; }
-    f[a] = make_float4(x, y, z, 0.f);
 }
 
 }  // namespace omm

@@ -262,11 +262,15 @@ __global__ void kinetic(int n, const double3* v, const double* mass, double* ke)
 // Every array index is a compile-time constant (the bond pairs of each shape are fixed; loops unrolled to 4 under a
 // predicate): indexed by values read from memory, the arrays were 704 bytes of local memory a thread and the kernel
 // 66 us on ApoA1.
+// the fused step's units, compact: a unit's atoms and its shape - one of a few tens (a water; a star of each bond
+// length and mass) in a table every warp has in cache - where a Cluster a unit and an inverse mass an atom were 30 and
+// 8 bytes an atom of a kernel bound by the bytes it moves
+struct Unit { int atom[4]; int shape; };   // (atoms past the unit's count repeat the first: loaded, not used)
+struct UnitShape { int na, nc, water; float d2[3]; double dOH, dHH, w[4]; };
 struct StepArgs {
-    int nunits; const Cluster* units; double3 *x, *v; const double *invm, *mass, *q; const float4 *f, *fslot; const int* slotOf;
+    int nunits; const Unit* units; const UnitShape* shapes; double3 *x, *v; const float4 *f, *fslot; const int* slotOf;
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
-    const float* halfSkin;                          // each atom's: past it since the list was built, an overflow atom
     int ovCap;                                      // overflow atoms a step at most (past it: a relist)
 };
 // the bond pairs of a shape: water (0,1) (0,2) (1,2); star (0,1) (0,2) (0,3)
@@ -341,23 +345,35 @@ __global__ void stepUnits(StepArgs A) {
     int u = blockIdx.x * blockDim.x + threadIdx.x;
     double px = 0, py = 0, pz = 0; bool mv = false; float drift = 0.f;
     if (u < A.nunits) {
-        const Cluster C = A.units[u];
-        double3 x0[4], v0[4], xp[4], xu[4]; double w[4];
+        const Unit U = A.units[u];
+        double3 x0[4], v0[4], xp[4]; double w[4];
         const double cx = A.Pprev[0] * A.invM, cy = A.Pprev[1] * A.invM, cz = A.Pprev[2] * A.invM;
         const unsigned long long st = *A.step;
+        // The kernel is latency-bound: its registers leave 12-16 warps an SM, and a warp waiting on a load has nothing
+        // else to run (88% of scheduler cycles had no warp to issue). So the loads come in four rounds, not an atom at a
+        // time behind a branch or a store (22 waits a unit): the unit, its atoms' state, their slot forces, and - after
+        // the stores - the list's references. And the registers are kept down: no copy of the unconstrained positions
+        // (the velocity carries -xu/dt through the constraints), no charge (posq.w is left as it is).
+        int ia[4]; float4 fg[4]; int so[4];
+#pragma unroll
+        for (int a = 0; a < 4; a++) ia[a] = U.atom[a];
+#pragma unroll
+        for (int a = 0; a < 4; a++) { const int i = ia[a]; x0[a] = A.x[i]; v0[a] = A.v[i]; fg[a] = A.f[i]; so[a] = A.slotOf[i]; }
+        const UnitShape S = A.shapes[U.shape];
+        Cluster C; C.na = S.na; C.nc = S.nc; C.water = S.water; C.dOH = S.dOH; C.dHH = S.dHH;
+#pragma unroll
+        for (int a = 0; a < 4; a++) { C.atom[a] = ia[a]; w[a] = S.w[a]; }
+#pragma unroll
+        for (int k = 0; k < 3; k++) C.d2[k] = S.d2[k];
+#pragma unroll
+        for (int a = 0; a < 4; a++) { const float4 h = A.fslot[so[a]]; fg[a].x += h.x; fg[a].y += h.y; fg[a].z += h.z; }
 #pragma unroll
         for (int a = 0; a < 4; a++) {
-            w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0);
-            if (a < C.na) {
-                const int i = C.atom[a];
-                x0[a] = A.x[i]; double3 vv = A.v[i]; w[a] = A.invm[i];
-                vv.x -= cx; vv.y -= cy; vv.z -= cz;
-                if (w[a] != 0) {
-                    float4 g = A.f[i], h = A.fslot[A.slotOf[i]];
-                    vv.x += IC.dt * (g.x + h.x) * w[a]; vv.y += IC.dt * (g.y + h.y) * w[a]; vv.z += IC.dt * (g.z + h.z) * w[a];
-                }
-                v0[a] = vv;
-            }
+            if (a >= C.na) { w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0); continue; }
+            double3 vv = v0[a];
+            vv.x -= cx; vv.y -= cy; vv.z -= cz;
+            vv.x += IC.dt * fg[a].x * w[a]; vv.y += IC.dt * fg[a].y * w[a]; vv.z += IC.dt * fg[a].z * w[a];   // (w 0: no force)
+            v0[a] = vv;
         }
         if (C.water) velocityConstraints<true, 3>(x0, v0, w);
         else if (C.nc == 1) velocityConstraints<false, 1>(x0, v0, w);
@@ -375,36 +391,45 @@ __global__ void stepUnits(StepArgs A) {
                 vv.x = IC.a * vv.x + b * gn.x; vv.y = IC.a * vv.y + b * gn.y; vv.z = IC.a * vv.z + b * gn.z;
                 p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
             }
-            xp[a] = p; xu[a] = p; v0[a] = vv;
+            // the constraints' velocity correction is (xp - xu) / dt: -xu / dt now, + xp / dt after them (in double
+            // the cancellation costs ~1e-12 nm/ps)
+            xp[a] = p; v0[a] = make_double3(vv.x - p.x * IC.inv_dt, vv.y - p.y * IC.inv_dt, vv.z - p.z * IC.inv_dt);
         }
         if (C.water) settleLocal(C, x0, w, xp);
         else if (C.nc == 1) shakeStar<1>(C, x0, w, xp);
         else if (C.nc == 2) shakeStar<2>(C, x0, w, xp);
         else if (C.nc == 3) shakeStar<3>(C, x0, w, xp);
+        float3 pf[4];
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             if (a >= C.na) continue;
-            const int i = C.atom[a];
-            double3 vv = v0[a];
-            vv.x += (xp[a].x - xu[a].x) * IC.inv_dt; vv.y += (xp[a].y - xu[a].y) * IC.inv_dt; vv.z += (xp[a].z - xu[a].z) * IC.inv_dt;
+            const int i = ia[a];
+            const double3 vv = make_double3(v0[a].x + xp[a].x * IC.inv_dt, v0[a].y + xp[a].y * IC.inv_dt, v0[a].z + xp[a].z * IC.inv_dt);
             A.x[i] = xp[a]; A.v[i] = vv;
-            float4 pq = make_float4((float)xp[a].x, (float)xp[a].y, (float)xp[a].z, (float)A.q[i]);
-            A.posq[i] = pq;
-            double m = A.mass[i]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
-            if (A.ref) {   // (a pair list's bookkeeping; none in the sorted layout)
-            float4 r0 = A.ref[i]; float dx = pq.x - r0.x, dy = pq.y - r0.y, dz = pq.z - r0.z;
-            const float hs_ = A.halfSkin[i];
-            if (dx * dx + dy * dy + dz * dz > hs_ * hs_) {      // past its half skin: an overflow atom next step (moved[1] the
-                const int k = atomicAdd(A.moved + 1, 1);         // count, from moved[2]), or a relist past EXCAP
-                if (k < A.ovCap) A.moved[2 + k] = i; else mv = true;
-            }
-            float4 r1 = A.sortRef[i]; float ex = pq.x - r1.x, ey = pq.y - r1.y, ez = pq.z - r1.z;
-            drift = fmaxf(drift, ex * ex + ey * ey + ez * ez);
+            pf[a] = make_float3((float)xp[a].x, (float)xp[a].y, (float)xp[a].z);
+            float4* q4 = A.posq + i; q4->x = pf[a].x; q4->y = pf[a].y; q4->z = pf[a].z;
+            const double m = w[a] != 0 ? 1 / w[a] : 0; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
+        }
+        if (A.ref) {   // (a pair list's bookkeeping; none in the sorted layout)
+            float4 r0[4], r1[4]; float hsk[4];
+#pragma unroll
+            for (int a = 0; a < 4; a++) { const int i = ia[a]; r0[a] = A.ref[i]; r1[a] = A.sortRef[i]; hsk[a] = r0[a].w; }   // (ref.w: the atom's half skin)
+#pragma unroll
+            for (int a = 0; a < 4; a++) {
+                if (a >= C.na) continue;
+                const float dx = pf[a].x - r0[a].x, dy = pf[a].y - r0[a].y, dz = pf[a].z - r0[a].z;
+                if (dx * dx + dy * dy + dz * dz > hsk[a] * hsk[a]) {   // past its half skin: an overflow atom next step (moved[1] the
+                    const int k = atomicAdd(A.moved + 1, 1);           // count, from moved[2]), or a relist past EXCAP
+                    if (k < A.ovCap) A.moved[2 + k] = ia[a]; else mv = true;
+                }
+                const float ex = pf[a].x - r1[a].x, ey = pf[a].y - r1[a].y, ez = pf[a].z - r1[a].z;
+                drift = fmaxf(drift, ex * ex + ey * ey + ez * ez);
             }
         }
     }
     for (int o = 16; o; o >>= 1) { px += __shfl_xor_sync(0xffffffffu, px, o); py += __shfl_xor_sync(0xffffffffu, py, o); pz += __shfl_xor_sync(0xffffffffu, pz, o); }
-    if ((threadIdx.x & 31) == 0) { atomicAdd(&A.Pnext[0], px); atomicAdd(&A.Pnext[1], py); atomicAdd(&A.Pnext[2], pz); }
+    if ((threadIdx.x & 31) == 0) {   // (into a bin: every warp adding into one total was 14,000 atomics on three addresses, 30 us of Cellulose's 140)
+        double* q = A.Pnext + 4 * ((u >> 5) & (PBINS - 1)); atomicAdd(q, px); atomicAdd(q + 1, py); atomicAdd(q + 2, pz); }
     if (__any_sync(0xffffffffu, mv) && (threadIdx.x & 31) == 0) atomicOr(A.moved, 1);
     for (int o = 16; o; o >>= 1) drift = fmaxf(drift, __shfl_xor_sync(0xffffffffu, drift, o));
     if ((threadIdx.x & 31) == 0 && drift > 0.f) atomicMax(A.driftBits, __float_as_uint(sqrtf(drift)));

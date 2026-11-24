@@ -985,3 +985,46 @@ Its upper bound is the kernel with the j atomics removed (timing only, the force
 already at float's floor (degree 6 in the force). cuPotential's pair kernels (ca_piece_*_tc16_force, autotuned by list
 length) are named for 16-wide tensor-core tiles; distances on the tensor cores are a different design altogether, and
 the one left that could close the gap.
+
+## Closing on cuPotential on the large systems (2026-11-24, later)
+
+Cellulose, omm-md, fixed skins 0.07 / 0.12 nm and 4096 overflow atoms, each change against the build before it,
+interleaved: **1314 -> 1222 us a step (131.5 -> 141.4 ns/day; cuPotential 148.5)**. What the profile said first: the
+GPU runs a step's kernels one after another whatever streams they are on (a kernel's blocks are handed out only after
+the blocks of the one submitted before it), so a step is the sum of its kernels' work; a step with no list work was
+1167 us, cuPotential's mean, and the list (a rebuild every 10 steps, 930 us; the overflow atoms' steps before it) the rest.
+
+Taken:
+
+- **The momentum in bins** (-33 us). The integrator's warps each added their momentum into one total: 14,000 double
+  atomics on three addresses, serialised, 30 us of its 140 with nothing else wrong. Now 256 bins (a warp's by its
+  index), summed and zeroed by the next step's gather. Found by stripping the kernel: without its constraints and
+  random numbers it still took 130 us.
+- **The pair kernel's first loads issued together** (-14 us): the list's length, its first entries and their atoms
+  beside the group's own, where they were five waits one after another before a block's first pair (a kernel with no
+  entries took 37 us, one pass of entries 84 more, each later pass 49).
+- **The integrator's loads in four rounds and its unit records compact** (-8 us): a unit is its atoms and a shape (a
+  table of a few tens: counts, bond lengths, inverse masses), 20 bytes for 80 and no inverse-mass array; the atom's
+  half skin rides in its reference's w; no copy of the unconstrained positions (the velocity carries -x/dt through the
+  constraints) and no charge rewritten. The kernel is bound by the bytes it moves once the atomics are gone.
+- **Bonded slots numbered kind by kind** (-29 us): numbered atom by atom across the kinds, each kind's terms wrote a
+  strided part of every atom's stretch; within a kind the writes are dense. termForces 120 -> 90 us and the spread
+  beside it 177 -> 128.
+- **A slot's atom in its w** (-8 us): the sum reads one array.
+
+Measured and not taken:
+
+- 12-byte slots: unaligned stores, termForces 137-173 us for 120.
+- 32-byte position and velocity records: no change.
+- The integrator in 64- or 128-thread blocks: no change.
+- Every integrator load hoisted to the top (194 registers, 8 warps an SM) was -13 us, the four rounds (144 registers,
+  12 warps) +6 - both measured before the momentum fix, when the atomics hid everything else. The four rounds were
+  kept and the two were not compared again.
+- Skipping a group's atoms no entry of a pass needs. The pair kernel's 690 us are ~330 of pair arithmetic (41 us a
+  group atom: computing 6 of 8 statically is -84), 90 of j atomics, and the rest per entry (its loads); 60% of the
+  evaluated slots are within reach. Entries sorted by the span of their masks would skip 22% of the evaluations, but a
+  test an atom in the loop gave back only 16 us of the 75 (the branches cost the interleaving), and the sorted order
+  cost 13 in locality. The LJ parameters' own load is 7 us: packing them with the position is not worth it.
+- A cluster-pair list would not remove the j atomics after all: there is one triple an entry either way.
+- The drift since the sort bounded from the reference check instead of read (16 bytes an atom): the bound is looser
+  by the half skin, and the list build's wider search costs what the read saves.

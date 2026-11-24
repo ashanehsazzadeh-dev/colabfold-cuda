@@ -38,13 +38,23 @@ namespace omm {
 
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
-struct StepStart { int* clear; unsigned long long* step; double* Pnext; int* work = nullptr; };   // the step's bookkeeping, done by thread 0 (clear:
+constexpr int PBINS = 256;   // the momentum's bins (integrate.cuh)
+struct StepStart { int* clear; unsigned long long* step; double* Ptot; int* work = nullptr; double* Pbins = nullptr; };   // the step's bookkeeping, done by thread 0 (clear:
                                                                               // the relist flag and the overflow count)
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
                             float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
     if (s == 0 && ss.work) ss.work[0] = ss.work[1] = 0;   // the list kernels' group counters, for a relist this step
-    if (s == 0 && ss.step) { ss.clear[0] = ss.clear[1] = 0; *ss.step += 1; ss.Pnext[0] = ss.Pnext[1] = ss.Pnext[2] = 0; }
+    if (s == 0 && ss.step) { ss.clear[0] = ss.clear[1] = 0; *ss.step += 1; }
+    if (ss.Pbins && blockIdx.x == 0) {   // the last step's momentum: its bins summed (a thread a bin) and zeroed for this step's
+        __shared__ double sh[8][3];
+        double3 b = make_double3(0, 0, 0);
+        if (threadIdx.x < PBINS) { double* q = ss.Pbins + 4 * threadIdx.x; b = make_double3(q[0], q[1], q[2]); q[0] = q[1] = q[2] = 0; }
+        for (int o = 16; o; o >>= 1) { b.x += __shfl_xor_sync(0xffffffffu, b.x, o); b.y += __shfl_xor_sync(0xffffffffu, b.y, o); b.z += __shfl_xor_sync(0xffffffffu, b.z, o); }
+        if ((threadIdx.x & 31) == 0) { sh[threadIdx.x >> 5][0] = b.x; sh[threadIdx.x >> 5][1] = b.y; sh[threadIdx.x >> 5][2] = b.z; }
+        __syncthreads();
+        if (threadIdx.x == 0) for (int k = 0; k < 3; k++) { double t = 0; for (int w = 0; w < 8; w++) t += sh[w][k]; ss.Ptot[k] = t; }
+    }
     if (s < n && f) f[s] = make_float4(0.f, 0.f, 0.f, 0.f);
     if (s < ngrid && grid) grid[s] = 0.f;
     if (s >= nslots) return;
@@ -61,17 +71,19 @@ __global__ void gatherD(int nslots, const int* slotAtom, const int4* img, const 
     const double4 p = posqD[a]; const int4 m = img[s]; double tx, ty, tz; latticeT<double>(m.x, m.y, m.z, tx, ty, tz);
     sposD[s] = make_double4(p.x - tx, p.y - ty, p.z - tz, p.w);
 }
-__global__ void recordRef(int n, const float4* posq, float4* ref, const int* when, unsigned* zero) {
+// (hs: each atom's half skin into ref.w, where a kernel checking an atom against its reference finds it beside it)
+__global__ void recordRef(int n, const float4* posq, float4* ref, const int* when, unsigned* zero, const float* hs = nullptr) {
     if (when && !*when) return;
-    int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) ref[a] = posq[a];
+    int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) { float4 p = posq[a]; if (hs) p.w = hs[a]; ref[a] = p; }
     if (a == 0 && zero) *zero = 0;
 }
-__global__ void recordImages(int nslots, const int* slotAtom, const float4* posq, int4* img, float4* ref, const int* when = nullptr) {
+__global__ void recordImages(int nslots, const int* slotAtom, const float4* posq, int4* img, float4* ref, const int* when = nullptr, const float* hs = nullptr) {
     if (when && !*when) return;
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
     int a = slotAtom[s]; if (a < 0) return;
     float4 p = posq[a]; const float3 f = fractional(p.x, p.y, p.z);
     img[s] = make_int4((int)floorf(f.x), (int)floorf(f.y), (int)floorf(f.z), 0);
+    if (hs) p.w = hs[a];
     ref[a] = p;
 }
 // new LJ parameters into the slots' copy (placeSlots' at a rebuild), its sign - the overflow path's mark - kept
@@ -679,7 +691,7 @@ struct Nonbonded {
         placeSlots<<<(n + 255) / 256, 256, 0, st>>>(n, cskey, order, slotOff, colPadStart, maxSlots, posq, lj, spos, slj, inv, slotAtom, layGood);
         slotHalfSkin<<<(n + 255) / 256, 256, 0, st>>>(n, inv, halfSkin, shalf, layGood);
         if (prm.ljpme) slotC6<<<(n + 255) / 256, 256, 0, st>>>(n, inv, c6, sc6, layGood);
-        recordImages<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, posq, img, ref, layGood);
+        recordImages<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, posq, img, ref, layGood, halfSkin);
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, layGood, maxHz, sortZ, govf);
         columnZBins<<<(ncols * NZB + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPadEnd, sortZ, zbin, layGood);
         recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, sortRef, layGood, nullptr);
@@ -694,7 +706,7 @@ struct Nonbonded {
     // node cost ~11 us a step on an A100 whether it ran its body or not; three early exits cost a few)
     void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
         if (sorted || prm.allPairs) return;
-        recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz);
+        recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz, halfSkin);
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, when, maxHz, nullptr, govf);
         buildLists<1><<<lb1, BW * 32, 0, st>>>(gcand, gnc, maxGroups, ncx, ncy, colwx, colwy, reach, (float)rc, shalf, driftBits, maxHz, sortZ, zbin, gbc, gbh, colPadStart, colPadEnd, spos, brec, slotAtom, inv,
                                                                  exStart, exSlot, exRange, exGroup, exBloom, list, lexcl, llen, ovf, true, when, counter, fetch ? work : nullptr, govf);

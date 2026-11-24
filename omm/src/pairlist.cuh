@@ -589,6 +589,14 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
         shift[k] = V4<R>::make(tx, ty, tz, R(0));
     }
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, g = w / nchunk, c0 = (w % nchunk) * chunk;
+    // the loads a block starts with, issued together: the list's length, its first entries and their j atoms beside the
+    // group's own atoms (one after another - the atoms, the block's barrier, the overflow mark, the length, the entries,
+    // their atoms - they were five waits before a block's first pair, ~70 us of Cellulose's 690)
+    const int* L_ = list + (size_t)g * PC.lcap; const Mask* E_ = lexcl + (size_t)g * PC.lcap;
+    int k = c0 + l, len = 0, ent = 0, gov = 0; unsigned exn = 0u;
+    if (g < ngroups) { len = min(llen[g], c0 + chunk); gov = govf ? govf[g] : 0; if (k < PC.lcap) { ent = __ldg(L_ + k); exn = __ldg(E_ + k); } }
+    if (k >= len || gov) { ent = 0; exn = 0u; }
+    V pjn = ldgV(spos + (ent >> 6)); float2 ljn = __ldg(slj + (ent >> 6)); float cjn = LJP ? __ldg(sc6 + (ent >> 6)) : 0.f;
     if (g < ngroups && l < GS) {
         V p = spos[g * GS + l]; p.w *= C.k_coul; float2 q = slj[g * GS + l];
         if (__float_as_uint(q.x) >> 31) { p.w = R(0); q.y = 0.f; }      // an overflow atom: its pairs are overflowForces'
@@ -597,7 +605,7 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
     }
     __syncthreads();
     if (g >= ngroups) return;
-    if (govf && govf[g]) {   // (its list past its room: its atoms' pairs from the columns instead - the half the list held - by
+    if (gov) {   // (its list past its room: its atoms' pairs from the columns instead - the half the list held - by
                              // the group's first warp, OpenMM's terms the same; the host grows the list at a check)
         __shared__ int rE[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
         if (c0 == 0) {
@@ -611,18 +619,13 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
         }
         return;
     }
-    const int len = min(llen[g], c0 + chunk);
     if (c0 >= len) return;
-    const int* L_ = list + (size_t)g * PC.lcap; const Mask* E_ = lexcl + (size_t)g * PC.lcap;
     R fi[GS][3];
 #pragma unroll
     for (int a = 0; a < GS; a++) fi[a][0] = fi[a][1] = fi[a][2] = R(0);
     R e = 0;
     // the next entry's j is loaded before this one is computed (the kernel waited on these gathers: long-scoreboard
     // stalls first, with a third of the warps resident on DHFR)
-    int k = c0 + l;
-    int ent = k < len ? __ldg(L_ + k) : 0; unsigned exn = k < len ? __ldg(E_ + k) : 0u;
-    V pjn = ldgV(spos + (ent >> 6)); float2 ljn = __ldg(slj + (ent >> 6)); float cjn = LJP ? __ldg(sc6 + (ent >> 6)) : 0.f;
     for (; k < len; k += 32) {
         const int sj = ent >> 6; const V sh = shift[ent & 63];
         V pj = pjn; float2 lj = ljn; float cj = cjn; const unsigned ex = exn;
