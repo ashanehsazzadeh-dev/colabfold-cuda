@@ -976,3 +976,12 @@ so its graphs are dropped and that step is taken directly, setup being no thing 
 adds two exceptions to DHFR (one with a pair term) and moves one: 3.1e-4 from a context made with the changed force,
 and mid-run under omm's integrator 2.2e-7 nm after 60 steps, against a control of 2.2e-7. Where OpenMM's kernel computes
 the force (other platforms, accuracy past omm's reach), OpenMM's refusal stands.
+
+**What a cluster-pair list would buy, measured first** (2026-11-24). The pair kernel's j forces are three global atomics
+an entry. A cluster-pair list (j atoms in clusters too, their forces summed in registers) would remove most of them.
+Its upper bound is the kernel with the j atomics removed (timing only, the forces wrong): Cellulose's pair kernel goes
+908 -> 829 us under ncu, -9%, with compute throughput rising 75 -> 82% and L2 falling 51 -> 9%. That is ~65 us of a
+1310 us step, ~5% - not the 12% to cuPotential. The kernel is bound by arithmetic, and the force term's polynomial is
+already at float's floor (degree 6 in the force). cuPotential's pair kernels (ca_piece_*_tc16_force, autotuned by list
+length) are named for 16-wide tensor-core tiles; distances on the tensor cores are a different design altogether, and
+the one left that could close the gap.
