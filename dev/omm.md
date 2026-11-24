@@ -662,3 +662,18 @@ parameters are held from initialize now). test_parity.py: lambda 0.5 / 0.2 / 1 /
 kJ/mol each; an update 3.1e-4 and +0.62 (it moved the energy 3646); a setParameter and an update partway through a run
 under omm's integrator 2.5e-7 nm from a context made with the new values (control 2.3e-7); the Reference platform's
 delegate exact.
+
+**The reciprocal space in its own force group, and no direct space** (2026-11-24): NonbondedForceImpl's rule - the
+direct space in the force's group (and only with setIncludeDirectSpace), the reciprocal in its own group if it has one -
+passed down as a part mask: the engine's forces() takes the mesh, or the pairs with the overflow atoms and the
+exceptions (which carry the excluded pairs' mesh corrections), or both; the ordinary path keeps a graph per part set.
+The constants as stock puts them, measured on two charges in a box: the self and background energies with the
+reciprocal group (stock's direct group reads 0 without the dispersion correction), the dispersion correction with the
+direct one. The two groups are omm's split, not OpenMM's: on DHFR omm's reciprocal forces are 0.041 of the whole where
+OpenMM's are 0.088 (a smoother slow part), and the groups' energies differ from stock's by 915269 kJ/mol each way (the
+two splits' self terms) while summing to it. test_parity.py: the groups summing to the whole at 1e-7, the whole against
+OpenMM at 3.3e-4 and +0.59 kJ/mol; no direct space exactly the reciprocal group; MTSIntegrator in NVE (reciprocal at
+4 fs, the rest at 2) drifting -0.2 kJ/mol/ps with fluctuation 7.4, stock -0.8 and 6.6. Speed: DHFR under
+MTSLangevinIntegrator 846 ns/day against plain LangevinMiddle's 1104 (stock: 547 against 657) - OpenMM's custom
+integrator costs more than half a mesh saves at 4 fs; omm's lead holds. The ordinary step is unchanged (1500 ns/day
+with omm's integrator).

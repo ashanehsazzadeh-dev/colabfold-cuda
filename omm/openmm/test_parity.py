@@ -144,6 +144,49 @@ if want('offsets-graph'):
     d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
     report('offsets-graph', d < 10 * max(ctl, 1e-6), f'lambda set after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made at that lambda (control {ctl:.2e})')
 
+if want('groups'):
+    # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the
+    # NonbondedForce in group 1, its reciprocal space in 2, the rest of the System in 0. omm's two parts are its own split
+    # (the ESP's), not OpenMM's erfc one, so each group's share is omm's and differs from OpenMM's (reported); what holds
+    # is that the two groups sum to the whole, and the whole to OpenMM's. And setIncludeDirectSpace(false): the reciprocal
+    # part alone, in both groups
+    def grp(nb): nb.setForceGroup(1); nb.setReciprocalSpaceForceGroup(2)
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); grp(nb); nb.setEwaldErrorTolerance(1e-6)
+    om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); grp(nb2); withOmm(om)
+    def by(c, g):
+        st = c.getState(getForces=True, getEnergy=True, groups=g)
+        return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed')
+    R = {g: by(cr, g) for g in (2, 4, 6)}; O = {g: by(co, g) for g in (2, 4, 6)}; del cr, co
+    rel = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
+    sumF = rel(O[2][0] + O[4][0], O[6][0]); sumE = O[2][1] + O[4][1] - O[6][1]
+    tot = rel(O[6][0], R[6][0]); totE = O[6][1] - R[6][1]
+    report('groups', sumF < 1e-5 and abs(sumE) < 0.05 and tot < 5e-4 and abs(totE) < 5,
+           f'direct + reciprocal against both: forces {sumF:.1e}, energy {sumE:+.3f}; both against OpenMM: {tot:.2e}, {totE:+.2f} kJ/mol')
+    print(f'{"":<22}      (each group against OpenMM\'s, a different split: direct {rel(O[2][0], R[2][0]):.2f} {O[2][1] - R[2][1]:+.0f} kJ/mol, '
+          f'reciprocal {rel(O[4][0], R[4][0]):.2f} {O[4][1] - R[4][1]:+.0f}; the reciprocal forces {np.linalg.norm(O[4][0]) / np.linalg.norm(O[6][0]):.3f} of the whole, OpenMM\'s {np.linalg.norm(R[4][0]) / np.linalg.norm(R[6][0]):.3f})')
+    nd = mm.XmlSerializer.clone(S0); _, nb3 = nbOf(nd); grp(nb3); nb3.setIncludeDirectSpace(False); withOmm(nd)
+    c = ctxOf(nd, 'mixed'); D = by(c, 6); del c
+    report('no-direct', rel(D[0], O[4][0]) < 1e-5 and abs(D[1] - O[4][1]) < 0.05, f'setIncludeDirectSpace(false), both groups: the reciprocal part ({rel(D[0], O[4][0]):.1e}, {D[1] - O[4][1]:+.3f} kJ/mol)')
+
+if want('mts'):
+    # a multiple-time-step run (OpenMM's MTSIntegrator, NVE: the reciprocal space every 4 fs, the rest every 2): the total
+    # energy's drift and fluctuation over 2000 outer steps, omm against stock OpenMM (its default PME, mixed) from the
+    # same start
+    def run(omm):
+        s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); nb.setForceGroup(1); nb.setReciprocalSpaceForceGroup(2)
+        if omm: withOmm(s)
+        integ = mm.MTSIntegrator(0.004, [(2, 1), (0, 2), (1, 2)]); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'})
+        c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 7)
+        es = []
+        for k in range(20):
+            integ.step(100); st = c.getState(getEnergy=True)
+            es.append((st.getPotentialEnergy() + st.getKineticEnergy()).value_in_unit(u.kilojoule_per_mole))
+        del c, integ; es = np.array(es); t = np.arange(len(es)) * 0.4   # ps
+        return np.polyfit(t, es, 1)[0], (es - np.polyval(np.polyfit(t, es, 1), t)).std()
+    (ds, fs), (do, fo) = run(False), run(True)
+    report('mts', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f'NVE, reciprocal at 4 fs, the rest at 2: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})')
+
 if want('reference'):
     # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and
     # the switch included: against stock on the same platform, after a setParameter

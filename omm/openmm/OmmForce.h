@@ -20,6 +20,11 @@ public:
     // the parameters (as NonbondedForce holds them)
     double cutoff = 1.0, ewaldTolerance = 5e-4; bool dispersionCorrection = true; int method = OpenMM::NonbondedForce::PME;
     bool useSwitching = false; double switchingDistance = -1;   // (OpenMM's LJ switching function)
+    // OpenMM's reciprocal-space force group (negative: the force's own) and setIncludeDirectSpace. omm's direct and mesh
+    // parts are its own split (the ESP's), not OpenMM's erfc one: each group's share differs from OpenMM's, their sum
+    // does not. The self and background energies go with the mesh, the dispersion correction with the direct space, as
+    // OpenMM puts them
+    int reciprocalGroup = -1; bool includeDirectSpace = true;
     // OpenMM's global parameters and parameter offsets (a particle's or exception's parameters plus value times scale)
     struct Offset { int param, index; double q, sig, eps; };
     std::vector<std::string> globalNames; std::vector<double> globalDefaults;

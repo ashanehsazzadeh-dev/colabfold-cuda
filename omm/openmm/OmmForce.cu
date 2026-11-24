@@ -46,9 +46,6 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     if (src.getNonbondedMethod() != NonbondedForce::PME && src.getNonbondedMethod() != NonbondedForce::Ewald)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce must use PME (or Ewald): omm computes the same split with its own mesh");
-    if (src.getReciprocalSpaceForceGroup() >= 0 && src.getReciprocalSpaceForceGroup() != src.getForceGroup())
-        throw OpenMMException("OmmNonbondedForce: one force group (the NonbondedForce puts its reciprocal space in group " + std::to_string(src.getReciprocalSpaceForceGroup()) + ": omm computes both parts together)");
-    if (!src.getIncludeDirectSpace()) throw OpenMMException("OmmNonbondedForce: the direct space included (setIncludeDirectSpace(false) is not supported)");
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
     // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
     if (src.getEwaldErrorTolerance() < 1e-4)
@@ -73,6 +70,7 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     for (int k = 0; k < src.getNumExceptionParameterOffsets(); k++) {
         std::string pn; Offset o; src.getExceptionParameterOffset(k, pn, o.index, o.q, o.sig, o.eps); o.param = paramIndex(pn); exceptionOffsets.push_back(o);
     }
+    reciprocalGroup = src.getReciprocalSpaceForceGroup(); includeDirectSpace = src.getIncludeDirectSpace();
     setForceGroup(src.getForceGroup());
 }
 NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
@@ -84,7 +82,7 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
     for (size_t g = 0; g < globalNames.size(); g++) f.addGlobalParameter(globalNames[g], globalDefaults[g]);
     for (const Offset& o : particleOffsets) f.addParticleParameterOffset(globalNames[o.param], o.index, o.q, o.sig, o.eps);
     for (const Offset& o : exceptionOffsets) f.addExceptionParameterOffset(globalNames[o.param], o.index, o.q, o.sig, o.eps);
-    f.setForceGroup(getForceGroup());
+    f.setForceGroup(getForceGroup()); f.setReciprocalSpaceForceGroup(reciprocalGroup); f.setIncludeDirectSpace(includeDirectSpace);
     return f;
 }
 
@@ -95,7 +93,7 @@ public:
     static std::string Name() { return "CalcOmmNonbonded"; }
     OmmNonbondedKernel(std::string name, const Platform& platform) : KernelImpl(name, platform) {}
     virtual void initialize(const System& system, const OmmNonbondedForce& force) = 0;
-    virtual double execute(ContextImpl& context, bool includeForces, bool includeEnergy) = 0;
+    virtual double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) = 0;
     virtual void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) = 0;
 };
 class DelegateOmmNonbondedKernel : public OmmNonbondedKernel {
@@ -103,7 +101,9 @@ public:
     DelegateOmmNonbondedKernel(std::string name, const Platform& platform, ContextImpl& context)
         : OmmNonbondedKernel(name, platform), inner(platform.createKernel(CalcNonbondedForceKernel::Name(), context)) {}
     void initialize(const System& system, const OmmNonbondedForce& force) override { nbf = force.toNonbondedForce(); inner.getAs<CalcNonbondedForceKernel>().initialize(system, nbf); }
-    double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override { return inner.getAs<CalcNonbondedForceKernel>().execute(context, includeForces, includeEnergy, true, true); }
+    double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) override {
+        return inner.getAs<CalcNonbondedForceKernel>().execute(context, includeForces, includeEnergy, includeDirect, includeReciprocal);
+    }
     void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) override {
         const NonbondedForce f = force.toNonbondedForce(); inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, f, 0, f.getNumParticles(), 0, f.getNumExceptions());
     }
@@ -115,7 +115,7 @@ public:
     CalcOmmNonbondedKernel(std::string name, const Platform& platform, CudaContext& cu) : OmmNonbondedKernel(name, platform), cu(cu) {}
     ~CalcOmmNonbondedKernel();
     void initialize(const System& system, const OmmNonbondedForce& force) override;
-    double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override;
+    double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) override;
     void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) override;
 private:
     void setup(ContextImpl& context);
@@ -133,11 +133,12 @@ private:
     static constexpr int RESORT = 50;
     // an evaluation's kernels as CUDA graphs, replayed on OpenMM's stream (launched one by one, the host was a quarter of
     // a DHFR step): the ordinary one and the rebuild, captured for the pointers and box they were captured with
-    cudaGraphExec_t gStep = nullptr, gRebuild = nullptr; cudaStream_t sCap = nullptr;
+    // (one a part set: the direct space, the mesh, both - OpenMM's reciprocal-space force group asking for them apart)
+    cudaGraphExec_t gStep[4] = {}, gRebuild[4] = {}; cudaStream_t sCap = nullptr;
     const void *capPos = nullptr, *capForce = nullptr, *capIndex = nullptr;
-    void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false);
+    void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3);
     cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
-    void dropGraphs() { for (auto* g : {&gStep, &gRebuild}) if (*g) { CK(cudaGraphExecDestroy(*g)); *g = nullptr; } }
+    void dropGraphs() { for (int p = 0; p < 4; p++) for (auto* g : {&gStep[p], &gRebuild[p]}) if (*g) { CK(cudaGraphExecDestroy(*g)); *g = nullptr; } }
 };
 static int engines = 0;   // the engine's constants are __constant__ globals: one force a process
 // set by omm's integrator while it captures its steps: those evaluations are for its dynamics alone, which constrain
@@ -289,7 +290,7 @@ void CalcOmmNonbondedKernel::copyParametersToContext(ContextImpl& context, const
 
 // an evaluation's kernels, on st (or captured from it): positions in, the list kept (rebuilt, or relisted past the cap
 // with the overflow atoms computed directly), the forces out into OpenMM's buffer
-void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut) {
+void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut, int parts) {
     const int G = (n + 255) / 256;
     const float4* ref = rebuild ? nullptr : nb->ref;
     if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits);
@@ -301,13 +302,15 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         nb->beforePairs = [&](cudaStream_t s1) { nb->relist(posq, s1, flags, nullptr); };
         if (capNow > 0) nb->overflow = flags;
     }
-    nb->forces(energy, st, true);
+    nb->forces(energy, st, true, parts);
     nb->beforePairs = nullptr; nb->overflow = nullptr;
     if (atomicOut) ommOut<true><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
     else ommOut<false><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
 }
 
-double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy) {
+double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
+    const int parts = (includeDirect ? 1 : 0) | (includeReciprocal ? 2 : 0);
+    if (!parts) return 0;
     cu.pushAsCurrent();
     if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
@@ -338,11 +341,11 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
     if (includeEnergy || !includeForces) {
         // (energy is asked for rarely - reports, a barostat's moves: launched directly, with no overflow atoms - the
         // overflow path computes no energy - so relisted at the first atom past its half skin)
-        evaluate(st, rebuild, includeEnergy, pos, corr, atomIndex, force, 0);
+        evaluate(st, rebuild, includeEnergy, pos, corr, atomIndex, force, 0, false, parts);
         if (!includeForces) { /* the forces went into the buffer too; OpenMM clears it before the next force evaluation */ }
         if (includeEnergy) {
             double e; CK(cudaMemcpyAsync(&e, nb->energy, 8, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
-            energy = e + nb->eSelf + nb->eBg + dispCoef / (box[0] * box[1] * box[2]);
+            energy = e + (includeReciprocal ? nb->eSelf + nb->eBg : 0) + (includeDirect ? dispCoef / (box[0] * box[1] * box[2]) : 0);
         }
     } else if ([&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs != cudaStreamCaptureStatusNone; }()) {
         // inside a capture (omm's integrator taking a run of steps as one graph): the kernels go into that graph directly
@@ -351,22 +354,22 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
         // its stream, which must then see this force's share - joined here, before OpenMM's later kernels)
         if (ommDynamicsOnly && virtualSites) {
             nb->nexcNow = nexcFree;
-            evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap);
+            evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
             nb->nexcNow = -1;
         } else if (ommDynamicsOnly) {
             if (!sDyn) { CK(cudaStreamCreateWithFlags(&sDyn, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&evDyn, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ommForceDone, cudaEventDisableTiming)); }
             nb->nexcNow = nexcFree;
             CK(cudaEventRecord(evDyn, st)); CK(cudaStreamWaitEvent(sDyn, evDyn, 0));
-            evaluate(sDyn, rebuild, false, pos, corr, atomIndex, force, cap, true);
+            evaluate(sDyn, rebuild, false, pos, corr, atomIndex, force, cap, true, parts);
             CK(cudaEventRecord(ommForceDone, sDyn)); ommJoinPending = true;
             nb->nexcNow = -1;
-        } else evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap);
+        } else evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
     } else {
-        cudaGraphExec_t& g = rebuild ? gRebuild : gStep;
+        cudaGraphExec_t& g = rebuild ? gRebuild[parts] : gStep[parts];
         if (!g) {
             cudaGraph_t graph;
             CK(cudaStreamBeginCapture(sCap, cudaStreamCaptureModeThreadLocal));
-            evaluate(sCap, rebuild, false, pos, corr, atomIndex, force, cap);
+            evaluate(sCap, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
             CK(cudaStreamEndCapture(sCap, &graph)); CK(cudaGraphInstantiate(&g, graph, cudaGraphInstantiateFlagUseNodePriority)); CK(cudaGraphDestroy(graph));
         }
         CK(cudaGraphLaunch(g, st));
@@ -387,8 +390,11 @@ public:
     const OmmNonbondedForce& getOwner() const override { return owner; }
     void updateContextState(ContextImpl&, bool&) override {}
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
-        if ((groups & (1 << owner.getForceGroup())) == 0) return 0;
-        return kernel.getAs<OmmNonbondedKernel>().execute(context, includeForces, includeEnergy);
+        // (NonbondedForceImpl's rule: the direct space in the force's group, the reciprocal in its own if it has one)
+        const bool direct = owner.includeDirectSpace && (groups & (1 << owner.getForceGroup()));
+        const bool recip = (groups & (1 << (owner.reciprocalGroup >= 0 ? owner.reciprocalGroup : owner.getForceGroup()))) != 0;
+        if (!direct && !recip) return 0;
+        return kernel.getAs<OmmNonbondedKernel>().execute(context, includeForces, includeEnergy, direct, recip);
     }
     std::map<std::string, double> getDefaultParameters() override {
         std::map<std::string, double> m; for (size_t g = 0; g < owner.globalNames.size(); g++) m[owner.globalNames[g]] = owner.globalDefaults[g]; return m;

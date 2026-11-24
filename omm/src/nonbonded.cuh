@@ -455,12 +455,16 @@ struct Nonbonded {
     // the exceptions a force evaluation takes: all of them, or the first nexcNow (a caller that ordered them so)
     int nexcNow = -1;
     int excNow() const { return nexcNow >= 0 ? nexcNow : nexc; }
-    void forces(bool withEnergy, cudaStream_t st, bool cleared = false) {
+    // parts: 1 the direct space (the pairs, the overflow atoms, the exceptions - and with them the excluded pairs' mesh
+    // corrections), 2 the mesh; both by default (OpenMM's reciprocal-space force group asks for one at a time)
+    void forces(bool withEnergy, cudaStream_t st, bool cleared = false, int parts = 3) {
+        const bool direct = parts & 1, mesh = parts & 2;
         if (!cleared) CK(cudaMemsetAsync(fslot, 0, maxSlots * sizeof(float4), st));
         if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
         CK(cudaEventRecord(evFork, st));
         CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
         // the mesh
+        if (mesh) {
         if (!cleared) CK(cudaMemsetAsync(grid, 0, (size_t)ngrid * 4, sMesh));
         if (prm.P == 5) spreadTile<5><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
         else spreadTile<6><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid, spov);
@@ -471,12 +475,15 @@ struct Nonbonded {
         cufftExecC2R(inv_, spec, grid);
         if (prm.P == 5) interpolateForces<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
         else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
+        }
         CK(cudaEventRecord(evMesh, sMesh));
         // the exceptions, and whatever the caller hangs on that stream (extra)
-        if (exceptionsHere) exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, spos, fslot, withEnergy ? energy : nullptr);
+        if (exceptionsHere && direct) exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, spos, fslot, withEnergy ? energy : nullptr);
         if (extra) extra(sExc);
         CK(cudaEventRecord(evExc, sExc));
-        // the pairs
+        // the pairs (and, without them, no relist: the next evaluation that takes them finds the same atoms past their
+        // half skins, against the same references)
+        if (direct) {
         if (beforePairs) beforePairs(st);
         if (overflow) {
             flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj);
@@ -487,6 +494,7 @@ struct Nonbonded {
         }
         pairs(withEnergy, st);
         if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
+        }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
     void pairs(bool withEnergy, cudaStream_t st) {

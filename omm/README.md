@@ -30,7 +30,7 @@ system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 
 `omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
 system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Limits: PME or Ewald,
-no switching function, no parameter offsets, a rectangular box, one GPU, one such force per process.
+a rectangular box, one GPU, one such force per process.
 
 ```python
 integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=
@@ -61,8 +61,11 @@ beside):
 | 2e-4 | 1.2e-4 | 1467 | 2.6e-4 | 636 |
 | 1.2e-4 | 7.2e-5 | 1462 | 1.6e-4 | 623 |
 
-Below 1e-4 it is refused (omm's float mesh bottoms out near 7e-5); so are a separate reciprocal-space force group and
-no direct space. OpenMM's LJ switching function is taken as OpenMM computes it (and its dispersion correction through
+Below 1e-4 it is refused (omm's float mesh bottoms out near 7e-5). A reciprocal-space force group of its own
+(multiple-time-step integrators) and `setIncludeDirectSpace(false)` are taken as OpenMM takes them, with one difference
+to know: omm's two parts are its own split, not OpenMM's erfc one, so each group's forces and energy are omm's (its
+reciprocal part is 4% of DHFR's force where OpenMM's is 9%) and only their sum matches OpenMM's. The self and
+background energies go with the reciprocal group and the dispersion correction with the direct one, as in OpenMM. OpenMM's LJ switching function is taken as OpenMM computes it (and its dispersion correction through
 the switch). So are global parameters and parameter offsets (alchemical regions: Context.setParameter between steps,
 under omm's integrator too), with OpenMM's own rule for the dispersion correction - kept at the parameters the context
 was made with through setParameter, recomputed on an update - and NonbondedForce's updateParametersInContext: in
