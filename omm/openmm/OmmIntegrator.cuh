@@ -148,7 +148,7 @@ public:
 private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
-    CudaContext& cu;
+    CudaContext& cu; OmmShared* shared = &ommSharedOf(cu);   // (the omm forces in this context: OmmForce.cu)
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true;
     long long* ctxStep = nullptr; double4* mom = nullptr;
     // a MonteCarloBarostat (OpenMM's): its updateContextState counts its calls and moves the box on every baroFreq-th.
@@ -271,7 +271,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
         ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, ctxStep, offset, cmFreq);
     }
     context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
-    if (ommJoinPending) { CK(cudaStreamWaitEvent(st, ommForceDone, 0)); ommJoinPending = false; }   // (omm's force, beside OpenMM's: OmmForce.cu)
+    for (OmmLink* l : shared->links) if (l->pending) { CK(cudaStreamWaitEvent(st, l->done, 0)); l->pending = false; }   // (omm's forces, beside OpenMM's: OmmForce.cu)
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
     if (cu.getUseDoublePrecision())
@@ -316,9 +316,9 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
                 // our stream - blocking, so ordered with the default stream's work - for the capture, and the graph runs there)
                 cu.setCurrentQueue(gq);
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
-                ommDynamicsOnly = true;   // (omm's force leaves out what the constraints take: OmmForce.cu)
+                shared->dynamicsOnly = true;   // (omm's forces leave out what the constraints take: OmmForce.cu)
                 try { for (int s = 0; s < len; s++) oneStep(context, integ, gs, s, true); ommAdvance<<<1, 1, 0, gs>>>(stepCount, ctxStep, len); } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
-                ommDynamicsOnly = false; ommJoinPending = false;
+                shared->dynamicsOnly = false; for (OmmLink* l : shared->links) l->pending = false;
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
                 if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, cudaGraphInstantiateFlagUseNodePriority) != cudaSuccess) {
@@ -332,10 +332,10 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
             // (the barostat's calls for these steps: each only counts - the next that moves is this run's next step)
             if (baro) { bool invalid = false; for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len; }
             // (the force's flags - a list or spread tile past its room - every few graphs: a synchronisation, ~0.1% of the run)
-            if (ommActive && ++launches % 4 == 0) { CK(cudaStreamSynchronize(gs)); ommActive->checkFlags("OmmLangevinMiddleIntegrator"); }
+            if (!shared->links.empty() && ++launches % 4 == 0) { CK(cudaStreamSynchronize(gs)); for (OmmLink* l : shared->links) l->nb->checkFlags("OmmLangevinMiddleIntegrator"); }
             context.setTime(context.getTime() + len * dt); context.setStepCount(context.getStepCount() + len); steps -= len;
             cu.reorderAtoms(); if (cu.getAtomsWereReordered()) { relabel(st); warm = 0; }
-            if (ommSeenReorder) *ommSeenReorder = cu.getStepsSinceReorder() - 1;   // (as the run's last step would have left it: OmmForce.cu)
+            for (OmmLink* l : shared->links) *l->seenReorder = cu.getStepsSinceReorder() - 1;   // (as the run's last step would have left it: OmmForce.cu)
             continue;
         } else {
             oneStep(context, integ, st, 0, false); ommAdvance<<<1, 1, 0, st>>>(stepCount, ctxStep, 1);
@@ -345,7 +345,7 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
         cu.reorderAtoms(); if (cu.getAtomsWereReordered()) relabel(st);
         if (cu.getAtomsWereReordered()) warm = 0;   // (a step taken directly next, so the force sees the reordering)
     }
-    if (ommActive && launches) { CK(cudaStreamSynchronize(gs)); ommActive->checkFlags("OmmLangevinMiddleIntegrator"); }
+    if (launches) { CK(cudaStreamSynchronize(gs)); for (OmmLink* l : shared->links) l->nb->checkFlags("OmmLangevinMiddleIntegrator"); }
     cu.popAsCurrent();
 }
 

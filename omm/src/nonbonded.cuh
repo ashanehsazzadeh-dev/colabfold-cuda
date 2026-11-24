@@ -113,8 +113,13 @@ struct Nonbonded {
     int nm[3] = {0, 0, 0}; size_t ngrid = 0;
     std::unique_ptr<Prolate> winP, splitP;       // the window and the split (setBox recomputes the influence function from them)
     double* dQuad = nullptr; double* dW1 = nullptr; int nquad = 0; double qsum = 0;
-    struct { float L[3], invL[3], colw[2]; } hostBox;   // what setBox copies to the device asynchronously (alive till it lands)
-    MeshConsts hostMesh{}; std::vector<double> hostW1, chiW;   // mesh points along each axis, and in all
+    // the constants (PC, MC) as this engine has them, whole, in pinned memory: every change goes here and is uploaded
+    // from here (asynchronously: alive till it lands) - and uploadConsts() puts them back, for an engine sharing a CUDA
+    // context's constants with another (two omm forces in one OpenMM context), at the start of each of its evaluations
+    PairConsts* hPC = nullptr; MeshConsts* hMC = nullptr;
+    void uploadPC(cudaStream_t st) { CK(cudaMemcpyToSymbolAsync(PC, hPC, sizeof(PairConsts), 0, cudaMemcpyHostToDevice, st)); }
+    void uploadConsts(cudaStream_t st) { uploadPC(st); CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st)); }
+    std::vector<double> hostW1, chiW;
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
@@ -159,7 +164,8 @@ struct Nonbonded {
         // report's force evaluation - would leave the two out of step)
         CK(cudaMemcpyAsync(slotAtom, slotAtomB, (size_t)maxSlots * 4, cudaMemcpyDeviceToDevice, st));
     }
-    bool exceptionsHere = true;                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
+    bool exceptionsHere = true;
+    bool sharedConsts = false;                   // another engine shares this CUDA context's constants (uploadConsts)                  // false: the caller computes the exceptions (omm-md: by atom, with the bonded terms)
 
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
@@ -178,7 +184,8 @@ struct Nonbonded {
         for (int k = 0; k < 3; k++) { pc.L[k] = hs.box[k]; pc.invL[k] = 1 / hs.box[k]; }
         for (int j = 0; j < NPG; j++) { pc.pg[j] = pg[j]; if (j) { pc.dpg[j - 1] = j * pg[j]; pc.dpgs[j - 1] = (float)(j * pg[j] * 2 / (rc * rc * rc)); } }
         pc.inv_rc2 = 1 / (rc * rc);
-        CK(cudaMemcpyToSymbol(PC, &pc, sizeof pc));
+        CK(cudaMallocHost(&hPC, sizeof(PairConsts))); CK(cudaMallocHost(&hMC, sizeof(MeshConsts))); *hMC = MeshConsts{};
+        *hPC = pc; uploadPC(0); CK(cudaStreamSynchronize(0));
 
         std::vector<float2> hlj(n);
         // (sigma/2, sqrt(24 eps)): a pair's sigma is the sum, its 24 eps the product - the pair kernel's LJ prefactor directly
@@ -284,7 +291,7 @@ struct Nonbonded {
             MeshConsts mc{}; mc.P = p.P;
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
             for (int j = 0; j < NWIN; j++) { mc.win[j] = winP->a[j]; if (j) mc.dwin[j - 1] = j * winP->a[j]; }
-            CK(cudaMemcpyToSymbol(MC, &mc, sizeof mc)); hostMesh = mc;
+            *hMC = mc;
         }
         const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
         {   // the split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i): its quadrature on the device
@@ -328,7 +335,7 @@ struct Nonbonded {
         // TIP4P-Ew box, four sites a water, at 1567 - past the 1536 every system had once)
         const double rho = n / (box[0] * box[1] * box[2]), vol = 4.0 / 3 * M_PI * std::pow(reach + 0.36, 3);
         const int want = std::max(LCAP, ((int)std::ceil(1.35 * rho * vol) + 31) / 32 * 32);
-        if (want != lcap) { lcap = want; CK(cudaMemcpyToSymbol(PC, &lcap, sizeof lcap, offsetof(PairConsts, lcap))); if (list) allocLists(); }
+        if (want != lcap) { lcap = want; CK(cudaDeviceSynchronize()); hPC->lcap = lcap; uploadPC(0); CK(cudaStreamSynchronize(0)); if (list) allocLists(); }
         // hydrogens (mass < 1.5, or every atom when the export has no masses) and the rest
         halfSkinH.resize(n);
         for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * ((hs.full && (hs.mass[i] >= 1.5 || hs.mass[i] == 0)) ? skin : skinH));   // (a massless site moves with its atoms)
@@ -347,15 +354,16 @@ struct Nonbonded {
         for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
         float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
         colwx = box[0] / ncx; colwy = box[1] / ncy;
-        hostBox.L[0] = L[0]; hostBox.L[1] = L[1]; hostBox.L[2] = L[2]; hostBox.invL[0] = invL[0]; hostBox.invL[1] = invL[1]; hostBox.invL[2] = invL[2];
-        hostBox.colw[0] = (float)colwx; hostBox.colw[1] = (float)colwy;
-        CK(cudaMemcpyToSymbolAsync(PC, hostBox.L, sizeof hostBox.L, offsetof(PairConsts, L), cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyToSymbolAsync(PC, hostBox.invL, sizeof hostBox.invL, offsetof(PairConsts, invL), cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyToSymbolAsync(PC, hostBox.colw, sizeof hostBox.colw, offsetof(PairConsts, colw), cudaMemcpyHostToDevice, st));
+        // (the mirror changes under work still queued that may read it - an upload a shared context's evaluation
+        // captured: wait for it first. Alone, the upload below is the only reader)
+        if (sharedConsts) CK(cudaStreamSynchronize(st));
+        for (int k = 0; k < 3; k++) { hPC->L[k] = L[k]; hPC->invL[k] = invL[k]; }
+        hPC->colw[0] = (float)colwx; hPC->colw[1] = (float)colwy;
+        uploadPC(st);
         double hk[3];
-        MeshConsts& mc = hostMesh;
+        MeshConsts& mc = *hMC;
         for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = hk[k]; mc.inv_h[k] = nm[k] / box[k]; mc.two_over_Ph[k] = 2 / (prm.P * hk[k]); }
-        CK(cudaMemcpyToSymbolAsync(MC, &mc, sizeof mc, 0, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
         const int tw = tileAcross(prm.P);
         if (tw > tileW) { fprintf(stderr, "omm: the box changed shape too far for the spread tile (%d points across, room for %d)\n", tw, tileW); exit(1); }
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,

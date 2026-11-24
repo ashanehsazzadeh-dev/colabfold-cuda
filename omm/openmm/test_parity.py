@@ -187,6 +187,52 @@ if want('mts'):
     (ds, fs), (do, fo) = run(False), run(True)
     report('mts', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f'NVE, reciprocal at 4 fs, the rest at 2: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})')
 
+if want('contexts'):
+    # more than one context in a process (OpenMM gives each its own CUDA context, the engine's constants with it): the
+    # default and a switched cutoff alive at once, evaluated in turn - each against stock
+    def mk(change):
+        ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); change(nb); nb.setEwaldErrorTolerance(1e-6)
+        om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); change(nb2); withOmm(om)
+        return ctxOf(ref, 'double'), ctxOf(om, 'mixed')
+    def sw(nb): nb.setUseSwitchingFunction(True); nb.setSwitchingDistance(0.75)
+    A = mk(lambda nb: None); B = mk(sw); msg, worst = [], 0.0
+    for name, (cr, co) in (('A', A), ('B', B), ('A', A), ('B', B)):
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'{name} {rel:.2e} {E - Er:+.2f}')
+    del A, B
+    report('contexts', worst < 5e-4, 'two contexts, evaluated in turn (forces rel RMS, energy diff): ' + '; '.join(msg))
+
+if want('two-forces'):
+    # two omm forces in one context (they share its constants: each uploads its own): the NonbondedForce split into its
+    # charges (cutoff 0.9) and its LJ (cutoff 1.0, switched from 0.8) - against stock with the same two forces
+    def split(s):
+        j, nb = nbOf(s); nb2 = mm.XmlSerializer.clone(nb)
+        for i in range(nb.getNumParticles()):
+            q, sg, ep = nb.getParticleParameters(i); nb.setParticleParameters(i, q, sg, 0.0); nb2.setParticleParameters(i, 0.0, sg, ep)
+        for k in range(nb.getNumExceptions()):
+            i, jj, qq, sg, ep = nb.getExceptionParameters(k); nb.setExceptionParameters(k, i, jj, qq, sg, 0.0); nb2.setExceptionParameters(k, i, jj, 0.0, sg, ep)
+        nb2.setCutoffDistance(1.0); nb2.setUseSwitchingFunction(True); nb2.setSwitchingDistance(0.8); nb2.setForceGroup(1); s.addForce(nb2)   # (OpenMM: one cutoff a force group)
+        return s
+    ref = split(mm.XmlSerializer.clone(S0))
+    for f in ref.getForces():
+        if isinstance(f, mm.NonbondedForce): f.setEwaldErrorTolerance(1e-6)
+    om = split(mm.XmlSerializer.clone(S0))
+    for _ in range(2):
+        j = next(i for i, f in enumerate(om.getForces()) if isinstance(f, mm.NonbondedForce)); om.addForce(omm_openmm.NonbondedForce(om.getForce(j))); om.removeForce(j)
+    Fr, Er = state(ref, 'double'); F, E = state(om, 'mixed'); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
+    report('two-forces', rel < 5e-4 and abs(E - Er) < 5, f'charges at 0.9 nm, LJ at 1.0 switched: forces rel RMS {rel:.2e}, energy diff {E - Er:+.2f} kJ/mol')
+    # and under omm's integrator (graphs, the constants uploaded inside them): 100 steps against one omm force holding both
+    def run(s):
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'})
+        c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(100)
+        x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ; return x
+    one = mm.XmlSerializer.clone(S0); _, nb1 = nbOf(one); nb1.setCutoffDistance(0.9); withOmm(one)
+    two = split(mm.XmlSerializer.clone(S0)); [f.setCutoffDistance(0.9) or f.setUseSwitchingFunction(False) for f in two.getForces() if isinstance(f, mm.NonbondedForce)]
+    for _ in range(2):
+        j = next(i for i, f in enumerate(two.getForces()) if isinstance(f, mm.NonbondedForce)); two.addForce(omm_openmm.NonbondedForce(two.getForce(j))); two.removeForce(j)
+    x1 = run(one); x1b = run(one); x2 = run(two)
+    d = np.sqrt(((x2 - x1) ** 2).sum(1).mean()); ctl = np.sqrt(((x1b - x1) ** 2).sum(1).mean())
+    report('two-forces-run', d < 1e-3 and np.isfinite(x2).all(), f"omm's integrator, 100 steps, the force as two: {d:.2e} nm rms from one force (two runs of one: {ctl:.2e})")
+
 if want('reference'):
     # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and
     # the switch included: against stock on the same platform, after a setParameter

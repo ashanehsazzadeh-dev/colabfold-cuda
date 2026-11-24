@@ -677,3 +677,16 @@ OpenMM at 3.3e-4 and +0.59 kJ/mol; no direct space exactly the reciprocal group;
 MTSLangevinIntegrator 846 ns/day against plain LangevinMiddle's 1104 (stock: 547 against 657) - OpenMM's custom
 integrator costs more than half a mesh saves at 4 fs; omm's lead holds. The ordinary step is unchanged (1500 ns/day
 with omm's integrator).
+
+**More than one context a process, more than one omm force a context** (2026-11-24): OpenMM makes each Context a CUDA
+context of its own (cuCtxCreate in libOpenMMCUDA), and the engine's __constant__s are per CUDA context - so contexts
+were never sharing device constants; what tied omm to one force a process was host globals between the force and omm's
+integrator (the active engine, its reorder count, the dynamics-only flag, the join event). Those are a registry keyed by
+the CudaContext now (OmmShared: each force's link, the flag, a generation that moves when a force joins or leaves so the
+others capture again). Two omm forces in one context share its constants: the engine keeps them whole in pinned mirrors
+(every write goes there and is uploaded from there), and with another engine beside it each evaluation starts with the
+upload (two memcpy nodes in a graph), and runs on OpenMM's stream rather than forked. test_parity.py: two contexts (the
+default and a switched one) evaluated in turn, each 3.12e-4 from stock; the NonbondedForce split into a charge force at
+0.9 nm and an LJ force at 1.0 switched (its own group: OpenMM's rule of one cutoff a group), 3.12e-4 and +0.59 kJ/mol;
+omm's integrator over the split force 6.2e-7 nm from one force after 100 steps (two runs of one: 6.4e-7). Speed alone
+unchanged (1500 / 1090 ns/day).
