@@ -42,7 +42,8 @@ def NonbondedForce(force, skin=None, skin_h=None, overflow=None, window_points=N
 def updateParametersInContext(force, context):
     """after changing `force` - the openmm.NonbondedForce an omm force in `context` was made from (its particles' and
     exceptions' parameters, its offsets' scales) - the new values into the context, as NonbondedForce's own
-    updateParametersInContext (the same particles, exception pairs and offsets' targets)"""
+    updateParametersInContext (the same particles and offsets' targets; exceptions may be added, removed or moved to
+    other particles, which OpenMM's own refuses)"""
     import ctypes
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))

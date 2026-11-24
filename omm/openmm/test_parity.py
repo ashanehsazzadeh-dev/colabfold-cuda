@@ -141,6 +141,36 @@ if want('update-graph'):
     d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
     report('update-graph', d < 10 * max(ctl, 1e-6), f'updated after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made with the new parameters (control {ctl:.2e})')
 
+if want('update-pairs'):
+    # updateParametersInContext past OpenMM's own, which refuses it: exceptions added and moved to other particles in a
+    # live context (the engine built again for them) - against a context made with the changed force, both in a direct
+    # evaluation and mid-run under omm's integrator (60 graphed steps, the update, 60 more; zero friction, the control
+    # two fresh runs)
+    def change(nb):
+        nb.addException(5000, 6000, 0.0, 0.1, 0.0)                     # (two far waters' pair taken out)
+        nb.addException(7000, 9000, 2.0, 0.3, 0.5)                     # (and one given a pair term of its own)
+        i, j, qq, sg, ep = nb.getExceptionParameters(10); nb.setExceptionParameters(10, i, 8000, qq, sg, ep)   # (moved)
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); change(nb)
+    om = mm.XmlSerializer.clone(S0); _, src = nbOf(om); src = mm.XmlSerializer.clone(src); withOmm(om)
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, a.precision); F0, E0 = fe(co)
+    change(src); omm_openmm.updateParametersInContext(src, co)
+    Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); del cr, co
+    report('update-pairs', rel < 5e-4 and abs(E - Er) < 5, f'two exceptions added, one moved: forces rel RMS {rel:.2e} against a context made so, energy diff {E - Er:+.2f} (the update moved it {E - E0:+.1f})')
+    def run(s, state, steps, src=None):
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'})
+        c.setState(state) if state is not None else (c.setPositions(POS), c.setVelocitiesToTemperature(300 * u.kelvin, 1))
+        integ.step(60)
+        st = c.getState(getPositions=True, getVelocities=True)
+        if src is not None: change(src); omm_openmm.updateParametersInContext(src, c); integ.step(steps)
+        x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ
+        return st, x
+    sA = mm.XmlSerializer.clone(S0); _, srcA = nbOf(sA); srcA = mm.XmlSerializer.clone(srcA); withOmm(sA)
+    st, xA = run(sA, None, 60, srcA)
+    sB = mm.XmlSerializer.clone(S0); _, nbB = nbOf(sB); change(nbB); withOmm(sB)
+    _, xB = run(sB, st, 0); _, xC = run(sB, st, 0)
+    d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
+    report('update-pairs graph', d < 10 * max(ctl, 1e-6), f'the same after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made so (control {ctl:.2e})')
+
 if want('offsets-graph'):
     # Context.setParameter partway through a run under omm's integrator (its graphs dropped, direct steps first, the new
     # values taken then): 60 steps at lambda 0.5, set to 0.2, 60 more - against 60 steps from the same state in a context

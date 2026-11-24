@@ -111,6 +111,9 @@ the switch). So are global parameters and parameter offsets (alchemical regions:
 under omm's integrator too), with OpenMM's own rule for the dispersion correction - kept at the parameters the context
 was made with through setParameter, recomputed on an update - and NonbondedForce's updateParametersInContext: in
 Python, change the NonbondedForce omm's was made from and call `omm_openmm.updateParametersInContext(force, context)`.
+Past OpenMM's own, it takes exceptions added, removed or moved to other particles, the engine built again for them at
+the next evaluation; OpenMM's kernel refuses those, and so does omm wherever OpenMM's kernel computes the force (other
+platforms, accuracy past omm's reach).
 `openmm/test_parity.py` holds each NonbondedForce setting omm takes to stock OpenMM's PME in double.
 
 ## omm-md

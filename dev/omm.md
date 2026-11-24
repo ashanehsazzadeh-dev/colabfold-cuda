@@ -967,3 +967,12 @@ and 540 mesh points, refused before: 3.5e-4 from stock's at 1e-5. The README's ~
 The integrator's 142 us is off the critical path: sorting the units by shape (one constraint branch a warp) gained
 3 us of 1327, and 128-thread blocks lost 5. Not taken. What separates the two is the pair kernel with its overflow,
 and the spread's 125 points an atom against 64. The order-4 study above is why the second stays.
+
+**Exception pairs in updateParametersInContext** (2026-11-24). OpenMM's NonbondedForce refuses to change which particles
+an exception joins, or how many exceptions there are, in a live context. omm's force refused the same. The kernel now
+keeps its own copy of the pairs. When an update changes them it is set up again at the next evaluation, because the
+exclusions are part of its layout. omm's integrator is told through the link's wantsDirect and the shared generation,
+so its graphs are dropped and that step is taken directly, setup being no thing to capture. test_parity's update-pairs
+adds two exceptions to DHFR (one with a pair term) and moves one: 3.1e-4 from a context made with the changed force,
+and mid-run under omm's integrator 2.2e-7 nm after 60 steps, against a control of 2.2e-7. Where OpenMM's kernel computes
+the force (other platforms, accuracy past omm's reach), OpenMM's refusal stands.
