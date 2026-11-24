@@ -464,14 +464,17 @@ if want('multi-device'):
 
 if want('pme-parameters'):
     # PME parameters given (setPMEParameters): omm's split is its own, so it takes the accuracy they imply (OpenMM's own
-    # rules inverted) and holds its forces under it - a coarse grid, a finer one (2.1e-4 implied), past its reach (1e-7:
-    # refused, saying so), and one under float's (2.5e-5: in double)
+    # rules inverted) and holds its forces under it - a coarse grid, a finer one (2.1e-4 implied), past its reach (below), and
+    # one under float's (2.5e-5: in double)
     compare('pme-parameters coarse', lambda nb: nb.setPMEParameters(3.0, 32, 32, 32), refAuto=True)
     rel, _ = compare('pme-parameters fine', lambda nb: nb.setPMEParameters(3.2, 72, 72, 72), frel=2.1e-4, refAuto=True)
-    try:
-        om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); nb2.setPMEParameters(4.5, 512, 512, 512); withOmm(om); state(om, 'mixed'); refused = ''
-    except Exception as ex: refused = str(ex)
-    report('pme-parameters past', 'reach ~1e-7 at best' in refused, f'refused: {refused[:140]}')
+    # past omm's reach - given parameters implying better than 1e-7, or a tolerance under it: OpenMM's own NonbondedForce
+    # kernel computes the force (saying so), so it is stock's at those settings, to its own run-to-run summation order
+    for pname, change in (('past', lambda nb: nb.setPMEParameters(4.5, 512, 512, 512)), ('tolerance 1e-8', lambda nb: nb.setEwaldErrorTolerance(1e-8))):
+        st_ = mm.XmlSerializer.clone(S0); _, nbs = nbOf(st_); change(nbs); om = mm.XmlSerializer.clone(st_); withOmm(om)
+        Fs, Es = state(st_, 'mixed'); Fo, Eo = state(om, 'mixed')
+        rel = np.linalg.norm(Fo - Fs) / np.linalg.norm(Fs)
+        report(f'pme-parameters {pname}', rel < 1e-5 and abs(Eo - Es) < 1e-6 * abs(Es), f"OpenMM's kernel computing it: forces {rel:.1e} from stock's at the same settings, energy {Eo:.6g} against {Es:.6g} kJ/mol")
     compare('pme-parameters double', lambda nb: nb.setPMEParameters(3.5, 128, 128, 128), frel=2.5e-5, ediff=0.5, refAuto=True)   # (2.5e-5 implied: double precision's)
 
 def tiled(nx, ny, nz):

@@ -75,11 +75,8 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
 }
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
-    // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
-    double givenAlpha; int gx, gy, gz; src.getPMEParameters(givenAlpha, gx, gy, gz);
-    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald || src.getNonbondedMethod() == NonbondedForce::LJPME) && givenAlpha == 0 && src.getEwaldErrorTolerance() < 1e-7)
-        throw OpenMMException("OmmNonbondedForce: the NonbondedForce asks for an Ewald error tolerance of " + std::to_string(src.getEwaldErrorTolerance()) +
-                              "; omm's forces reach ~1e-7 relative at best (in double precision: 8e-8 on DHFR) - set the tolerance to 1e-7 or looser to use omm");
+    // chosen to stay under it (accuracyFor, below)
+    // (below what omm can reach: OpenMM's own kernel computes it - OmmNonbondedForceImpl::initialize)
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
     useSwitching = src.getUseSwitchingFunction(); switchingDistance = src.getSwitchingDistance();
     if (useSwitching && (switchingDistance < 0 || switchingDistance >= cutoff))
@@ -524,13 +521,22 @@ bool CalcOmmNonbondedKernel::outgrown(ContextImpl& context) {
 // the accuracy they imply, by OpenMM's own rules inverted (alpha = sqrt(-ln(2 tol)) / rc, a grid of 2 alpha L / (3
 // tol^(1/5)) points an axis: NonbondedForceImpl::calcPMEParameters) - the coarser of the two; omm's split is its own,
 // so the parameters say how accurate, not how. Past omm's reach (1e-4), refused, as the tolerance is
+// the accuracy a force asks for: its tolerance, or its given PME parameters' (OpenMM's rules inverted, the coarser of the
+// two parts) - in a box of these widths
+static double impliedTolerance(const OmmNonbondedForce& f, const double* box) {
+    if (f.pmeAlpha <= 0 || !(f.method == NonbondedForce::PME || f.method == NonbondedForce::Ewald || f.method == NonbondedForce::LJPME)) return f.ewaldTolerance;
+    double tol = 0.5 * std::exp(-std::pow(f.pmeAlpha * f.cutoff, 2));
+    if (f.method != NonbondedForce::Ewald)
+        for (int k = 0; k < 3; k++) if (f.pmeGrid[k] > 0) tol = std::max(tol, std::pow(2 * f.pmeAlpha * box[k] / (3.0 * f.pmeGrid[k]), 5));
+    return tol;
+}
+static constexpr double OMM_REACH = 1e-7;   // (the finest accuracy omm's kernels reach: 8e-8 on DHFR in double)
 double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
-    if (force->pmeAlpha <= 0 || !(force->method == NonbondedForce::PME || force->method == NonbondedForce::Ewald || force->method == NonbondedForce::LJPME)) return force->ewaldTolerance;
-    double tol = 0.5 * std::exp(-std::pow(force->pmeAlpha * force->cutoff, 2));
-    if (force->method != NonbondedForce::Ewald)
-        for (int k = 0; k < 3; k++) if (force->pmeGrid[k] > 0) tol = std::max(tol, std::pow(2 * force->pmeAlpha * box[k] / (3.0 * force->pmeGrid[k]), 5));
-    if (tol < 1e-7)
-        throw OpenMMException("OmmNonbondedForce: the NonbondedForce's PME parameters (alpha " + std::to_string(force->pmeAlpha) + " /nm, grid " + std::to_string(force->pmeGrid[0]) + "x" +
+    const double tol = impliedTolerance(*force, box);
+    // (past omm's reach at setup the force is OpenMM's own kernel's from the start - OmmNonbondedForceImpl::initialize;
+    // here only a box squeezed since, by a barostat, which a kernel cannot be swapped for mid-run)
+    if ((force->method == NonbondedForce::PME || force->method == NonbondedForce::Ewald || force->method == NonbondedForce::LJPME) && tol < OMM_REACH)
+        throw OpenMMException("OmmNonbondedForce: in this box the NonbondedForce's PME parameters (alpha " + std::to_string(force->pmeAlpha) + " /nm, grid " + std::to_string(force->pmeGrid[0]) + "x" +
                               std::to_string(force->pmeGrid[1]) + "x" + std::to_string(force->pmeGrid[2]) + ") ask for forces good to ~" + std::to_string(tol) +
                               " relative; omm's reach ~1e-7 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-7 or looser");
     return tol;
@@ -662,6 +668,18 @@ class OmmNonbondedForceImpl : public ForceImpl {
 public:
     explicit OmmNonbondedForceImpl(const OmmNonbondedForce& owner) : owner(owner) {}
     void initialize(ContextImpl& context) override {
+        // an accuracy past omm's reach (a tolerance under 1e-7, or given PME parameters implying one): OpenMM's own
+        // NonbondedForce kernel computes it, as for a platform other than CUDA, the reason said
+        if (context.getPlatform().getName() == "CUDA" && (owner.method == NonbondedForce::PME || owner.method == NonbondedForce::Ewald || owner.method == NonbondedForce::LJPME)) {
+            Vec3 a, b, c; context.getSystem().getDefaultPeriodicBoxVectors(a, b, c); const double box[3] = {a[0], b[1], c[2]};
+            const double tol = impliedTolerance(owner, box);
+            if (tol < OMM_REACH) {
+                fprintf(stderr, "OmmNonbondedForce: forces good to %.1e relative asked for, past omm's reach (%.0e): OpenMM's NonbondedForce kernel computes them\n", tol, OMM_REACH);
+                kernel = Kernel(new DelegateOmmNonbondedKernel(OmmNonbondedKernel::Name(), context.getPlatform(), context));
+                kernel.getAs<OmmNonbondedKernel>().initialize(context.getSystem(), owner);
+                return;
+            }
+        }
         kernel = context.getPlatform().createKernel(OmmNonbondedKernel::Name(), context);
         kernel.getAs<OmmNonbondedKernel>().initialize(context.getSystem(), owner);
     }

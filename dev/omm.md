@@ -938,3 +938,10 @@ same seed, in nm after 100 steps (control: OpenMM's against itself):
 - 530 H-H constraints added to DHFR's stars (HAngles' shapes, CCMA's): 6.1e-7 (6.5e-7);
 - the CPU platform, 10 steps: 6.1e-9 (6.7e-9);
 - two devices: 6.3e-7 (6.1e-7).
+
+**Past omm's reach, OpenMM's kernel** (2026-11-24). A tolerance under 1e-7, or given PME parameters implying one, was
+refused: at construction, and in setup from the box. Now OmmNonbondedForceImpl::initialize gives such a force OpenMM's
+NonbondedForce kernel, through the delegate the other platforms use, with the reason printed. Its forces are stock's to
+the bit (test_parity's pme-parameters past and tolerance 1e-8). Stock's own PME breaks there: DHFR at 1e-8 in mixed
+precision has an energy of 1.1e16 kJ/mol, and omm now reports the same. That is parity, chosen over the old refusal.
+The run-time check stays for a box squeezed past reach since setup, which a kernel cannot be swapped for mid-run.
