@@ -952,3 +952,18 @@ The run-time check stays for a box squeezed past reach since setup, which a kern
 without tiles (spreadDirect: a thread a slot, global atomics, the double mesh's way). DHFR tiled 1x1x24, 149 nm tall
 and 540 mesh points, refused before: 3.5e-4 from stock's at 1e-5. The README's ~100 nm limit was an estimate. 124 nm
 (1x1x20) had always fitted.
+
+**Cellulose against cuPotential, kernel by kernel** (2026-11-24; omm-md 130 ns/day, cuPotential with its integrator
+148). Per step, from nsys with graph nodes traced:
+
+| | omm | cuPotential |
+|---|---:|---:|
+| short-range pairs | 735 us, plus 145 for the overflow atoms computed directly | 661 (its autotuned piece kernels), plus 62 for the exclusion cancel |
+| spread | 177 | 55 (order 4) |
+| interpolate | 62 | 113 |
+| integrator | 142 | 69 |
+| bonded | 120 + 61 for the slot sums | 104 |
+
+The integrator's 142 us is off the critical path: sorting the units by shape (one constraint branch a warp) gained
+3 us of 1327, and 128-thread blocks lost 5. Not taken. What separates the two is the pair kernel with its overflow,
+and the spread's 125 points an atom against 64. The order-4 study above is why the second stays.
