@@ -21,6 +21,10 @@ struct PairConsts {
     float colw[2];                                // the columns' widths along x and y (they follow the box: setBox; read at run time
                                                   // so a captured graph survives a box change)
     int swOn; float rsw, invSw;                   // OpenMM's LJ switching function: on, from rsw to rc (invSw = 1 / (rc - rsw))
+    int meshOn;                                   // the mesh holds the long range (ESP): an exception gives it back its share of the
+                                                  // pair (0: a reaction field - Pg is its polynomial, and an exception is its own term alone)
+    int excPBC;                                   // an exception's own term at the nearest image (OpenMM's
+                                                  // setExceptionsUsePeriodicBoundaryConditions); 0: at the atoms' own positions
 };
 __constant__ PairConsts PC;
 
@@ -40,33 +44,40 @@ __device__ __forceinline__ void ljSwitch(float r2, float ir, float& elj, float& 
 }
 __device__ __forceinline__ float wrap(float d, int k) { return d - PC.L[k] * rintf(d * PC.invL[k]); }
 
-// each exception: its own Coulomb (full 1/r) and LJ, minus the mesh's long-range share qi qj g(s)/r = qi qj Pg(u)/rc.
-// Indices are the ORIGINAL atom numbers; forces land in sorted order through inv.
+// each exception: its own Coulomb (full 1/r) and LJ and, with the mesh, minus the mesh's long-range share of the pair,
+// qi qj g(s)/r = qi qj Pg(u)/rc (all of qi qj / r past the cutoff) - all of it at one displacement, as OpenMM takes it
+// (measured: the share at the nearest image while the term is at the atoms' own positions is 1.8 kJ/mol off stock on
+// DHFR's five far exceptions): the nearest image with excPBC (setExceptionsUsePeriodicBoundaryConditions), else the atoms'
+// own positions (spos + img L: OpenMM's default). Indices are the ORIGINAL atom numbers; forces land in sorted order
+// through inv.
 __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const float4* eprm, const int* inv,
-                                const float4* spos, float4* force, double* energy) {
+                                const float4* spos, const int4* img, float4* force, double* energy) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     float en = 0;
     if (e < nexc) {
         int a = inv[ei[e]], b = inv[ej[e]];
         float4 pa = spos[a], pb = spos[b], pr = eprm[e];       // pr: chargeProd, sigma, epsilon
-        float dx = wrap(pa.x - pb.x, 0), dy = wrap(pa.y - pb.y, 1), dz = wrap(pa.z - pb.z, 2);
+        float dx = pa.x - pb.x, dy = pa.y - pb.y, dz = pa.z - pb.z;
+        if (PC.excPBC) { dx = wrap(dx, 0); dy = wrap(dy, 1); dz = wrap(dz, 2); }
+        else { const int4 ia = img[a], ib = img[b]; dx += (ia.x - ib.x) * PC.L[0]; dy += (ia.y - ib.y) * PC.L[1]; dz += (ia.z - ib.z) * PC.L[2]; }
         float r2 = dx * dx + dy * dy + dz * dz, ir = rsqrtf(r2), ir2 = ir * ir;
-        float qm = PC.k_coul * pa.w * pb.w, qe = PC.k_coul * pr.x;
+        float qe = PC.k_coul * pr.x;
         float fr = qe * ir * ir2, ee = qe * ir;
-        if (r2 < PC.rc2) {
-            float u = r2 * PC.inv_rc * PC.inv_rc;
-            float pg = horner<NPG>(PC.pg, u), dpg = horner<NPG - 1>(PC.dpg, u);
-            ee -= qm * pg * PC.inv_rc; fr += qm * dpg * PC.two_inv_rc3;   // -d/dr(-qm Pg/rc) = +qm 2r Pg'/rc^3
-        } else {                                               // past the cutoff g = 1: the mesh holds all of qm/r
-            ee -= qm * ir; fr -= qm * ir * ir2;
-        }
         if (pr.z != 0.f) {
             float sr2 = pr.y * pr.y * ir2, sr6 = sr2 * sr2 * sr2;
             ee += 4.f * pr.z * (sr6 * sr6 - sr6); fr += 24.f * pr.z * (2.f * sr6 * sr6 - sr6) * ir2;
         }
+        if (PC.meshOn) {
+            const float qm = PC.k_coul * pa.w * pb.w;
+            if (r2 < PC.rc2) {
+                const float u = r2 * PC.inv_rc2;
+                ee -= qm * horner<NPG>(PC.pg, u) * PC.inv_rc; fr += qm * horner<NPG - 1>(PC.dpgs, u);   // -d/dr(-qm Pg/rc) = +qm 2r Pg'/rc^3
+            } else { ee -= qm * ir; fr -= qm * ir * ir2; }   // past the cutoff g = 1: the mesh holds all of qm/r
+        }
+        const float fx = fr * dx, fy = fr * dy, fz = fr * dz;
         en = ee;
-        atomicAdd(&force[a].x, fr * dx); atomicAdd(&force[a].y, fr * dy); atomicAdd(&force[a].z, fr * dz);
-        atomicAdd(&force[b].x, -fr * dx); atomicAdd(&force[b].y, -fr * dy); atomicAdd(&force[b].z, -fr * dz);
+        atomicAdd(&force[a].x, fx); atomicAdd(&force[a].y, fy); atomicAdd(&force[a].z, fz);
+        atomicAdd(&force[b].x, -fx); atomicAdd(&force[b].y, -fy); atomicAdd(&force[b].z, -fz);
     }
     if (energy) {
         for (int o = 16; o; o >>= 1) en += __shfl_xor_sync(0xffffffffu, en, o);

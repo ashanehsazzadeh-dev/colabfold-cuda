@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
     if (shortOnly) {
         CK(cudaMemset(nb.fslot, 0, nb.maxSlots * sizeof(float4))); CK(cudaMemset(nb.energy, 0, 8));
         nb.pairs(true, 0);
-        exceptionForces<<<(nb.nexc + 255) / 256, 256>>>(nb.nexc, nb.ei, nb.ej, nb.eprm, nb.inv, nb.spos, nb.fslot, nb.energy);
+        exceptionForces<<<(nb.nexc + 255) / 256, 256>>>(nb.nexc, nb.ei, nb.ej, nb.eprm, nb.inv, nb.spos, nb.img, nb.fslot, nb.energy);
     } else nb.forces(true, st);
     nb.addForces(f, st);
     CK(cudaDeviceSynchronize()); CK(cudaGetLastError()); nb.checkFlags("forces");

@@ -13,7 +13,8 @@ public:
     OmmNonbondedForce() {}
     explicit OmmNonbondedForce(const OpenMM::NonbondedForce& src);
     OpenMM::NonbondedForce toNonbondedForce() const;     // the same parameters as a NonbondedForce (serialization)
-    bool usesPeriodicBoundaryConditions() const override { return true; }
+    bool usesPeriodicBoundaryConditions() const override { return method != OpenMM::NonbondedForce::NoCutoff && method != OpenMM::NonbondedForce::CutoffNonPeriodic; }
+    bool ewaldLike() const { return method == OpenMM::NonbondedForce::PME || method == OpenMM::NonbondedForce::Ewald || method == OpenMM::NonbondedForce::LJPME; }
     // the list's skins (nm; heavy atoms, hydrogens) and the overflow cap (atoms a step past their half skin computed
     // directly before the list is rebuilt); negative: chosen from the system's size
     double skin = -1, skinH = -1; int overflowCap = -1;
@@ -25,6 +26,7 @@ public:
     // does not. The self and background energies go with the mesh, the dispersion correction with the direct space, as
     // OpenMM puts them
     int reciprocalGroup = -1; bool includeDirectSpace = true;
+    double rfDielectric = 78.3; bool exceptionsPBC = false;   // (OpenMM's reaction field dielectric; setExceptionsUsePeriodicBoundaryConditions)
     // OpenMM's global parameters and parameter offsets (a particle's or exception's parameters plus value times scale)
     struct Offset { int param, index; double q, sig, eps; };
     std::vector<std::string> globalNames; std::vector<double> globalDefaults;

@@ -47,11 +47,11 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
     else { p.P = 6; p.c = 12; p.c1 = 13; }
 }
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
-    if (src.getNonbondedMethod() != NonbondedForce::PME && src.getNonbondedMethod() != NonbondedForce::Ewald)
-        throw OpenMMException("OmmNonbondedForce: the NonbondedForce must use PME (or Ewald): omm computes the same split with its own mesh");
+    if (src.getNonbondedMethod() != NonbondedForce::PME && src.getNonbondedMethod() != NonbondedForce::Ewald && src.getNonbondedMethod() != NonbondedForce::CutoffPeriodic)
+        throw OpenMMException("OmmNonbondedForce: the NonbondedForce's method is not one omm takes yet");
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
     // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
-    if (src.getEwaldErrorTolerance() < 1e-4)
+    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald) && src.getEwaldErrorTolerance() < 1e-4)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce asks for an Ewald error tolerance of " + std::to_string(src.getEwaldErrorTolerance()) +
                               "; omm's forces are good to ~1e-4 relative at best (OpenMM's PME at its default 5e-4: ~5.7e-4) - set the tolerance to 1e-4 or looser to use omm");
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
@@ -74,6 +74,7 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
         std::string pn; Offset o; src.getExceptionParameterOffset(k, pn, o.index, o.q, o.sig, o.eps); o.param = paramIndex(pn); exceptionOffsets.push_back(o);
     }
     reciprocalGroup = src.getReciprocalSpaceForceGroup(); includeDirectSpace = src.getIncludeDirectSpace();
+    rfDielectric = src.getReactionFieldDielectric(); exceptionsPBC = src.getExceptionsUsePeriodicBoundaryConditions();
     setForceGroup(src.getForceGroup());
 }
 NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
@@ -86,6 +87,7 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
     for (const Offset& o : particleOffsets) f.addParticleParameterOffset(globalNames[o.param], o.index, o.q, o.sig, o.eps);
     for (const Offset& o : exceptionOffsets) f.addExceptionParameterOffset(globalNames[o.param], o.index, o.q, o.sig, o.eps);
     f.setForceGroup(getForceGroup()); f.setReciprocalSpaceForceGroup(reciprocalGroup); f.setIncludeDirectSpace(includeDirectSpace);
+    f.setReactionFieldDielectric(rfDielectric); f.setExceptionsUsePeriodicBoundaryConditions(exceptionsPBC);
     return f;
 }
 
@@ -252,6 +254,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     omm::NonbondedParams prm;
     accuracyFor(force->ewaldTolerance, prm);
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
+    prm.reactionField = force->method == NonbondedForce::CutoffPeriodic; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC;
     const bool small = n < 50000, mid = n < 200000;
     prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
     prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
@@ -410,7 +413,8 @@ public:
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
         // (NonbondedForceImpl's rule: the direct space in the force's group, the reciprocal in its own if it has one)
         const bool direct = owner.includeDirectSpace && (groups & (1 << owner.getForceGroup()));
-        const bool recip = (groups & (1 << (owner.reciprocalGroup >= 0 ? owner.reciprocalGroup : owner.getForceGroup()))) != 0;
+        // (without a reciprocal space - a reaction field, no cutoff - everything is the direct space's)
+        const bool recip = owner.ewaldLike() ? (groups & (1 << (owner.reciprocalGroup >= 0 ? owner.reciprocalGroup : owner.getForceGroup()))) != 0 : direct;
         if (!direct && !recip) return 0;
         return kernel.getAs<OmmNonbondedKernel>().execute(context, includeForces, includeEnergy, direct, recip);
     }

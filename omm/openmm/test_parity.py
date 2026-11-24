@@ -25,14 +25,19 @@ def state(s, prec, pos=POS):
     st = c.getState(getForces=True, getEnergy=True); del c
     return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
 
-def compare(name, change, frel=5e-4, ediff=5.0):
-    """the system with its NonbondedForce changed by change(nbf): stock OpenMM (PME 1e-6, double) against omm (mixed)"""
+def compare(name, change, frel=5e-4, ediff=5.0, control=False):
+    """the system with its NonbondedForce changed by change(nbf): stock OpenMM (PME 1e-6, double) against omm (mixed).
+    control: a method computed exactly (no mesh) - the bar is stock OpenMM's own in mixed precision against double, twice
+    over (float arithmetic, and a pair at the cutoff's edge on one side of it and not the other)"""
     ref = mm.XmlSerializer.clone(S0); i, nb = nbOf(ref); change(nb); nb.setEwaldErrorTolerance(1e-6)
     om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); change(nb2)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
     Fr, Er = state(ref, 'double'); F, E = state(om, 'mixed')
-    rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
-    report(name, rel < frel and abs(E - Er) < ediff, f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f})')
+    rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''
+    if control:
+        Fm, Em = state(ref, 'mixed'); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
+        frel = max(2 * ctl, 3e-5); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
+    report(name, rel < frel and abs(E - Er) < ediff, f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f}){extra}')
     return rel, E - Er
 
 if want('default'):
@@ -143,6 +148,34 @@ if want('offsets-graph'):
     _, xB = run(0.2, st); _, xC = run(0.2, st)
     d = np.sqrt(((xA - xB) ** 2).sum(1).mean()); ctl = np.sqrt(((xC - xB) ** 2).sum(1).mean())
     report('offsets-graph', d < 10 * max(ctl, 1e-6), f'lambda set after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made at that lambda (control {ctl:.2e})')
+
+if want('reaction-field'):
+    # CutoffPeriodic: OpenMM's reaction field (no mesh) - at its default dielectric, at 1 (a plain shifted Coulomb), and
+    # with the switch and the dispersion correction
+    RF = mm.NonbondedForce.CutoffPeriodic
+    compare('reaction-field', lambda nb: nb.setNonbondedMethod(RF), ediff=0.5, control=True)
+    compare('reaction-field eps=1', lambda nb: (nb.setNonbondedMethod(RF), nb.setReactionFieldDielectric(1.0)), ediff=0.5, control=True)
+    compare('reaction-field +sw', lambda nb: (nb.setNonbondedMethod(RF), nb.setUseSwitchingFunction(True), nb.setSwitchingDistance(0.8), nb.setUseDispersionCorrection(True)), ediff=0.5, control=True)
+
+if want('exceptions-pbc'):
+    # exceptions between atoms more than half a box apart in their own positions (OpenMM's default computes an exception
+    # there, setExceptionsUsePeriodicBoundaryConditions at the nearest image): five added between protein atoms and far
+    # waters' oxygens, both ways, under PME and the reaction field
+    L = S0.getDefaultPeriodicBoxVectors()[0][0].value_in_unit(u.nanometer)
+    P = np.array(POS.value_in_unit(u.nanometer)); far = []
+    for i0 in range(0, 2000, 7):
+        d = np.abs(P - P[i0]).max(1)
+        cand = [b for b in np.nonzero(d > 0.6 * L)[0] if b > 2600 and b % 3 == 2600 % 3]
+        if cand: far.append((i0, int(cand[0])))
+        if len(far) == 5: break
+    def exc(pbc, method):
+        def f(nb):
+            nb.setNonbondedMethod(method); nb.setExceptionsUsePeriodicBoundaryConditions(pbc)
+            for i0, j0 in far: nb.addException(i0, j0, 0.3, 0.3, 0.5)
+        return f
+    for method, name in ((mm.NonbondedForce.PME, 'pme'), (mm.NonbondedForce.CutoffPeriodic, 'rf')):
+        for pbc in (False, True):
+            compare(f'exceptions-pbc {name} {"on" if pbc else "off"}', exc(pbc, method), *((5e-4, 5.0) if name == 'pme' else (5e-4, 0.5, True)))
 
 if want('groups'):
     # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the

@@ -690,3 +690,17 @@ default and a switched one) evaluated in turn, each 3.12e-4 from stock; the Nonb
 0.9 nm and an LJ force at 1.0 switched (its own group: OpenMM's rule of one cutoff a group), 3.12e-4 and +0.59 kJ/mol;
 omm's integrator over the split force 6.2e-7 nm from one force after 100 steps (two runs of one: 6.4e-7). Speed alone
 unchanged (1500 / 1090 ns/day).
+
+**The reaction field, and exceptions at the atoms' own positions** (2026-11-24): CutoffPeriodic is OpenMM's reaction
+field, qq (1/r + krf r^2 - crf) inside the cutoff - which is the pair kernel's form qq (1/r - Pg(u)/rc) with
+Pg = rc crf - krf rc^3 u, so it is the same list and kernels with a degree-1 polynomial and no mesh (setup and setBox
+skip it; no self or background energy). Stock's rules, measured on two charges: excluded pairs nothing, exceptions their
+own Coulomb and LJ at any distance, no self term. DHFR at the default dielectric, at 1 and switched with the dispersion
+correction: omm's forces are exactly as far from stock's double as stock's own mixed precision is (2.2e-5; 4.4e-4 at
+dielectric 1, where the force does not go to zero at the cutoff and a pair at the edge falls on either side), energies
+within 0.02 kJ/mol. And the exceptions: omm took each at the nearest image, where OpenMM's default
+(setExceptionsUsePeriodicBoundaryConditions false) takes the atoms' own positions - the same for any whole molecule,
+not for an exception between atoms imaged apart. Both now (the own positions as the slot plus its image at the
+rebuild); and with the mesh the excluded pair's share is taken at that same displacement, as OpenMM does - measured:
+the share at the nearest image with the term at the own positions was 1.8 kJ/mol off stock on five exceptions between
+protein atoms and far waters, and both at one displacement +0.59, the default's figure.
