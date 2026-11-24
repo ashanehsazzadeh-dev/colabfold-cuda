@@ -51,7 +51,7 @@ NonbondedForce can be set to:
   setIncludeDirectSpace (below);
 - any number of contexts a process and of omm forces a context (two in one context share its device constants, each
   putting its own back at the start of its evaluation), and a context over several GPUs (DeviceIndex "0,1": omm's force
-  on the first, which OpenMM sums the others' forces into; omm's integrator takes one GPU);
+  on the first, which OpenMM sums the others' forces into; omm's integrator hands such a context to OpenMM's step kernel);
 - every platform: on CUDA omm's kernels, elsewhere (Reference, CPU, OpenCL) OpenMM's own NonbondedForce kernel;
 - boxes from twice the cutoff across (the list's skins cut to fit a small one) to ~115 nm square and ~100 nm tall
   (DHFR tiled to 850k atoms and to 62 nm tall: 3.5e-4), a barostat squeezing a small box to twice the cutoff (the
@@ -81,6 +81,10 @@ way, the forces' updates included. With omm's force in the System the barostat's
 GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a protein's chain).
 Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
 step. Mixed or double precision; HBonds-style constraints (waters and X-H stars); seed 0 is a fresh seed, as OpenMM's.
+What its step kernel does not take - single precision, other constraint shapes (HAngles, AllBonds), a context over
+several GPUs, a platform other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead, the
+same scheme and settings, with the reason printed once (test_integrator.py's not-native: the same dynamics as
+OpenMM's integrator to the forces' summation order).
 
 On a platform other than CUDA (OpenMM's minimizer moves to Reference when a clashing start's forces are too large for
 mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. The

@@ -926,3 +926,15 @@ forces are float's, 2e-5 of the whole) and the whole suite with --precision=doub
 6e-8 from stock's double (stock's mixed 2e-5). DHFR in a double context 561 / 650 ns/day (OpenMM's integrator / omm's),
 stock 316; NVE 2 ps drift -6.5 kJ/mol/ps, fluctuation 2.1 (stock -3.5, 5.7). omm_openmm.NonbondedForce takes the mesh by
 hand now (window_points, split, window_shape: an expert's setting, as the skins are).
+
+**omm's integrator, past its own kernel** (2026-11-24). It refused single precision, constraint clusters other than
+waters and X-H stars, a context over several GPUs and (without a kernel registered) every platform but CUDA. Each is
+now stepped by OpenMM's LangevinMiddleIntegrator kernel, held by the integrator with its settings - OpenMM's own step
+loop, omm's forces evaluated as under any of OpenMM's integrators (dynamicsOnly never set). getKernelNames names
+OpenMM's step kernel, which every platform has; CUDA's still gets omm's in initialize. The refusals that mean "not this
+kernel" are OmmNotNative, caught there; anything else (graphSteps < 1) still throws. Against OpenMM's integrator with the
+same seed, in nm after 100 steps (control: OpenMM's against itself):
+- single precision: 4.5e-6 (control 4.1e-6);
+- 530 H-H constraints added to DHFR's stars (HAngles' shapes, CCMA's): 6.1e-7 (6.5e-7);
+- the CPU platform, 10 steps: 6.1e-9 (6.7e-9);
+- two devices: 6.3e-7 (6.1e-7).

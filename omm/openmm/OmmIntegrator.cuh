@@ -176,7 +176,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     cu.getPlatformData().initializeContexts(system);   // (an integrator's kernel initialises the context's arrays: OpenMM's own do)
     cu.pushAsCurrent();
     if (cu.getUseDoublePrecision() == false && cu.getUseMixedPrecision() == false)
-        throw OpenMMException("OmmLangevinMiddleIntegrator: mixed or double precision (its positions and velocities are double)");
+        throw OmmNotNative("single precision (omm's step keeps positions and velocities in double: mixed or double precision)");
     n = system.getNumParticles(); K = integ.getGraphSteps();
     if (K < 1) throw OpenMMException("OmmLangevinMiddleIntegrator: graphSteps must be at least 1");
     std::vector<double> mass(n), wv(n);
@@ -193,9 +193,9 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         if (clusterOf[r] < 0) { clusterOf[r] = hc.size(); omm::Cluster C{}; hc.push_back(C); }
         omm::Cluster& C = hc[clusterOf[r]];
         auto local = [&](int a) { for (int t = 0; t < C.na; t++) if (C.atom[t] == a) return t;
-                                  if (C.na == 4) throw OpenMMException("OmmLangevinMiddleIntegrator: a constraint cluster of more than 4 atoms (constraints HBonds make waters and X-H stars)");
+                                  if (C.na == 4) throw OmmNotNative("a constraint cluster of more than 4 atoms (omm's step takes the waters and X-H stars HBonds makes)");
                                   C.atom[C.na] = a; return C.na++; };
-        if (C.nc == 3) throw OpenMMException("OmmLangevinMiddleIntegrator: a constraint cluster of more than 3 constraints");
+        if (C.nc == 3) throw OmmNotNative("a constraint cluster of more than 3 constraints (omm's step takes the waters and X-H stars HBonds makes)");
         const int p = local(ci[k]), q = local(cj[k]);
         C.ca[C.nc] = p; C.cb[C.nc] = q; C.d2[C.nc] = cd[k] * cd[k]; C.nc++;
     }
@@ -218,7 +218,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         }
         int centre = -1;   // a star: one atom in every constraint
         for (int t = 0; t < C.na && centre < 0; t++) { bool all = true; for (int k = 0; k < C.nc; k++) all &= (C.ca[k] == t || C.cb[k] == t); if (all) centre = t; }
-        if (centre < 0 || C.na != C.nc + 1) throw OpenMMException("OmmLangevinMiddleIntegrator: a constraint cluster that is neither a water nor a star (it takes the shapes HBonds makes)");
+        if (centre < 0 || C.na != C.nc + 1) throw OmmNotNative("a constraint cluster that is neither a water nor an X-H star (omm's step takes the shapes HBonds makes)");
         omm::Cluster S = C; int at[4]; float d2[3]; at[0] = C.atom[centre];
         for (int k = 0; k < C.nc; k++) { const int other = C.ca[k] == centre ? C.cb[k] : C.ca[k]; at[k + 1] = C.atom[other]; d2[k] = C.d2[k]; }
         for (int t = 0; t < C.na; t++) S.atom[t] = at[t];
@@ -379,16 +379,44 @@ OmmLangevinMiddleIntegrator::OmmLangevinMiddleIntegrator(double T, double gamma,
 }
 void OmmLangevinMiddleIntegrator::initialize(ContextImpl& c) {
     context = &c; owner = &c.getOwner();
-    kernel = c.getPlatform().createKernel(IntegrateOmmLangevinMiddleKernel::Name(), c);
-    kernel.getAs<IntegrateOmmLangevinMiddleKernel>().initialize(c.getSystem(), *this);
+    std::string why;
+    if (c.getPlatform().getName() != "CUDA") why = "the " + c.getPlatform().getName() + " platform (omm's step kernel is CUDA's)";
+    else try {
+        kernel = c.getPlatform().createKernel(IntegrateOmmLangevinMiddleKernel::Name(), c);
+        kernel.getAs<IntegrateOmmLangevinMiddleKernel>().initialize(c.getSystem(), *this);
+    } catch (OmmNotNative& e) { why = e.what(); kernel = Kernel(); }
+    if (why.empty()) return;
+    // OpenMM's LangevinMiddleIntegrator, the same scheme and settings, stepping this context in its stead (step below:
+    // OpenMM's own step loop), omm's forces evaluated as under any of OpenMM's integrators
+    fprintf(stderr, "OmmLangevinMiddleIntegrator: %s: OpenMM's LangevinMiddleIntegrator kernel steps this context\n", why.c_str());
+    openmmInteg = std::make_unique<LangevinMiddleIntegrator>(temperature, friction, getStepSize());
+    openmmInteg->setConstraintTolerance(getConstraintTolerance()); openmmInteg->setRandomNumberSeed(seed);
+    openmmInteg->setIntegrationForceGroups(getIntegrationForceGroups());
+    kernel = c.getPlatform().createKernel(IntegrateLangevinMiddleStepKernel::Name(), c);
+    kernel.getAs<IntegrateLangevinMiddleStepKernel>().initialize(c.getSystem(), *openmmInteg);
 }
-void OmmLangevinMiddleIntegrator::cleanup() { kernel = Kernel(); }
-std::vector<std::string> OmmLangevinMiddleIntegrator::getKernelNames() { return {IntegrateOmmLangevinMiddleKernel::Name()}; }
+void OmmLangevinMiddleIntegrator::cleanup() { kernel = Kernel(); openmmInteg.reset(); }
+// (OpenMM's step kernel's name: every platform has it, so a context on any platform is made - CUDA's then gets omm's
+// own, initialize)
+std::vector<std::string> OmmLangevinMiddleIntegrator::getKernelNames() { return {IntegrateLangevinMiddleStepKernel::Name()}; }
 void OmmLangevinMiddleIntegrator::step(int steps) {
     if (context == nullptr) throw OpenMMException("OmmLangevinMiddleIntegrator: not bound to a context");
+    if (openmmInteg) {   // (OpenMM's LangevinMiddleIntegrator::step; its settings followed should they change)
+        openmmInteg->setTemperature(temperature); openmmInteg->setFriction(friction); openmmInteg->setStepSize(getStepSize());
+        openmmInteg->setConstraintTolerance(getConstraintTolerance()); openmmInteg->setIntegrationForceGroups(getIntegrationForceGroups());
+        for (int i = 0; i < steps; i++) {
+            context->updateContextState();
+            context->calcForcesAndEnergy(true, false, getIntegrationForceGroups());
+            kernel.getAs<IntegrateLangevinMiddleStepKernel>().execute(*context, *openmmInteg);
+        }
+        return;
+    }
     kernel.getAs<IntegrateOmmLangevinMiddleKernel>().execute(*context, *this, steps);
 }
-double OmmLangevinMiddleIntegrator::computeKineticEnergy() { return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergy(); }
+double OmmLangevinMiddleIntegrator::computeKineticEnergy() {
+    if (openmmInteg) return kernel.getAs<IntegrateLangevinMiddleStepKernel>().computeKineticEnergy(*context, *openmmInteg);
+    return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergy();
+}
 
 class OmmLangevinMiddleIntegratorProxy : public SerializationProxy {
 public:

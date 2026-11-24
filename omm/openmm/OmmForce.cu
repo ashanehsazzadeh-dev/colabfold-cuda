@@ -8,6 +8,7 @@
 // columns) every RESORT evaluations, when the box changes (a barostat), when OpenMM reorders its atoms, and whenever
 // energy is asked for (the overflow path computes forces only); the forces added into OpenMM's 64-bit fixed-point buffer.
 #include "OmmForce.h"
+#include "OmmIntegrator.h"
 #include <set>
 #include "../src/nonbonded.cuh"
 #include "openmm/OpenMMException.h"
@@ -707,7 +708,7 @@ public:
         // a context over several GPUs (DeviceIndex "0,1"): omm's force on the first, whose force buffer OpenMM sums the
         // others' into; omm's integrator takes one GPU (OpenMM's integrators take several)
         if (name == OmmNonbondedKernel::Name()) return new CalcOmmNonbondedKernel(name, platform, *data.contexts[0], data.contexts.size() > 1);
-        if (data.contexts.size() != 1) throw OpenMMException("OmmLangevinMiddleIntegrator: a context on one GPU (this one has " + std::to_string(data.contexts.size()) + "; OpenMM's integrators take several)");
+        if (data.contexts.size() != 1) throw OmmNotNative("a context over " + std::to_string(data.contexts.size()) + " GPUs (omm's step takes one)");
         if (name == "IntegrateOmmLangevinMiddle") return createIntegrator(name, platform, *data.contexts[0]);
         throw OpenMMException("omm: no kernel " + name);
     }

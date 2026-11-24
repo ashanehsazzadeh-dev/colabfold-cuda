@@ -437,7 +437,7 @@ if want('multi-device'):
     # a context over several GPUs (DeviceIndex "0,0": OpenMM's multi-device path, two contexts on this one GPU): omm's
     # force on the first device, OpenMM summing the devices' forces into it - against stock on one device, evaluated
     # repeatedly (a force added before OpenMM's clear of the buffer would be lost on some evaluations, not all); and a
-    # run with OpenMM's integrator against the same on one device; omm's integrator refuses it by name
+    # run with OpenMM's integrator against the same on one device; omm's integrator hands its steps to OpenMM's kernel
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); Fr, Er = state(ref, 'double')
     om = withOmm(mm.XmlSerializer.clone(S0))
     c = mm.Context(om, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed', 'DeviceIndex': '0,0'}); c.setPositions(POS)
@@ -453,10 +453,14 @@ if want('multi-device'):
     x1, x1b, x2 = run(None), run(None), run('0,0')
     d = np.sqrt(((x2 - x1) ** 2).sum(1).mean()); ctl = np.sqrt(((x1b - x1) ** 2).sum(1).mean())
     report('multi-device run', d < 10 * max(ctl, 1e-6), f"OpenMM's integrator, 100 steps on two devices against one: {d:.2e} nm rms (one against one: {ctl:.2e})")
-    try:
-        mm.Context(withOmm(mm.XmlSerializer.clone(S0)), omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002), CUDA, {'Precision': 'mixed', 'DeviceIndex': '0,0'}); refused = ''
-    except Exception as ex: refused = str(ex)
-    report('multi-device omm integrator', 'one GPU' in refused, f'refused: {refused[:110]}')
+    # omm's integrator on two devices: OpenMM's LangevinMiddleIntegrator kernel steps it (omm's step takes one GPU) - the
+    # same dynamics as OpenMM's integrator there, to the summation order (zero friction)
+    def runO(dev):
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); props = {'Precision': 'mixed', 'DeviceIndex': dev}
+        c = mm.Context(withOmm(mm.XmlSerializer.clone(S0)), integ, CUDA, props); c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
+        integ.step(100); x = c.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(u.nanometer); del c, integ; return x
+    xo = runO('0,0'); d = np.sqrt(((xo - x2) ** 2).sum(1).mean())
+    report('multi-device omm integrator', d < 10 * max(ctl, 1e-6), f"two devices, OpenMM's kernel stepping it: 100 steps against OpenMM's integrator there {d:.2e} nm rms (one against one: {ctl:.2e})")
 
 if want('pme-parameters'):
     # PME parameters given (setPMEParameters): omm's split is its own, so it takes the accuracy they imply (OpenMM's own

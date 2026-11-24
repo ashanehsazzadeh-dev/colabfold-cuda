@@ -6,8 +6,15 @@
 #pragma once
 #include "openmm/Integrator.h"
 #include "openmm/Kernel.h"
+#include "openmm/LangevinMiddleIntegrator.h"
+#include "openmm/OpenMMException.h"
+#include <memory>
 
 namespace OmmPlugin {
+// what omm's own step kernel does not take - a constraint cluster other than a water or an X-H star (HAngles, AllBonds),
+// single precision, a context over several GPUs, a platform other than CUDA: such a system is stepped by OpenMM's own
+// LangevinMiddleIntegrator kernel, the same scheme, and the reason said once (initialize)
+struct OmmNotNative : OpenMM::OpenMMException { using OpenMM::OpenMMException::OpenMMException; };
 
 class OmmLangevinMiddleIntegrator : public OpenMM::Integrator {
 public:
@@ -34,6 +41,7 @@ protected:
     bool kineticEnergyRequiresForce() const override { return false; }
 private:
     OpenMM::Kernel kernel;
+    std::unique_ptr<OpenMM::LangevinMiddleIntegrator> openmmInteg;   // (set: OpenMM's kernel steps this context)
 };
 
 }  // namespace OmmPlugin
