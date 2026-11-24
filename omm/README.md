@@ -137,32 +137,34 @@ omm-md against cuPotential with its own integrator (its fastest configuration):
 
 | system | atoms | step | omm-md | cuPotential | stock OpenMM |
 |---|---:|---|---:|---:|---:|
-| DHFR (amber14, TIP3P) | 23,558 | 2 fs | **1704** | 1446-1481 | 655 |
-| JAC (Amber20 suite) | 23,558 | 2 fs | **1727** | 1380-1448 | 685 |
-| ApoA1 | 92,224 | 2 fs | **564** | 523-530 | 242 |
-| DHFR | 23,558 | 4 fs, H 1.5 amu | **3034** | 2875-2943 | |
-| JAC | 23,558 | 4 fs, H 1.5 amu | **3185** | 2818-2821 | |
-| ApoA1 | 92,224 | 4 fs, H 1.5 amu | **1054** | 1039-1048 | |
-| Cellulose (Amber20 suite) | 408,609 | 2 fs | 130.2 | **148.3** | 66.1 |
-| STMV (Amber20 suite) | 1,067,095 | 2 fs | 54.4 | **57.9** | 23.1 |
+| DHFR (amber14, TIP3P) | 23,558 | 2 fs | **1716** | 1446-1481 | 655 |
+| JAC (Amber20 suite) | 23,558 | 2 fs | **1748** | 1380-1448 | 685 |
+| ApoA1 | 92,224 | 2 fs | **574** | 523-530 | 242 |
+| DHFR | 23,558 | 4 fs, H 1.5 amu | **3011** | 2875-2943 | |
+| JAC | 23,558 | 4 fs, H 1.5 amu | **3163** | 2818-2821 | |
+| ApoA1 | 92,224 | 4 fs, H 1.5 amu | **1053** | 1039-1048 | |
+| Cellulose (Amber20 suite) | 408,609 | 2 fs | 143.7 | **148.2** | 66.1 |
+| STMV (Amber20 suite) | 1,067,095 | 2 fs | **58.8** | 57.9 | 23.1 |
 
 The plugin inside OpenMM: under OpenMM's LangevinMiddleIntegrator against cuPotential's force under the same, and
 under omm's integrator against cuPotential's force with its own:
 
 | system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|---:|---:|---:|
-| DHFR | 655 | **1104** | 1101 | **1503** | 1449 |
-| JAC | 684 | 1056 | **1095** | **1430** | 1386 |
-| ApoA1 | 242 | **439** | 390 | **528** | 526 |
-| Cellulose | 66.1 | **112.8** | 109.2 | 125.6 | **148.4** |
-| STMV | 23.1 | **45.9** | 41.8 | 53.9 | **57.9** |
+| DHFR | 655 | 1095 | **1108** | **1517** | 1473 |
+| JAC | 684 | 1034 | **1083** | **1428** | 1377 |
+| ApoA1 | 242 | **428** | 389 | 518 | **527** |
+| Cellulose | 66.1 | **113.7** | 108.9 | 130.4 | **148.4** |
+| STMV | 23.1 | **45.9** | 41.7 | 56.1 | **57.9** |
 | DHFR, NPT (MonteCarloBarostat) | 541 | 811 | | 1115 | 1310 (its barostat) |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
 
-omm is slower than cuPotential on the two largest systems: there the list's rebuilds (the fastest of a million
-atoms passes its half skin every few steps) and the charge spread (125 mesh points an atom at this accuracy, to
-cuPotential's 64) cost more than its other kernels save. Under a barostat cuPotential's own barostat is still the
+omm-md is 3% behind cuPotential on Cellulose and ahead of it on STMV. On Cellulose a step with no list work takes
+less than cuPotential's mean; the list's rebuilds (every 10 steps, each most of a step's time) are what is left.
+Inside OpenMM the plugin under omm's integrator is 12% behind on Cellulose and 3% on STMV: there a step also pays for
+OpenMM's own bonded kernel and for the copies between its arrays and omm's. (This table is one sitting; the one
+above it mixes two, ~1% apart.) Under a barostat cuPotential's own barostat is still the
 fastest arm: each of omm's moves rebuilds the list for the trial box (and again for the old one when the move is
 rejected) - a list kept across the change was tried and missed pairs across the box's faces (dev/omm.md). Density
 over 120 ps of DHFR at 1 bar: 1023.9 kg/m^3 under omm's integrator, 1024.4 stock OpenMM, 1024.3 omm's force under
