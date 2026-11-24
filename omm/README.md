@@ -49,9 +49,20 @@ Positions, velocities, the box or parameters set between `step()` calls are seen
 step. Mixed or double precision; HBonds-style constraints (waters and X-H stars); seed 0 is a fresh seed, as OpenMM's.
 
 On a platform other than CUDA (OpenMM's minimizer moves to Reference when a clashing start's forces are too large for
-mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. It refuses a
-NonbondedForce asking for an Ewald tolerance below 4e-4 (omm's forces are good to ~3.5e-4; OpenMM's default 5e-4 gives
-~5.7e-4), a separate reciprocal-space force group, or no direct space.
+mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. The
+NonbondedForce's Ewald error tolerance is taken as a bound on the forces' relative error, and omm chooses its split and
+window to stay under it (DHFR against PME in double, ns/day with omm's integrator; stock OpenMM at the same tolerance
+beside):
+
+| tolerance | omm error | omm | stock error | stock |
+|---|---:|---:|---:|---:|
+| 5e-4 (OpenMM's default) | 3.1e-4 | 1506 | 6.3e-4 | 661 |
+| 3e-4 | 2.0e-4 | 1505 | 3.8e-4 | 657 |
+| 2e-4 | 1.2e-4 | 1467 | 2.6e-4 | 636 |
+| 1.2e-4 | 7.2e-5 | 1462 | 1.6e-4 | 623 |
+
+Below 1e-4 it is refused (omm's float mesh bottoms out near 7e-5); so are a separate reciprocal-space force group and
+no direct space.
 
 ## omm-md
 

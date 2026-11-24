@@ -31,6 +31,18 @@ using namespace OpenMM;
 namespace OmmPlugin {
 
 // ---- the force
+// omm's split (c), window (P points an axis, shape c1) for an Ewald error tolerance: the cheapest measured to keep the
+// forces' relative RMS error under it on DHFR, JAC, ApoA1, Cellulose and STMV against OpenMM's PME in double (dev/omm.md):
+//   tolerance >= 4e-4      P 5, c 9.99, c1 12    2.9-3.6e-4 (the default: OpenMM's tolerance is 5e-4)
+//   >= 2.5e-4               P 5, c 11, c1 11.5    1.8-2.4e-4   (+0-1.5% a step)
+//   >= 1.4e-4               P 6, c 11, c1 13      1.0-1.3e-4   (+2-9%)
+//   >= 1e-4                 P 6, c 12, c1 13      0.7-1.25e-4  (+3-11%; the large systems' references are good to 1e-5..3e-5)
+static void accuracyFor(double tol, omm::NonbondedParams& p) {
+    if (tol >= 4e-4) { p.P = 5; p.c = 9.99; p.c1 = 12; }
+    else if (tol >= 2.5e-4) { p.P = 5; p.c = 11; p.c1 = 11.5; }
+    else if (tol >= 1.4e-4) { p.P = 6; p.c = 11; p.c1 = 13; }
+    else { p.P = 6; p.c = 12; p.c1 = 13; }
+}
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     if (src.getNonbondedMethod() != NonbondedForce::PME && src.getNonbondedMethod() != NonbondedForce::Ewald)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce must use PME (or Ewald): omm computes the same split with its own mesh");
@@ -40,12 +52,11 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     if (src.getReciprocalSpaceForceGroup() >= 0 && src.getReciprocalSpaceForceGroup() != src.getForceGroup())
         throw OpenMMException("OmmNonbondedForce: one force group (the NonbondedForce puts its reciprocal space in group " + std::to_string(src.getReciprocalSpaceForceGroup()) + ": omm computes both parts together)");
     if (!src.getIncludeDirectSpace()) throw OpenMMException("OmmNonbondedForce: the direct space included (setIncludeDirectSpace(false) is not supported)");
-    // omm's accuracy is its split's, not a tolerance it is handed: 3.1-3.6e-4 relative RMS force on the benchmark systems,
-    // where OpenMM's PME at its default 5e-4 measures 5.7e-4. A NonbondedForce asking for better than that is refused
-    // rather than given less than it asked for.
-    if (src.getEwaldErrorTolerance() < 4e-4)
+    // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
+    // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
+    if (src.getEwaldErrorTolerance() < 1e-4)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce asks for an Ewald error tolerance of " + std::to_string(src.getEwaldErrorTolerance()) +
-                              "; omm's forces are good to ~3.5e-4 relative (OpenMM's PME at its default 5e-4: ~5.7e-4) - set the tolerance to 4e-4 or looser to use omm");
+                              "; omm's forces are good to ~1e-4 relative at best (OpenMM's PME at its default 5e-4: ~5.7e-4) - set the tolerance to 1e-4 or looser to use omm");
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
     const int n = src.getNumParticles();
     q.resize(n); sig.resize(n); eps.resize(n);
@@ -197,6 +208,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     hs.full = true; hs.mass.resize(n); for (int i = 0; i < n; i++) hs.mass[i] = system->getParticleMass(i);
     // the list's skins and overflow cap: given, or as omm-md's timing chose them at 2 fs (DHFR / ApoA1 / STMV sizes)
     omm::NonbondedParams prm;
+    accuracyFor(force->ewaldTolerance, prm);
     const bool small = n < 50000, mid = n < 200000;
     prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
     prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);

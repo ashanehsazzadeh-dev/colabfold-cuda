@@ -623,3 +623,18 @@ an axis: 4.1e-4; 2.25x: 3.6e-4; 2.5x, c1 = 11.5: 3.3e-4, never under P = 5's - a
 with the mesh's cube: DHFR 102.8 -> 107.8 / 112.0 us a step, Cellulose 1308 -> 1358 / 1403, STMV 3160 -> 3410 (at 2.25x
 its tile passes the 160 KB the spread takes). Halving the points an atom costs more than it saves once the mesh must
 grow to hold the accuracy; P stays 5.
+
+## Parity with OpenMM's NonbondedForce: the Ewald error tolerance (2026-11-24)
+
+omm took one accuracy (3.1-3.6e-4) and refused a tolerance under 4e-4. Now the tolerance is a bound, as OpenMM's PME
+means it (and keeps it less well: DHFR at 5e-4 6.3e-4, at 2e-4 2.6e-4). The error is set mostly by the split's shape c
+(the real-space truncation, and the mesh, which grows with c), the window (P points, shape c1) keeping up; P = 6 at
+c = 8 / 9 / 9.99 / 11 / 12 floors at 1.6e-3 / 6.6e-4 / 2.8e-4 / 1.2e-4 / 7.2e-5 whatever c1, and past c = 12 it rises
+again (the float mesh). Four tiers, each measured on all five systems (OmmForce.cu's accuracyFor): >= 4e-4 the default;
+P 5, c 11, c1 11.5 (1.8-2.4e-4, +0-1.5% a step); P 6, c 11, c1 13 (1.0-1.3e-4, +2-9%); P 6, c 12, c1 13 (7e-5 on DHFR and
+JAC, 1.1-1.25e-4 on the three whose references stop at 1e-5..3e-5; +3-11%). Under 1e-4: refused. The loose side buys
+nothing: a smaller c shrinks the FFT, not the spread (P^3 an atom), and P = 4 cannot hold 5e-4 at any c.
+
+Found on the way: the spread tile's width was ceil(CG nm / ncx) computed in float at setup and in double in setBox; an
+exact integer rounded up on one side only, and setup refused ApoA1 and Cellulose at c = 12 as "the box changed shape
+too far for the spread tile" - and a barostat run landing on such a ratio would have exited. In integers both places now.

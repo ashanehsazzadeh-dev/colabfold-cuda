@@ -15,6 +15,7 @@ ap.add_argument('--steps', type=int, default=0); ap.add_argument('--check', acti
 ap.add_argument('--npt', action='store_true'); ap.add_argument('--profile', action='store_true'); ap.add_argument('--cutoff', type=float, default=0.9)
 ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass, amu')
 ap.add_argument('--amber-suite', default=None)
+ap.add_argument('--tolerance', type=float, default=5e-4, help="the NonbondedForce's Ewald error tolerance (stock's PME and omm's both take it)")
 ap.add_argument('--omm-list', default=None, help="the omm arms' list settings skin,skin_h,overflow (default: chosen from the system's size)")
 ap.add_argument('--ref-tolerance', type=float, default=1e-6, help="--check's reference PME tolerance (1e-5 on Cellulose, 3e-5 on STMV: OpenMM in double breaks below)")
 a = ap.parse_args()
@@ -67,7 +68,7 @@ def forces(c):
 
 REFTOL = a.ref_tolerance   # 1e-7 in double returns ~1e31 kJ/mol on ApoA1 (an OpenMM quirk, not ours)
 name = a.arm
-s, integ = arm(make(5e-4), name)
+s, integ = arm(make(a.tolerance), name)
 c = ctx(s, integ)
 print(f'{a.system} {name}: {s.getNumParticles()} atoms, cutoff {a.cutoff} nm', flush=True)
 if a.check:

@@ -298,7 +298,7 @@ struct Nonbonded {
         }
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
-        tileW = (int)std::ceil(SPREAD_CG * std::max(colwx * nm[0] / box[0], colwy * nm[1] / box[1])) + p.P + 3;
+        tileW = tileAcross(p.P);
         tileBytes = (size_t)tileW * tileW * (nm[2] | 1) * 4;
         if (tileBytes > 160 * 1024) { fprintf(stderr, "omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB\n", tileBytes, nm[2], tileW); exit(1); }
         for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
@@ -328,6 +328,11 @@ struct Nonbonded {
     // a new box (rectangular; the mesh's point counts and the columns' counts stay, their spacings follow): the constants,
     // the influence function (on the device: a 48-point quadrature a wavevector) and the background term. The lists and
     // slots are the old box's - rebuild before the next forces.
+    // the spread tile's points across: SPREAD_CG columns' worth of mesh, a window and room for the drift. A column is
+    // L / ncx and a mesh step L / nm, so the columns' share is CG nm / ncx whatever the box (and taken in integers: in
+    // floats the same ratio, an exact integer, rounded up past itself on one side and not the other - a setup it refused
+    // as "the box changed shape", and a barostat run it would have stopped)
+    int tileAcross(int P) const { return std::max((SPREAD_CG * nm[0] + ncx - 1) / ncx, (SPREAD_CG * nm[1] + ncy - 1) / ncy) + P + 3; }
     void setBox(const double* b, cudaStream_t st = 0) {   // (on st: ordered after the work before it, no synchronisation)
         for (int k = 0; k < 3; k++) box[k] = b[k];
         for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
@@ -342,7 +347,7 @@ struct Nonbonded {
         MeshConsts& mc = hostMesh;
         for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = hk[k]; mc.inv_h[k] = nm[k] / box[k]; mc.two_over_Ph[k] = 2 / (prm.P * hk[k]); }
         CK(cudaMemcpyToSymbolAsync(MC, &mc, sizeof mc, 0, cudaMemcpyHostToDevice, st));
-        const int tw = (int)std::ceil(SPREAD_CG * std::max(colwx / hk[0], colwy / hk[1])) + prm.P + 3;
+        const int tw = tileAcross(prm.P);
         if (tw > tileW) { fprintf(stderr, "omm: the box changed shape too far for the spread tile (%d points across, room for %d)\n", tw, tileW); exit(1); }
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
         // so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of host before)
