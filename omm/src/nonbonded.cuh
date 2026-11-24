@@ -203,7 +203,7 @@ struct Nonbonded {
     std::vector<double> hostW1, chiW;
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
-    size_t tileBytes = 0;
+    size_t tileBytes = 0; bool tileless = false;   // (tileless: the spread without tiles, spreadDirect)
     int lcap = 0;   // a group's list room (PC.lcap): setSkins
     void allocLists() { if (list) { CK(cudaFree(list)); CK(cudaFree(lexcl)); } const size_t m = prm.sorted ? 1 : (size_t)maxGroups * lcap; CK(cudaMalloc(&list, m * 4)); CK(cudaMalloc(&lexcl, m * sizeof(Mask))); }
     float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
@@ -536,8 +536,10 @@ struct Nonbonded {
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
         tileW = tileAcross(p.P);
         tileBytes = (size_t)tileW * tileW * (nm[2] | 1) * 4;
-        if (tileBytes > 160 * 1024) { omm::fail("omm: a spread tile is %zu bytes (%d points high, %d across), past 160 KB", tileBytes, nm[2], tileW); }
-        for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
+        // (a tile past 160 KB of shared memory - a box tall in mesh points, ~100 nm at the default accuracy: the spread
+        // without tiles, spreadDirect)
+        tileless = tileBytes > 160 * 1024;
+        if (!tileless) for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
             CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tileBytes));
             CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));   // the most shared memory: blocks an SM
         }
@@ -613,7 +615,7 @@ struct Nonbonded {
         CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
         if (prm.dbl) { for (int k = 0; k < 6; k++) hMCD->tm[k] = 0; hMCD->tm[0] = nm[0] / box[0]; hMCD->tm[1] = nm[0] * m10(); hMCD->tm[2] = nm[1] / box[1]; hMCD->tm[3] = nm[0] * m20(); hMCD->tm[4] = nm[1] * m21(); hMCD->tm[5] = nm[2] / box[2]; }
         const int tw = tileAcross(prm.P);
-        if (!prm.dbl && tw > tileW) { omm::fail("omm: the box changed shape too far for the spread tile (%d points across, room for %d)", tw, tileW); }
+        if (!prm.dbl && tw > tileW) tileless = true;   // (the box reshaped past the tile set up for it: no tiles from here)
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
         // so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of host before)
         if (chiW.empty()) for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const int f = m <= nm[k] / 2 ? m : m - nm[k]; chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k])); }
@@ -779,6 +781,11 @@ struct Nonbonded {
     // a mesh's spread on sMesh (wt: each slot's weight, in place of its charge): the tiles, then any past their room
     int* spill = nullptr;
     void spread(float* g, const float* wt) {
+        if (tileless) {
+            if (prm.P == 5) spreadDirect<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, g, wt);
+            else spreadDirect<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, g, wt);
+            return;
+        }
         if (prm.P == 5) { spreadTile<5><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
                           spreadSpill<5><<<1, 256, 0, sMesh>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
         else { spreadTile<6><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);

@@ -244,6 +244,24 @@ __global__ void __launch_bounds__(256) spreadSpill(int ncx, int ncy, int cg, con
     if (threadIdx.x == 0) spill[0] = 0;
 }
 
+// every slot's atom spread straight into the mesh, a thread an atom (global atomics): the spread without tiles, for a
+// mesh whose tile would not fit in shared memory (a box tall in mesh points: spreadTile's tile is the column's whole
+// height) or a box reshaped past the tile set up for it - slower than the tiles, the same sum
+template <int P>
+__global__ void spreadDirect(int nslots, const float4* spos, const int* slotAtom, float* grid, const float* wt) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots || slotAtom[s] < 0) return;
+    const float4 p = spos[s]; const float w = wt ? wt[s] : p.w; if (w == 0.f) return;
+    const float3 t = meshT(p);
+    int mx, my, mz; float wx[P], wy[P], wz[P], d[P];
+    windowAxis<P>(t.x, 0, mx, wx, d); windowAxis<P>(t.y, 1, my, wy, d); windowAxis<P>(t.z, 2, mz, wz, d);
+    for (int a = 0; a < P; a++) for (int b = 0; b < P; b++) {
+        float* row = grid + ((size_t)wrapIndex(mx + a, 0) * MC.n[1] + wrapIndex(my + b, 1)) * MC.n[2];
+        const float v = w * wx[a] * wy[b];
+#pragma unroll
+        for (int c = 0; c < P; c++) atomicAdd(row + wrapIndex(mz + c, 2), v * wz[c]);
+    }
+}
+
 // the half spectrum (n x n x (n/2+1)): multiply by G; with energy, also sum 1/2 G |B|^2 (interior kz counted twice)
 template <bool ENERGY>
 __global__ void applyInfluence(int total, const float* G, cufftComplex* B, double* energy) {

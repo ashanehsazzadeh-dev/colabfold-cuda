@@ -945,3 +945,10 @@ NonbondedForce kernel, through the delegate the other platforms use, with the re
 the bit (test_parity's pme-parameters past and tolerance 1e-8). Stock's own PME breaks there: DHFR at 1e-8 in mixed
 precision has an energy of 1.1e16 kJ/mol, and omm now reports the same. That is parity, chosen over the old refusal.
 The run-time check stays for a box squeezed past reach since setup, which a kernel cannot be swapped for mid-run.
+
+**Tall boxes** (2026-11-24). The float spread's tile holds a column's whole height in shared memory, so a box past
+160 KB of it was refused: tileW^2 x nz x 4 bytes, 9 points across at the default accuracy, so ~505 mesh points or
+~130 nm on DHFR's spacing. The same refusal came for a box reshaped past the tile it was set up with. Both now spread
+without tiles (spreadDirect: a thread a slot, global atomics, the double mesh's way). DHFR tiled 1x1x24, 149 nm tall
+and 540 mesh points, refused before: 3.5e-4 from stock's at 1e-5. The README's ~100 nm limit was an estimate. 124 nm
+(1x1x20) had always fitted.

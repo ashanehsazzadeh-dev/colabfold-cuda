@@ -512,10 +512,12 @@ if want('sizes'):
         Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'x{f:g} {rel:.2e} {E - Er:+.2f}')
     del co, cr
     report('sizes squeeze', worst < 5e-4, 'the 2.0 nm box squeezed to 1.86 and back (forces rel RMS, energy diff): ' + '; '.join(msg))
-    for dims, tol in (((1, 1, 10), 1e-5), ((6, 6, 1), 3e-5)):
+    # (1x1x24, 149 nm tall: past the spread tile's shared memory, the spread without tiles)
+    for dims, tol in (((1, 1, 10), 1e-5), ((6, 6, 1), 3e-5), ((1, 1, 24), 1e-5)):
         Tsys, TP = tiled(*dims)
         ref = mm.XmlSerializer.clone(Tsys); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(tol); Fr, Er = state(ref, 'double', TP)
-        om = withOmm(mm.XmlSerializer.clone(Tsys)); F, E = state(om, 'mixed', TP)
+        try: om = withOmm(mm.XmlSerializer.clone(Tsys)); F, E = state(om, 'mixed', TP)
+        except Exception as ex: report(f'sizes tiled {"x".join(map(str, dims))}', False, str(ex)[:150]); continue
         rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
         report(f'sizes tiled {"x".join(map(str, dims))}', rel < 5e-4, f'{Tsys.getNumParticles()} atoms: forces rel RMS {rel:.2e} against stock at {tol:g}, energy diff {E - Er:+.1f} of {Er:.0f}')
 
