@@ -753,3 +753,22 @@ the kept list after a box change, graphs, TIP4P sites). NPT in the dodecahedron:
 still settling from Modeller's box). ns/day stock / omm's force / with omm's integrator: dodecahedron 697 / 1096 / 1479,
 octahedron 665 / 1077 / 1420. Rectangular unchanged: DHFR 3.12e-4, 1490; ApoA1 2.87e-4, 422 / 507 (before 424 / 511);
 STMV 53.4 (53.6).
+
+**LJPME** (2026-11-24). Stock's, measured on two atoms at 1e-6 first: inside the cutoff a pair's LB LJ, its energy
+shifted by its LB LJ and C6 g(beta rc)/rc^6 at the cutoff (C6 = 4 sqrt(eps_i eps_j) sigma_i^3 sigma_j^3, geometric; g = 1 -
+e^-x (1 + x + x^2/2), x = (beta r)^2); past it -C6 g(beta r)/r^6 from the reciprocal sum; the switch on the LB LJ alone
+(the shift unchanged); excluded pairs nothing, exceptions their own LJ; the dispersion correction ignored. omm: a second
+mesh over the same window and plans, spreading c = 2 sqrt(eps) sigma^3 (C6 = c_i c_j), its influence function the
+dispersion kernel's transform, -(pi^3/2 beta^3 / V) f(|k| / 2 beta) / W^2 with k = 0 kept (OpenMM's -pi^3/2 beta^3 / 6V (sum
+c)^2); the self term +beta^6/12 sum c^2; each pair inside the cutoff adds C6 g/r^6 back - a degree-11 polynomial in
+u = r^2/rc^2, fitted at setup (~1e-5 of its largest in fp32 Horner, derivative too) - in the list kernel's LJPME variant,
+the overflow path and, for exceptions, the exception kernel (the function itself past the cutoff). beta = 2.9 / rc: of
+2.6 / 2.9 / 3.2 / 3.5 the best at both 5e-4 and 1e-4 against stock converged (forces 3.2e-4 and 7.6e-5) - the split's
+missing tail below it, the mesh above. The shift was first taken in its limit (C6 / rc^6), which put the energy +8.7 from
+the converged - but the direct energy then jumps at the cutoff by C6 (1 - g(beta rc))/rc^6, ~1% a pair, and NVE drifted 5x
+stock's; at OpenMM's own shift, at omm's beta, each pair is continuous and NVE matches stock's (drift a few kJ/mol/ps
+either way), and the energy is +30.6 from the converged - stock's own at its default tolerance is +73.8. With a given
+alpha (setLJPMEParameters) omm takes it: +1.9 kJ/mol and 3.1e-4 from stock at that alpha. test_parity.py ljpme: switched,
+given alpha, exceptions at the nearest image, the reciprocal group (sums to the whole at 1e-7), offsets, both triclinic
+boxes (3.1e-4, 3.2e-4), NVE. ns/day stock / omm's force / with omm's integrator: DHFR 475 / 870 / 1105, ApoA1 177 / 360 /
+417.

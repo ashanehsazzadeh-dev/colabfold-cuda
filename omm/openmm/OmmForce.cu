@@ -40,6 +40,15 @@ namespace OmmPlugin {
 //   >= 2.5e-4               P 5, c 11, c1 11.5    1.8-2.4e-4   (+0-1.5% a step)
 //   >= 1.4e-4               P 6, c 11, c1 13      1.0-1.3e-4   (+2-9%)
 //   >= 1e-4                 P 6, c 12, c1 13      0.7-1.25e-4  (+3-11%; the large systems' references are good to 1e-5..3e-5)
+// LJPME's split (1/nm), its Ewald beta: 2.9 / rc, measured on DHFR against stock's LJPME converged (1e-6, double), the
+// shift at the cutoff taken in its limit (C6 / rc^6) to see the split alone: beta rc 2.6 / 2.9 / 3.2 / 3.5 - forces
+// 3.1e-4 / 3.2e-4 / 3.8e-4 / 6.5e-4 and energy +16.6 / +8.7 / +25.7 / +95.6 kJ/mol at the default tolerance (the same mesh as
+// the Coulomb's), 7.3e-5 / 7.6e-5 / 1.1e-4 / 2.7e-4 and +17.9 / +7.9 / +16.4 / +60.7 at 1e-4: below it the tail past the
+// cutoff the split leaves out (C6 (1 - g(beta r))/r^6), above it the mesh. The shift itself is OpenMM's, at this beta
+// (C6 g(beta rc)/rc^6: each pair's energy continuous at the cutoff - in the limit's form NVE drifted 5x stock's, every
+// pair crossing the cutoff a jump), which puts DHFR's energy +30.6 from the converged; stock's own at its default
+// tolerance is +73.8 (forces 6.3e-4).
+static double ljpmeBeta(double, double rc) { return 2.9 / rc; }
 static void accuracyFor(double tol, omm::NonbondedParams& p) {
     if (tol >= 4e-4) { p.P = 5; p.c = 9.99; p.c1 = 12; }
     else if (tol >= 2.5e-4) { p.P = 5; p.c = 11; p.c1 = 11.5; }
@@ -47,11 +56,9 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
     else { p.P = 6; p.c = 12; p.c1 = 13; }
 }
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
-    if (src.getNonbondedMethod() == NonbondedForce::LJPME)
-        throw OpenMMException("OmmNonbondedForce: the NonbondedForce's method is not one omm takes yet");
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
     // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
-    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald) && src.getEwaldErrorTolerance() < 1e-4)
+    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald || src.getNonbondedMethod() == NonbondedForce::LJPME) && src.getEwaldErrorTolerance() < 1e-4)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce asks for an Ewald error tolerance of " + std::to_string(src.getEwaldErrorTolerance()) +
                               "; omm's forces are good to ~1e-4 relative at best (OpenMM's PME at its default 5e-4: ~5.7e-4) - set the tolerance to 1e-4 or looser to use omm");
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
@@ -75,6 +82,7 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     }
     reciprocalGroup = src.getReciprocalSpaceForceGroup(); includeDirectSpace = src.getIncludeDirectSpace();
     rfDielectric = src.getReactionFieldDielectric(); exceptionsPBC = src.getExceptionsUsePeriodicBoundaryConditions();
+    src.getLJPMEParameters(ljAlpha, ljGrid[0], ljGrid[1], ljGrid[2]);
     setForceGroup(src.getForceGroup());
 }
 NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
@@ -88,6 +96,7 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
     for (const Offset& o : exceptionOffsets) f.addExceptionParameterOffset(globalNames[o.param], o.index, o.q, o.sig, o.eps);
     f.setForceGroup(getForceGroup()); f.setReciprocalSpaceForceGroup(reciprocalGroup); f.setIncludeDirectSpace(includeDirectSpace);
     f.setReactionFieldDielectric(rfDielectric); f.setExceptionsUsePeriodicBoundaryConditions(exceptionsPBC);
+    f.setLJPMEParameters(ljAlpha, ljGrid[0], ljGrid[1], ljGrid[2]);
     return f;
 }
 
@@ -188,7 +197,7 @@ CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
     force = &f; system = &sys; n = sys.getNumParticles();
     if ((int)f.q.size() != n) throw OpenMMException("OmmNonbondedForce: its particle count is not the system's");
-    if (f.dispersionCorrection && f.usesPeriodicBoundaryConditions()) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
+    if (f.dispersionCorrection && f.usesPeriodicBoundaryConditions() && f.method != NonbondedForce::LJPME) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
     // (the parameters held here from the start: an update before the first evaluation, which sets the engine up, is kept)
     q0 = f.q; sig0 = f.sig; eps0 = f.eps; eqq0 = f.eqq; esig0 = f.esig; eeps0 = f.eeps; pOff = f.particleOffsets; eOff = f.exceptionOffsets;
 }
@@ -300,6 +309,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
     prm.reactionField = force->method == NonbondedForce::CutoffPeriodic || internalBox; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC && periodic;
     prm.allPairs = force->method == NonbondedForce::NoCutoff; prm.internalBox = internalBox;
+    if (force->method == NonbondedForce::LJPME) { prm.ljpme = true; prm.ljBeta = force->ljAlpha > 0 ? force->ljAlpha : ljpmeBeta(force->ewaldTolerance, force->cutoff); prm.ljShiftAtBeta = true; }
     const bool small = n < 50000, mid = n < 200000;
     prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
     prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
@@ -366,7 +376,7 @@ void CalcOmmNonbondedKernel::copyParametersToContext(ContextImpl& context, const
     for (size_t k = 0; k < pOff.size(); k++) if (f.particleOffsets[k].index != pOff[k].index || f.particleOffsets[k].param != pOff[k].param) throw OpenMMException("OmmNonbondedForce: updateParametersInContext cannot change which particle or parameter an offset is for");
     for (size_t k = 0; k < eOff.size(); k++) if (f.exceptionOffsets[k].index != eOff[k].index || f.exceptionOffsets[k].param != eOff[k].param) throw OpenMMException("OmmNonbondedForce: updateParametersInContext cannot change which exception or parameter an offset is for");
     q0 = f.q; sig0 = f.sig; eps0 = f.eps; eqq0 = f.eqq; esig0 = f.esig; eeps0 = f.eeps; pOff = f.particleOffsets; eOff = f.exceptionOffsets;
-    if (force->dispersionCorrection && force->usesPeriodicBoundaryConditions()) dispCoef = NonbondedForceImpl::calcDispersionCorrection(*system, f.toNonbondedForce());
+    if (force->dispersionCorrection && force->usesPeriodicBoundaryConditions() && force->method != NonbondedForce::LJPME) dispCoef = NonbondedForceImpl::calcDispersionCorrection(*system, f.toNonbondedForce());
     if (!nb) return;   // (not set up yet: the first evaluation takes them)
     cu.pushAsCurrent(); applyParameters(context, (cudaStream_t)cu.getCurrentStream()); cu.popAsCurrent();
 }
@@ -453,7 +463,7 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
         if (includeEnergy) {
             double e; CK(cudaMemcpyAsync(&e, nb->energy, 8, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st));
             nb->checkFlags("OpenMM plugin");   // (synchronised already: an energy is never reported from a list past its room)
-            energy = e + (includeReciprocal ? nb->eSelf + nb->eBg : 0) + (includeDirect ? dispCoef / (box[0] * box[1] * box[2]) : 0);
+            energy = e + (includeReciprocal ? nb->eSelf + nb->eBg + nb->eSelf6 : 0) + (includeDirect ? dispCoef / (box[0] * box[1] * box[2]) : 0);
         }
     } else if ([&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs != cudaStreamCaptureStatusNone; }()) {
         // inside a capture (omm's integrator taking a run of steps as one graph): the kernels go into that graph directly

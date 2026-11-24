@@ -8,7 +8,7 @@
 The NonbondedForce (PME or Ewald, a rectangular box; its switching function, global parameters and offsets, Ewald error
 tolerance down to 1e-4 taken as OpenMM takes them) is replaced by omm's ESP electrostatics with the same LJ and
 exceptions; omm_openmm.updateParametersInContext(nonbondedForce, context) after changing that NonbondedForce. Integrators, constraints, barostats and the other forces are OpenMM's own. skin, skin_h (nm) and
-overflow (atoms) tune omm's pair list; left out, they are chosen from the system's size. One such force per process.
+overflow (atoms) tune omm's pair list; left out, they are chosen from the system's size.
 """
 import os, re
 import openmm

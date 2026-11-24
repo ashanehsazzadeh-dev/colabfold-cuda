@@ -27,6 +27,7 @@ public:
     // OpenMM puts them
     int reciprocalGroup = -1; bool includeDirectSpace = true;
     double rfDielectric = 78.3; bool exceptionsPBC = false;   // (OpenMM's reaction field dielectric; setExceptionsUsePeriodicBoundaryConditions)
+    double ljAlpha = 0; int ljGrid[3] = {0, 0, 0};             // (setLJPMEParameters: 0, chosen - omm takes the alpha, its own mesh)
     // OpenMM's global parameters and parameter offsets (a particle's or exception's parameters plus value times scale)
     struct Offset { int param, index; double q, sig, eps; };
     std::vector<std::string> globalNames; std::vector<double> globalDefaults;

@@ -94,6 +94,8 @@ struct NonbondedParams {
     bool reactionField = false; double rfDielectric = 78.3;   // no mesh: OpenMM's reaction field (CutoffPeriodic) for the Coulomb
     bool excPBC = true;   // the exceptions' own terms at the nearest image (OpenMM's default is not: false)
     bool allPairs = false; // every pair, no cutoff, no images (OpenMM's NoCutoff: allpairs.cuh) - no list, no mesh, no box
+    bool ljpme = false; double ljBeta = 0;   // OpenMM's LJPME: the dispersion's long range on a second mesh, Ewald's split at beta (1/nm)
+    bool ljShiftAtBeta = false;             // the energy shift's C6 g(beta rc)/rc^6 (OpenMM's at a given beta); else C6/rc^6 (its limit)
     bool internalBox = false; // a non-periodic system (CutoffNonPeriodic) in a box no image comes within the cutoff of: the
                               // caller sets fallback (device) for an evaluation whose atoms have spread past that, and the
                               // pairs are allPairForces' then, from sysPos (the system-order positions)
@@ -103,6 +105,36 @@ struct NonbondedParams {
 // transform along each of the mesh's axes in mesh units (w1: (P/2) chihat), k the reciprocal lattice's: 2 pi M m for
 // the mesh frequency m (M the fractional transform, lower triangular: M00 = 1/ax; M10, M11; M20, M21, M22) - a
 // rectangular box's k = 2 pi m / L. The split's transform by its quadrature (qa: weights times psi / mass, then qx: nodes)
+// LJPME's dispersion mesh: E = -1/2 sum_ij c_i c_j sum_images g(beta r)/r^6 in reciprocal space is
+// 1/2 sum_k G6 |B|^2 with G6 = -(pi^3/2 beta^3 / V) f(|k| / 2 beta) / (W_x W_y W_z)^2, f(b) = ((1 - 2 b^2) e^-b^2 +
+// 2 b^3 sqrt(pi) erfc(b)) / 3 - k = 0 included (f = 1/3: OpenMM's -pi^3/2 beta^3 / 6V (sum c)^2)
+__global__ void influence6(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double beta, double invV,
+                           const double* w1, float* G) {
+    const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
+    const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
+    const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
+    const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * z, k = 2 * M_PI * sqrt(kx * kx + ky * ky + kz * kz);
+    const double b = k / (2 * beta), f = ((1 - 2 * b * b) * exp(-b * b) + 2 * b * b * b * sqrt(M_PI) * erfc(b)) / 3;
+    const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
+    G[i] = (float)(-pow(M_PI, 1.5) * beta * beta * beta * invV * f / (Wk * Wk));
+}
+// LJPME's direct-space term g(beta r)/r^6 (g = 1 - e^-x (1 + x + x^2/2), x = (beta r)^2) as a polynomial in u = r^2/rc^2,
+// fitted by Chebyshev interpolation in u and returned as monomials (as Prolate's psi): g/r^6 = beta^6 e^-x sum_k>=3
+// x^(k-3)/k!, summed directly (no cancellation at small x)
+inline std::vector<double> fitP6(double beta, double rc) {
+    auto f = [&](double u) { const double x = beta * beta * rc * rc * u; double t = 1.0 / 6, sum = 0; for (int j = 0; j < 80; j++) { sum += t; t *= x / (j + 4); } return std::pow(beta, 6) * std::exp(-x) * sum; };
+    const int K = NP6; std::vector<double> fv(K), ch(K, 0.0), a(K, 0.0), T0(K, 0.0), T1(K, 0.0), T2(K);
+    for (int j = 0; j < K; j++) fv[j] = f(0.5 * (std::cos(M_PI * (j + 0.5) / K) + 1));
+    for (int m = 0; m < K; m++) { double s = 0; for (int j = 0; j < K; j++) s += fv[j] * std::cos(M_PI * m * (j + 0.5) / K); ch[m] = s * (m == 0 ? 1.0 : 2.0) / K; }
+    T0[0] = 1; T1[0] = -1; T1[1] = 2;
+    for (int j = 0; j < K; j++) a[j] += ch[0] * T0[j] + ch[1] * T1[j];
+    for (int m = 2; m < K; m++) { for (int j = 0; j < K; j++) T2[j] = -2 * T1[j] - T0[j] + (j ? 4 * T1[j - 1] : 0); for (int j = 0; j < K; j++) a[j] += ch[m] * T2[j]; T0 = T1; T1 = T2; }
+    return a;
+}
+// each slot's LJPME coefficient (c = 2 sqrt(eps) sigma^3, system order) into its slot
+__global__ void slotC6(int n, const int* inv, const float* c6, float* sc6) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) sc6[inv[a]] = c6[a];
+}
 __global__ void influence(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double rc, double invV,
                           const double* quad, int nq, const double* w1, float* G) {
     const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
@@ -194,7 +226,15 @@ struct Nonbonded {
     }
     bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // (the long range on a mesh: ESP)
     int T = 0, apGrid = 0; int* excIdx = nullptr; unsigned* excMask = nullptr;   // all pairs: tiles a side, the grid, the exclusion masks (allpairs.cuh)
-    int* fallback = nullptr; const float4* sysPos = nullptr;                    // (internalBox: the caller's flag, its system-order positions)
+    int* fallback = nullptr; const float4* sysPos = nullptr;
+    // LJPME: each atom's c (system order) and each slot's, the second mesh, its influence function, its self energy
+    float *c6 = nullptr, *sc6 = nullptr, *grid6 = nullptr, *G6 = nullptr; cufftComplex* spec6 = nullptr; double eSelf6 = 0;
+    std::vector<float> hostC6;
+    void c6Totals(const std::vector<double>& sig, const std::vector<double>& eps) {   // (c into hostC6, and the self energy)
+        hostC6.resize(n); double s2 = 0;
+        for (int i = 0; i < n; i++) { const double c = 2 * std::sqrt(eps[i]) * sig[i] * sig[i] * sig[i]; hostC6[i] = (float)c; s2 += c * c; }
+        eSelf6 = std::pow(prm.ljBeta, 6) / 12 * s2;   // (the mesh's self interaction, -c^2 beta^6 / 12 an atom, given back)
+    }                    // (internalBox: the caller's flag, its system-order positions)
     void allPairSetup(const HostSystem& hs) {
         T = (n + 31) / 32;
         std::vector<int> xi; std::vector<unsigned> xm; allPairMasks(n, hs.ei, hs.ej, xi, xm); if (xm.empty()) xm.push_back(0u);
@@ -256,6 +296,12 @@ struct Nonbonded {
             std::fill(pg.begin(), pg.end(), 0.0); pg[0] = rc * crf; pg[1] = -krf * rc * rc * rc;
         }
         pc.meshOn = meshOn(); pc.excPBC = p.excPBC && !p.allPairs;
+        if (p.ljpme) {
+            const auto a6 = fitP6(p.ljBeta, rc);
+            pc.ljpme = 1; double p1 = 0; for (int j = NP6 - 1; j >= 0; j--) p1 = p1 * 1 + a6[j];   // (p6 at u = 1: g(beta rc)/rc^6)
+            pc.inv_rc6 = (float)(p.ljShiftAtBeta ? p1 : std::pow(rc, -6));
+            for (int j = 0; j < NP6; j++) { pc.p6[j] = (float)a6[j]; if (j) pc.dp6s[j - 1] = (float)(-2 / (rc * rc) * j * a6[j]); }
+        }
         for (int j = 0; j < NPG; j++) { pc.pg[j] = pg[j]; if (j) { pc.dpg[j - 1] = j * pg[j]; pc.dpgs[j - 1] = (float)(j * pg[j] * 2 / (rc * rc * rc)); } }
         pc.inv_rc2 = 1 / (rc * rc);
         CK(cudaMallocHost(&hPC, sizeof(PairConsts))); CK(cudaMallocHost(&hMC, sizeof(MeshConsts))); *hMC = MeshConsts{};
@@ -273,6 +319,7 @@ struct Nonbonded {
           for (int e = 0; e < nexc; e++) { exL[fill[hs.ei[e]]++] = hs.ej[e]; exL[fill[hs.ej[e]]++] = hs.ei[e]; } }
         auto up = [this](auto*& d, const auto& v) { CK(dmalloc(&d, v.size() * sizeof(v[0]))); CK(cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice)); };
         up(lj, hlj); up(eprm, heprm); up(ei, hs.ei); up(ej, hs.ej); up(exStart, exS); up(exList, exL);
+        if (p.ljpme) { if (p.sorted || p.allPairs || p.internalBox) { fprintf(stderr, "omm: LJPME takes the periodic pair list\n"); exit(1); } c6Totals(hs.sig, hs.eps); up(c6, hostC6); }
         if (p.allPairs) {   // a slot an atom, in system order, at its own position (no image): the exception kernel and the
                             // step's gather work unchanged; the pairs are allPairForces'
             maxSlots = n; T = (n + 31) / 32;
@@ -316,6 +363,7 @@ struct Nonbonded {
         CK(dmalloc(&gcand, (size_t)(prm.sorted ? 1 : maxGroups) * GCAP * 4)); CK(dmalloc(&gnc, maxGroups * 4)); CK(dmalloc(&zbin, (size_t)ncols * NZB * 4));
         CK(dmalloc(&slotAtom, maxSlots * 4)); CK(dmalloc(&img, maxSlots * sizeof(int4)));
         CK(dmalloc(&spos, maxSlots * sizeof(float4))); CK(dmalloc(&slj, maxSlots * sizeof(float2))); CK(dmalloc(&fslot, maxSlots * sizeof(float4)));
+        if (p.ljpme) { CK(dmalloc(&sc6, maxSlots * sizeof(float))); CK(cudaMemset(sc6, 0, maxSlots * sizeof(float))); }
         CK(dmalloc(&gbc, maxGroups * sizeof(float4))); CK(dmalloc(&gbh, maxGroups * sizeof(float4)));
         CK(dmalloc(&llen, maxGroups * 4)); allocLists();
         CK(dmalloc(&ref, n * sizeof(float4))); CK(dmalloc(&sortRef, n * sizeof(float4))); CK(dmalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
@@ -389,6 +437,7 @@ struct Nonbonded {
         }
         chi0 = S.chi(0); chargeTotals(hs.q);
         CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, nspec * 4)); CK(dmalloc(&spec, nspec * sizeof(cufftComplex)));
+        if (p.ljpme) { CK(dmalloc(&grid6, ngrid * 4)); CK(dmalloc(&G6, nspec * 4)); CK(dmalloc(&spec6, nspec * sizeof(cufftComplex))); }
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { fprintf(stderr, "omm: cuFFT plan\n"); exit(1); }
         } else { chi0 = 0; chargeTotals(hs.q); }
         {
@@ -471,6 +520,7 @@ struct Nonbonded {
         hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
         const double V = box[0] * box[1] * box[2];
         influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, G);
+        if (prm.ljpme) influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], prm.ljBeta, 1 / V, dW1, G6);
         CK(cudaGetLastError());
         eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
     }
@@ -490,6 +540,10 @@ struct Nonbonded {
         CK(cudaMemcpyAsync(lj, hostLJ.data(), n * sizeof(float2), cudaMemcpyHostToDevice, st));
         if (nexc) CK(cudaMemcpyAsync(eprm, hostE.data(), nexc * sizeof(float4), cudaMemcpyHostToDevice, st));
         if (!sorted && listBuilt) slotLJ<<<(n + 255) / 256, 256, 0, st>>>(n, inv, lj, slj);   // (the sorted layout copies them every step)
+        if (prm.ljpme) {
+            c6Totals(sig, eps); CK(cudaMemcpyAsync(c6, hostC6.data(), n * 4, cudaMemcpyHostToDevice, st));
+            if (listBuilt) slotC6<<<(n + 255) / 256, 256, 0, st>>>(n, inv, c6, sc6);
+        }
         CK(cudaStreamSynchronize(st)); CK(cudaGetLastError());   // (from host buffers the next call refills)
         chargeTotals(q);
         eBg = meshOn() ? -138.935456 * qsum * qsum / (2 * box[0] * box[1] * box[2]) * 2 * M_PI * rc * rc * splitP->x2() : 0;
@@ -512,6 +566,7 @@ struct Nonbonded {
         columnEnds<<<(ncols + 255) / 256, 256, 0, st>>>(ncols, colPadStart, colPad, colPadEnd, maxSlots, ovf);
         placeSlots<<<(n + 255) / 256, 256, 0, st>>>(n, cskey, order, slotOff, colPadStart, maxSlots, posq, lj, spos, slj, inv, slotAtom);
         slotHalfSkin<<<(n + 255) / 256, 256, 0, st>>>(n, inv, halfSkin, shalf);
+        if (prm.ljpme) { CK(cudaMemsetAsync(sc6, 0, maxSlots * sizeof(float), st)); slotC6<<<(n + 255) / 256, 256, 0, st>>>(n, inv, c6, sc6); }
         recordImages<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, posq, img, ref);
         CK(cudaMemsetAsync(maxHz, 0, 4, st));
         groupBoxes<<<(maxGroups + 127) / 128, 128, 0, st>>>(maxGroups, spos, slotAtom, shalf, brec, gbc, gbh, nullptr, maxHz, sortZ);
@@ -581,10 +636,21 @@ struct Nonbonded {
         cufftExecC2R(inv_, spec, grid);
         if (prm.P == 5) interpolateForces<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
         else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
+        if (prm.ljpme) {   // (the dispersion's mesh, weights c: the same window and plans)
+            CK(cudaMemsetAsync(grid6, 0, (size_t)ngrid * 4, sMesh));
+            if (prm.P == 5) spreadTile<5><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid6, spov, sc6);
+            else spreadTile<6><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, grid6, spov, sc6);
+            cufftExecR2C(fwd, grid6, spec6);
+            if (withEnergy) applyInfluence<true><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G6, spec6, energy);
+            else applyInfluence<false><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G6, spec6, energy);
+            cufftExecC2R(inv_, spec6, grid6);
+            if (prm.P == 5) interpolateForces<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid6, fslot, sc6);
+            else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid6, fslot, sc6);
+        }
         }
         CK(cudaEventRecord(evMesh, sMesh));
         // the exceptions, and whatever the caller hangs on that stream (extra)
-        if (exceptionsHere && direct) exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, spos, img, fslot, withEnergy ? energy : nullptr);
+        if (exceptionsHere && direct) exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, spos, img, fslot, withEnergy ? energy : nullptr, sc6, (float)prm.ljBeta);
         if (extra) extra(sExc);
         CK(cudaEventRecord(evExc, sExc));
         // the pairs (and, without them, no relist: the next evaluation that takes them finds the same atoms past their
@@ -595,7 +661,7 @@ struct Nonbonded {
             flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj);
             CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));
             overflowForces<<<(ovCap * 32 + 127) / 128, 128, 0, sOvf>>>(overflow, ovCap, ncx, ncy, colwx, colwy, driftBits, maxHz, sortZ, zbin, colPadStart,
-                                                               colPadEnd, spos, slj, slotAtom, inv, exStart, exList, fslot, fallback);
+                                                               colPadEnd, spos, slj, slotAtom, inv, exStart, exList, fslot, fallback, sc6);
             CK(cudaEventRecord(evOvf, sOvf));
         }
         pairs(withEnergy, st);
@@ -622,8 +688,14 @@ struct Nonbonded {
             else columnPairs<false><<<blocks, 128, 0, st>>>(ncx, ncy, cap, Rcol, colN, szbin, spos, slj, slotAtom, sexm, fslot, energy);
             return;
         }
-        if (withEnergy) groupForcesT<true><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr);
-        else groupForcesT<false><<<(maxGroups * 32 + 127) / 128, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr);
+        const int gb = (maxGroups * 32 + 127) / 128;
+        if (prm.ljpme) {
+            if (withEnergy) groupForcesT<true, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, sc6);
+            else groupForcesT<false, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, sc6);
+            return;
+        }
+        if (withEnergy) groupForcesT<true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr);
+        else groupForcesT<false><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr);
     }
     void addForces(float4* f, cudaStream_t st) {
         addSlotForces<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, fslot, f);

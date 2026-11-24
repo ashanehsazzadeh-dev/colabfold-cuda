@@ -9,6 +9,8 @@
 
 namespace omm {
 
+constexpr int NP6 = 12;           // LJPME's direct-space dispersion g(beta r)/r^6 as a polynomial in u (degree 11: ~1e-5 of its largest in fp32
+                                  // Horner, its derivative too, for beta rc up to ~2.7)
 constexpr int NPG = 8;            // Pg's terms (degree 7 in u): a compile-time count, so Horner unrolls. Degree 7 is the fp32 floor
                                   // (force rel RMS 8e-6 on DHFR against 5e-6 at degree 9; 6e-5 at degree 6)
 
@@ -20,6 +22,9 @@ struct PairConsts {
     float m10, m20, m21;                          // off-diagonal (f_x = x/ax + y m10 + z m20, f_y = y/by + z m21, f_z = z/cz)
     float gfx, gfy;                               // |grad f_x|, |grad f_y|: a distance's reach in fractional x, y (columns)
     int tric;                                     // off-diagonal nonzero
+    int ljpme;                                    // LJPME: the dispersion's long range on a second mesh (geometric C6 = c_i c_j);
+    float p6[NP6], dp6s[NP6];                     // a pair inside the cutoff adds C6 g(beta r)/r^6 = C6 p6(u) (dp6s: -2/rc^2 dp6/du, the force
+    float inv_rc6;                                // over r), and its energy is shifted by OpenMM's - its LB LJ and C6/rc^6 at the cutoff
     float pg[NPG], dpg[NPG];                      // Pg and dPg/du, lowest first
     float inv_rc2, dpgs[NPG];                     // 1/rc^2; dPg/du times 2/rc^3 (the pair kernel's force term, folded)
     int lcap;                                     // a group's list room (entries; the list's stride): setSkins
@@ -71,8 +76,10 @@ __device__ __forceinline__ float3 lattice(float i, float j, float k) {
 // DHFR's five far exceptions): the nearest image with excPBC (setExceptionsUsePeriodicBoundaryConditions), else the atoms'
 // own positions (spos + img L: OpenMM's default). Indices are the ORIGINAL atom numbers; forces land in sorted order
 // through inv.
+// with LJPME (sc6: each slot's c), the dispersion mesh's share of the pair given back the same way: + c_i c_j g(beta r)/r^6
+// (the polynomial inside the cutoff, the function itself past it: beta = ljBeta)
 __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const float4* eprm, const int* inv,
-                                const float4* spos, const int4* img, float4* force, double* energy) {
+                                const float4* spos, const int4* img, float4* force, double* energy, const float* sc6 = nullptr, float ljBeta = 0.f) {
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     float en = 0;
     if (e < nexc) {
@@ -94,6 +101,17 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
                 const float u = r2 * PC.inv_rc2;
                 ee -= qm * horner<NPG>(PC.pg, u) * PC.inv_rc; fr += qm * horner<NPG - 1>(PC.dpgs, u);   // -d/dr(-qm Pg/rc) = +qm 2r Pg'/rc^3
             } else { ee -= qm * ir; fr -= qm * ir * ir2; }   // past the cutoff g = 1: the mesh holds all of qm/r
+        }
+        if (sc6) {
+            const float c6 = sc6[a] * sc6[b];
+            if (c6 != 0.f) {
+                if (r2 < PC.rc2) { const float u = r2 * PC.inv_rc2; ee += c6 * horner<NP6>(PC.p6, u); fr += c6 * horner<NP6 - 1>(PC.dp6s, u); }
+                else {   // g/r^6, g = 1 - e^-x (1 + x + x^2/2), x = (beta r)^2: no cancellation this far out
+                    const float x = ljBeta * ljBeta * r2, ex = __expf(-x), ir6 = ir2 * ir2 * ir2, g = 1.f - ex * (1.f + x + 0.5f * x * x);
+                    ee += c6 * g * ir6;
+                    fr += c6 * ir6 * ir2 * (6.f * g - ex * x * x * x);   // -d/dr(g/r^6)/r = (6 g - x^3 e^-x) / r^8
+                }
+            }
         }
         const float fx = fr * dx, fy = fr * dy, fz = fr * dz;
         en = ee;

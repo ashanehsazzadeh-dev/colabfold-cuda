@@ -252,6 +252,57 @@ if want('triclinic') and a.system == 'dhfr':
         compare(f'triclinic {name[5:]}', lambda nb: None, base=T, pos=TPOS)
         compare(f'triclinic {name[5:]} rf', lambda nb: nb.setNonbondedMethod(mm.NonbondedForce.CutoffPeriodic), ediff=0.5, control=True, base=T, pos=TPOS)
 
+if want('ljpme'):
+    # LJPME: the dispersion's long range on omm's second mesh, against stock's converged (1e-6, double). The energy at a
+    # finite split is not the converged one: OpenMM's LJPME shifts each pair at the cutoff by C6 g(beta rc)/rc^6, at its
+    # own beta, and leaves out the tail past the cutoff the split does - so the bar on omm's energy (at its own beta, 2.9 /
+    # rc, shifted as OpenMM shifts) is stock's own distance from its converged at the same tolerance; the definition
+    # itself is checked at an explicit alpha (stock at that alpha, a fine grid: omm takes it). Switched (stock switches
+    # the LB LJ alone); its reciprocal space in a group of its own; offsets; the triclinic boxes
+    LJ = mm.NonbondedForce.LJPME
+    def stockOwn(base, pos):
+        r = mm.XmlSerializer.clone(base); _, nb = nbOf(r); nb.setNonbondedMethod(LJ); nb.setEwaldErrorTolerance(1e-6); _, E1 = state(r, 'double', pos)
+        r = mm.XmlSerializer.clone(base); _, nb = nbOf(r); nb.setNonbondedMethod(LJ); _, E0 = state(r, 'mixed', pos)
+        return abs(E0 - E1)
+    bar = stockOwn(S0, POS); print(f'{"":<22}      (stock at its default tolerance: energy {bar:.1f} kJ/mol from its converged)')
+    compare('ljpme', lambda nb: nb.setNonbondedMethod(LJ), ediff=bar)
+    compare('ljpme +sw', lambda nb: (nb.setNonbondedMethod(LJ), nb.setUseSwitchingFunction(True), nb.setSwitchingDistance(0.75)), ediff=bar)
+    def given(nb): nb.setNonbondedMethod(LJ); nb.setLJPMEParameters(3.0, 96, 96, 96)
+    compare('ljpme alpha 3', given, ediff=5)
+    compare('ljpme exceptions-pbc', lambda nb: (nb.setNonbondedMethod(LJ), nb.setExceptionsUsePeriodicBoundaryConditions(True)), ediff=bar)
+    # (the reciprocal group: omm's two parts sum to the whole)
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setNonbondedMethod(LJ); nb.setReciprocalSpaceForceGroup(2); nb.setForceGroup(1); withOmm(ref)
+    c = ctxOf(ref, 'mixed')
+    def by(g):
+        st = c.getState(getForces=True, getEnergy=True, groups=g); return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    (F2, E2), (F4, E4), (F6, E6) = by(2), by(4), by(6); del c
+    rs = np.linalg.norm(F2 + F4 - F6) / np.linalg.norm(F6)
+    report('ljpme groups', rs < 1e-5 and abs(E2 + E4 - E6) < 0.05, f'direct + reciprocal against both: forces {rs:.1e}, energy {E2 + E4 - E6:+.3f}')
+    # offsets: a region's LJ scaled off by lambda, set in the context
+    ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setNonbondedMethod(LJ); nb.setEwaldErrorTolerance(1e-6); alchemical(nb, list(range(300)))
+    om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); nb2.setNonbondedMethod(LJ); alchemical(nb2, list(range(300))); withOmm(om)
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed'); worst, msg = 0.0, []
+    for lam in (0.5, 0.0):
+        cr.setParameter('lambda', lam); co.setParameter('lambda', lam)
+        Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'{lam}: {rel:.2e} {E - Er:+.2f}')
+    del cr, co
+    report('ljpme offsets', worst < 5e-4 and all(abs(float(m.split()[-1])) < bar for m in msg), 'lambda -> forces rel RMS, energy diff: ' + '; '.join(msg))
+    if a.system == 'dhfr':
+        for name in ('dhfr-dodec', 'dhfr-octa'):
+            T, TPOS, _ = systems.make(name, 0.9, 5e-4, None, None)
+            compare(f'ljpme {name[5:]}', lambda nb: nb.setNonbondedMethod(LJ), ediff=stockOwn(T, TPOS), base=T, pos=TPOS)
+    # dynamics: omm's integrator, no friction, against stock's integrator and stock's LJPME
+    def run(omm):
+        s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); nb.setNonbondedMethod(LJ)
+        if omm: withOmm(s)
+        integ = (omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1) if omm else mm.LangevinMiddleIntegrator(300, 0, 0.002))
+        c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 3); es = []
+        for k in range(20):
+            integ.step(100); st = c.getState(getEnergy=True); es.append((st.getPotentialEnergy() + st.getKineticEnergy()).value_in_unit(u.kilojoule_per_mole))
+        del c, integ; es = np.array(es); t = np.arange(len(es)) * 0.2; fit = np.polyfit(t, es, 1); return fit[0], (es - np.polyval(fit, t)).std()
+    (ds, fs), (do, fo) = run(False), run(True)
+    report('ljpme run', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
+
 if want('groups'):
     # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the
     # NonbondedForce in group 1, its reciprocal space in 2, the rest of the System in 0. omm's two parts are its own split

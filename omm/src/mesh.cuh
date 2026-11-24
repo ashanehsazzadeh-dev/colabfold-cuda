@@ -59,7 +59,8 @@ constexpr int SPCH = 96;    // (128: 9.2 KB of staging, and three blocks an SM o
 constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
 template <int P>
 __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
-                                                  const float4* spos, const int* slotAtom, float* grid, int* overflow) {
+                                                  const float4* spos, const int* slotAtom, float* grid, int* overflow, const float* wt = nullptr) {
+    // (wt: each slot's weight in place of its charge - LJPME's dispersion mesh spreads c = 2 sqrt(eps) sigma^3)
     extern __shared__ float tile[];                       // TW x TW x zs, [x][y][z]: rows zs = n | 1 long (odd: an even
                                                           // row put an atom's 25 lines in 2 banks at n = 80, 4 at 40)
     __shared__ float sw[SPCH][3 * P]; __shared__ int sm[SPCH][3];
@@ -77,7 +78,7 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     int l0 = 0x7fffffff, l1 = 0x7fffffff, h0 = -0x7fffffff, h1 = -0x7fffffff;
     for (int f = threadIdx.x; f < total; f += blockDim.x) {
         const int s = slotAt(f); if (slotAtom[s] < 0) continue;
-        const float4 p = spos[s]; if (p.w == 0.f) continue;
+        const float4 p = spos[s]; if ((wt ? wt[s] : p.w) == 0.f) continue;
         const float3 t = meshT(p);
         const int mx = (int)floorf(t.x - 0.5f * P) + 1, my = (int)floorf(t.y - 0.5f * P) + 1;
         l0 = min(l0, mx); h0 = max(h0, mx); l1 = min(l1, my); h1 = max(h1, my);
@@ -98,13 +99,13 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         __syncthreads();
         for (int f = base + threadIdx.x; f < min(total, base + SPCH); f += blockDim.x) {
             const int s = slotAt(f); if (slotAtom[s] < 0) continue;
-            const float4 p = spos[s]; if (p.w == 0.f) continue;
+            const float4 p = spos[s]; const float w = wt ? wt[s] : p.w; if (w == 0.f) continue;
             const float3 t = meshT(p);
             int mx, my, mz; float wx[P], wy[P], wz[P], d[P];
             windowAxis<P>(t.x, 0, mx, wx, d); windowAxis<P>(t.y, 1, my, wy, d); windowAxis<P>(t.z, 2, mz, wz, d);
             const int k = atomicAdd(&cnt, 1);
 #pragma unroll
-            for (int a = 0; a < P; a++) { sw[k][a] = p.w * wx[a] * TILE_FIX; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
+            for (int a = 0; a < P; a++) { sw[k][a] = w * wx[a] * TILE_FIX; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
             sm[k][0] = mx - bx; sm[k][1] = my - by; sm[k][2] = mz < 0 ? mz + n : mz;
         }
         __syncthreads();
@@ -157,10 +158,10 @@ __global__ void applyInfluence(int total, const float* G, cufftComplex* B, doubl
 
 // a thread an atom: F = -q sum grad(phi) c, added into force (sorted slots)
 template <int P>
-__global__ void interpolateForces(int nslots, const float4* spos, const int* slotAtom, const float* cgrid, float4* force) {
+__global__ void interpolateForces(int nslots, const float4* spos, const int* slotAtom, const float* cgrid, float4* force, const float* wt = nullptr) {
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
     if (slotAtom[s] < 0) return;
-    float4 p = spos[s]; if (p.w == 0.f) return;
+    float4 p = spos[s]; if (wt) p.w = wt[s]; if (p.w == 0.f) return;
     const float3 t = meshT(p);
     int mx, my, mz; float wx[P], wy[P], wz[P], dx[P], dy[P], dz[P];
     windowAxis<P>(t.x, 0, mx, wx, dx); windowAxis<P>(t.y, 1, my, wy, dy); windowAxis<P>(t.z, 2, mz, wz, dz);

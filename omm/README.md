@@ -29,8 +29,9 @@ system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 ```
 
 `omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
-system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Every nonbonded method
-but LJPME: PME and Ewald (omm's mesh); CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with
+system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. Every nonbonded method:
+PME and Ewald (omm's mesh); LJPME (the dispersion's long range on a second mesh: DHFR 1105 ns/day against stock's 475,
+forces 3.2e-4 from stock's converged against stock's own 6.3e-4 at the same tolerance); CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with
 its polynomial where the split's is, no mesh); CutoffNonPeriodic (the same, in an internal box no image comes within
 the cutoff of - rebuilt bigger when the atoms spread toward its edge, and an evaluation that finds them past it takes
 every pair within the cutoff directly); NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile). The exact

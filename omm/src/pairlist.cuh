@@ -372,7 +372,7 @@ __global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* 
 __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap, int ncx, int ncy, float colwx, float colwy,
         const unsigned* driftBits, const unsigned* maxHz, const float* sortZ, const int* zbin, const int* colPadStart,
         const int* colPadEnd, const float4* spos, const float2* slj, const int* slotAtom, const int* inv,
-        const int* exStart, const int* exList, float4* force, const int* skip) {
+        const int* exStart, const int* exList, float4* force, const int* skip, const float* sc6 = nullptr) {
     if (skip && *skip) return;   // (the pairs are the all-pairs fallback's this evaluation: allpairs.cuh)
     const int count = flags[1];
     colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
@@ -456,6 +456,7 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
             if (ep24 != 0.f) {
                 const float sg = sgi + fabsf(lj.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
                 float elj = (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (2.f * sr6 - 1.f) * ir2; ljSwitch(r2, ir, elj, frlj); fr += frlj;
+                if (sc6) fr += sc6[si] * sc6[sl] * horner<NP6 - 1>(PC.dp6s, u);   // (LJPME's share of the pair)
             }
             fx += fr * dx; fy += fr * dy; fz += fr * dz;
             atomicAdd(&force[sl].x, -fr * dx); atomicAdd(&force[sl].y, -fr * dy); atomicAdd(&force[sl].z, -fr * dz);
@@ -506,10 +507,13 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // FB: a non-periodic system's (CutoffNonPeriodic), whose evaluation may find its atoms spread past the internal box the
 // list works in (*skip set): the kernel's blocks then take every pair within the cutoff, tile by tile (allpairs.cuh),
 // instead of the list - one launch either way
-template <bool ENERGY, bool FB = false>
+// LJP: OpenMM's LJPME - each pair inside the cutoff adds the dispersion mesh's share back, C6 g(beta r)/r^6 (C6 = c_i c_j,
+// sc6: each slot's c), and its energy is shifted as OpenMM's (by its LB LJ and C6 / rc^6 at the cutoff; the switch, if
+// any, on the LB LJ alone: measured)
+template <bool ENERGY, bool FB = false, bool LJP = false>
 __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
                                                     const float4* spos, const float2* slj, const int* slotAtom,
-                                                    float4* force, double* energy, const int* skip, AllPairArgs ap = AllPairArgs{}) {
+                                                    float4* force, double* energy, const int* skip, AllPairArgs ap = AllPairArgs{}, const float* sc6 = nullptr) {
     if constexpr (FB) {
         if (*skip) {
             __shared__ float4 apP[4][32]; __shared__ float2 apL[4][32];
@@ -520,7 +524,7 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
         }
     }
     __shared__ float4 shift[45];
-    __shared__ float4 ip[4][GS]; __shared__ float2 il[4][GS];
+    __shared__ float4 ip[4][GS]; __shared__ float2 il[4][GS]; __shared__ float ic6[4][GS];
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
     if (threadIdx.x < 45) {   // (an entry's image: sx a + sy b + sz c)
         const int k = threadIdx.x; const float3 t = lattice(k / 9 - 2, k / 3 % 3 - 1, k % 3 - 1);
@@ -531,6 +535,7 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
         float4 p = spos[g * GS + l]; p.w *= PC.k_coul; float2 q = slj[g * GS + l];
         if (__float_as_uint(q.x) >> 31) { p.w = 0.f; q.y = 0.f; }      // an overflow atom: its pairs are overflowForces'
         ip[wl][l] = p; il[wl][l] = q;
+        if (LJP) ic6[wl][l] = sc6[g * GS + l];
     }
     __syncthreads();
     if (g >= ngroups) return;
@@ -545,13 +550,13 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
     // stalls first, with a third of the warps resident on DHFR)
     int k = c0 + l;
     int ent = k < len ? __ldg(L_ + k) : 0; unsigned exn = k < len ? __ldg(E_ + k) : 0u;
-    float4 pjn = __ldg(spos + (ent >> 6)); float2 ljn = __ldg(slj + (ent >> 6));
+    float4 pjn = __ldg(spos + (ent >> 6)); float2 ljn = __ldg(slj + (ent >> 6)); float cjn = LJP ? __ldg(sc6 + (ent >> 6)) : 0.f;
     for (; k < len; k += 32) {
         const int sj = ent >> 6; float4 sh = shift[ent & 63];
-        float4 pj = pjn; float2 lj = ljn; const unsigned ex = exn;
-        if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = __ldg(spos + (ent >> 6)); ljn = __ldg(slj + (ent >> 6)); }
+        float4 pj = pjn; float2 lj = ljn; float cj = cjn; const unsigned ex = exn;
+        if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = __ldg(spos + (ent >> 6)); ljn = __ldg(slj + (ent >> 6)); if (LJP) cjn = __ldg(sc6 + (ent >> 6)); }
         pj.x += sh.x; pj.y += sh.y; pj.z += sh.z;          // j's image near the group
-        if (__float_as_uint(lj.x) >> 31) { pj.w = 0.f; lj.y = 0.f; }   // an overflow atom: its pairs are overflowForces'
+        if (__float_as_uint(lj.x) >> 31) { pj.w = 0.f; lj.y = 0.f; cj = 0.f; }   // an overflow atom: its pairs are overflowForces'
         float gx = 0, gy = 0, gz = 0;
 #pragma unroll
         for (int a = 0; a < GS; a++) {
@@ -575,6 +580,11 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
                 ljSwitch(rs, ir, elj, frlj);
                 if (ENERGY) e += elj;
                 fr += frlj;
+                if (LJP) {
+                    const float c6 = on ? ic6[wl][a] * cj : 0.f;
+                    fr += c6 * horner<NP6 - 1>(PC.dp6s, u);
+                    if (ENERGY) { const float sc2 = sg * sg * PC.inv_rc2, s6 = sc2 * sc2 * sc2; e += c6 * (horner<NP6>(PC.p6, u) - PC.inv_rc6) - (1.f / 6.f) * ep24 * (s6 * s6 - s6); }
+                }
             }
             fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
             gx += fr * dx; gy += fr * dy; gz += fr * dz;
