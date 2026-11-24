@@ -8,7 +8,7 @@ import numpy as np
 import openmm as mm, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here); sys.path.insert(0, os.path.join(here, '..', 'tools'))
 import omm_openmm, systems
-ap = argparse.ArgumentParser(); ap.add_argument('--system', default='dhfr'); ap.add_argument('--only', default='')
+ap = argparse.ArgumentParser(); ap.add_argument('--system', default='dhfr'); ap.add_argument('--only', default=''); ap.add_argument('--precision', default='mixed', help="omm's contexts' precision (double: omm's double-precision kernels)")
 a = ap.parse_args()
 CUDA = mm.Platform.getPlatformByName('CUDA')
 fails = []
@@ -34,7 +34,7 @@ def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=No
     if refAuto: nb.setPMEParameters(0, 0, 0, 0)   # (the reference converged, whatever omm was given)
     om = mm.XmlSerializer.clone(base); j, nb2 = nbOf(om); change(nb2)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
-    Fr, Er = state(ref, 'double', pos); F, E = state(om, 'mixed', pos)
+    Fr, Er = state(ref, 'double', pos); F, E = state(om, a.precision, pos)
     rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''
     if control:
         Fm, Em = state(ref, 'mixed', pos); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
@@ -87,7 +87,7 @@ if want('offsets'):
     atoms = list(range(300))
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); alchemical(nb, atoms)
     om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); alchemical(nb2, atoms); withOmm(om)
-    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed'); worst, msg, e0 = 0.0, [], None
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, a.precision); worst, msg, e0 = 0.0, [], None
     for lam in (None, 0.2, 1.0, 0.0):
         if lam is not None: cr.setParameter('lambda', lam); co.setParameter('lambda', lam)
         Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
@@ -106,7 +106,7 @@ if want('update'):
         i, j, qq, sg, ep = nb.getExceptionParameters(10); nb.setExceptionParameters(10, i, j, 0.5 * qq, sg, 2 * ep)
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6)
     om = mm.XmlSerializer.clone(S0); _, src = nbOf(om); src = mm.XmlSerializer.clone(src); withOmm(om)
-    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed'); F0, E0 = fe(cr)
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, a.precision); F0, E0 = fe(cr)
     change(nb); nb.updateParametersInContext(cr); change(src); omm_openmm.updateParametersInContext(src, co)
     Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
     del cr, co
@@ -273,7 +273,7 @@ if want('ljpme'):
     compare('ljpme exceptions-pbc', lambda nb: (nb.setNonbondedMethod(LJ), nb.setExceptionsUsePeriodicBoundaryConditions(True)), ediff=bar)
     # (the reciprocal group: omm's two parts sum to the whole)
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setNonbondedMethod(LJ); nb.setReciprocalSpaceForceGroup(2); nb.setForceGroup(1); withOmm(ref)
-    c = ctxOf(ref, 'mixed')
+    c = ctxOf(ref, a.precision)
     def by(g):
         st = c.getState(getForces=True, getEnergy=True, groups=g); return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
     (F2, E2), (F4, E4), (F6, E6) = by(2), by(4), by(6); del c
@@ -282,7 +282,7 @@ if want('ljpme'):
     # offsets: a region's LJ scaled off by lambda, set in the context
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setNonbondedMethod(LJ); nb.setEwaldErrorTolerance(1e-6); alchemical(nb, list(range(300)))
     om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); nb2.setNonbondedMethod(LJ); alchemical(nb2, list(range(300))); withOmm(om)
-    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed'); worst, msg = 0.0, []
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, a.precision); worst, msg = 0.0, []
     for lam in (0.5, 0.0):
         cr.setParameter('lambda', lam); co.setParameter('lambda', lam)
         Fr, Er = fe(cr); F, E = fe(co); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = max(worst, rel); msg.append(f'{lam}: {rel:.2e} {E - Er:+.2f}')
@@ -316,7 +316,7 @@ if want('groups'):
     def by(c, g):
         st = c.getState(getForces=True, getEnergy=True, groups=g)
         return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-    cr = ctxOf(ref, 'double'); co = ctxOf(om, 'mixed')
+    cr = ctxOf(ref, 'double'); co = ctxOf(om, a.precision)
     R = {g: by(cr, g) for g in (2, 4, 6)}; O = {g: by(co, g) for g in (2, 4, 6)}; del cr, co
     rel = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
     sumF = rel(O[2][0] + O[4][0], O[6][0]); sumE = O[2][1] + O[4][1] - O[6][1]
@@ -326,7 +326,7 @@ if want('groups'):
     print(f'{"":<22}      (each group against OpenMM\'s, a different split: direct {rel(O[2][0], R[2][0]):.2f} {O[2][1] - R[2][1]:+.0f} kJ/mol, '
           f'reciprocal {rel(O[4][0], R[4][0]):.2f} {O[4][1] - R[4][1]:+.0f}; the reciprocal forces {np.linalg.norm(O[4][0]) / np.linalg.norm(O[6][0]):.3f} of the whole, OpenMM\'s {np.linalg.norm(R[4][0]) / np.linalg.norm(R[6][0]):.3f})')
     nd = mm.XmlSerializer.clone(S0); _, nb3 = nbOf(nd); grp(nb3); nb3.setIncludeDirectSpace(False); withOmm(nd)
-    c = ctxOf(nd, 'mixed'); D = by(c, 6); del c
+    c = ctxOf(nd, a.precision); D = by(c, 6); del c
     report('no-direct', rel(D[0], O[4][0]) < 1e-5 and abs(D[1] - O[4][1]) < 0.05, f'setIncludeDirectSpace(false), both groups: the reciprocal part ({rel(D[0], O[4][0]):.1e}, {D[1] - O[4][1]:+.3f} kJ/mol)')
 
 if want('mts'):
@@ -378,7 +378,7 @@ if want('two-forces'):
     om = split(mm.XmlSerializer.clone(S0))
     for _ in range(2):
         j = next(i for i, f in enumerate(om.getForces()) if isinstance(f, mm.NonbondedForce)); om.addForce(omm_openmm.NonbondedForce(om.getForce(j))); om.removeForce(j)
-    Fr, Er = state(ref, 'double'); F, E = state(om, 'mixed'); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
+    Fr, Er = state(ref, 'double'); F, E = state(om, a.precision); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
     report('two-forces', rel < 5e-4 and abs(E - Er) < 5, f'charges at 0.9 nm, LJ at 1.0 switched: forces rel RMS {rel:.2e}, energy diff {E - Er:+.2f} kJ/mol')
     # and under omm's integrator (graphs, the constants uploaded inside them): 100 steps against one omm force holding both
     def run(s):
@@ -420,14 +420,15 @@ if want('multi-device'):
 
 if want('pme-parameters'):
     # PME parameters given (setPMEParameters): omm's split is its own, so it takes the accuracy they imply (OpenMM's own
-    # rules inverted) and holds its forces under it - a coarse grid, a finer one (2.1e-4 implied), and past its reach
-    # (refused, saying so)
+    # rules inverted) and holds its forces under it - a coarse grid, a finer one (2.1e-4 implied), past its reach (1e-7:
+    # refused, saying so), and one under float's (2.5e-5: in double)
     compare('pme-parameters coarse', lambda nb: nb.setPMEParameters(3.0, 32, 32, 32), refAuto=True)
     rel, _ = compare('pme-parameters fine', lambda nb: nb.setPMEParameters(3.2, 72, 72, 72), frel=2.1e-4, refAuto=True)
     try:
-        om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); nb2.setPMEParameters(3.5, 128, 128, 128); withOmm(om); state(om, 'mixed'); refused = ''
+        om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); nb2.setPMEParameters(4.5, 512, 512, 512); withOmm(om); state(om, 'mixed'); refused = ''
     except Exception as ex: refused = str(ex)
-    report('pme-parameters past', 'good to ~1e-4 at best' in refused, f'refused: {refused[:140]}')
+    report('pme-parameters past', 'reach ~1e-7 at best' in refused, f'refused: {refused[:140]}')
+    compare('pme-parameters double', lambda nb: nb.setPMEParameters(3.5, 128, 128, 128), frel=2.5e-5, ediff=0.5, refAuto=True)   # (2.5e-5 implied: double precision's)
 
 def tiled(nx, ny, nz):
     """the system's NonbondedForce tiled nx x ny x nz box lengths (a rectangular box), the rest of the System dropped"""
@@ -505,6 +506,25 @@ if want('overflow'):
     T = X.copy(); T[:, 0] += 0.4 * np.sin(2 * np.pi * X[:, 2] / L[2]); at(L, T, 'tile')   # (a shear: columns' atoms spread in x)
     Z = X.copy(); Z[:, 2] = np.floor(Z[:, 2] / 0.3) * 0.9 + np.mod(Z[:, 2], 0.3); at(L * np.array([1, 1, 3]), Z, 'slabs')
     del cr, co
+
+if want('double'):
+    # double precision: an accuracy float cannot reach (a tolerance under 1e-4) or a double context - against stock's
+    # classical Ewald in double at 1e-8 (its PME there is no reference: at 1e-8 it returns garbage, and at 1e-7 is good to
+    # ~1e-7): each tier under its tolerance, and the double context at the default
+    # (the NonbondedForce alone: in a mixed context OpenMM's own bonded forces are float's, ~2e-5 of the whole)
+    def alone():
+        s = mm.XmlSerializer.clone(S0)
+        for i in reversed(range(s.getNumForces())):
+            if not isinstance(s.getForce(i), mm.NonbondedForce): s.removeForce(i)
+        return s
+    ref = alone(); _, nb = nbOf(ref); nb.setNonbondedMethod(mm.NonbondedForce.Ewald); nb.setEwaldErrorTolerance(1e-8); nb.setUseDispersionCorrection(False)
+    Fr, Er = state(ref, 'double')
+    def tier(tol, prec):
+        om = alone(); _, nb2 = nbOf(om); nb2.setEwaldErrorTolerance(tol); nb2.setUseDispersionCorrection(False); withOmm(om)
+        F, E = state(om, prec); return np.linalg.norm(F - Fr) / np.linalg.norm(Fr), E - Er
+    for tol, prec in ((1e-5, 'mixed'), (1e-6, 'mixed'), (1e-7, 'double'), (5e-4, 'double')):
+        rel, de = tier(tol, prec)
+        report(f'double {tol:g} {prec}', rel < tol and abs(de) < 1, f'forces rel RMS {rel:.2e} against classical Ewald, energy diff {de:+.3f} kJ/mol')
 
 if want('reference'):
     # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and

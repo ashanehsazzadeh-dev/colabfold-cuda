@@ -59,8 +59,11 @@ NonbondedForce can be set to:
   directly (and the list grown at the next check), a spread tile past its room is spread straight into the mesh, a
   re-sort whose layout does not fit is not taken (the old layout relisted) and the engine is built again for it.
 
-omm computes in float whatever precision the context asks for: its forces are as accurate in a double-precision
-context as in a mixed one (7e-5 at a 1e-4 tolerance, where stock's double is 1.3e-4), and no more.
+Double precision: a double-precision context, or an accuracy float cannot reach (a tolerance under 1e-4), takes omm's
+double kernels - positions, pairs, exceptions and the mesh in double, the list in float - and its accuracy tiers to
+1e-7 (DHFR against stock's classical Ewald in double: 3.4e-6 at 1e-5, 5.9e-7 at 1e-6, 7.9e-8 at 1e-7; the exact methods
+6e-8 from stock's double, where stock's mixed precision is 2e-5). DHFR in a double context: 561 ns/day with OpenMM's
+integrator and 650 with omm's, stock's 316. Under 1e-7, refused.
 
 ```python
 integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=
@@ -91,7 +94,7 @@ beside):
 | 2e-4 | 1.2e-4 | 1467 | 2.6e-4 | 636 |
 | 1.2e-4 | 7.2e-5 | 1462 | 1.6e-4 | 623 |
 
-Below 1e-4 it is refused (omm's float mesh bottoms out near 7e-5). A reciprocal-space force group of its own
+Under 1e-4 it is double precision's (below), and under 1e-7 refused. A reciprocal-space force group of its own
 (multiple-time-step integrators) and `setIncludeDirectSpace(false)` are taken as OpenMM takes them, with one difference
 to know: omm's two parts are its own split, not OpenMM's erfc one, so each group's forces and energy are omm's (its
 reciprocal part is 4% of DHFR's force where OpenMM's is 9%) and only their sum matches OpenMM's. The self and

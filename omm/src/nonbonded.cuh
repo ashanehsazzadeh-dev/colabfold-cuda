@@ -53,6 +53,14 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
     float4 p = posq[a]; int4 m = img[s]; const float3 t = lattice(m.x, m.y, m.z);
     spos[s] = make_float4(p.x - t.x, p.y - t.y, p.z - t.z, p.w);
 }
+// double precision: the slots' positions in double (posqD: the caller's, system order) and their forces zeroed
+__global__ void gatherD(int nslots, const int* slotAtom, const int4* img, const double4* posqD, double4* sposD, double4* fslotD) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
+    fslotD[s] = make_double4(0, 0, 0, 0);
+    const int a = slotAtom[s]; if (a < 0) return;
+    const double4 p = posqD[a]; const int4 m = img[s]; double tx, ty, tz; latticeT<double>(m.x, m.y, m.z, tx, ty, tz);
+    sposD[s] = make_double4(p.x - tx, p.y - ty, p.z - tz, p.w);
+}
 __global__ void recordRef(int n, const float4* posq, float4* ref, const int* when, unsigned* zero) {
     if (when && !*when) return;
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) ref[a] = posq[a];
@@ -103,6 +111,7 @@ struct NonbondedParams {
     bool reactionField = false; double rfDielectric = 78.3;   // no mesh: OpenMM's reaction field (CutoffPeriodic) for the Coulomb
     bool excPBC = true;   // the exceptions' own terms at the nearest image (OpenMM's default is not: false)
     bool allPairs = false; // every pair, no cutoff, no images (OpenMM's NoCutoff: allpairs.cuh) - no list, no mesh, no box
+    bool dbl = false;   // double precision: the forces' arithmetic in double (positions, pairs, exceptions, the mesh); the list in float
     bool ljpme = false; double ljBeta = 0;   // OpenMM's LJPME: the dispersion's long range on a second mesh, Ewald's split at beta (1/nm)
     bool ljShiftAtBeta = false;             // the energy shift's C6 g(beta rc)/rc^6 (OpenMM's at a given beta); else C6/rc^6 (its limit)
     bool internalBox = false; // a non-periodic system (CutoffNonPeriodic) in a box no image comes within the cutoff of: the
@@ -117,22 +126,23 @@ struct NonbondedParams {
 // LJPME's dispersion mesh: E = -1/2 sum_ij c_i c_j sum_images g(beta r)/r^6 in reciprocal space is
 // 1/2 sum_k G6 |B|^2 with G6 = -(pi^3/2 beta^3 / V) f(|k| / 2 beta) / (W_x W_y W_z)^2, f(b) = ((1 - 2 b^2) e^-b^2 +
 // 2 b^3 sqrt(pi) erfc(b)) / 3 - k = 0 included (f = 1/3: OpenMM's -pi^3/2 beta^3 / 6V (sum c)^2)
+template <class T>
 __global__ void influence6(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double beta, double invV,
-                           const double* w1, float* G) {
+                           const double* w1, T* G) {
     const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
     const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
     const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * z, k = 2 * M_PI * sqrt(kx * kx + ky * ky + kz * kz);
     const double b = k / (2 * beta), f = ((1 - 2 * b * b) * exp(-b * b) + 2 * b * b * b * sqrt(M_PI) * erfc(b)) / 3;
     const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
-    G[i] = (float)(-pow(M_PI, 1.5) * beta * beta * beta * invV * f / (Wk * Wk));
+    G[i] = (T)(-pow(M_PI, 1.5) * beta * beta * beta * invV * f / (Wk * Wk));
 }
 // LJPME's direct-space term g(beta r)/r^6 (g = 1 - e^-x (1 + x + x^2/2), x = (beta r)^2) as a polynomial in u = r^2/rc^2,
 // fitted by Chebyshev interpolation in u and returned as monomials (as Prolate's psi): g/r^6 = beta^6 e^-x sum_k>=3
 // x^(k-3)/k!, summed directly (no cancellation at small x)
-inline std::vector<double> fitP6(double beta, double rc) {
+inline std::vector<double> fitP6(double beta, double rc, int K = NP6) {
     auto f = [&](double u) { const double x = beta * beta * rc * rc * u; double t = 1.0 / 6, sum = 0; for (int j = 0; j < 80; j++) { sum += t; t *= x / (j + 4); } return std::pow(beta, 6) * std::exp(-x) * sum; };
-    const int K = NP6; std::vector<double> fv(K), ch(K, 0.0), a(K, 0.0), T0(K, 0.0), T1(K, 0.0), T2(K);
+    std::vector<double> fv(K), ch(K, 0.0), a(K, 0.0), T0(K, 0.0), T1(K, 0.0), T2(K);
     for (int j = 0; j < K; j++) fv[j] = f(0.5 * (std::cos(M_PI * (j + 0.5) / K) + 1));
     for (int m = 0; m < K; m++) { double s = 0; for (int j = 0; j < K; j++) s += fv[j] * std::cos(M_PI * m * (j + 0.5) / K); ch[m] = s * (m == 0 ? 1.0 : 2.0) / K; }
     T0[0] = 1; T1[0] = -1; T1[1] = 2;
@@ -145,8 +155,9 @@ __global__ void slotC6(int n, const int* inv, const float* c6, float* sc6, const
     if (when && !*when) return;
     const int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) sc6[inv[a]] = c6[a];
 }
+template <class T>
 __global__ void influence(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double rc, double invV,
-                          const double* quad, int nq, const double* w1, float* G) {
+                          const double* quad, int nq, const double* w1, T* G) {
     const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
     const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
@@ -155,7 +166,7 @@ __global__ void influence(int nx, int ny, int nz, double M00, double M10, double
     const double kr = sqrt(k2) * rc; double ch = 0;
     for (int q = 0; q < nq; q++) ch += quad[q] * cos(kr * quad[nq + q]);
     const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
-    G[i] = (float)(138.935456 * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
+    G[i] = (T)(138.935456 * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
 }
 
 struct Nonbonded {
@@ -167,7 +178,7 @@ struct Nonbonded {
     ~Nonbonded() {
         for (void* p : allocs) cudaFree(p);
         if (list) cudaFree(list); if (lexcl) cudaFree(lexcl);
-        if (hPC) cudaFreeHost(hPC); if (hMC) cudaFreeHost(hMC);
+        if (hPC) cudaFreeHost(hPC); if (hMC) cudaFreeHost(hMC); if (hPCD) cudaFreeHost(hPCD); if (hMCD) cudaFreeHost(hMCD);
         if (fwd) cufftDestroy(fwd); if (inv_) cufftDestroy(inv_);
         for (cudaStream_t q : {sMesh, sExc, sOvf}) if (q) cudaStreamDestroy(q);
         for (cudaEvent_t e : {evFork, evMesh, evExc, evFlip, evOvf}) if (e) cudaEventDestroy(e);
@@ -181,8 +192,13 @@ struct Nonbonded {
     // from here (asynchronously: alive till it lands) - and uploadConsts() puts them back, for an engine sharing a CUDA
     // context's constants with another (two omm forces in one OpenMM context), at the start of each of its evaluations
     PairConsts* hPC = nullptr; MeshConsts* hMC = nullptr;
+    PairConstsD* hPCD = nullptr; MeshConstsD* hMCD = nullptr;   // (the double kernels': uploaded with PC, MC)
     void uploadPC(cudaStream_t st) { CK(cudaMemcpyToSymbolAsync(PC, hPC, sizeof(PairConsts), 0, cudaMemcpyHostToDevice, st)); }
-    void uploadConsts(cudaStream_t st) { uploadPC(st); CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st)); }
+    void uploadConsts(cudaStream_t st) { uploadPC(st); CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st)); if (prm.dbl) uploadD(st); }
+    void uploadD(cudaStream_t st) { CK(cudaMemcpyToSymbolAsync(PCD, hPCD, sizeof(PairConstsD), 0, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyToSymbolAsync(MCD, hMCD, sizeof(MeshConstsD), 0, cudaMemcpyHostToDevice, st)); }
+    // double precision's buffers: the slots' positions and forces in double, the meshes, their spectra and influence
+    double4 *sposD = nullptr, *fslotD = nullptr; const double4* sysPosD = nullptr;
+    double *gridD = nullptr, *GD = nullptr, *grid6D = nullptr, *G6D = nullptr; cufftDoubleComplex *specD = nullptr, *spec6D = nullptr;
     std::vector<double> hostW1, chiW;
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
@@ -243,7 +259,7 @@ struct Nonbonded {
     // groups whose list overflowed its room (pairlist.cuh: their pairs computed directly) and the room they wanted; the
     // arguments of that direct path (on the device: the pair kernel takes a pointer)
     int* govf = nullptr; DirectArgs* dDirect = nullptr;
-    DirectArgs directArgs() const { return DirectArgs{ncx, ncy, driftBits, maxHz, sortZ, zbin, colPadStart, colPadEnd, spos, slj, slotAtom, exStart, exList, sc6}; }
+    DirectArgs directArgs() const { return DirectArgs{ncx, ncy, driftBits, maxHz, sortZ, zbin, colPadStart, colPadEnd, spos, slj, slotAtom, exStart, exList, sc6, sposD}; }
     // LJPME: each atom's c (system order) and each slot's, the second mesh, its influence function, its self energy
     float *c6 = nullptr, *sc6 = nullptr, *grid6 = nullptr, *G6 = nullptr; cufftComplex* spec6 = nullptr; double eSelf6 = 0;
     std::vector<float> hostC6;
@@ -296,7 +312,7 @@ struct Nonbonded {
         for (int k = 0; k < 3; k++) { box[k] = hs.box[k]; off[k] = hs.boxOff[k]; }   // (OpenMM's reduced form: a along x, b in x y)
         if (p.sorted && triclinic()) { omm::fail("omm: the sorted layout takes a rectangular box"); }
 
-        if (p.P != 5 && p.P != 6) { omm::fail("omm: the window takes 5 or 6 points, not %d", p.P); }
+        if (!(p.P == 5 || p.P == 6 || (p.dbl && (p.P == 8 || p.P == 10)))) omm::fail("omm: the window takes 5 or 6 points (8 or 10 in double), not %d", p.P);
         Prolate S(p.c, 48, p.degree);
         auto pg = S.pg();
         if ((int)pg.size() != NPG) { omm::fail("omm: --degree must be %d (the kernels' NPG - 1)", NPG - 1); }
@@ -323,6 +339,22 @@ struct Nonbonded {
         pc.inv_rc2 = 1 / (rc * rc);
         CK(cudaMallocHost(&hPC, sizeof(PairConsts))); CK(cudaMallocHost(&hMC, sizeof(MeshConsts))); *hMC = MeshConsts{};
         *hPC = pc; uploadPC(0); CK(cudaStreamSynchronize(0));
+        CK(cudaMallocHost(&hPCD, sizeof(PairConstsD))); CK(cudaMallocHost(&hMCD, sizeof(MeshConstsD))); *hPCD = PairConstsD{}; *hMCD = MeshConstsD{};
+        if (p.dbl) {   // the double kernels' constants: the split to degree 20 (or the reaction field's), LJPME's term likewise
+            PairConstsD& d = *hPCD;
+            d.rc = rc; d.rc2 = rc * rc; d.inv_rc = 1 / rc; d.inv_rc2 = 1 / (rc * rc); d.k_coul = 138.935456;
+            std::vector<double> g2;
+            if (p.reactionField) { const double er = p.rfDielectric, krf = (er - 1) / ((2 * er + 1) * rc * rc * rc), crf = 1 / rc + krf * rc * rc; g2.assign(NPGD, 0.0); g2[0] = rc * crf; g2[1] = -krf * rc * rc * rc; }
+            else { Prolate S2(p.c, 64, NPGD - 1); g2 = S2.pg(); }
+            for (int j = 0; j < NPGD; j++) { d.pg[j] = g2[j]; d.dpgs[j] = j + 1 < NPGD ? (j + 1) * g2[j + 1] * 2 / (rc * rc * rc) : 0; }
+            d.swOn = pc.swOn; d.rsw = p.switchDist; d.invSw = pc.swOn ? 1 / (rc - p.switchDist) : 0;
+            d.meshOn = pc.meshOn; d.excPBC = pc.excPBC;
+            if (p.ljpme) {
+                const auto a6 = fitP6(p.ljBeta, rc, NP6D); double p1 = 0; for (int j = NP6D - 1; j >= 0; j--) p1 += a6[j];
+                d.ljpme = 1; d.inv_rc6 = p.ljShiftAtBeta ? p1 : std::pow(rc, -6);
+                for (int j = 0; j < NP6D; j++) { d.p6[j] = a6[j]; d.dp6s[j] = j + 1 < NP6D ? -2 / (rc * rc) * (j + 1) * a6[j + 1] : 0; }
+            }
+        }
 
         std::vector<float2> hlj(n);
         // (sigma/2, sqrt(24 eps)): a pair's sigma is the sum, its 24 eps the product - the pair kernel's LJ prefactor directly
@@ -346,6 +378,7 @@ struct Nonbonded {
             CK(dmalloc(&spos, n * sizeof(float4))); CK(dmalloc(&fslot, n * sizeof(float4))); CK(dmalloc(&energy, 8));
             for (int** q : {&ovf, &spov, &moved}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
             allPairSetup(hs);
+            if (p.dbl) { CK(dmalloc(&sposD, n * sizeof(double4))); CK(dmalloc(&fslotD, n * sizeof(double4))); uploadD(0); }
             { int lo, hi; CK(cudaDeviceGetStreamPriorityRange(&lo, &hi)); CK(cudaStreamCreateWithPriority(&sMesh, cudaStreamNonBlocking, hi)); } CK(cudaStreamCreateWithFlags(&sExc, cudaStreamNonBlocking)); CK(cudaStreamCreateWithFlags(&sOvf, cudaStreamNonBlocking));
             for (cudaEvent_t* e : {&evFork, &evMesh, &evExc, &evFlip, &evOvf}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
             chargeTotals(hs.q); CK(cudaDeviceSynchronize());
@@ -391,6 +424,7 @@ struct Nonbonded {
         CK(dmalloc(&gcand, (size_t)(prm.sorted ? 1 : maxGroups) * GCAP * 4)); CK(dmalloc(&gnc, maxGroups * 4)); CK(dmalloc(&zbin, (size_t)ncols * NZB * 4));
         CK(dmalloc(&slotAtom, maxSlots * 4)); CK(dmalloc(&img, maxSlots * sizeof(int4)));
         CK(dmalloc(&spos, maxSlots * sizeof(float4))); CK(dmalloc(&slj, maxSlots * sizeof(float2))); CK(dmalloc(&fslot, maxSlots * sizeof(float4)));
+        if (p.dbl) { CK(dmalloc(&sposD, maxSlots * sizeof(double4))); CK(dmalloc(&fslotD, maxSlots * sizeof(double4))); CK(cudaMemset(sposD, 0, maxSlots * sizeof(double4))); }
         if (p.ljpme) { CK(dmalloc(&sc6, maxSlots * sizeof(float))); CK(cudaMemset(sc6, 0, maxSlots * sizeof(float))); }
         CK(dmalloc(&gbc, maxGroups * sizeof(float4))); CK(dmalloc(&gbh, maxGroups * sizeof(float4)));
         CK(dmalloc(&llen, maxGroups * 4)); allocLists();
@@ -449,12 +483,18 @@ struct Nonbonded {
             if (nm[k] == 0) { nm[k] = (int)std::ceil((triclinic() ? 1.2 : 1.0) * p.c * len / (M_PI * rc)); while (!smooth(nm[k])) nm[k]++; }
         }
         ngrid = (size_t)nm[0] * nm[1] * nm[2];
-        winP = std::make_unique<Prolate>(p.c1, 48, NWIN - 1); splitP = std::make_unique<Prolate>(p.c, 48, p.degree);
-        {   // the window's polynomial and the point counts (the spacings: setBox)
+        // (in double, the window and the split to degree 20: their transforms - the influence function's - from those)
+        if (p.dbl) { winP = std::make_unique<Prolate>(p.c1, 64, NWIND - 1); splitP = std::make_unique<Prolate>(p.c, 64, NPGD - 1); }
+        else { winP = std::make_unique<Prolate>(p.c1, 48, NWIN - 1); splitP = std::make_unique<Prolate>(p.c, 48, p.degree); }
+        if (!p.dbl) {   // the window's polynomial and the point counts (the spacings: setBox)
             MeshConsts mc{}; mc.P = p.P;
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
             for (int j = 0; j < NWIN; j++) { mc.win[j] = winP->a[j]; if (j) mc.dwin[j - 1] = j * winP->a[j]; }
             *hMC = mc;
+        } else {
+            MeshConstsD& mc = *hMCD; mc.P = p.P;
+            for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
+            for (int j = 0; j < NWIND; j++) { mc.win[j] = winP->a[j]; mc.dwin[j] = j + 1 < NWIND ? (j + 1) * winP->a[j + 1] : 0; }
         }
         const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
         {   // the split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i): its quadrature on the device
@@ -464,11 +504,17 @@ struct Nonbonded {
             CK(dmalloc(&dQuad, 2 * nquad * sizeof(double))); CK(cudaMemcpy(dQuad, qa.data(), nquad * 8, cudaMemcpyHostToDevice)); CK(cudaMemcpy(dQuad + nquad, qx.data(), nquad * 8, cudaMemcpyHostToDevice));
             CK(dmalloc(&dW1, (size_t)(nm[0] + nm[1] + nm[2]) * sizeof(double)));
         }
-        chi0 = S.chi(0); chargeTotals(hs.q);
+        chi0 = p.dbl ? splitP->chi(0) : S.chi(0); chargeTotals(hs.q);
+        if (!p.dbl) {
         CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, nspec * 4)); CK(dmalloc(&spec, nspec * sizeof(cufftComplex)));
         CK(dmalloc(&spill, (65536 + 1) * 4)); CK(cudaMemset(spill, 0, 4));
         if (p.ljpme) { CK(dmalloc(&grid6, ngrid * 4)); CK(dmalloc(&G6, nspec * 4)); CK(dmalloc(&spec6, nspec * sizeof(cufftComplex))); }
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { omm::fail("omm: cuFFT plan"); }
+        } else {
+        CK(dmalloc(&gridD, ngrid * 8)); CK(dmalloc(&GD, nspec * 8)); CK(dmalloc(&specD, nspec * sizeof(cufftDoubleComplex)));
+        if (p.ljpme) { CK(dmalloc(&grid6D, ngrid * 8)); CK(dmalloc(&G6D, nspec * 8)); CK(dmalloc(&spec6D, nspec * sizeof(cufftDoubleComplex))); }
+        if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_D2Z) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_Z2D) != CUFFT_SUCCESS) { omm::fail("omm: cuFFT plan"); }
+        }
         } else { chi0 = 0; chargeTotals(hs.q); }
         {
             int dev = 0, sms = 0, o1 = 0, o2 = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
@@ -478,7 +524,7 @@ struct Nonbonded {
             lb1 = fetch ? sms * o1 : full; lb2 = fetch ? sms * o2 : full;
             CK(dmalloc(&work, 8)); CK(cudaMemset(work, 0, 8));
         }
-        if (meshOn()) {
+        if (meshOn() && !p.dbl) {
         // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
         tileW = tileAcross(p.P);
@@ -550,15 +596,17 @@ struct Nonbonded {
         hPC->colw[0] = (float)colwx; hPC->colw[1] = (float)colwy;
         hPC->bx = (float)off[0]; hPC->cx = (float)off[1]; hPC->cy = (float)off[2]; hPC->tric = triclinic();
         hPC->m10 = (float)m10(); hPC->m20 = (float)m20(); hPC->m21 = (float)m21(); hPC->gfx = (float)(1 / width(0)); hPC->gfy = (float)(1 / width(1));
+        if (prm.dbl) { for (int k = 0; k < 3; k++) { hPCD->L[k] = box[k]; hPCD->invL[k] = 1 / box[k]; } hPCD->bx = off[0]; hPCD->cx = off[1]; hPCD->cy = off[2]; }
         uploadPC(st);
-        if (!meshOn()) { eBg = 0; return; }
+        if (!meshOn()) { eBg = 0; if (prm.dbl) uploadD(st); return; }
         double hk[3];
         MeshConsts& mc = *hMC;
         for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = 1; mc.inv_h[k] = 1; mc.two_over_Ph[k] = 2.0 / prm.P; }   // (mesh units)
         mc.tm[0] = nm[0] / box[0]; mc.tm[1] = nm[0] * m10(); mc.tm[2] = nm[1] / box[1]; mc.tm[3] = nm[0] * m20(); mc.tm[4] = nm[1] * m21(); mc.tm[5] = nm[2] / box[2];
         CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
+        if (prm.dbl) { for (int k = 0; k < 6; k++) hMCD->tm[k] = 0; hMCD->tm[0] = nm[0] / box[0]; hMCD->tm[1] = nm[0] * m10(); hMCD->tm[2] = nm[1] / box[1]; hMCD->tm[3] = nm[0] * m20(); hMCD->tm[4] = nm[1] * m21(); hMCD->tm[5] = nm[2] / box[2]; }
         const int tw = tileAcross(prm.P);
-        if (tw > tileW) { omm::fail("omm: the box changed shape too far for the spread tile (%d points across, room for %d)", tw, tileW); }
+        if (!prm.dbl && tw > tileW) { omm::fail("omm: the box changed shape too far for the spread tile (%d points across, room for %d)", tw, tileW); }
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box in it,
         // so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of host before)
         if (chiW.empty()) for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const int f = m <= nm[k] / 2 ? m : m - nm[k]; chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k])); }
@@ -566,8 +614,14 @@ struct Nonbonded {
         for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.P / 2.0) * chiW[q++]);
         hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
         const double V = box[0] * box[1] * box[2];
+        if (!prm.dbl) {
         influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, G);
         if (prm.ljpme) influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], prm.ljBeta, 1 / V, dW1, G6);
+        } else {
+        influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, GD);
+        if (prm.ljpme) influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], prm.ljBeta, 1 / V, dW1, G6D);
+        uploadD(st);
+        }
         CK(cudaGetLastError());
         eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
     }
@@ -652,6 +706,7 @@ struct Nonbonded {
             sortStep(posq, st); return;
         }
         gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, posq, spos, fslot, nsys, fsys, (int)ngrid, grid, ss);
+        if (prm.dbl) gatherD<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, img, sysPosD, sposD, fslotD);
     }
     void checkDisplacement(const float4* posq, cudaStream_t st) {
         float lim = 0.5f * prm.skin;
@@ -666,6 +721,7 @@ struct Nonbonded {
     // parts: 1 the direct space (the pairs, the overflow atoms, the exceptions - and with them the excluded pairs' mesh
     // corrections), 2 the mesh; both by default (OpenMM's reciprocal-space force group asks for one at a time)
     void forces(bool withEnergy, cudaStream_t st, bool cleared = false, int parts = 3) {
+        if (prm.dbl) { forcesD(withEnergy, st, cleared, parts); return; }
         const bool direct = parts & 1, mesh = (parts & 2) && meshOn();
         if (!cleared) CK(cudaMemsetAsync(fslot, 0, maxSlots * sizeof(float4), st));
         if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
@@ -720,6 +776,64 @@ struct Nonbonded {
                           spreadSpill<5><<<1, 256, 0, sMesh>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
         else { spreadTile<6><<<ngc, 256, tileBytes, sMesh>>>(ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, spill);
                spreadSpill<6><<<1, 256, 0, sMesh>>>(ncx, ncy, SPREAD_CG, colPadStart, colPadEnd, spos, slotAtom, g, wt, spill); }
+    }
+    // double precision's evaluation: forces() with the double kernels (the same streams, the same joins)
+    template <int P> void meshD(double* g, double* G_, cufftDoubleComplex* sp, const float* wt, bool withEnergy) {
+        CK(cudaMemsetAsync(g, 0, ngrid * 8, sMesh));
+        spreadD<P><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, sposD, slotAtom, g, wt);
+        cufftExecD2Z(fwd, g, sp);
+        if (withEnergy) applyInfluenceD<true><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G_, sp, energy);
+        else applyInfluenceD<false><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G_, sp, energy);
+        cufftExecZ2D(inv_, sp, g);
+        interpolateD<P><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, sposD, slotAtom, g, fslotD, wt);
+    }
+    void meshDP(double* g, double* G_, cufftDoubleComplex* sp, const float* wt, bool withEnergy) {
+        switch (prm.P) { case 5: meshD<5>(g, G_, sp, wt, withEnergy); break; case 6: meshD<6>(g, G_, sp, wt, withEnergy); break;
+                         case 8: meshD<8>(g, G_, sp, wt, withEnergy); break; case 10: meshD<10>(g, G_, sp, wt, withEnergy); break;
+                         default: omm::fail("omm: double precision's window takes 5, 6, 8 or 10 points, not %d", prm.P); }
+    }
+    void forcesD(bool withEnergy, cudaStream_t st, bool cleared, int parts) {
+        const bool direct = parts & 1, mesh = (parts & 2) && meshOn();
+        if (!cleared) CK(cudaMemsetAsync(fslotD, 0, maxSlots * sizeof(double4), st));
+        if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
+        CK(cudaEventRecord(evFork, st));
+        CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
+        if (mesh) {
+            cufftSetStream(fwd, sMesh); cufftSetStream(inv_, sMesh);
+            meshDP(gridD, GD, specD, nullptr, withEnergy);
+            if (prm.ljpme) meshDP(grid6D, G6D, spec6D, sc6, withEnergy);
+        }
+        CK(cudaEventRecord(evMesh, sMesh));
+        if (exceptionsHere && direct && excNow() > 0) exceptionForces<double><<<(excNow() + 255) / 256, 256, 0, sExc>>>(excNow(), ei, ej, eprm, inv, sposD, img, fslotD, withEnergy ? energy : nullptr, sc6, (float)prm.ljBeta);
+        if (extra) extra(sExc);
+        CK(cudaEventRecord(evExc, sExc));
+        if (direct) {
+            if (beforePairs) beforePairs(st);
+            if (overflow) {
+                flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj);
+                CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));
+                overflowForces<double><<<(ovCap * 32 + 127) / 128, 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslotD, fallback);
+                CK(cudaEventRecord(evOvf, sOvf));
+            }
+            const int gb = (maxGroups * 32 + 127) / 128;
+            if (prm.allPairs) {
+                AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr, sposD};
+                if (withEnergy) allPairForces<true, false, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy);
+                else allPairForces<false, false, double><<<apGrid, 128, 0, st>>>(A, fslotD, energy);
+            } else if (prm.internalBox) {
+                AllPairArgs A{n, T, sysPos, lj, excIdx, excMask, inv, sysPosD};
+                if (withEnergy) groupForcesT<true, true, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, fallback, A, nullptr, govf, dDirect);
+                else groupForcesT<false, true, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, fallback, A, nullptr, govf, dDirect);
+            } else if (prm.ljpme) {
+                if (withEnergy) groupForcesT<true, false, true, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, sc6, govf, dDirect);
+                else groupForcesT<false, false, true, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, sc6, govf, dDirect);
+            } else {
+                if (withEnergy) groupForcesT<true, false, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
+                else groupForcesT<false, false, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
+            }
+            if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
+        }
+        CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
     void pairs(bool withEnergy, cudaStream_t st) {
         if (prm.allPairs) {

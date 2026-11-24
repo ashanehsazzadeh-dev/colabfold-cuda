@@ -20,43 +20,47 @@
 
 namespace omm {
 
-struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; };
+struct AllPairArgs { int n, T; const float4* pos; const float2* lj; const int* excIdx; const unsigned* excMask; const int* inv; const double4* posD = nullptr; };
+template <class R> __device__ __forceinline__ typename V4<R>::t apPos(const AllPairArgs& A, int i);
+template <> __device__ __forceinline__ float4 apPos<float>(const AllPairArgs& A, int i) { return A.pos[i]; }
+template <> __device__ __forceinline__ double4 apPos<double>(const AllPairArgs& A, int i) { return A.posD[i]; }
 // the pairs of the tile pairs this warp takes (warp w of nw, striding), their energy into e. smp/sml: the warp's 32 j
 // atoms in shared memory (a lane reads atom (l + k) & 31 at step k: distinct, no conflicts), so only the j forces rotate
 // round the warp (3 shuffles a step, not 9)
-template <bool ENERGY, bool CUT>
-__device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, long long nw, float4* smp, float2* sml, float4* force, double& e) {
+template <bool ENERGY, bool CUT, class R = float>
+__device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, long long nw, typename V4<R>::t* smp, float2* sml, typename V4<R>::t* force, double& e) {
+    using V = typename V4<R>::t; const auto& C = Cst<R>::c(); constexpr int NG = Cst<R>::NG;
     const int l = threadIdx.x & 31, T = A.T, n = A.n;
     for (long long p = w; p < (long long)T * T; p += nw) {
         const int ti = (int)(p / T), tj = (int)(p % T);
         if (tj < ti) continue;
         const int i = ti * 32 + l, j0 = tj * 32 + l;
         const bool iv = i < n, jv = j0 < n;
-        float4 pi = iv ? A.pos[i] : make_float4(0.f, 0.f, 0.f, 0.f); const float2 li = iv ? A.lj[i] : make_float2(0.f, 0.f);
-        pi.w *= 138.935456f;
+        V pi = iv ? apPos<R>(A, i) : V4<R>::make(0, 0, 0, 0); const float2 li = iv ? A.lj[i] : make_float2(0.f, 0.f);
+        pi.w *= C.k_coul;
         __syncwarp();
-        smp[l] = jv ? A.pos[j0] : make_float4(0.f, 0.f, 0.f, 0.f); sml[l] = jv ? A.lj[j0] : make_float2(0.f, 0.f);
+        smp[l] = jv ? apPos<R>(A, j0) : V4<R>::make(0, 0, 0, 0); sml[l] = jv ? A.lj[j0] : make_float2(0.f, 0.f);
         __syncwarp();
         const int ex = A.excIdx[(size_t)ti * T + tj];
         const unsigned mask = ex >= 0 ? A.excMask[(size_t)ex * 32 + l] : 0u;
         const unsigned jvalid = __ballot_sync(0xffffffffu, jv);   // (a padded j is never computed)
-        float fix = 0.f, fiy = 0.f, fiz = 0.f, fjx = 0.f, fjy = 0.f, fjz = 0.f;
+        R fix = 0, fiy = 0, fiz = 0, fjx = 0, fjy = 0, fjz = 0;
         for (int k = 0; k < 32; k++) {
             const int jl = (l + k) & 31;                     // the j atom this lane takes now (its force rotates with it)
-            const float4 pj = smp[jl]; const float2 lq = sml[jl];
-            const float dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z, d2 = dx * dx + dy * dy + dz * dz;
-            const bool on = iv && ((jvalid >> jl) & 1u) && !((mask >> jl) & 1u) && (ti != tj || l < jl) && (!CUT || d2 < PC.rc2);
-            const float r2 = on ? d2 : 1.f;
-            const float ir = rsqrtf(r2), ir2 = ir * ir;
-            const float qq = on ? pi.w * pj.w : 0.f;
-            float fr;
-            if (CUT) { const float u = r2 * PC.inv_rc2; fr = qq * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u)); if (ENERGY) e += (double)(qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc)); }
+            const V pj = smp[jl]; const float2 lq = sml[jl];
+            const R dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z, d2 = dx * dx + dy * dy + dz * dz;
+            const bool on = iv && ((jvalid >> jl) & 1u) && !((mask >> jl) & 1u) && (ti != tj || l < jl) && (!CUT || d2 < C.rc2);
+            const R r2 = on ? d2 : R(1);
+            const R ir = rsq<R>(r2), ir2 = ir * ir;
+            const R qq = on ? pi.w * pj.w : R(0);
+            R fr;
+            if (CUT) { const R u = r2 * C.inv_rc2; fr = qq * (ir * ir2 + hornerT<NG - 1>(C.dpgs, u)); if (ENERGY) e += (double)(qq * (ir - hornerT<NG>(C.pg, u) * C.inv_rc)); }
             else { fr = qq * ir * ir2; if (ENERGY) e += (double)(qq * ir); }
-            const float ep24 = on ? li.y * lq.y : 0.f;
-            if (ep24 != 0.f) {
-                const float sg = li.x + lq.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
-                float elj = (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (2.f * sr6 - 1.f) * ir2;
-                if (CUT) ljSwitch(r2, ir, elj, frlj);
+            const R ep24 = on ? R(li.y) * R(lq.y) : R(0);
+            if (ep24 != R(0)) {
+                const R sg = R(li.x) + R(lq.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
+                R elj = (R(1) / R(6)) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (R(2) * sr6 - R(1)) * ir2;
+                if (CUT) ljSwitchT<R>(r2, ir, elj, frlj);
                 if (ENERGY) e += (double)elj;
                 fr += frlj;
             }
@@ -69,12 +73,12 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
         if (jv) { const int b = A.inv ? A.inv[j0] : j0; atomicAdd(&force[b].x, fjx); atomicAdd(&force[b].y, fjy); atomicAdd(&force[b].z, fjz); }
     }
 }
-template <bool ENERGY, bool CUT>
-__global__ void __launch_bounds__(128) allPairForces(AllPairArgs A, float4* force, double* energy) {
-    __shared__ float4 smp[4][32]; __shared__ float2 sml[4][32];
+template <bool ENERGY, bool CUT, class R = float>
+__global__ void __launch_bounds__(128) allPairForces(AllPairArgs A, typename V4<R>::t* force, double* energy) {
+    __shared__ typename V4<R>::t smp[4][32]; __shared__ float2 sml[4][32];
     const int wl = threadIdx.x >> 5;
     double e = 0;   // (in double: a whole system's energy, ~1e5 kJ/mol over ~1e8 pairs)
-    allPairBody<ENERGY, CUT>(A, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, smp[wl], sml[wl], force, e);
+    allPairBody<ENERGY, CUT, R>(A, blockIdx.x * 4 + wl, (long long)gridDim.x * 4, smp[wl], sml[wl], force, e);
     if (ENERGY) {
         for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
         if ((threadIdx.x & 31) == 0) atomicAdd(energy, e);

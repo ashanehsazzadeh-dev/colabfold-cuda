@@ -49,7 +49,16 @@ namespace OmmPlugin {
 // pair crossing the cutoff a jump), which puts DHFR's energy +30.6 from the converged; stock's own at its default
 // tolerance is +73.8 (forces 6.3e-4).
 static double ljpmeBeta(double, double rc) { return 2.9 / rc; }
+// past float's reach (under 1e-4), double precision's tiers - measured in double on DHFR against stock's classical Ewald
+// at 1e-8 (window points 6 / 8 / 10, split shapes 12-24, each with its best window shape): P 8 c 15 3.4e-6; P 8 c 24 5.9e-7;
+// P 10 c 24 7.9e-8 - the floor (8e-8 at P 10 from c 21 up). 0.6 / 0.6 / 0.9 ms an evaluation
 static void accuracyFor(double tol, omm::NonbondedParams& p) {
+    if (tol < 1e-4) {
+        if (tol >= 1e-5) { p.P = 8; p.c = 15; p.c1 = 16; }
+        else if (tol >= 1e-6) { p.P = 8; p.c = 24; p.c1 = 17.6; }
+        else { p.P = 10; p.c = 24; p.c1 = 21; }
+        return;
+    }
     if (tol >= 4e-4) { p.P = 5; p.c = 9.99; p.c1 = 12; }
     else if (tol >= 2.5e-4) { p.P = 5; p.c = 11; p.c1 = 11.5; }
     else if (tol >= 1.4e-4) { p.P = 6; p.c = 11; p.c1 = 13; }
@@ -59,9 +68,9 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     // the Ewald error tolerance taken as OpenMM's PME takes it, a bound on the forces' relative error: omm's split and window
     // chosen to stay under it (accuracyFor, below) - and refused below what omm can reach, rather than given less
     double givenAlpha; int gx, gy, gz; src.getPMEParameters(givenAlpha, gx, gy, gz);
-    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald || src.getNonbondedMethod() == NonbondedForce::LJPME) && givenAlpha == 0 && src.getEwaldErrorTolerance() < 1e-4)
+    if ((src.getNonbondedMethod() == NonbondedForce::PME || src.getNonbondedMethod() == NonbondedForce::Ewald || src.getNonbondedMethod() == NonbondedForce::LJPME) && givenAlpha == 0 && src.getEwaldErrorTolerance() < 1e-7)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce asks for an Ewald error tolerance of " + std::to_string(src.getEwaldErrorTolerance()) +
-                              "; omm's forces are good to ~1e-4 relative at best (OpenMM's PME at its default 5e-4: ~5.7e-4) - set the tolerance to 1e-4 or looser to use omm");
+                              "; omm's forces reach ~1e-7 relative at best (in double precision: 8e-8 on DHFR) - set the tolerance to 1e-7 or looser to use omm");
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
     useSwitching = src.getUseSwitchingFunction(); switchingDistance = src.getSwitchingDistance();
     if (useSwitching && (switchingDistance < 0 || switchingDistance >= cutoff))
@@ -181,6 +190,7 @@ private:
     const OmmNonbondedForce* force = nullptr; const System* system = nullptr;
     std::unique_ptr<omm::Nonbonded> nb;
     float4* posq = nullptr; float* qf = nullptr; int* flags = nullptr;
+    double4* posqD = nullptr; double* qd = nullptr; std::vector<double> qdh;   // (double precision: positions and charges in double)
     double box[3] = {0, 0, 0}, boxO[3] = {0, 0, 0} /* a triclinic box's off-diagonal */, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0, nexcFree = 0, lastReorderCount = 0; bool rebuildNext = true, virtualSites = false;
     static constexpr int RESORT = 50;
     // an evaluation's kernels as CUDA graphs, replayed on OpenMM's stream (launched one by one, the host was a quarter of
@@ -228,7 +238,8 @@ __device__ __forceinline__ float fromOrdered(unsigned u) { return __uint_as_floa
 struct ExtentArgs { unsigned* bbox = nullptr; unsigned* done = nullptr; volatile float* ext = nullptr; const float* limit = nullptr; int* fallback = nullptr; };
 template <typename P>
 __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out,
-                      const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits, ExtentArgs X) {
+                      const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits, ExtentArgs X,
+                      double4* outD = nullptr, const double* qd = nullptr) {
     unsigned* bbox = X.bbox;
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     float drift = 0.f; float lo[3] = {3e38f, 3e38f, 3e38f}, hi[3] = {-3e38f, -3e38f, -3e38f};
@@ -238,6 +249,7 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
         if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
         const float4 pq = make_float4((float)x, (float)y, (float)z, q[a]);
         out[a] = pq;
+        if (outD) outD[a] = make_double4(x, y, z, qd[a]);   // (double precision: the positions and charges in double too)
         if (bbox) { lo[0] = hi[0] = pq.x; lo[1] = hi[1] = pq.y; lo[2] = hi[2] = pq.z; }
         if (ref) {
             const float4 r = ref[a], s = sortRef[a];
@@ -278,10 +290,10 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 // the slot forces into OpenMM's buffer, in its order (one gathered read an atom, its writes coalesced; in slot order the
 // three read-modify-writes were scattered, 4.4 us of a DHFR step to 2.x); and the next evaluation's relist flag and
 // overflow count zeroed - everything reading them has run (a memset node of its own costs ~4 us of a step in latency)
-template <bool ATOMIC>
-__global__ void ommOut(int n, const int* atomIndex, const int* slotOf, const float4* fslot, int padded, long long* force, int* flags) {
+template <bool ATOMIC, class F = float4>
+__global__ void ommOut(int n, const int* atomIndex, const int* slotOf, const F* fslot, int padded, long long* force, int* flags) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k == 0) flags[0] = flags[1] = 0; if (k >= n) return;
-    const float4 v = fslot[slotOf[atomIndex[k]]];
+    const F v = fslot[slotOf[atomIndex[k]]];
     const long long f[3] = {__double2ll_rn((double)v.x * 4294967296.0), __double2ll_rn((double)v.y * 4294967296.0), __double2ll_rn((double)v.z * 4294967296.0)};
     for (int c = 0; c < 3; c++)
         if (ATOMIC) atomicAdd((unsigned long long*)&force[k + c * padded], (unsigned long long)f[c]);
@@ -321,7 +333,11 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     hs.full = true; hs.mass.resize(n); for (int i = 0; i < n; i++) hs.mass[i] = system->getParticleMass(i);
     // the list's skins and overflow cap: given, or as omm-md's timing chose them at 2 fs (DHFR / ApoA1 / STMV sizes)
     omm::NonbondedParams prm;
-    accuracyFor(givenAccuracy(hs.box), prm);
+    const double tolNow = givenAccuracy(hs.box);
+    accuracyFor(tolNow, prm);
+    if (force->meshP > 0) prm.P = force->meshP; if (force->splitC > 0) prm.c = force->splitC; if (force->windowC1 > 0) prm.c1 = force->windowC1;   // (by hand)
+    // double precision: a double context, or an accuracy float cannot reach (the forces' arithmetic in double; the list in float)
+    prm.dbl = cu.getUseDoublePrecision() || tolNow < 1e-4;
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
     prm.reactionField = force->method == NonbondedForce::CutoffPeriodic || internalBox; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC && periodic;
     prm.allPairs = force->method == NonbondedForce::NoCutoff; prm.internalBox = internalBox;
@@ -369,6 +385,10 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     std::vector<float> q(q0.begin(), q0.end());
     if (!posq) { CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&qf, n * 4)); CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); }
     CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
+    if (prm.dbl) {
+        if (!posqD) { CK(cudaMalloc(&posqD, n * sizeof(double4))); CK(cudaMalloc(&qd, n * 8)); }
+        CK(cudaMemcpy(qd, q0.data(), n * 8, cudaMemcpyHostToDevice)); nb->sysPosD = posqD;
+    } else { posqD = nullptr; }
     nb->sysPos = posq;   // (the all-pairs fallback's positions: ommIn's)
     if (!force->globalNames.empty()) applyParameters(context, (cudaStream_t)cu.getCurrentStream());
 }
@@ -393,6 +413,7 @@ void CalcOmmNonbondedKernel::applyParameters(ContextImpl& context, cudaStream_t 
     for (size_t k = 0; k < excOrder.size(); k++) { xq[k] = eqq[excOrder[k]]; xs[k] = esg[excOrder[k]]; xe[k] = eep[excOrder[k]]; }
     std::vector<float> qfh(q.begin(), q.end());
     CK(cudaMemcpyAsync(qf, qfh.data(), n * 4, cudaMemcpyHostToDevice, st));
+    if (qd) { qdh = q; CK(cudaMemcpyAsync(qd, qdh.data(), n * 8, cudaMemcpyHostToDevice, st)); }
     nb->setParameters(q, sg, ep, xq, xs, xe, st);   // (synchronises st: qfh is read by then)
 }
 // NonbondedForce::updateParametersInContext's contract: the same particles, exception pairs and offsets' targets, new
@@ -419,8 +440,8 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     if (nb->sharedConsts) nb->uploadConsts(st);   // (another omm force in this context: its constants are on the device)
     const float4* ref = rebuild ? nullptr : nb->ref;
     ExtentArgs X; if (bbox) { X.bbox = bbox; X.done = (unsigned*)(bbox + 6); X.ext = extDev; X.limit = extLimit; X.fallback = nb->fallback; }
-    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X);
-    else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X);
+    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
+    else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
     if (rebuild) {   // (a layout that did not fit is not taken: the old one's lists then relisted from where the atoms are)
         nb->rebuild(posq, st); nb->gatherAndClear(posq, nullptr, 0, st);
@@ -433,7 +454,10 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     }
     nb->forces(energy, st, true, parts);
     nb->beforePairs = nullptr; nb->overflow = nullptr;
-    if (atomicOut) ommOut<true><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
+    if (nb->prm.dbl) {   // (double precision: the slots' forces in double)
+        if (atomicOut) ommOut<true, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);
+        else ommOut<false, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);
+    } else if (atomicOut) ommOut<true><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
     else ommOut<false><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
 }
 
@@ -455,10 +479,10 @@ double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
     double tol = 0.5 * std::exp(-std::pow(force->pmeAlpha * force->cutoff, 2));
     if (force->method != NonbondedForce::Ewald)
         for (int k = 0; k < 3; k++) if (force->pmeGrid[k] > 0) tol = std::max(tol, std::pow(2 * force->pmeAlpha * box[k] / (3.0 * force->pmeGrid[k]), 5));
-    if (tol < 1e-4)
+    if (tol < 1e-7)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce's PME parameters (alpha " + std::to_string(force->pmeAlpha) + " /nm, grid " + std::to_string(force->pmeGrid[0]) + "x" +
                               std::to_string(force->pmeGrid[1]) + "x" + std::to_string(force->pmeGrid[2]) + ") ask for forces good to ~" + std::to_string(tol) +
-                              " relative; omm's are good to ~1e-4 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-4 or looser");
+                              " relative; omm's reach ~1e-7 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-7 or looser");
     return tol;
 }
 void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t st) {
@@ -469,8 +493,8 @@ void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t s
         const int G = (n + 255) / 256;
         if (nb->sharedConsts) nb->uploadConsts(st);
         ExtentArgs X; if (bbox) { X.bbox = bbox; X.done = (unsigned*)(bbox + 6); X.ext = extDev; X.limit = extLimit; X.fallback = nb->fallback; }
-        if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, 0, flags, nb->driftBits, X);
-        else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, 0, flags, nb->driftBits, X);
+        if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, 0, flags, nb->driftBits, X, posqD, qd);
+        else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, 0, flags, nb->driftBits, X, posqD, qd);
         nb->rebuild(posq, st);
         CK(cudaStreamSynchronize(st));
         int a = 0; CK(cudaMemcpy(&a, nb->ovf, 4, cudaMemcpyDeviceToHost));
@@ -652,11 +676,13 @@ public:
         NonbondedForce nbf = f.toNonbondedForce();
         SerializationProxy::getProxy(typeid(NonbondedForce)).serialize(&nbf, node);
         node.setDoubleProperty("ommSkin", f.skin).setDoubleProperty("ommSkinH", f.skinH).setIntProperty("ommOverflow", f.overflowCap);
+        node.setIntProperty("ommP", f.meshP).setDoubleProperty("ommC", f.splitC).setDoubleProperty("ommC1", f.windowC1);
     }
     void* deserialize(const SerializationNode& node) const override {
         NonbondedForce* nbf = static_cast<NonbondedForce*>(SerializationProxy::getProxy("NonbondedForce").deserialize(node));
         OmmNonbondedForce* f = new OmmNonbondedForce(*nbf); delete nbf;
         f->skin = node.getDoubleProperty("ommSkin", -1); f->skinH = node.getDoubleProperty("ommSkinH", -1); f->overflowCap = node.getIntProperty("ommOverflow", -1);
+        f->meshP = node.getIntProperty("ommP", -1); f->splitC = node.getDoubleProperty("ommC", -1); f->windowC1 = node.getDoubleProperty("ommC1", -1);
         return f;
     }
 };

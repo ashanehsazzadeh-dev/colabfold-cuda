@@ -827,3 +827,21 @@ of the density, then the density restored - 944 groups past their room, 2.84e-4 
 3936 and 2.84e-4 in the next; a shear (x moved 0.4 sin(2 pi z / L)) past the spread tile's room 1.7e-4; slabs (0.3 nm, 0.6
 apart) past the slots at a rebuild 1.3e-5; the 2.0 nm water box squeezed to 1.86 7.9e-5. Speed: DHFR 1475 / 1092 (omm's
 integrator / OpenMM's), ApoA1 506 / 421, STMV 53.0.
+
+**Double precision** (2026-11-25). omm computed in float whatever a context asked for and refused tolerances under 1e-4.
+Now a double context, or a tolerance under 1e-4, takes double kernels: the slots' positions and forces in double (from
+the caller's double positions and charges), the pair kernel, the overflow and direct paths, all-pairs and the exceptions
+templated on the precision (the float instantiations compile to what they were: DHFR 1472 / 1090, ApoA1 506 / 422 after),
+their constants in a double __constant__ twin (PCD: the split and LJPME's term to degree 20 - ~1e-13 of their largest
+for shapes to 22, where float's degree 7 is its floor), and the mesh in double (MCD: the window to degree 20; a 64-bit
+tile was past shared memory at the finer meshes, so each atom adds its P^3 weights with global double atomics; cuFFT
+D2Z/Z2D; the influence function stored in double). The list stays in float: it only decides which pairs are near, with a
+skin's slack. Tiers below 1e-4: first chosen on 1,200 random charges against numpy's classical Ewald (P 8 c 12 8.4e-6, P 8
+c 21 5.4e-7, P 10 c 18 6.1e-8) - but DHFR was 2-5x worse at those, so swept again on DHFR in double against stock's classical
+Ewald at 1e-8 (its PME at 1e-8 returns garbage, energies of 1e31, and at 1e-7 is good only to ~1e-7): P 8 c 15 c1 16
+3.4e-6, P 8 c 24 c1 17.6 5.9e-7, P 10 c 24 c1 21 7.9e-8, the floor ~8e-8 from c 21 up at P 10; 0.6 / 0.6 / 0.9 ms an
+evaluation. Under 1e-7 refused. test_parity.py double (the NonbondedForce alone: in a mixed context OpenMM's own bonded
+forces are float's, 2e-5 of the whole) and the whole suite with --precision=double: every case ok, the exact methods
+6e-8 from stock's double (stock's mixed 2e-5). DHFR in a double context 561 / 650 ns/day (OpenMM's integrator / omm's),
+stock 316; NVE 2 ps drift -6.5 kJ/mol/ps, fluctuation 2.1 (stock -3.5, 5.7). omm_openmm.NonbondedForce takes the mesh by
+hand now (window_points, split, window_shape: an expert's setting, as the skins are).

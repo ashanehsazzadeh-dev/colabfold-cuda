@@ -18,6 +18,7 @@ public:
     // the list's skins (nm; heavy atoms, hydrogens) and the overflow cap (atoms a step past their half skin computed
     // directly before the list is rebuilt); negative: chosen from the system's size
     double skin = -1, skinH = -1; int overflowCap = -1;
+    int meshP = -1; double splitC = -1, windowC1 = -1;   // (omm's mesh by hand: window points, split shape, window shape; negative: chosen)
     // the parameters (as NonbondedForce holds them)
     double cutoff = 1.0, ewaldTolerance = 5e-4; bool dispersionCorrection = true; int method = OpenMM::NonbondedForce::PME;
     bool useSwitching = false; double switchingDistance = -1;   // (OpenMM's LJ switching function)

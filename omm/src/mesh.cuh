@@ -23,6 +23,79 @@ struct MeshConsts {
 };
 __constant__ MeshConsts MC;
 
+// the mesh's constants in double (the double-precision kernels: the window to degree 20)
+constexpr int NWIND = 21;
+struct MeshConstsD { int n[3], P; double tm[6]; double win[NWIND], dwin[NWIND]; };
+__constant__ MeshConstsD MCD;
+__device__ __forceinline__ void meshTD(double x, double y, double z, double& tx, double& ty, double& tz) {
+    tx = x * MCD.tm[0] + y * MCD.tm[1] + z * MCD.tm[3]; ty = y * MCD.tm[2] + z * MCD.tm[4]; tz = z * MCD.tm[5];
+}
+template <int P>
+__device__ __forceinline__ void windowAxisD(double t, int& m0, double* w, double* dw) {
+    m0 = (int)floor(t - 0.5 * P) + 1;
+#pragma unroll
+    for (int a = 0; a < P; a++) {
+        const double s = (t - (double)(m0 + a)) * (2.0 / P), u = s * s;
+        const bool in = u < 1.0;
+        w[a] = in ? hornerT<NWIND>(MCD.win, u) : 0.0;
+        dw[a] = in ? 2.0 * s * hornerT<NWIND - 1>(MCD.dwin, u) * (2.0 / P) : 0.0;
+    }
+}
+__device__ __forceinline__ int wrapIndexD(int m, int k) { int n = MCD.n[k]; m %= n; return m < 0 ? m + n : m; }
+// the double mesh: each atom's P^3 weights added straight into it (global atomics: no tile - a 64-bit one at the finer
+// meshes double precision asks for is past shared memory for a large box)
+template <int P>
+__global__ void spreadD(int nslots, const double4* spos, const int* slotAtom, double* grid, const float* wt) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots || slotAtom[s] < 0) return;
+    const double4 p = spos[s]; const double w = wt ? (double)wt[s] : p.w; if (w == 0.0) return;
+    double tx, ty, tz; meshTD(p.x, p.y, p.z, tx, ty, tz);
+    int mx, my, mz; double wx[P], wy[P], wz[P], d[P];
+    windowAxisD<P>(tx, mx, wx, d); windowAxisD<P>(ty, my, wy, d); windowAxisD<P>(tz, mz, wz, d);
+    const int ny = MCD.n[1], nz = MCD.n[2];
+    for (int a = 0; a < P; a++) {
+        const int ix = wrapIndexD(mx + a, 0);
+        for (int b = 0; b < P; b++) {
+            double* row = grid + ((size_t)ix * ny + wrapIndexD(my + b, 1)) * nz;
+            const double v = w * wx[a] * wy[b];
+#pragma unroll
+            for (int c = 0; c < P; c++) atomicAdd(row + wrapIndexD(mz + c, 2), v * wz[c]);
+        }
+    }
+}
+template <int P>
+__global__ void interpolateD(int nslots, const double4* spos, const int* slotAtom, const double* cgrid, double4* force, const float* wt) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots || slotAtom[s] < 0) return;
+    const double4 p = spos[s]; const double q = wt ? (double)wt[s] : p.w; if (q == 0.0) return;
+    double tx, ty, tz; meshTD(p.x, p.y, p.z, tx, ty, tz);
+    int mx, my, mz; double wx[P], wy[P], wz[P], dx[P], dy[P], dz[P];
+    windowAxisD<P>(tx, mx, wx, dx); windowAxisD<P>(ty, my, wy, dy); windowAxisD<P>(tz, mz, wz, dz);
+    const int ny = MCD.n[1], nz = MCD.n[2];
+    double fx = 0, fy = 0, fz = 0;
+    for (int a = 0; a < P; a++) {
+        const int ix = wrapIndexD(mx + a, 0);
+        for (int b = 0; b < P; b++) {
+            const double* row = cgrid + ((size_t)ix * ny + wrapIndexD(my + b, 1)) * nz;
+            double sx = 0, sz = 0;
+#pragma unroll
+            for (int c = 0; c < P; c++) { const double v = __ldg(row + wrapIndexD(mz + c, 2)); sx += wz[c] * v; sz += dz[c] * v; }
+            fx += dx[a] * wy[b] * sx; fy += wx[a] * dy[b] * sx; fz += wx[a] * wy[b] * sz;
+        }
+    }
+    const double gx = fx * MCD.tm[0], gy = fx * MCD.tm[1] + fy * MCD.tm[2], gz = fx * MCD.tm[3] + fy * MCD.tm[4] + fz * MCD.tm[5];
+    atomicAdd(&force[s].x, -q * gx); atomicAdd(&force[s].y, -q * gy); atomicAdd(&force[s].z, -q * gz);
+}
+template <bool ENERGY>
+__global__ void applyInfluenceD(int total, const double* G, cufftDoubleComplex* B, double* energy) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double e = 0;
+    if (i < total) {
+        const double g = G[i]; cufftDoubleComplex b = B[i];
+        if (ENERGY) { const int nh = MCD.n[2] / 2 + 1, kz = i % nh; const double mult = (kz == 0 || (MCD.n[2] % 2 == 0 && kz == MCD.n[2] / 2)) ? 1.0 : 2.0; e = 0.5 * mult * g * (b.x * b.x + b.y * b.y); }
+        b.x *= g; b.y *= g; B[i] = b;
+    }
+    if (ENERGY) { for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o); if ((threadIdx.x & 31) == 0) atomicAdd(energy, e); }
+}
+
 // a position's mesh coordinates (the window works along the box's own axes: a triclinic box's mesh is the fractional one)
 __device__ __forceinline__ float3 meshT(const float4& p) {
     return make_float3(p.x * MC.tm[0] + p.y * MC.tm[1] + p.z * MC.tm[3], p.y * MC.tm[2] + p.z * MC.tm[4], p.z * MC.tm[5]);
