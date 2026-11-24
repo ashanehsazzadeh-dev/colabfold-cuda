@@ -414,7 +414,10 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
             const float ir = rsqrtf(r2), ir2 = ir * ir, u = r2 * PC.inv_rc2;
             float fr = qi * pj.w * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u));
             const float ep24 = li.y * lj.y;
-            if (ep24 != 0.f) { const float sg = sgi + fabsf(lj.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2; fr += ep24 * sr6 * (2.f * sr6 - 1.f) * ir2; }
+            if (ep24 != 0.f) {
+                const float sg = sgi + fabsf(lj.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
+                float elj = (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (2.f * sr6 - 1.f) * ir2; ljSwitch(r2, ir, elj, frlj); fr += frlj;
+            }
             fx += fr * dx; fy += fr * dy; fz += fr * dz;
             atomicAdd(&force[sl].x, -fr * dx); atomicAdd(&force[sl].y, -fr * dy); atomicAdd(&force[sl].z, -fr * dz);
         }
@@ -510,8 +513,10 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
             if (li.y != 0.f) {                                 // uniform: the group's atom has LJ (not a water hydrogen)
                 const float ep24 = on ? li.y * lj.y : 0.f;     // 24 eps (each atom holds sqrt(24 eps))
                 const float sg = li.x + lj.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
-                if (ENERGY) e += (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6);
-                fr += ep24 * sr6 * (2.f * sr6 - 1.f) * ir2;
+                float elj = (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (2.f * sr6 - 1.f) * ir2;
+                ljSwitch(rs, ir, elj, frlj);
+                if (ENERGY) e += elj;
+                fr += frlj;
             }
             fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
             gx += fr * dx; gy += fr * dy; gz += fr * dz;

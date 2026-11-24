@@ -62,7 +62,8 @@ beside):
 | 1.2e-4 | 7.2e-5 | 1462 | 1.6e-4 | 623 |
 
 Below 1e-4 it is refused (omm's float mesh bottoms out near 7e-5); so are a separate reciprocal-space force group and
-no direct space.
+no direct space. OpenMM's LJ switching function is taken as OpenMM computes it (and its dispersion correction through
+the switch). `openmm/test_parity.py` holds each NonbondedForce setting omm takes to stock OpenMM's PME in double.
 
 ## omm-md
 

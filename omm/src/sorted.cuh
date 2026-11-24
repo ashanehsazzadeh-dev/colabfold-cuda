@@ -159,8 +159,10 @@ __global__ void __launch_bounds__(128) columnPairs(int ncx, int ncy, int cap, in
             if (li.y != 0.f) {
                 const float ep24 = on ? li.y * lj.y : 0.f;
                 const float sg = li.x + lj.x, sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
-                if (ENERGY) e += (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6);
-                fr += ep24 * sr6 * (2.f * sr6 - 1.f) * ir2;
+                float elj = (1.f / 6.f) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (2.f * sr6 - 1.f) * ir2;
+                ljSwitch(rs, ir, elj, frlj);
+                if (ENERGY) e += elj;
+                fr += frlj;
             }
             fi[a][0] += fr * dx; fi[a][1] += fr * dy; fi[a][2] += fr * dz;
             gx += fr * dx; gy += fr * dy; gz += fr * dz;

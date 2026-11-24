@@ -83,6 +83,7 @@ struct NonbondedParams {
     double c1 = 12.0;     // the window's shape
     int nf = 0;           // mesh points along every axis (0: along each, ceil(c L_k / (pi rc)) rounded up to 2,3,5,7-smooth)
     bool sorted = false;  // no pair list: the columns re-sorted every step and the pairs found from them (sorted.cuh)
+    double switchDist = -1; // OpenMM's LJ switching function from here to the cutoff (nm; negative: none)
 };
 
 // the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) h^6 / (W_x W_y W_z)^2 / V (k = 0: zero), the
@@ -164,6 +165,10 @@ struct Nonbonded {
         if ((int)pg.size() != NPG) { fprintf(stderr, "omm: --degree must be %d (the kernels' NPG - 1)\n", NPG - 1); exit(1); }
         PairConsts pc{};
         pc.rc = rc; pc.rc2 = rc * rc; pc.inv_rc = 1 / rc; pc.two_inv_rc3 = 2 / (rc * rc * rc); pc.k_coul = 138.935456f;
+        if (p.switchDist >= 0) {
+            if (p.switchDist >= rc) { fprintf(stderr, "omm: the switching distance %.4f nm is not under the cutoff %.4f\n", p.switchDist, rc); exit(1); }
+            pc.swOn = 1; pc.rsw = (float)p.switchDist; pc.invSw = (float)(1 / (rc - p.switchDist));
+        }
         for (int k = 0; k < 3; k++) { pc.L[k] = hs.box[k]; pc.invL[k] = 1 / hs.box[k]; }
         for (int j = 0; j < NPG; j++) { pc.pg[j] = pg[j]; if (j) { pc.dpg[j - 1] = j * pg[j]; pc.dpgs[j - 1] = (float)(j * pg[j] * 2 / (rc * rc * rc)); } }
         pc.inv_rc2 = 1 / (rc * rc);

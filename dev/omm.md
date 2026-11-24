@@ -638,3 +638,10 @@ nothing: a smaller c shrinks the FFT, not the spread (P^3 an atom), and P = 4 ca
 Found on the way: the spread tile's width was ceil(CG nm / ncx) computed in float at setup and in double in setBox; an
 exact integer rounded up on one side only, and setup refused ApoA1 and Cellulose at c = 12 as "the box changed shape
 too far for the spread tile" - and a barostat run landing on such a ratio would have exited. In integers both places now.
+
+**The LJ switching function** (2026-11-24): OpenMM's S = 1 - 10x^3 + 15x^4 - 6x^5 on each pair's LJ past the switching
+distance (the exceptions unswitched, as OpenMM's), in the list's pair kernel, the overflow atoms' and the sorted
+layout's (shortrange.cuh's ljSwitch: fr S - E S' / r); the dispersion correction OpenMM's own, through the switch. DHFR
+switched at 0.75 and 0.85 nm, with and without the correction: forces 3.12e-4 and energy +0.59 kJ/mol from OpenMM's
+PME in double - the default's numbers exactly, where the switch itself moves the energy 19 kJ/mol. Off, the branch costs
+nothing measurable (1501 ns/day). openmm/test_parity.py: setting by setting against stock OpenMM.

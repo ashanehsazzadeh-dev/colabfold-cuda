@@ -20,6 +20,7 @@ struct PairConsts {
     int lcap;                                     // a group's list room (entries; the list's stride): setSkins
     float colw[2];                                // the columns' widths along x and y (they follow the box: setBox; read at run time
                                                   // so a captured graph survives a box change)
+    int swOn; float rsw, invSw;                   // OpenMM's LJ switching function: on, from rsw to rc (invSw = 1 / (rc - rsw))
 };
 __constant__ PairConsts PC;
 
@@ -28,6 +29,14 @@ template <int N> __device__ __forceinline__ float horner(const float* c, float u
 #pragma unroll
     for (int j = N - 2; j >= 0; j--) s = fmaf(s, u, c[j]);
     return s;
+}
+// OpenMM's switching function on a pair's LJ (NonbondedForce.setUseSwitchingFunction): past rsw its energy times
+// S = 1 - 10 x^3 + 15 x^4 - 6 x^5, x = (r - rsw) / (rc - rsw); the force over r then fr S - E S' / r. ir = 1 / r
+__device__ __forceinline__ void ljSwitch(float r2, float ir, float& elj, float& frlj) {
+    if (!PC.swOn) return;
+    const float r = r2 * ir; if (r <= PC.rsw) return;
+    const float x = (r - PC.rsw) * PC.invSw, S = 1.f + x * x * x * (-10.f + x * (15.f - 6.f * x)), dS = x * x * (-30.f + x * (60.f - 30.f * x)) * PC.invSw;
+    frlj = frlj * S - elj * dS * ir; elj *= S;
 }
 __device__ __forceinline__ float wrap(float d, int k) { return d - PC.L[k] * rintf(d * PC.invL[k]); }
 

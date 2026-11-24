@@ -19,6 +19,7 @@ public:
     double skin = -1, skinH = -1; int overflowCap = -1;
     // the parameters (as NonbondedForce holds them)
     double cutoff = 1.0, ewaldTolerance = 5e-4; bool dispersionCorrection = true; int method = OpenMM::NonbondedForce::PME;
+    bool useSwitching = false; double switchingDistance = -1;   // (OpenMM's LJ switching function)
     std::vector<double> q, sig, eps;
     std::vector<int> ei, ej; std::vector<double> eqq, esig, eeps;
 protected:

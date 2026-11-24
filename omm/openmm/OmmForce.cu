@@ -46,7 +46,6 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
     if (src.getNonbondedMethod() != NonbondedForce::PME && src.getNonbondedMethod() != NonbondedForce::Ewald)
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce must use PME (or Ewald): omm computes the same split with its own mesh");
-    if (src.getUseSwitchingFunction()) throw OpenMMException("OmmNonbondedForce: no switching function (omm cuts LJ off at the cutoff, as NonbondedForce does without one)");
     if (src.getNumGlobalParameters() || src.getNumParticleParameterOffsets() || src.getNumExceptionParameterOffsets())
         throw OpenMMException("OmmNonbondedForce: parameter offsets are not supported");
     if (src.getReciprocalSpaceForceGroup() >= 0 && src.getReciprocalSpaceForceGroup() != src.getForceGroup())
@@ -58,6 +57,9 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
         throw OpenMMException("OmmNonbondedForce: the NonbondedForce asks for an Ewald error tolerance of " + std::to_string(src.getEwaldErrorTolerance()) +
                               "; omm's forces are good to ~1e-4 relative at best (OpenMM's PME at its default 5e-4: ~5.7e-4) - set the tolerance to 1e-4 or looser to use omm");
     cutoff = src.getCutoffDistance(); dispersionCorrection = src.getUseDispersionCorrection(); ewaldTolerance = src.getEwaldErrorTolerance(); method = src.getNonbondedMethod();
+    useSwitching = src.getUseSwitchingFunction(); switchingDistance = src.getSwitchingDistance();
+    if (useSwitching && (switchingDistance < 0 || switchingDistance >= cutoff))
+        throw OpenMMException("OmmNonbondedForce: the switching distance must be at least 0 and under the cutoff (NonbondedForce's own rule)");
     const int n = src.getNumParticles();
     q.resize(n); sig.resize(n); eps.resize(n);
     for (int i = 0; i < n; i++) src.getParticleParameters(i, q[i], sig[i], eps[i]);
@@ -69,6 +71,7 @@ OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
 NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
     NonbondedForce f;
     f.setNonbondedMethod((NonbondedForce::NonbondedMethod)method); f.setCutoffDistance(cutoff); f.setUseDispersionCorrection(dispersionCorrection); f.setEwaldErrorTolerance(ewaldTolerance);
+    f.setUseSwitchingFunction(useSwitching); if (switchingDistance >= 0) f.setSwitchingDistance(switchingDistance);
     for (size_t i = 0; i < q.size(); i++) f.addParticle(q[i], sig[i], eps[i]);
     for (size_t k = 0; k < ei.size(); k++) f.addException(ei[k], ej[k], eqq[k], esig[k], eeps[k]);
     f.setForceGroup(getForceGroup());
@@ -209,6 +212,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     // the list's skins and overflow cap: given, or as omm-md's timing chose them at 2 fs (DHFR / ApoA1 / STMV sizes)
     omm::NonbondedParams prm;
     accuracyFor(force->ewaldTolerance, prm);
+    if (force->useSwitching) prm.switchDist = force->switchingDistance;
     const bool small = n < 50000, mid = n < 200000;
     prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
     prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
