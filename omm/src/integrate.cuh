@@ -40,10 +40,16 @@ __device__ __forceinline__ double3 gauss3(unsigned seed, int atom, unsigned long
     return make_double3(m1 * c1, m1 * s1, m2 * c2);
 }
 
-struct IntegratorConsts { double dt, inv_dt, a, kT, L[3], invL[3]; unsigned seed; float tol; };
+struct IntegratorConsts { double dt, inv_dt, a, kT, L[3], invL[3]; unsigned seed; float tol; double off[3]; };   // (off: a triclinic box's b_x, c_x, c_y)
 __constant__ IntegratorConsts IC;
 
 __device__ __forceinline__ double wrapd(double d, int k) { return d - IC.L[k] * rint(d * IC.invL[k]); }   // (a double divide was a quarter of the step kernel's instructions)
+// a displacement's nearest image, OpenMM's z-then-y-then-x reduction (a triclinic box's; a rectangular one's is wrapd's)
+__device__ __forceinline__ double3 wrapv(double x, double y, double z) {
+    double s = rint(z * IC.invL[2]); z -= s * IC.L[2]; y -= s * IC.off[2]; x -= s * IC.off[1];
+    s = rint(y * IC.invL[1]); y -= s * IC.L[1]; x -= s * IC.off[0];
+    return make_double3(x - IC.L[0] * rint(x * IC.invL[0]), y, z);
+}
 
 __global__ void kick(int n, const float4* f, const double* invm, double3* v) {
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
@@ -61,7 +67,7 @@ __global__ void constrainVelocities(int nc, const Cluster* cl, const double3* x,
     double3 r[3]; double rhs[3], A[3][3];
     for (int k = 0; k < C.nc; k++) {
         int p = C.ca[k], q = C.cb[k];
-        r[k] = make_double3(wrapd(xr[p].x - xr[q].x, 0), wrapd(xr[p].y - xr[q].y, 1), wrapd(xr[p].z - xr[q].z, 2));
+        r[k] = wrapv(xr[p].x - xr[q].x, xr[p].y - xr[q].y, xr[p].z - xr[q].z);
         rhs[k] = -(r[k].x * (vr[p].x - vr[q].x) + r[k].y * (vr[p].y - vr[q].y) + r[k].z * (vr[p].z - vr[q].z));
     }
     for (int k = 0; k < C.nc; k++) for (int l = 0; l < C.nc; l++) {
@@ -113,9 +119,9 @@ __device__ void settle(const Cluster& C, const double3* x, const double* invm, d
     auto dt3 = [](double3 p, double3 q) { return p.x * q.x + p.y * q.y + p.z * q.z; };
     auto nrm = [&](double3 p) { double l = sqrt(dt3(p, p)); return make_double3(p.x / l, p.y / l, p.z / l); };
     double3 b0 = sub(B0, A0), c0 = sub(C0, A0);
-    b0 = make_double3(wrapd(b0.x, 0), wrapd(b0.y, 1), wrapd(b0.z, 2)); c0 = make_double3(wrapd(c0.x, 0), wrapd(c0.y, 1), wrapd(c0.z, 2));
+    b0 = wrapv(b0.x, b0.y, b0.z); c0 = wrapv(c0.x, c0.y, c0.z);
     double3 b1 = sub(B1, A1), c1 = sub(C1, A1);
-    b1 = make_double3(wrapd(b1.x, 0), wrapd(b1.y, 1), wrapd(b1.z, 2)); c1 = make_double3(wrapd(c1.x, 0), wrapd(c1.y, 1), wrapd(c1.z, 2));
+    b1 = wrapv(b1.x, b1.y, b1.z); c1 = wrapv(c1.x, c1.y, c1.z);
     // new centre of mass, relative to A1; the new positions relative to it
     double3 com = make_double3((mH * (b1.x + c1.x)) / M, (mH * (b1.y + c1.y)) / M, (mH * (b1.z + c1.z)) / M);
     double3 a1 = make_double3(-com.x, -com.y, -com.z), bb1 = sub(b1, com), cc1 = sub(c1, com);
@@ -148,7 +154,7 @@ __device__ void settleLocal(const Cluster& C, const double3* x0, const double* w
     auto crs = [](double3 p, double3 q) { return make_double3(p.y * q.z - p.z * q.y, p.z * q.x - p.x * q.z, p.x * q.y - p.y * q.x); };
     auto dt3 = [](double3 p, double3 q) { return p.x * q.x + p.y * q.y + p.z * q.z; };
     auto nrm = [&](double3 p) { double l = rsqrt(dt3(p, p)); return make_double3(p.x * l, p.y * l, p.z * l); };
-    auto wr = [](double3 p) { return make_double3(wrapd(p.x, 0), wrapd(p.y, 1), wrapd(p.z, 2)); };
+    auto wr = [](double3 p) { return wrapv(p.x, p.y, p.z); };
     double3 b0 = wr(sub(x0[1], x0[0])), c0 = wr(sub(x0[2], x0[0]));
     double3 A1 = xq[0], b1 = wr(sub(xq[1], A1)), c1 = wr(sub(xq[2], A1));
     double3 com = make_double3((mH * (b1.x + c1.x)) / M, (mH * (b1.y + c1.y)) / M, (mH * (b1.z + c1.z)) / M);
@@ -177,13 +183,13 @@ __device__ void shakeLocal(const Cluster& C, const double3* x0, const double* w,
     double3 r0[3];
     for (int k = 0; k < C.nc; k++) {
         double3 a = x0[C.ca[k]], b = x0[C.cb[k]];
-        r0[k] = make_double3(wrapd(a.x - b.x, 0), wrapd(a.y - b.y, 1), wrapd(a.z - b.z, 2));
+        r0[k] = wrapv(a.x - b.x, a.y - b.y, a.z - b.z);
     }
     for (int it = 0; it < 200; it++) {
         bool done = true;
         for (int k = 0; k < C.nc; k++) {
             int p = C.ca[k], q = C.cb[k];
-            double rx = wrapd(pr[p].x - pr[q].x, 0), ry = wrapd(pr[p].y - pr[q].y, 1), rz = wrapd(pr[p].z - pr[q].z, 2);
+            const double3 rv_ = wrapv(pr[p].x - pr[q].x, pr[p].y - pr[q].y, pr[p].z - pr[q].z); double rx = rv_.x, ry = rv_.y, rz = rv_.z;
             double diff = C.d2[k] - (rx * rx + ry * ry + rz * rz);
             if (fabs(diff) > 2.0 * IC.tol * C.d2[k]) done = false;
             double g = diff / (2.0 * (rx * r0[k].x + ry * r0[k].y + rz * r0[k].z) * (w[p] + w[q]));
@@ -201,13 +207,13 @@ __global__ void constrainPositions(int nc, const Cluster* cl, const double3* x, 
     for (int a = 0; a < C.na; a++) { pr[a] = xp[C.atom[a]]; w[a] = invm[C.atom[a]]; }
     for (int k = 0; k < C.nc; k++) {
         double3 a = x[C.atom[C.ca[k]]], b = x[C.atom[C.cb[k]]];
-        r0[k] = make_double3(wrapd(a.x - b.x, 0), wrapd(a.y - b.y, 1), wrapd(a.z - b.z, 2));
+        r0[k] = wrapv(a.x - b.x, a.y - b.y, a.z - b.z);
     }
     for (int it = 0; it < 200; it++) {
         bool done = true;
         for (int k = 0; k < C.nc; k++) {
             int p = C.ca[k], q = C.cb[k];
-            double rx = wrapd(pr[p].x - pr[q].x, 0), ry = wrapd(pr[p].y - pr[q].y, 1), rz = wrapd(pr[p].z - pr[q].z, 2);
+            const double3 rv_ = wrapv(pr[p].x - pr[q].x, pr[p].y - pr[q].y, pr[p].z - pr[q].z); double rx = rv_.x, ry = rv_.y, rz = rv_.z;
             double diff = C.d2[k] - (rx * rx + ry * ry + rz * rz);
             if (fabs(diff) > 2.0 * IC.tol * C.d2[k]) done = false;
             double g = diff / (2.0 * (rx * r0[k].x + ry * r0[k].y + rz * r0[k].z) * (w[p] + w[q]));
@@ -277,7 +283,7 @@ __device__ __forceinline__ void velocityConstraints(const double3* x0, double3* 
 #pragma unroll
     for (int c = 0; c < NC; c++) {
         const int p = pa<WATER>(c), q = pb<WATER>(c);
-        r[c] = make_double3(wrapd(x0[p].x - x0[q].x, 0), wrapd(x0[p].y - x0[q].y, 1), wrapd(x0[p].z - x0[q].z, 2));
+        r[c] = wrapv(x0[p].x - x0[q].x, x0[p].y - x0[q].y, x0[p].z - x0[q].z);
         rhs[c] = -(r[c].x * (v0[p].x - v0[q].x) + r[c].y * (v0[p].y - v0[q].y) + r[c].z * (v0[p].z - v0[q].z));
     }
 #pragma unroll
@@ -316,12 +322,12 @@ template <int NC>
 __device__ __forceinline__ void shakeStar(const Cluster& C, const double3* x0, const double* w, double3* pr) {
     double3 r0[NC];
 #pragma unroll
-    for (int k = 0; k < NC; k++) r0[k] = make_double3(wrapd(x0[0].x - x0[k + 1].x, 0), wrapd(x0[0].y - x0[k + 1].y, 1), wrapd(x0[0].z - x0[k + 1].z, 2));
+    for (int k = 0; k < NC; k++) r0[k] = wrapv(x0[0].x - x0[k + 1].x, x0[0].y - x0[k + 1].y, x0[0].z - x0[k + 1].z);
     for (int it = 0; it < 200; it++) {
         bool done = true;
 #pragma unroll
         for (int k = 0; k < NC; k++) {
-            double rx = wrapd(pr[0].x - pr[k + 1].x, 0), ry = wrapd(pr[0].y - pr[k + 1].y, 1), rz = wrapd(pr[0].z - pr[k + 1].z, 2);
+            const double3 rv_ = wrapv(pr[0].x - pr[k + 1].x, pr[0].y - pr[k + 1].y, pr[0].z - pr[k + 1].z); double rx = rv_.x, ry = rv_.y, rz = rv_.z;
             double diff = C.d2[k] - (rx * rx + ry * ry + rz * rz);
             if (fabs(diff) > 2.0 * IC.tol * C.d2[k]) done = false;
             double g = diff / (2.0 * (rx * r0[k].x + ry * r0[k].y + rz * r0[k].z) * (w[0] + w[k + 1]));
@@ -410,7 +416,7 @@ __global__ void constraintError(int nc, const Cluster* cl, const double3* x, uns
     Cluster C = cl[c]; float worst = 0;
     for (int k = 0; k < C.nc; k++) {
         double3 a = x[C.atom[C.ca[k]]], b = x[C.atom[C.cb[k]]];
-        double rx = wrapd(a.x - b.x, 0), ry = wrapd(a.y - b.y, 1), rz = wrapd(a.z - b.z, 2);
+        const double3 rv_ = wrapv(a.x - b.x, a.y - b.y, a.z - b.z); double rx = rv_.x, ry = rv_.y, rz = rv_.z;
         worst = fmaxf(worst, (float)(fabs(rx * rx + ry * ry + rz * rz - C.d2[k]) / C.d2[k]));
     }
     atomicMax(err, __float_as_uint(worst));

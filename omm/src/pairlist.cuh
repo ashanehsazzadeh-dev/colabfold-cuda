@@ -11,9 +11,14 @@
 // Measured on DHFR (numpy, omm/ref): 35% of the evaluated slots are real pairs, against 6-9% for 32x32 cluster
 // tiles in any ordering.
 //
-// Entries. entry = slot << 5 | code: code = (sx+1)*9 + (sy+1)*3 + (sz+1) names the periodic image of j that is near the
-// group (j + s*L), found once at build, so the kernel subtracts instead of wrapping every pair (3 adds for 3 muls, 3
-// roundings and 3 FMAs on the pipe the kernel is bound by).
+// Entries. entry = slot << 6 | code: code = (sx+2)*9 + (sy+1)*3 + (sz+1) names the periodic image of j that is near the
+// group (j + sx a + sy b + sz c), found once at build, so the kernel adds instead of wrapping every pair (3 adds for 3
+// muls, 3 roundings and 3 FMAs on the pipe the kernel is bound by). (sx runs -2..2: in a triclinic box the image is
+// OpenMM's z-then-y-then-x reduction, whose x step can be two boxes from slots in the fractional cell.)
+//
+// Columns, slots and boxes are in fractional coordinates (f: r = f_x a + f_y b + f_z c; a rectangular box's are its
+// own scaled): a column is a range of (f_x, f_y), a slot's position is in the cell (each f in [0, 1)), and z - which
+// only c has - is the column's sort; a periodic shift is then an index shift along one axis, a triclinic box's too.
 //
 // Kernel (groupForcesT). A HALF list - each pair once: a group lists only atoms of later groups, and its own later atoms.
 // One warp a group; lane l takes entries l, l+32, ... and walks the group's atoms from shared memory (a broadcast), so
@@ -42,10 +47,10 @@ __global__ void columnKeys(int n, const float4* pos, int ncx, int ncy, float col
     colwx = PC.colw[0]; colwy = PC.colw[1];   // (the arguments are the box's at capture)
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
     float4 p = pos[i];
-    float x = p.x - PC.L[0] * floorf(p.x * PC.invL[0]), y = p.y - PC.L[1] * floorf(p.y * PC.invL[1]), z = p.z - PC.L[2] * floorf(p.z * PC.invL[2]);
-    int cx = min(ncx - 1, (int)(x / colwx)), cy = min(ncy - 1, (int)(y / colwy));
+    float3 f = fractional(p.x, p.y, p.z); f.x -= floorf(f.x); f.y -= floorf(f.y); f.z -= floorf(f.z);
+    int cx = min(ncx - 1, max(0, (int)(f.x * ncx))), cy = min(ncy - 1, max(0, (int)(f.y * ncy)));
     int col = cx * ncy + cy;
-    unsigned zq = min(1048575u, (unsigned)(z * PC.invL[2] * 1048576.f));
+    unsigned zq = min(1048575u, (unsigned)(f.z * 1048576.f));
     key[i] = ((unsigned)col << 20) | zq; idx[i] = i;
     atomicAdd(&colCount[col], 1);
 }
@@ -102,7 +107,8 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
     int col = (int)(skey[s] >> 20), slot = colPadStart[col] + slotOff[s];
     if (slot >= maxSlots) return;     // columnEnds raised the overflow
     int i = order[s]; float4 p = pos[i];
-    p.x -= PC.L[0] * floorf(p.x * PC.invL[0]); p.y -= PC.L[1] * floorf(p.y * PC.invL[1]); p.z -= PC.L[2] * floorf(p.z * PC.invL[2]);
+    const float3 f = fractional(p.x, p.y, p.z), t = lattice(floorf(f.x), floorf(f.y), floorf(f.z));   // (into the cell)
+    p.x -= t.x; p.y -= t.y; p.z -= t.z;
     spos[slot] = p; slj[slot] = lj[i]; inv[i] = slot; slotAtom[slot] = i;
 }
 // group boxes over the real atoms (centre, half extent); a group straddling the box edge is unwrapped against its first
@@ -120,7 +126,8 @@ __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom,
         float4 p = spos[s]; float x[3] = {p.x, p.y, p.z};
         brec[s] = make_float4(p.x, p.y, p.z, shalf[s]);
         if (first) { x0[0] = x[0]; x0[1] = x[1]; x0[2] = x[2]; first = false; }
-        for (int k = 0; k < 3; k++) { float v = x0[k] + wrap(x[k] - x0[k], k); lo[k] = fminf(lo[k], v); hi[k] = fmaxf(hi[k], v); }
+        float d[3] = {x[0] - x0[0], x[1] - x0[1], x[2] - x0[2]}; wrap3(d[0], d[1], d[2]);
+        for (int k = 0; k < 3; k++) { float v = x0[k] + d[k]; lo[k] = fminf(lo[k], v); hi[k] = fmaxf(hi[k], v); }
     }
     if (first) { bc[g] = make_float4(0, 0, 0, -1); bh[g] = make_float4(0, 0, 0, 0); if (sortZ) sortZ[g] = 3.4e38f; return; }   // an empty group
     bc[g] = make_float4(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]), 0.5f * (lo[2] + hi[2]), 1);
@@ -187,9 +194,13 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     const float r2max = reach * reach;
     int nc = 0;
     if (PH == 1) {
-    int mx = (int)ceilf((reach + slack + h.x) / colwx) + 1, my = (int)ceilf((reach + slack + h.y) / colwy) + 1;   // columns either side worth visiting
+    // the box's reach in fractional x and y: the sphere's, and the group box's corners (a triclinic box's f_x moves with
+    // y and z too)
+    const float rfx = (reach + slack) * PC.gfx + h.x * PC.invL[0] + h.y * fabsf(PC.m10) + h.z * fabsf(PC.m20), rfy = (reach + slack) * PC.gfy + h.y * PC.invL[1] + h.z * fabsf(PC.m21);
+    int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;   // columns either side worth visiting
     mx = min(mx, (ncx - 1) / 2); my = min(my, (ncy - 1) / 2);
-    int ccx = min(ncx - 1, max(0, (int)(c.x / colwx))), ccy = min(ncy - 1, max(0, (int)(c.y / colwy)));
+    float3 fc = fractional(c.x, c.y, c.z); fc.x -= floorf(fc.x); fc.y -= floorf(fc.y);
+    int ccx = min(ncx - 1, max(0, (int)(fc.x * ncx))), ccy = min(ncy - 1, max(0, (int)(fc.y * ncy)));
     // phase 1, a lane a neighbouring column: its groups run in z order (slots are z-sorted in a column at the re-sort,
     // and groups are 8 consecutive slots), so the groups whose z can reach this box are one or two runs - found by binary
     // search on the group centres (padded by the largest half-extent and the drift) - and only those are box-tested.
@@ -204,9 +215,16 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         if (ci < ncand) {
             int cx = ccx + ci / sidey - mx, cy = ccy + ci % sidey - my;
             cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
-            float rx = (cx + 0.5f) * colwx, ry = (cy + 0.5f) * colwy;
-            float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colwx - slack), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colwy - slack);
-            if (dx * dx + dy * dy < r2max) {
+            bool near;
+            if (!PC.tric) {   // (a rectangular box: the column against the box as a circle in x y)
+                float rx = (cx + 0.5f) * colwx, ry = (cy + 0.5f) * colwy;
+                float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colwx - slack), dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colwy - slack);
+                near = dx * dx + dy * dy < r2max;
+            } else {          // (triclinic: in fractional x and y, a rectangle)
+                const float ux = (cx + 0.5f) / ncx - fc.x, uy = (cy + 0.5f) / ncy - fc.y;
+                near = fabsf(ux - rintf(ux)) - 0.5f / ncx < rfx && fabsf(uy - rintf(uy)) - 0.5f / ncy < rfy;
+            }
+            if (near) {
                 col = cx * ncy + cy;
                 int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
                 auto lower = [&](float z) {       // the bin's first group, then forward to the first at or past z
@@ -246,8 +264,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                 qq = off < k0 ? rS0[wl][o] + off : rS1[wl][o] + off - k0;
                 float4 d = bc[qq], e = bh[qq];
                 if (d.w >= 0) {
-                    float ex = fmaxf(0.f, fabsf(wrap(d.x - c.x, 0)) - h.x - e.x), ey = fmaxf(0.f, fabsf(wrap(d.y - c.y, 1)) - h.y - e.y),
-                          ez = fmaxf(0.f, fabsf(wrap(d.z - c.z, 2)) - h.z - e.z);
+                    float ux = d.x - c.x, uy = d.y - c.y, uz = d.z - c.z; wrap3(ux, uy, uz);
+                    float ex = fmaxf(0.f, fabsf(ux) - h.x - e.x), ey = fmaxf(0.f, fabsf(uy) - h.y - e.y), ez = fmaxf(0.f, fabsf(uz) - h.z - e.z);
                     keep = ex * ex + ey * ey + ez * ez < r2max;
                 }
             }
@@ -287,8 +305,13 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         int sx = 0, sy = 0, sz = 0;
         if (ok) {
             // j's image near the group, once; then 8 plain distance tests
-            sx = -(int)rintf((p.x - c.x) * PC.invL[0]); sy = -(int)rintf((p.y - c.y) * PC.invL[1]); sz = -(int)rintf((p.z - c.z) * PC.invL[2]);
-            p.x += sx * PC.L[0]; p.y += sy * PC.L[1]; p.z += sz * PC.L[2];
+            {   // (OpenMM's reduction, wrap3's, as integers: the image of j nearest the group's centre)
+                float dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z;
+                sz = -(int)rintf(dz * PC.invL[2]); dz += sz * PC.L[2]; dy += sz * PC.cy; dx += sz * PC.cx;
+                sy = -(int)rintf(dy * PC.invL[1]); dx += sy * PC.bx;
+                sx = -(int)rintf(dx * PC.invL[0]);
+                const float3 t = lattice(sx, sy, sz); p.x += t.x; p.y += t.y; p.z += t.z;
+            }
             // first against the group's box (one test; about half the candidate atoms are out of reach of all 8)
             const float bx_ = fmaxf(0.f, fabsf(p.x - c.x) - h.x), by_ = fmaxf(0.f, fabsf(p.y - c.y) - h.y), bz_ = fmaxf(0.f, fabsf(p.z - c.z) - h.z);
             if (bx_ * bx_ + by_ * by_ + bz_ * bz_ < r2max) {
@@ -325,7 +348,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         unsigned b = __ballot_sync(0xffffffffu, keep);
         if (keep) {
             int at = count + __popc(b & ((1u << l) - 1));
-            if (at < PC.lcap) { list[(size_t)g * PC.lcap + at] = (s << 5) | ((sx + 1) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * PC.lcap + at] = (Mask)im; }
+            if (at < PC.lcap) { list[(size_t)g * PC.lcap + at] = (s << 6) | ((sx + 2) * 9 + (sy + 1) * 3 + (sz + 1)); lexcl[(size_t)g * PC.lcap + at] = (Mask)im; }
         }
         count += __popc(b);
     }
@@ -361,8 +384,10 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
     const float sgi = fabsf(li.x);                       // (its sign is the overflow mark)
     const int e0 = exStart[i], e1 = exStart[i + 1];
     const float slack = __uint_as_float(*driftBits), rc = PC.rc;
-    const int mx = min((int)ceilf((rc + slack) / colwx) + 1, (ncx - 1) / 2), my = min((int)ceilf((rc + slack) / colwy) + 1, (ncy - 1) / 2);
-    const int ccx = min(ncx - 1, max(0, (int)(c.x / colwx))), ccy = min(ncy - 1, max(0, (int)(c.y / colwy)));
+    const float rfx = (rc + slack) * PC.gfx, rfy = (rc + slack) * PC.gfy;
+    const int mx = min((int)ceilf(rfx * ncx) + 1, (ncx - 1) / 2), my = min((int)ceilf(rfy * ncy) + 1, (ncy - 1) / 2);
+    float3 fc = fractional(c.x, c.y, c.z); fc.x -= floorf(fc.x); fc.y -= floorf(fc.y);
+    const int ccx = min(ncx - 1, max(0, (int)(fc.x * ncx))), ccy = min(ncy - 1, max(0, (int)(fc.y * ncy)));
     const int sidey = 2 * my + 1, ncand = (2 * mx + 1) * sidey;
     const float zreach = rc + __uint_as_float(*maxHz) + slack;
     float fx = 0.f, fy = 0.f, fz = 0.f;
@@ -372,9 +397,16 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
         if (ci < ncand) {
             int cx = ccx + ci / sidey - mx, cy = ccy + ci % sidey - my;
             cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
-            const float dx = fmaxf(0.f, fabsf(wrap((cx + 0.5f) * colwx - c.x, 0)) - 0.5f * colwx - slack),
-                        dy = fmaxf(0.f, fabsf(wrap((cy + 0.5f) * colwy - c.y, 1)) - 0.5f * colwy - slack);
-            if (dx * dx + dy * dy < PC.rc2) {
+            bool near;
+            if (!PC.tric) {
+                const float dx = fmaxf(0.f, fabsf(wrap((cx + 0.5f) * colwx - c.x, 0)) - 0.5f * colwx - slack),
+                            dy = fmaxf(0.f, fabsf(wrap((cy + 0.5f) * colwy - c.y, 1)) - 0.5f * colwy - slack);
+                near = dx * dx + dy * dy < PC.rc2;
+            } else {
+                const float ux = (cx + 0.5f) / ncx - fc.x, uy = (cy + 0.5f) / ncy - fc.y;
+                near = fabsf(ux - rintf(ux)) - 0.5f / ncx < rfx && fabsf(uy - rintf(uy)) - 0.5f / ncy < rfy;
+            }
+            if (near) {
                 const int col = cx * ncy + cy, g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
                 auto lower = [&](float z) {
                     int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB))), a = zbin[col * NZB + bb];
@@ -410,7 +442,7 @@ __global__ void __launch_bounds__(128) overflowForces(const int* flags, int cap,
             const int j = slotAtom[sl];
             if (j < 0 || j == i) continue;
             const float4 pj = spos[sl];
-            const float dx = wrap(c.x - pj.x, 0), dy = wrap(c.y - pj.y, 1), dz = wrap(c.z - pj.z, 2);
+            float dx = c.x - pj.x, dy = c.y - pj.y, dz = c.z - pj.z; wrap3(dx, dy, dz);
             const float r2 = dx * dx + dy * dy + dz * dz;
             if (r2 >= PC.rc2) continue;
             const float2 lj = slj[sl];
@@ -487,12 +519,12 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
             return;
         }
     }
-    __shared__ float4 shift[27];
+    __shared__ float4 shift[45];
     __shared__ float4 ip[4][GS]; __shared__ float2 il[4][GS];
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
-    if (threadIdx.x < 27) {
-        int k = threadIdx.x;
-        shift[k] = make_float4((k / 9 - 1) * PC.L[0], (k / 3 % 3 - 1) * PC.L[1], (k % 3 - 1) * PC.L[2], 0.f);
+    if (threadIdx.x < 45) {   // (an entry's image: sx a + sy b + sz c)
+        const int k = threadIdx.x; const float3 t = lattice(k / 9 - 2, k / 3 % 3 - 1, k % 3 - 1);
+        shift[k] = make_float4(t.x, t.y, t.z, 0.f);
     }
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, g = w / nchunk, c0 = (w % nchunk) * chunk;
     if (g < ngroups && l < GS) {
@@ -513,11 +545,11 @@ __global__ void __launch_bounds__(128) groupForcesT(int ngroups, int nchunk, int
     // stalls first, with a third of the warps resident on DHFR)
     int k = c0 + l;
     int ent = k < len ? __ldg(L_ + k) : 0; unsigned exn = k < len ? __ldg(E_ + k) : 0u;
-    float4 pjn = __ldg(spos + (ent >> 5)); float2 ljn = __ldg(slj + (ent >> 5));
+    float4 pjn = __ldg(spos + (ent >> 6)); float2 ljn = __ldg(slj + (ent >> 6));
     for (; k < len; k += 32) {
-        const int sj = ent >> 5; float4 sh = shift[ent & 31];
+        const int sj = ent >> 6; float4 sh = shift[ent & 63];
         float4 pj = pjn; float2 lj = ljn; const unsigned ex = exn;
-        if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = __ldg(spos + (ent >> 5)); ljn = __ldg(slj + (ent >> 5)); }
+        if (k + 32 < len) { ent = __ldg(L_ + k + 32); exn = __ldg(E_ + k + 32); pjn = __ldg(spos + (ent >> 6)); ljn = __ldg(slj + (ent >> 6)); }
         pj.x += sh.x; pj.y += sh.y; pj.z += sh.z;          // j's image near the group
         if (__float_as_uint(lj.x) >> 31) { pj.w = 0.f; lj.y = 0.f; }   // an overflow atom: its pairs are overflowForces'
         float gx = 0, gy = 0, gz = 0;

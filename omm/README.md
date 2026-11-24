@@ -34,7 +34,9 @@ but LJPME: PME and Ewald (omm's mesh); CutoffPeriodic (OpenMM's reaction field: 
 its polynomial where the split's is, no mesh); CutoffNonPeriodic (the same, in an internal box no image comes within
 the cutoff of - rebuilt bigger when the atoms spread toward its edge, and an evaluation that finds them past it takes
 every pair within the cutoff directly); NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile). The exact
-methods match stock OpenMM's forces and energy to stock's own mixed-precision error. Limits: a rectangular box, one GPU a context. Any number of contexts a process, and of omm forces a context (two in one context
+methods match stock OpenMM's forces and energy to stock's own mixed-precision error. Any box OpenMM takes - a
+triclinic one too (Modeller's rhombic dodecahedron and truncated octahedron: DHFR at 1479 and 1420 ns/day against
+stock's 697 and 665, PME 3.1-3.2e-4 from stock's in double). Limits: one GPU a context. Any number of contexts a process, and of omm forces a context (two in one context
 share its device constants, each putting its own back at the start of its evaluation).
 
 ```python

@@ -160,7 +160,7 @@ private:
     const OmmNonbondedForce* force = nullptr; const System* system = nullptr;
     std::unique_ptr<omm::Nonbonded> nb;
     float4* posq = nullptr; float* qf = nullptr; int* flags = nullptr;
-    double box[3] = {0, 0, 0}, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0, nexcFree = 0, lastReorderCount = 0; bool rebuildNext = true, virtualSites = false;
+    double box[3] = {0, 0, 0}, boxO[3] = {0, 0, 0} /* a triclinic box's off-diagonal */, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0, nexcFree = 0, lastReorderCount = 0; bool rebuildNext = true, virtualSites = false;
     static constexpr int RESORT = 50;
     // an evaluation's kernels as CUDA graphs, replayed on OpenMM's stream (launched one by one, the host was a quarter of
     // a DHFR step): the ordinary one and the rebuild, captured for the pointers and box they were captured with
@@ -263,11 +263,12 @@ __global__ void ommOut(int n, const int* atomIndex, const int* slotOf, const flo
         else force[k + c * padded] += f[c];
 }
 
-static void boxOf(ContextImpl& context, double* b) {
+// the box as OpenMM holds it (its reduced form: a = (ax, 0, 0), b = (bx, by, 0), c = (cx, cy, cz)): the diagonal into b,
+// the off-diagonal (bx, cx, cy) into o
+static void boxOf(ContextImpl& context, double* b, double* o) {
     Vec3 a, bb, c; context.getPeriodicBoxVectors(a, bb, c);
-    if (a[1] != 0 || a[2] != 0 || bb[0] != 0 || bb[2] != 0 || c[0] != 0 || c[1] != 0)
-        throw OpenMMException("OmmNonbondedForce: a rectangular box only (omm's columns and mesh are along the axes)");
-    b[0] = a[0]; b[1] = bb[1]; b[2] = c[2];
+    if (a[1] != 0 || a[2] != 0 || bb[2] != 0) throw OpenMMException("OmmNonbondedForce: the box is not in OpenMM's reduced form");
+    b[0] = a[0]; b[1] = bb[1]; b[2] = c[2]; o[0] = bb[0]; o[1] = c[0]; o[2] = c[1];
 }
 
 void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
@@ -278,7 +279,8 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     omm::HostSystem hs;
     hs.n = n; hs.nexc = force->ei.size(); hs.cutoff = force->cutoff; hs.tol = 0;
     periodic = force->usesPeriodicBoundaryConditions(); internalBox = force->method == NonbondedForce::CutoffNonPeriodic;
-    if (periodic) boxOf(context, hs.box); else for (int k = 0; k < 3; k++) hs.box[k] = 1;   // (an internal box: below)
+    if (periodic) boxOf(context, hs.box, hs.boxOff); else for (int k = 0; k < 3; k++) hs.box[k] = 1;   // (an internal box: below)
+    for (int k = 0; k < 3; k++) boxO[k] = hs.boxOff[k];
     std::vector<Vec3> pos; context.getPositions(pos);
     hs.pos.resize(3 * n); for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) hs.pos[3 * i + k] = pos[i][k];
     hs.q = q0; hs.sig = sig0; hs.eps = eps0;
@@ -415,12 +417,14 @@ double CalcOmmNonbondedKernel::execute(ContextImpl& context, bool includeForces,
         // (a non-periodic system's engine built again, outside a capture, when the atoms reached its box's slack)
         if (internalBox && wantsGrowth() && [&] { cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); return cs == cudaStreamCaptureStatusNone; }()) setup(context);
     } else {
-    double b[3]; boxOf(context, b);
+    double b[3], o[3]; boxOf(context, b, o);
     // a new box (a barostat's move): its constants on OpenMM's stream, read at run time, so the graphs stay; the list is
     // rebuilt (an atom's slot is a box's multiple from it, so a new box moves the imaged atoms against the rest; a list
     // kept across the change - its references moved with the images, the half skins and slack cut by the change - was
     // tried and missed pairs across the box's faces once the atoms did not move with the box: test_integrator.py's box-keep)
-    if (b[0] != box[0] || b[1] != box[1] || b[2] != box[2]) { nb->setBox(b, st); for (int k = 0; k < 3; k++) box[k] = b[k]; rebuildNext = true; }
+    if (b[0] != box[0] || b[1] != box[1] || b[2] != box[2] || o[0] != boxO[0] || o[1] != boxO[1] || o[2] != boxO[2]) {
+        nb->setBox(b, st, o); for (int k = 0; k < 3; k++) { box[k] = b[k]; boxO[k] = o[k]; } rebuildNext = true;
+    }
     }
     // positions set from outside (Context.setPositions, setState: a replica's swap, a far configuration) are invisible
     // to a force except as OpenMM's reorder counter, which a step moves by one and setPositions by one more: past one

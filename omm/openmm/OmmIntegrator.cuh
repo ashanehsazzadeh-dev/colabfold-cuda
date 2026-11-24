@@ -165,6 +165,8 @@ private:
     void setBoxConstants(const Vec3* b, cudaStream_t st) {   // (the step kernel's box: wrapd)
         double L[6] = {b[0][0], b[1][1], b[2][2], 1 / b[0][0], 1 / b[1][1], 1 / b[2][2]};
         CK(cudaMemcpyToSymbolAsync(omm::IC, L, sizeof L, offsetof(omm::IntegratorConsts, L), cudaMemcpyHostToDevice, st)); for (int k = 0; k < 3; k++) icBox[k] = b[k];
+        const double off[3] = {b[1][0], b[2][0], b[2][1]};   // (a triclinic box's off-diagonal: wrapv)
+        CK(cudaMemcpyToSymbolAsync(omm::IC, off, sizeof off, offsetof(omm::IntegratorConsts, off), cudaMemcpyHostToDevice, st));
         static_assert(offsetof(omm::IntegratorConsts, invL) == offsetof(omm::IntegratorConsts, L) + 3 * sizeof(double), "L then invL");
     }
 };
@@ -235,7 +237,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     ic.seed = integ.getRandomNumberSeed() ? (unsigned)integ.getRandomNumberSeed() : (unsigned)std::random_device{}();   // (0: a fresh seed, as OpenMM's)
     ic.tol = (float)integ.getConstraintTolerance();
     Vec3 a, b, c; system.getDefaultPeriodicBoxVectors(a, b, c);
-    ic.L[0] = a[0]; ic.L[1] = b[1]; ic.L[2] = c[2]; for (int k = 0; k < 3; k++) ic.invL[k] = 1 / ic.L[k];   // (wrapd: a cluster split by the box)
+    ic.L[0] = a[0]; ic.L[1] = b[1]; ic.L[2] = c[2]; for (int k = 0; k < 3; k++) ic.invL[k] = 1 / ic.L[k];   // (wrapv: a cluster split by the box)
+    ic.off[0] = b[0]; ic.off[1] = c[0]; ic.off[2] = c[1];
     CK(cudaMemcpyToSymbol(omm::IC, &ic, sizeof ic));
     // a run of steps can be one graph only if every force evaluates on the device alone and keeps no state between steps
     // a graph would freeze: the forces known to (the bonded, the custom bonded and external ones, omm's), the
@@ -258,7 +261,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         fprintf(stderr, "OmmLangevinMiddleIntegrator: a periodic force beside the barostat takes the box as a launch argument: stepping one at a time\n");
         graphable = false;
     }
-    for (int k = 0; k < 3; k++) icBox[k] = seenBox[k] = Vec3(k == 0 ? a[0] : 0, k == 1 ? b[1] : 0, k == 2 ? c[2] : 0);
+    icBox[0] = seenBox[0] = a; icBox[1] = seenBox[1] = b; icBox[2] = seenBox[2] = c;
     cu.popAsCurrent();
 }
 

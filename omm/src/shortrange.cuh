@@ -14,7 +14,12 @@ constexpr int NPG = 8;            // Pg's terms (degree 7 in u): a compile-time 
 
 struct PairConsts {
     float rc, rc2, inv_rc, two_inv_rc3, k_coul;   // k_coul = 138.935456 (OpenMM's 1/(4 pi eps0))
-    float L[3], invL[3];
+    float L[3], invL[3];                          // the box's diagonal (a_x, b_y, c_z) and its inverse; with
+    float bx, cx, cy;                             // OpenMM's reduced triclinic form's off-diagonal (b = (bx, by, 0), c = (cx, cy, cz),
+                                                  // a = (ax, 0, 0); zero: rectangular), and the fractional transform's
+    float m10, m20, m21;                          // off-diagonal (f_x = x/ax + y m10 + z m20, f_y = y/by + z m21, f_z = z/cz)
+    float gfx, gfy;                               // |grad f_x|, |grad f_y|: a distance's reach in fractional x, y (columns)
+    int tric;                                     // off-diagonal nonzero
     float pg[NPG], dpg[NPG];                      // Pg and dPg/du, lowest first
     float inv_rc2, dpgs[NPG];                     // 1/rc^2; dPg/du times 2/rc^3 (the pair kernel's force term, folded)
     int lcap;                                     // a group's list room (entries; the list's stride): setSkins
@@ -42,7 +47,23 @@ __device__ __forceinline__ void ljSwitch(float r2, float ir, float& elj, float& 
     const float x = (r - PC.rsw) * PC.invSw, S = 1.f + x * x * x * (-10.f + x * (15.f - 6.f * x)), dS = x * x * (-30.f + x * (60.f - 30.f * x)) * PC.invSw;
     frlj = frlj * S - elj * dS * ir; elj *= S;
 }
-__device__ __forceinline__ float wrap(float d, int k) { return d - PC.L[k] * rintf(d * PC.invL[k]); }
+__device__ __forceinline__ float wrap(float d, int k) { return d - PC.L[k] * rintf(d * PC.invL[k]); }   // (rectangular, an axis)
+// a displacement's nearest image as OpenMM takes it in a reduced triclinic box: by c along z, then b along y, then a
+// along x (each lattice vector's last nonzero component is its own: the first step settles z, the second y) - for
+// any box, a rectangular one included
+__device__ __forceinline__ void wrap3(float& dx, float& dy, float& dz) {
+    float s = rintf(dz * PC.invL[2]); dz -= s * PC.L[2]; dy -= s * PC.cy; dx -= s * PC.cx;
+    s = rintf(dy * PC.invL[1]); dy -= s * PC.L[1]; dx -= s * PC.bx;
+    s = rintf(dx * PC.invL[0]); dx -= s * PC.L[0];
+}
+// a position's fractional coordinates (r = f_x a + f_y b + f_z c)
+__device__ __forceinline__ float3 fractional(float x, float y, float z) {
+    return make_float3(x * PC.invL[0] + y * PC.m10 + z * PC.m20, y * PC.invL[1] + z * PC.m21, z * PC.invL[2]);
+}
+// i a + j b + k c
+__device__ __forceinline__ float3 lattice(float i, float j, float k) {
+    return make_float3(i * PC.L[0] + j * PC.bx + k * PC.cx, j * PC.L[1] + k * PC.cy, k * PC.L[2]);
+}
 
 // each exception: its own Coulomb (full 1/r) and LJ and, with the mesh, minus the mesh's long-range share of the pair,
 // qi qj g(s)/r = qi qj Pg(u)/rc (all of qi qj / r past the cutoff) - all of it at one displacement, as OpenMM takes it
@@ -58,8 +79,8 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
         int a = inv[ei[e]], b = inv[ej[e]];
         float4 pa = spos[a], pb = spos[b], pr = eprm[e];       // pr: chargeProd, sigma, epsilon
         float dx = pa.x - pb.x, dy = pa.y - pb.y, dz = pa.z - pb.z;
-        if (PC.excPBC) { dx = wrap(dx, 0); dy = wrap(dy, 1); dz = wrap(dz, 2); }
-        else { const int4 ia = img[a], ib = img[b]; dx += (ia.x - ib.x) * PC.L[0]; dy += (ia.y - ib.y) * PC.L[1]; dz += (ia.z - ib.z) * PC.L[2]; }
+        if (PC.excPBC) wrap3(dx, dy, dz);
+        else { const int4 ia = img[a], ib = img[b]; const float3 t = lattice(ia.x - ib.x, ia.y - ib.y, ia.z - ib.z); dx += t.x; dy += t.y; dz += t.z; }
         float r2 = dx * dx + dy * dy + dz * dz, ir = rsqrtf(r2), ir2 = ir * ir;
         float qe = PC.k_coul * pr.x;
         float fr = qe * ir * ir2, ee = qe * ir;

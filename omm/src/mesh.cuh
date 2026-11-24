@@ -16,11 +16,17 @@ constexpr int NWIN = 9;           // the window's polynomial terms (degree 8 in 
 
 struct MeshConsts {
     int n[3], P;                  // mesh points along each axis; window points a dimension
-    float h[3], inv_h[3], two_over_Ph[3];   // spacing along each axis; 2/(P h)
+    float h[3], inv_h[3], two_over_Ph[3];   // spacing along each axis; 2/(P h) - in mesh units (t: below), 1, 1 and 2/P
+    float tm[6];                  // a position's mesh coordinates t (the fractional ones times the point counts: t_x =
+                                  // x tm0 + y tm1 + z tm3, t_y = y tm2 + z tm4, t_z = z tm5) - a rectangular box's, x n / L
     float win[NWIN], dwin[NWIN];  // psi_0^{c1}(s) and dpsi/du as polynomials in u = s^2
 };
 __constant__ MeshConsts MC;
 
+// a position's mesh coordinates (the window works along the box's own axes: a triclinic box's mesh is the fractional one)
+__device__ __forceinline__ float3 meshT(const float4& p) {
+    return make_float3(p.x * MC.tm[0] + p.y * MC.tm[1] + p.z * MC.tm[3], p.y * MC.tm[2] + p.z * MC.tm[4], p.z * MC.tm[5]);
+}
 // window weights and their derivatives along axis k for coordinate x (wrapped into [0, L_k)): first mesh index m0
 template <int P>
 __device__ __forceinline__ void windowAxis(float x, int k, int& m0, float* w, float* dw) {
@@ -72,7 +78,8 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     for (int f = threadIdx.x; f < total; f += blockDim.x) {
         const int s = slotAt(f); if (slotAtom[s] < 0) continue;
         const float4 p = spos[s]; if (p.w == 0.f) continue;
-        const int mx = (int)floorf(p.x * MC.inv_h[0] - 0.5f * P) + 1, my = (int)floorf(p.y * MC.inv_h[1] - 0.5f * P) + 1;
+        const float3 t = meshT(p);
+        const int mx = (int)floorf(t.x - 0.5f * P) + 1, my = (int)floorf(t.y - 0.5f * P) + 1;
         l0 = min(l0, mx); h0 = max(h0, mx); l1 = min(l1, my); h1 = max(h1, my);
     }
     for (int o = 16; o; o >>= 1) {
@@ -92,8 +99,9 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         for (int f = base + threadIdx.x; f < min(total, base + SPCH); f += blockDim.x) {
             const int s = slotAt(f); if (slotAtom[s] < 0) continue;
             const float4 p = spos[s]; if (p.w == 0.f) continue;
+            const float3 t = meshT(p);
             int mx, my, mz; float wx[P], wy[P], wz[P], d[P];
-            windowAxis<P>(p.x, 0, mx, wx, d); windowAxis<P>(p.y, 1, my, wy, d); windowAxis<P>(p.z, 2, mz, wz, d);
+            windowAxis<P>(t.x, 0, mx, wx, d); windowAxis<P>(t.y, 1, my, wy, d); windowAxis<P>(t.z, 2, mz, wz, d);
             const int k = atomicAdd(&cnt, 1);
 #pragma unroll
             for (int a = 0; a < P; a++) { sw[k][a] = p.w * wx[a] * TILE_FIX; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
@@ -153,8 +161,9 @@ __global__ void interpolateForces(int nslots, const float4* spos, const int* slo
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
     if (slotAtom[s] < 0) return;
     float4 p = spos[s]; if (p.w == 0.f) return;
+    const float3 t = meshT(p);
     int mx, my, mz; float wx[P], wy[P], wz[P], dx[P], dy[P], dz[P];
-    windowAxis<P>(p.x, 0, mx, wx, dx); windowAxis<P>(p.y, 1, my, wy, dy); windowAxis<P>(p.z, 2, mz, wz, dz);
+    windowAxis<P>(t.x, 0, mx, wx, dx); windowAxis<P>(t.y, 1, my, wy, dy); windowAxis<P>(t.z, 2, mz, wz, dz);
     const int ny = MC.n[1], nz = MC.n[2];
     float fx = 0, fy = 0, fz = 0;
 #pragma unroll
@@ -170,8 +179,9 @@ __global__ void interpolateForces(int nslots, const float4* spos, const int* slo
             fx += dx[a] * wy[b] * sx; fy += wx[a] * dy[b] * sx; fz += wx[a] * wy[b] * sz;
         }
     }
-    float q = p.w;
-    atomicAdd(&force[s].x, -q * fx); atomicAdd(&force[s].y, -q * fy); atomicAdd(&force[s].z, -q * fz);
+    // (the gradient along the mesh's axes, into the box's: F = -q J^T g, J = dt/dr)
+    const float q = p.w, gx = fx * MC.tm[0], gy = fx * MC.tm[1] + fy * MC.tm[2], gz = fx * MC.tm[3] + fy * MC.tm[4] + fz * MC.tm[5];
+    atomicAdd(&force[s].x, -q * gx); atomicAdd(&force[s].y, -q * gy); atomicAdd(&force[s].z, -q * gz);
 }
 
 }  // namespace omm

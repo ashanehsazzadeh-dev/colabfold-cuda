@@ -11,6 +11,7 @@ namespace omm {
 struct HostSystem {
     int n = 0, nexc = 0;
     double box[3], cutoff, tol;
+    double boxOff[3] = {0, 0, 0};                      // OpenMM's reduced triclinic box's off-diagonal (b_x, c_x, c_y); zero: rectangular
     std::vector<double> pos, q, sig, eps;              // pos: n*3
     std::vector<int> ei, ej;
     std::vector<double> eqq, esig, eeps;

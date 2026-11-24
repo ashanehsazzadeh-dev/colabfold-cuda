@@ -730,3 +730,26 @@ CutoffNonPeriodic 2858 / 1827 / 2621; whole NoCutoff 154 / 123 / 128 (the tile k
 70% of the A100's issue for its ~32 operations a pair; a variant with fewer selects measured the same), CutoffNonPeriodic
 939 / 919 / 1588, CutoffPeriodic 870 / 1165 / 1572. The small solute is per-evaluation overhead: ommIn's extent and the
 fallback were a kernel each (4 and 2.7 us of a 97 us step) and are folded in.
+
+**Triclinic boxes** (2026-11-24). OpenMM's reduced form (a along x, b in x y; |b_x|, |c_x| <= a_x/2, |c_y| <= b_y/2).
+Everything the engine lays out is in fractional coordinates now: columns are ranges of (f_x, f_y), a slot's position
+is in the cell (each f in [0, 1)), z - which only c has - is the column's sort, so every periodic shift is an index
+shift along one axis and the column search, the z runs and the spread tile keep their shape. Displacements take
+OpenMM's own z-then-y-then-x reduction (wrap3; omm's integrator's constraint wrap too, in double); a list entry's image
+code is that reduction as integers, which from slots in the cell runs to two boxes along x - 45 codes, 6 bits (slot << 6;
+2^25 slots). The search's reach in f_x, f_y is the sphere's (|grad f|) plus the group box's corners, and a triclinic
+column is tested against it as a rectangle in (f_x, f_y) (the rectangular box keeps its circle). The mesh is in mesh
+units t = n f: the window along the box's own axes, the force through the Jacobian (F = -q J^T g), the influence
+function over the reciprocal lattice (k = 2 pi M m) with the window's transform in mesh units ((P/2) chihat: the h's
+cancel). Two things measured. The mesh along a lattice vector's LENGTH, not the diagonal: the mesh's frequencies are a
+parallelepiped whose inscribed sphere is pi n_k / |a_k| along each face - from the diagonal, DHFR in a dodecahedron
+(c 6.8 nm long, 4.8 high) was 8e-4 from PME at any tolerance. And a triclinic box 1.2 times as many points: Coulomb
+force error in the relaxed dodecahedron / octahedron by length alone 9.2e-4 / 7.1e-4 (rectangular DHFR 3.4e-4), at 1.1
+5.4e-4 / 4.8e-4, at 1.2 3.4e-4 / 3.5e-4 - where 1.25 moves the rectangular box only to 3.1e-4 (it is not
+resolution-limited; a skewed mesh is). The test systems: DHFR solvated by Modeller in each shape, relaxed with stock
+(minimised, 10 ps) and cached (tools/systems.py: dhfr-dodec, dhfr-octa). test_parity.py's whole suite on each: every
+case ok (PME 3.09e-4 / 3.19e-4, the exact methods at stock's mixed-precision error); test_integrator.py's too (NPT,
+the kept list after a box change, graphs, TIP4P sites). NPT in the dodecahedron: stock 1037.2 kg/m^3, omm 1038.9 (both
+still settling from Modeller's box). ns/day stock / omm's force / with omm's integrator: dodecahedron 697 / 1096 / 1479,
+octahedron 665 / 1077 / 1420. Rectangular unchanged: DHFR 3.12e-4, 1490; ApoA1 2.87e-4, 422 / 507 (before 424 / 511);
+STMV 53.4 (53.6).

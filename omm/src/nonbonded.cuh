@@ -42,8 +42,8 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
     if (s >= nslots) return;
     if (fslot) fslot[s] = make_float4(0.f, 0.f, 0.f, 0.f);
     int a = slotAtom[s]; if (a < 0) return;
-    float4 p = posq[a]; int4 m = img[s];
-    spos[s] = make_float4(p.x - m.x * PC.L[0], p.y - m.y * PC.L[1], p.z - m.z * PC.L[2], p.w);
+    float4 p = posq[a]; int4 m = img[s]; const float3 t = lattice(m.x, m.y, m.z);
+    spos[s] = make_float4(p.x - t.x, p.y - t.y, p.z - t.z, p.w);
 }
 __global__ void recordRef(int n, const float4* posq, float4* ref, const int* when, unsigned* zero) {
     if (when && !*when) return;
@@ -53,8 +53,8 @@ __global__ void recordRef(int n, const float4* posq, float4* ref, const int* whe
 __global__ void recordImages(int nslots, const int* slotAtom, const float4* posq, int4* img, float4* ref) {
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
     int a = slotAtom[s]; if (a < 0) return;
-    float4 p = posq[a];
-    img[s] = make_int4((int)floorf(p.x * PC.invL[0]), (int)floorf(p.y * PC.invL[1]), (int)floorf(p.z * PC.invL[2]), 0);
+    float4 p = posq[a]; const float3 f = fractional(p.x, p.y, p.z);
+    img[s] = make_int4((int)floorf(f.x), (int)floorf(f.y), (int)floorf(f.z), 0);
     ref[a] = p;
 }
 // new LJ parameters into the slots' copy (placeSlots' at a rebuild), its sign - the overflow path's mark - kept
@@ -99,19 +99,21 @@ struct NonbondedParams {
                               // pairs are allPairForces' then, from sysPos (the system-order positions)
 };
 
-// the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) h^6 / (W_x W_y W_z)^2 / V (k = 0: zero), the
-// split's transform by its quadrature (qa: weights times psi / mass, then qx: nodes), w1 the window's per axis
-__global__ void influence(int nx, int ny, int nz, double Lx, double Ly, double Lz, double rc, double h6V, const double* quad, int nq,
-                          const double* w1, float* G) {
+// the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) / (V (W_x W_y W_z)^2) (k = 0: zero), W the window's
+// transform along each of the mesh's axes in mesh units (w1: (P/2) chihat), k the reciprocal lattice's: 2 pi M m for
+// the mesh frequency m (M the fractional transform, lower triangular: M00 = 1/ax; M10, M11; M20, M21, M22) - a
+// rectangular box's k = 2 pi m / L. The split's transform by its quadrature (qa: weights times psi / mass, then qx: nodes)
+__global__ void influence(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21, double M22, double rc, double invV,
+                          const double* quad, int nq, const double* w1, float* G) {
     const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
     const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
-    const double kx = fx / Lx, ky = fy / Ly, kz = z / Lz, k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz);
+    const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * z, k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz);
     if (k2 == 0) { G[i] = 0.f; return; }
     const double kr = sqrt(k2) * rc; double ch = 0;
     for (int q = 0; q < nq; q++) ch += quad[q] * cos(kr * quad[nq + q]);
     const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
-    G[i] = (float)(138.935456 * 4 * M_PI / k2 * ch * h6V / (Wk * Wk));
+    G[i] = (float)(138.935456 * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
 }
 
 struct Nonbonded {
@@ -147,7 +149,13 @@ struct Nonbonded {
     void allocLists() { if (list) { CK(cudaFree(list)); CK(cudaFree(lexcl)); } const size_t m = prm.sorted ? 1 : (size_t)maxGroups * lcap; CK(cudaMalloc(&list, m * 4)); CK(cudaMalloc(&lexcl, m * sizeof(Mask))); }
     float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr; float4* brec = nullptr;   // a half skin an atom; by slot; the slots' build records (groupBoxes)
-    double box[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0, chi0 = 0;
+    double box[3] = {0, 0, 0}, off[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0, chi0 = 0;   // off: the triclinic box's b_x, c_x, c_y
+    // the fractional transform's off-diagonal and the box's widths between its faces (along grad f: a rectangular box's L)
+    double m10() const { return -off[0] / (box[0] * box[1]); }
+    double m20() const { return (off[0] * off[2] - box[1] * off[1]) / (box[0] * box[1] * box[2]); }
+    double m21() const { return -off[2] / (box[1] * box[2]); }
+    double width(int k) const { return k == 0 ? 1 / std::sqrt(1 / (box[0] * box[0]) + m10() * m10() + m20() * m20()) : k == 1 ? 1 / std::sqrt(1 / (box[1] * box[1]) + m21() * m21()) : box[2]; }
+    bool triclinic() const { return off[0] != 0 || off[1] != 0 || off[2] != 0; }
     // device
     float2* lj = nullptr; float4* eprm = nullptr; int *ei = nullptr, *ej = nullptr, *exStart = nullptr, *exList = nullptr;
     int *idx = nullptr, *order = nullptr, *inv = nullptr;
@@ -205,10 +213,12 @@ struct Nonbonded {
     // whether a layout still fits (cz: each column's z, if wanted)
     long earlySlots(const std::vector<double>& pos, std::vector<std::vector<float>>* czOut = nullptr) const {
         std::vector<std::vector<float>> cz(ncols);
-        for (int i = 0; i < n; i++) {
-            double x[3]; for (int k = 0; k < 3; k++) x[k] = pos[3 * i + k] - box[k] * std::floor(pos[3 * i + k] / box[k]);
-            int cx = std::min(ncx - 1, (int)(x[0] / colwx)), cy = std::min(ncy - 1, (int)(x[1] / colwy));
-            cz[cx * ncy + cy].push_back((float)x[2]);
+        for (int i = 0; i < n; i++) {   // (fractional, as columnKeys)
+            const double x = pos[3 * i], y = pos[3 * i + 1], z = pos[3 * i + 2];
+            double f[3] = {x / box[0] + y * m10() + z * m20(), y / box[1] + z * m21(), z / box[2]};
+            for (int k = 0; k < 3; k++) f[k] -= std::floor(f[k]);
+            int cx = std::min(ncx - 1, (int)(f[0] * ncx)), cy = std::min(ncy - 1, (int)(f[1] * ncy));
+            cz[cx * ncy + cy].push_back((float)(f[2] * box[2]));
         }
         long early = 0;
         for (auto& v : cz) {
@@ -226,7 +236,8 @@ struct Nonbonded {
     }
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
-        for (int k = 0; k < 3; k++) box[k] = hs.box[k];     // rectangular (orthorhombic): the export refuses a triclinic box
+        for (int k = 0; k < 3; k++) { box[k] = hs.box[k]; off[k] = hs.boxOff[k]; }   // (OpenMM's reduced form: a along x, b in x y)
+        if (p.sorted && triclinic()) { fprintf(stderr, "omm: the sorted layout takes a rectangular box\n"); exit(1); }
 
         if (p.P != 5 && p.P != 6) { fprintf(stderr, "omm: the window takes 5 or 6 points, not %d\n", p.P); exit(1); }
         Prolate S(p.c, 48, p.degree);
@@ -351,7 +362,14 @@ struct Nonbonded {
         auto smooth = [](int v) { for (int q : {2, 3, 5, 7}) while (v % q == 0) v /= q; return v == 1; };
         for (int k = 0; k < 3; k++) {
             nm[k] = p.nf;
-            if (nm[k] == 0) { nm[k] = (int)std::ceil(p.c * box[k] / (M_PI * rc)); while (!smooth(nm[k])) nm[k]++; }
+            // along the lattice vector's LENGTH, not the box's diagonal - the mesh's frequencies are a parallelepiped whose
+            // inscribed sphere has radius pi n_k / |a_k| along each face (a triclinic box sized from its diagonal held too
+            // few: DHFR in a dodecahedron, c 6.8 nm long and 4.8 high, was 8e-4 from PME at any tolerance) - and a
+            // triclinic box's 1.2 times as many, measured: DHFR in OpenMM's dodecahedron and octahedron (relaxed) at
+            // 9.2e-4 and 7.1e-4 Coulomb force error by length alone, 5.4e-4 / 4.8e-4 at 1.1, 3.4e-4 / 3.5e-4 at 1.2,
+            // the rectangular box's 3.4e-4 (which 1.25 moves only to 3.1e-4: the rectangular box is not resolution-limited)
+            const double len = k == 0 ? box[0] : k == 1 ? std::hypot(off[0], box[1]) : std::sqrt(off[1] * off[1] + off[2] * off[2] + box[2] * box[2]);
+            if (nm[k] == 0) { nm[k] = (int)std::ceil((triclinic() ? 1.2 : 1.0) * p.c * len / (M_PI * rc)); while (!smooth(nm[k])) nm[k]++; }
         }
         ngrid = (size_t)nm[0] * nm[1] * nm[2];
         winP = std::make_unique<Prolate>(p.c1, 48, NWIN - 1); splitP = std::make_unique<Prolate>(p.c, 48, p.degree);
@@ -393,14 +411,14 @@ struct Nonbonded {
         }
         }
         if (p.internalBox) allPairSetup(hs);
-        setBox(box); CK(cudaDeviceSynchronize());
+        { const double o[3] = {off[0], off[1], off[2]}; setBox(box, 0, o); } CK(cudaDeviceSynchronize());
     }
 
     // the skins (heavy atoms, hydrogens): each atom's half skin and the searches' reach. Takes effect at the next rebuild;
     // a captured graph holds the reach, so capture again after a change.
     void setSkins(const HostSystem& hs, double skin, double skinH) {
         prm.skin = skin; prm.skinH = skinH;
-        for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(skin, skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
+        for (int k = 0; k < 3; k++) if (width(k) < 2 * (rc + std::max(skin, skinH))) { fprintf(stderr, "omm: the box is %.3f nm across along axis %d, under twice the cutoff and skin\n", width(k), k); exit(1); }
         reach = rc + std::max(skin, skinH);
         // a group's list room from the density: the atoms within reach of a group (its 8 atoms span ~0.36 nm) at the
         // system's mean density, with 35% for denser places (DHFR's lists peak near 1170 at 0.06 / 0.17 nm skins; a
@@ -421,10 +439,12 @@ struct Nonbonded {
     // floats the same ratio, an exact integer, rounded up past itself on one side and not the other - a setup it refused
     // as "the box changed shape", and a barostat run it would have stopped)
     int tileAcross(int P) const { return std::max((SPREAD_CG * nm[0] + ncx - 1) / ncx, (SPREAD_CG * nm[1] + ncy - 1) / ncy) + P + 3; }
-    void setBox(const double* b, cudaStream_t st = 0) {   // (on st: ordered after the work before it, no synchronisation)
+    // b: the diagonal (a_x, b_y, c_z); o: the off-diagonal (b_x, c_x, c_y), or none - rectangular
+    void setBox(const double* b, cudaStream_t st = 0, const double* o = nullptr) {   // (on st: ordered after the work before it, no synchronisation)
         if (prm.allPairs) return;
-        for (int k = 0; k < 3; k++) box[k] = b[k];
-        for (int k = 0; k < 3; k++) if (box[k] < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm along axis %d, under twice the cutoff and skin\n", box[k], k); exit(1); }
+        for (int k = 0; k < 3; k++) { box[k] = b[k]; off[k] = o ? o[k] : 0; }
+        if (sorted && triclinic()) { fprintf(stderr, "omm: the sorted layout takes a rectangular box\n"); exit(1); }
+        for (int k = 0; k < 3; k++) if (width(k) < 2 * (rc + std::max(prm.skin, prm.skinH))) { fprintf(stderr, "omm: the box is %.3f nm across along axis %d, under twice the cutoff and skin\n", width(k), k); exit(1); }
         float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
         colwx = box[0] / ncx; colwy = box[1] / ncy;
         // (the mirror changes under work still queued that may read it - an upload a shared context's evaluation
@@ -432,11 +452,14 @@ struct Nonbonded {
         if (sharedConsts) CK(cudaStreamSynchronize(st));
         for (int k = 0; k < 3; k++) { hPC->L[k] = L[k]; hPC->invL[k] = invL[k]; }
         hPC->colw[0] = (float)colwx; hPC->colw[1] = (float)colwy;
+        hPC->bx = (float)off[0]; hPC->cx = (float)off[1]; hPC->cy = (float)off[2]; hPC->tric = triclinic();
+        hPC->m10 = (float)m10(); hPC->m20 = (float)m20(); hPC->m21 = (float)m21(); hPC->gfx = (float)(1 / width(0)); hPC->gfy = (float)(1 / width(1));
         uploadPC(st);
         if (!meshOn()) { eBg = 0; return; }
         double hk[3];
         MeshConsts& mc = *hMC;
-        for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = hk[k]; mc.inv_h[k] = nm[k] / box[k]; mc.two_over_Ph[k] = 2 / (prm.P * hk[k]); }
+        for (int k = 0; k < 3; k++) { hk[k] = box[k] / nm[k]; mc.h[k] = 1; mc.inv_h[k] = 1; mc.two_over_Ph[k] = 2.0 / prm.P; }   // (mesh units)
+        mc.tm[0] = nm[0] / box[0]; mc.tm[1] = nm[0] * m10(); mc.tm[2] = nm[1] / box[1]; mc.tm[3] = nm[0] * m20(); mc.tm[4] = nm[1] * m21(); mc.tm[5] = nm[2] / box[2];
         CK(cudaMemcpyToSymbolAsync(MC, hMC, sizeof(MeshConsts), 0, cudaMemcpyHostToDevice, st));
         const int tw = tileAcross(prm.P);
         if (tw > tileW) { fprintf(stderr, "omm: the box changed shape too far for the spread tile (%d points across, room for %d)\n", tw, tileW); exit(1); }
@@ -444,10 +467,10 @@ struct Nonbonded {
         // so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of host before)
         if (chiW.empty()) for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const int f = m <= nm[k] / 2 ? m : m - nm[k]; chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k])); }
         std::vector<double> w1; w1.reserve(chiW.size());
-        for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.P * hk[k] / 2) * chiW[q++]);
+        for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.P / 2.0) * chiW[q++]);
         hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
         const double V = box[0] * box[1] * box[2];
-        influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], box[0], box[1], box[2], rc, std::pow(hk[0] * hk[1] * hk[2], 2) / V, dQuad, nquad, dW1, G);
+        influence<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1], m20(), m21(), 1 / box[2], rc, 1 / V, dQuad, nquad, dW1, G);
         CK(cudaGetLastError());
         eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rc * rc * splitP->x2();
     }

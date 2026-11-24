@@ -37,7 +37,7 @@ def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=No
     rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); extra = ''
     if control:
         Fm, Em = state(ref, 'mixed', pos); ctl = np.linalg.norm(Fm - Fr) / np.linalg.norm(Fr)
-        frel = max(2 * ctl, 3e-5); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
+        frel = max(2 * ctl, 3e-5); ediff = max(ediff, 2 * abs(Em - Er)); extra = f' (stock in mixed: {ctl:.2e}, {Em - Er:+.2f})'
     report(name, rel < frel and abs(E - Er) < ediff, f'forces rel RMS {rel:.2e}, energy {E:.2f} against {Er:.2f} (diff {E - Er:+.2f}){extra}')
     return rel, E - Er
 
@@ -243,6 +243,14 @@ if want('nonperiodic-run'):
     for method, name in ((NC, 'no-cutoff'), (CNP, 'cutoff-nonperiodic')):
         (ds, fs), (do, fo) = run(method, False), run(method, True)
         report(f'nonperiodic-run {name}', abs(do) < max(3 * abs(ds), 20) and fo < 3 * max(fs, 1), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
+
+if want('triclinic') and a.system == 'dhfr':
+    # triclinic boxes - OpenMM's Modeller's rhombic dodecahedron and truncated octahedron around DHFR (tools/systems.py):
+    # PME and the reaction field against stock. (The whole suite runs on either with --system=dhfr-dodec / dhfr-octa.)
+    for name in ('dhfr-dodec', 'dhfr-octa'):
+        T, TPOS, _ = systems.make(name, 0.9, 5e-4, None, None)
+        compare(f'triclinic {name[5:]}', lambda nb: None, base=T, pos=TPOS)
+        compare(f'triclinic {name[5:]} rf', lambda nb: nb.setNonbondedMethod(mm.NonbondedForce.CutoffPeriodic), ediff=0.5, control=True, base=T, pos=TPOS)
 
 if want('groups'):
     # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the
