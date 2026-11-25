@@ -1155,3 +1155,19 @@ used for its j's address in the same pass). Tried: the entry loaded a pass befor
 the instruction counts - FFMA 27% of instructions, FMUL 16%, FADD 10% - so the kernel is bound by its arithmetic, and
 a warp parked on that load was one the scheduler did not need. What is left is the count: 150M pair evaluations a step
 for 408,609 atoms, 368 an atom against ~153 inside the cutoff (the skins ~1.4x, the groups of 8 the rest).
+
+## A barostat's move, timed (2026-11-25)
+
+DHFR, omm's integrator: NVT 110 us a step, NPT 155.5 - a move every 25 steps costs ~1130 us, cuPotential's own barostat
+~280 (1474 -> 1267). One move (nsys; 1320 us traced, medians of 7): OpenMM's barostat asks for the old box's energy (a
+full evaluation), scales, asks for the trial box's (the PME influence 42 us, a full re-sort and list ~260, an
+evaluation), and when rejected the box goes back (the influence and the re-sort again); then the step taken directly
+evaluates the forces a third time. Of the 1320: waiting on the device 750 (synchronisations 416, read-backs 330),
+launching its 74 kernels ~300 traced, the host between calls 160. No one piece is large: the two rebuilds were ~5%
+when a kept list removed them (above). Reaching cuPotential's needs a move of about one evaluation, which OpenMM's
+MonteCarloBarostat's flow (two energies, then the step's forces) cannot be: a barostat of omm's own, its move on the
+device inside the graph. Not started.
+Seen on the way: graphSteps other than 50 costs 5% in NVT (DHFR 1564 at 50; 1482-1497 at 5, 10, 25, 200). The force's
+re-sort is counted at capture (every RESORT = 50 evaluations), so a graph of another length replays a re-sort every
+graph or never. A barostat's 24-step graphs are not affected (each move rebuilds). Not fixed.
+(nsys --cuda-graph-trace=node makes cudaGraphLaunch ~500 us with the device idle: not real - without it 82 us.)
