@@ -18,7 +18,7 @@ struct OmmNotNative : OpenMM::OpenMMException { using OpenMM::OpenMMException::O
 
 class OmmLangevinMiddleIntegrator : public OpenMM::Integrator {
 public:
-    OmmLangevinMiddleIntegrator(double temperature, double friction, double stepSize, int graphSteps = 50);
+    OmmLangevinMiddleIntegrator(double temperature, double friction, double stepSize, int graphSteps = 50, bool tuneList = true);
     double getTemperature() const { return temperature; }
     double getFriction() const { return friction; }
     int getRandomNumberSeed() const { return seed; }
@@ -27,6 +27,7 @@ public:
     void step(int steps) override;
     double getVelocityTimeOffset() const override { return getStepSize() / 2; }
     double temperature, friction; int seed = 0, graphSteps = 50;
+    bool tuneList = true;   // the force's list settings chosen by timing the run's first graphs (when they were left out)
     // what changed in the context since the last step() (set by OpenMM through stateChanged, read by the kernel)
     mutable bool positionsChanged = false, parametersChanged = false;
     void stateChanged(OpenMM::State::DataType changed) override {

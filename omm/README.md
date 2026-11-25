@@ -29,7 +29,7 @@ system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 ```
 
 `omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
-system's size. The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. It takes everything a
+system's size and the integrator's step - and under omm's integrator by timing (below). The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. It takes everything a
 NonbondedForce can be set to:
 
 - every nonbonded method: PME and Ewald (omm's mesh); LJPME (the dispersion's long range on a second mesh: DHFR 1105
@@ -70,8 +70,14 @@ own NonbondedForce kernel computes the force, saying so - stock's numbers, whate
 1e-8 in mixed precision is 1.1e16 kJ/mol from stock's kernel; classical Ewald or double precision is the way there).
 
 ```python
-integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=
+integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True
 ```
+
+`tune_list`: when the force's skin, skin_h and overflow were all left out (and there is no barostat), the run's first
+graphs are timed under a dozen or so list settings around the force's own choice and the fastest kept - a second or
+two of the run's own steps (a setting changes the list, not the forces), said once on stderr. The settings, and with
+them the forces' last digits, can then differ from run to run: `tune_list=False`, or settings given to the force, for
+runs that must repeat.
 
 OpenMM's LangevinMiddle scheme with its update fused into one kernel a constraint cluster (SETTLE for waters, SHAKE
 for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation included - replayed as one CUDA
@@ -152,13 +158,24 @@ under omm's integrator against cuPotential's force with its own:
 | system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|---:|---:|---:|
 | DHFR | 655 | **1123** | 1112 | **1565** | 1474 |
-| JAC | 684 | 1068 | **1086** | **1476** | 1403 |
+| JAC | 684 | 1068 | **1086** | **1550** | 1388 |
 | ApoA1 | 242 | **439** | 390 | **538** | 525 |
 | Cellulose | 66.1 | **115.4** | 109.2 | 138.9 | **148.4** |
 | STMV | 23.1 | **47.1** | 41.8 | **58.1** | 57.9 |
 | DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | 1111 | 1267 (its barostat) |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
+(JAC's last two columns: after 30,000 steps, the list's settings timed by then - 1476 at the force's own.)
+
+At 4 fs with hydrogens of 1.5 amu, the plugin under omm's integrator against cuPotential with its own:
+
+| system | omm plugin + omm's integrator | cuPotential + its integrator |
+|---|---:|---:|
+| DHFR | 2819 | **2847** |
+| JAC | **2918** | 2766 |
+| ApoA1 | 997 | **1043** |
+| Cellulose | 260.7 | **296.8** |
+| STMV | 106.5 | **115.9** |
 
 omm-md is 0.6% behind cuPotential on Cellulose and 5% ahead of it on STMV. On Cellulose a step with no list work takes
 less than cuPotential's mean; the list's rebuilds (every 10 steps, each most of a step's time) are what is left.

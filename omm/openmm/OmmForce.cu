@@ -135,7 +135,10 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
 //   generation: moved when a force joins or leaves, so the others capture their graphs again (with or without the
 //     constants' upload)
 struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* sinceSort = nullptr; cudaEvent_t done = nullptr; bool pending = false;
-                 std::function<bool()> wantsDirect; };   // (true: the force wants to be called directly before more graphed steps)
+                 std::function<bool()> wantsDirect;
+                 // the list's settings by timing (omm's integrator, OmmIntegrator.cuh): tunable when the skins and the
+                 // overflow cap were all left out; setList takes new ones (the list rebuilt at the force's next call)
+                 std::function<bool()> tunable; std::function<void(double&, double&, int&)> getList; std::function<void(double, double, int)> setList; };   // (true: the force wants to be called directly before more graphed steps)
 struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0; };
 static std::mutex ommSharedMu;
 static std::map<const void*, std::unique_ptr<OmmShared>> ommShared;
@@ -210,6 +213,7 @@ private:
     void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3);
     cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
     OmmShared* shared = nullptr; OmmLink link; int seenGeneration = -1;
+    omm::HostSystem hsMass; double skinRoom = 1e9;   // (setList: the masses setSkins sorts hydrogens by; the skin a periodic box has room for)
     cudaStream_t holdSt = nullptr; cudaEvent_t evHold = nullptr;   // (evaluate: OpenMM's stream, held until the pairs)
     // a context over several GPUs: OpenMM clears each device's force buffer on that device's own thread, which this
     // force - called on the context's thread - must wait for before it adds into the first device's (and the sum of the
@@ -375,7 +379,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         const double bx = hs.boxOff[0], cx = hs.boxOff[1], cy = hs.boxOff[2], A = hs.box[0], B = hs.box[1], C = hs.box[2];
         const double m10 = -bx / (A * B), m20 = (bx * cy - B * cx) / (A * B * C), m21 = -cy / (B * C);
         const double w = std::min({1 / std::sqrt(1 / (A * A) + m10 * m10 + m20 * m20), 1 / std::sqrt(1 / (B * B) + m21 * m21), C});
-        const double room = 0.9 * (w / 2 - force->cutoff);
+        const double room = 0.9 * (w / 2 - force->cutoff); skinRoom = room;
         if (std::max(prm.skin, prm.skinH) > room) {
             if (force->skin >= 0 || force->skinH >= 0) throw OpenMMException("OmmNonbondedForce: the given skins (" + std::to_string(prm.skin) + ", " + std::to_string(prm.skinH) + " nm) do not fit a box " + std::to_string(w) + " nm across with a " + std::to_string(force->cutoff) + " nm cutoff (the cutoff and skin must be under half its width: at most " + std::to_string(room) + ")");
             if (room < 0.005) throw OpenMMException("OmmNonbondedForce: the box (" + std::to_string(w) + " nm across) leaves no room for a pair list's skin beyond twice the " + std::to_string(force->cutoff) + " nm cutoff");
@@ -406,6 +410,13 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     // (omm's integrator steps directly - this force called - to let it be built again: the atoms past the internal box, or
     // exception pairs changed by updateParametersInContext)
     link.wantsDirect = [this] { return exceptionsChanged || (internalBox && wantsGrowth()); };
+    hsMass = omm::HostSystem(); hsMass.n = n; hsMass.full = true; hsMass.mass = hs.mass;
+    link.tunable = [this] { return force->skin < 0 && force->skinH < 0 && force->overflowCap < 0 && periodic && !nb->prm.allPairs; };
+    link.getList = [this](double& a, double& b, int& c) { a = nb->skin0; b = nb->skinH0; c = cap; };
+    link.setList = [this](double a, double b, int c) {
+        nb->setSkins(hsMass, std::min(a, skinRoom), std::min(b, skinRoom)); cap = c; nb->ovCap = c;
+        rebuildNext = true; dropGraphs(); shared->generation++;
+    };
     shared->links.push_back(&link); shared->generation++; for (OmmLink* o : shared->links) o->nb->sharedConsts = shared->links.size() > 1;
     std::vector<float> q(q0.begin(), q0.end());
     if (!posq) { CK(cudaMalloc(&posq, n * sizeof(float4))); CK(cudaMalloc(&oidx, n * 4)); CK(cudaMalloc(&qf, n * 4)); CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4)); }

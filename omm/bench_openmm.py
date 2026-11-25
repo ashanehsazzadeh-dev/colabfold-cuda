@@ -11,7 +11,7 @@ import openmm as mm, openmm.app as app, openmm.unit as u
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--arm', default='stock')
-ap.add_argument('--steps', type=int, default=0); ap.add_argument('--check', action='store_true')
+ap.add_argument('--steps', type=int, default=0); ap.add_argument('--warm', type=int, default=200, help="steps before the timed ones (omm's integrator times its list settings in its first graphs: a second or two of steps)"); ap.add_argument('--check', action='store_true')
 ap.add_argument('--npt', action='store_true'); ap.add_argument('--profile', action='store_true'); ap.add_argument('--cutoff', type=float, default=0.9)
 ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass, amu')
 ap.add_argument('--amber-suite', default=None)
@@ -77,7 +77,7 @@ if a.check:
     rel = np.sqrt(((f-fr)**2).sum()/(fr**2).sum())
     print(f'  energy {e:.2f} vs ref {er:.2f} kJ/mol (diff {e-er:+.2f}); force rel RMS error {rel:.2e}')
 if a.steps:
-    integ.step(200)   # warm (graph capture, tuning)
+    integ.step(a.warm)   # warm (graph capture, tuning)
     c.getState(getEnergy=True)
     if a.profile:   # nsys --capture-range=cudaProfilerApi: the timed steps only, not setup or autotuning
         import ctypes; rt = ctypes.CDLL('libcudart.so.13'); rt.cudaProfilerStart()

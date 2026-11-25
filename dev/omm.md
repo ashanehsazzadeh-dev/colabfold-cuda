@@ -1173,3 +1173,16 @@ graph or never. A barostat's 24-step graphs are not affected (each move rebuilds
 graphs are kept by length and by each force's count at the graph's first step (25: 1474 -> 1549, 30: 1545, 10: 1538,
 7 - fifty graphs - 1519, 50: 1556).
 (nsys --cuda-graph-trace=node makes cudaGraphLaunch ~500 us with the device idle: not real - without it 82 us.)
+
+## The plugin's list by timing (2026-11-25)
+
+omm's integrator times the force's list settings in a run's first graphs (OmmIntegrator.cuh, Tune; omm-md's search
+made local: the force's table values and the eight skins around them at x0.8 / x1.25, then the other overflow caps at
+the best, then once more around a best that moved; each candidate two direct steps, a graph untimed, then graphs for
+0.05 s). Only with one omm force whose three settings were left out and no barostat; tune_list=False turns it off.
+At equal warm-up (30,000 steps, 15,000 on ApoA1, 5,000 on Cellulose), tune off / on, ns/day: JAC 1462 / 1546 (0.094 /
+0.109, cap 128), JAC at 4 fs 2856 / 2913 (0.163 / 0.160), DHFR 1544 / 1545, ApoA1 533 / 534, Cellulose 136.9 / 136.9 -
+where the table was right it is kept or a neighbour within the noise is. The search costs a run its first second or
+two at within a few percent of the table's speed (DHFR's 20,000 steps from a cold start: 1494 against 1560).
+bench_openmm.py --warm: the steps before the timed ones. test_integrator.py: its cases run with tune off (they compare
+runs); 'tune' compares forces against a fresh context mid-search and after it (3.3e-7).

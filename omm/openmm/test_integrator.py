@@ -31,8 +31,9 @@ def build(barostat=False, cm=True, skin=None):
     if barostat: s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
     return s, pos
 
-def ctx(s, friction=1.0, seed=1, prec='mixed'):
-    integ = omm_openmm.LangevinMiddleIntegrator(300, friction, 0.002, seed=seed)
+def ctx(s, friction=1.0, seed=1, prec='mixed', tune=False):
+    # (tune off: the cases compare runs, and settings chosen by timing differ between them; 'tune' is the case with it on)
+    integ = omm_openmm.LangevinMiddleIntegrator(300, friction, 0.002, seed=seed, tune_list=tune)
     return mm.Context(s, integ, CUDA, {'Precision': prec}), integ
 
 def arr(q, unit=u.nanometer): return np.array(q.value_in_unit(unit))
@@ -95,6 +96,22 @@ if want('forces'):
     r = float(np.sqrt(np.mean((f1 - f2) ** 2) / np.mean(f2 ** 2)))
     de = (st.getPotentialEnergy() - st2.getPotentialEnergy()).value_in_unit(u.kilojoule_per_mole); del c2
     report('forces', r < 1e-5 and abs(de) < 0.05, f'after 500 steps: forces {r:.2e} rel RMS, energy {de:+.4f} kJ/mol from a fresh context')
+
+if want('tune'):
+    # the list's settings chosen by timing: the same comparison part of the way through the candidates (each a new
+    # list) and after the choice
+    c, integ = ctx(S, tune=True); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); res = []
+    for steps in (1500, 20000):
+        integ.step(steps); res.append(c.getState(getPositions=True, getForces=True, getEnergy=True))
+    T = c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole) * 2 / (0.00831446 * (3 * S.getNumParticles() - S.getNumConstraints() - 3))
+    del c, integ; worst, wde = 0.0, 0.0
+    for st in res:
+        c2 = mm.Context(S, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed'}); c2.setPositions(st.getPositions())
+        st2 = c2.getState(getForces=True, getEnergy=True)
+        f1, f2 = arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer), arr(st2.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
+        worst = max(worst, float(np.sqrt(np.mean((f1 - f2) ** 2) / np.mean(f2 ** 2))))
+        wde = max(wde, abs((st.getPotentialEnergy() - st2.getPotentialEnergy()).value_in_unit(u.kilojoule_per_mole))); del c2
+    report('tune', worst < 1e-5 and wde < 0.05 and 285 < T < 315, f'list by timing, after 1500 and 21500 steps: forces {worst:.2e} rel RMS, energy {wde:.4f} kJ/mol from a fresh context, {T:.1f} K')
 
 if want('cmmotion'):
     # the System's CMMotionRemover (frequency 1): removed at each step's start, the centre of mass keeps only the one

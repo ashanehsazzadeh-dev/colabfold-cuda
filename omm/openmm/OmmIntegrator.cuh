@@ -7,6 +7,8 @@
 #include "openmm/MonteCarloBarostat.h"
 #include "openmm/internal/MonteCarloBarostatImpl.h"
 #include <map>
+#include <array>
+#include <chrono>
 #include "openmm/HarmonicBondForce.h"
 #include "openmm/HarmonicAngleForce.h"
 #include "openmm/PeriodicTorsionForce.h"
@@ -182,7 +184,7 @@ private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
-    int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true;
+    int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true;
     long long* ctxStep = nullptr; double4* mom = nullptr; double4* momBins = nullptr;
     // a MonteCarloBarostat (OpenMM's): its updateContextState counts its calls and moves the box on every baroFreq-th.
     // That step is taken directly (OpenMM's barostat and omm's force see the move as on any direct step); the steps
@@ -198,6 +200,44 @@ private:
     // or never - graphSteps 25 cost 5% of DHFR's NVT against 50; sortEnd: each force's count after the graph)
     std::map<long long, cudaGraphExec_t> graphs; std::map<long long, std::vector<int>> sortEnd; const void *gPos = nullptr, *gForce = nullptr; cudaStream_t gs = nullptr; ComputeQueue gq;   // (by length)
     void dropGraphs() { for (auto& [len, g] : graphs) CK(cudaGraphExecDestroy(g)); graphs.clear(); sortEnd.clear(); }
+    // the force's list by timing (omm-md's, md.cu, inside a run): where the pair kernel's cost (growing with the skins)
+    // and the rebuilds' (fewer with them) balance depends on the system, the step, the hydrogens' mass and the card, and
+    // the force's own choice is a table by size and step. With one omm force whose skins and overflow cap were left out
+    // and no barostat, the run's first graphs are timed under candidates - the table's skins and the eight around them
+    // (x0.8, x1.25), then the other overflow caps at the best, then once more around a best that moved - and the fastest
+    // kept. Every step taken is the run's own: a candidate changes the list, not the forces. Each candidate: two direct
+    // steps (the force rebuilds), a graph captured and one run untimed, then graphs for 0.05 s (two at least).
+    struct Tune {
+        int state = 0 /* 0 not begun, 1 timing, 2 done */, phase = 1 /* 1: the next graph untimed, 2: timed */, stage = 0, count = 0; size_t i = 0;
+        std::vector<std::array<double, 3>> cand; std::array<double, 3> base{}, bestC{}; double best = 1e30, t = 0;
+        std::chrono::steady_clock::time_point t0;
+    } tune;
+    void tuneRing(const std::array<double, 3>& c, bool withCentre) {
+        tune.cand.clear(); tune.i = 0;
+        if (withCentre) tune.cand.push_back(c);
+        for (double fa : {0.8, 1.0, 1.25}) for (double fb : {0.8, 1.0, 1.25}) if (fa != 1.0 || fb != 1.0) tune.cand.push_back({c[0] * fa, c[1] * fb, c[2]});
+    }
+    void tuneApply(const std::array<double, 3>& c) { shared->links[0]->setList(c[0], c[1], (int)c[2]); warm = 0; tune.count = 0; tune.t = 0; tune.phase = 1; }
+    void tuneAfterGraph(bool capturedNow, int len) {
+        CK(cudaStreamSynchronize(gs));
+        const auto now = std::chrono::steady_clock::now();
+        if (capturedNow || tune.phase == 1) { tune.phase = 2; tune.t0 = now; return; }
+        tune.t += std::chrono::duration<double>(now - tune.t0).count(); tune.t0 = now; tune.count++;
+        if (tune.count < 2 || tune.t < 0.05) return;
+        const double per = tune.t / (tune.count * (double)len);
+        if (per < tune.best) { tune.best = per; tune.bestC = tune.cand[tune.i]; }
+        if (++tune.i == tune.cand.size()) {
+            const bool moved = tune.bestC[0] != tune.base[0] || tune.bestC[1] != tune.base[1];
+            if (tune.stage == 0) { tune.stage = 1; tune.cand.clear(); tune.i = 0; for (int c : {0, 128, 1024, (int)omm::EXCAP}) if (c != (int)tune.bestC[2]) tune.cand.push_back({tune.bestC[0], tune.bestC[1], (double)c}); }
+            else if (tune.stage == 1 && moved) { tune.stage = 2; tuneRing(tune.bestC, false); }
+            else {
+                tune.state = 2; tuneApply(tune.bestC);
+                fprintf(stderr, "OmmLangevinMiddleIntegrator: list by timing: skins %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step\n", tune.bestC[0], tune.bestC[1], (int)tune.bestC[2], tune.best * 1e6);
+                return;
+            }
+        }
+        tuneApply(tune.cand[tune.i]);
+    }
     void setBoxConstants(const Vec3* b, cudaStream_t st) {   // (the step kernel's box: wrapd)
         double L[6] = {b[0][0], b[1][1], b[2][2], 1 / b[0][0], 1 / b[1][1], 1 / b[2][2]};
         CK(cudaMemcpyToSymbolAsync(omm::IC, L, sizeof L, offsetof(omm::IntegratorConsts, L), cudaMemcpyHostToDevice, st)); for (int k = 0; k < 3; k++) icBox[k] = b[k];
@@ -340,6 +380,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     if (integ.positionsChanged) warm = 0;
     if (integ.parametersChanged) { dropGraphs(); warm = 0; }   // (direct steps first: a force takes new values on a step it is called on)
     integ.positionsChanged = integ.parametersChanged = false;
+    tuneOn = integ.tuneList; if (tune.state == 1) tune.phase = 1;   // (a timing does not span two calls: the host's time between them)
     // (the noise's counter is the context's step count too: a checkpoint restores that, so a run loaded from one replays
     // the same noise - a counter of the integrator's own, from 0, drew a different stream: 0.11 nm apart in 200 steps)
     { const long long t = context.getStepCount(); CK(cudaMemcpyAsync(ctxStep, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyAsync(stepCount, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
@@ -355,7 +396,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         if (shared->generation != seenGeneration) { dropGraphs(); seenGeneration = shared->generation; }   // (a force joined, left or was built again)
         if (graphable && warm >= 2 && len > 0 && steps >= len) {
             long long key = len; for (OmmLink* l : shared->links) key = key * 64 + *l->sinceSort;
-            cudaGraphExec_t& graph = graphs[key];
+            cudaGraphExec_t& graph = graphs[key]; const bool capturedNow = !graph;
             if (!graph) {
                 // len steps, OpenMM's force evaluation with them, captured from OpenMM's stream; a force that synchronises or
                 // reads back on the host breaks the capture, and the steps are then taken one at a time from here on
@@ -378,6 +419,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 for (OmmLink* l : shared->links) sortEnd[key].push_back(*l->sinceSort);
             }
             CK(cudaGraphLaunch(graph, gs));
+            const bool tuning = tuneOn && tune.state < 2 && len == K && !baro && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable();
             { const std::vector<int>& e = sortEnd[key]; for (size_t i = 0; i < shared->links.size(); i++) *shared->links[i]->sinceSort = e[i]; }
             // (the barostat's calls for these steps: each only counts - the next that moves is this run's next step)
             if (baro) { bool invalid = false; for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len; }
@@ -389,6 +431,13 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             context.setTime(context.getTime() + len * dt); context.setStepCount(context.getStepCount() + len); steps -= len;
             cu.reorderAtoms(); if (cu.getAtomsWereReordered()) { relabel(st); warm = 0; }
             for (OmmLink* l : shared->links) *l->seenReorder = cu.getStepsSinceReorder() - 1;   // (as the run's last step would have left it: OmmForce.cu)
+            if (tuning) {
+                if (tune.state == 0) {
+                    int c; shared->links[0]->getList(tune.base[0], tune.base[1], c); tune.base[2] = c;
+                    tune.state = 1; tune.phase = 1; tune.bestC = tune.base; tuneRing(tune.base, true);
+                }
+                tuneAfterGraph(capturedNow, len);
+            }
             continue;
         } else {
             oneStep(context, integ, st, 0, false); ommAdvance<<<1, 1, 0, st>>>(stepCount, ctxStep, 1);
@@ -413,7 +462,7 @@ double IntegrateOmmLangevinMiddleKernel::kineticEnergy() {
 }
 
 // ---- the integrator
-OmmLangevinMiddleIntegrator::OmmLangevinMiddleIntegrator(double T, double gamma, double dt, int k) : temperature(T), friction(gamma), graphSteps(k) {
+OmmLangevinMiddleIntegrator::OmmLangevinMiddleIntegrator(double T, double gamma, double dt, int k, bool tune) : temperature(T), friction(gamma), graphSteps(k), tuneList(tune) {
     setStepSize(dt); setConstraintTolerance(1e-5);
 }
 void OmmLangevinMiddleIntegrator::initialize(ContextImpl& c) {
@@ -464,11 +513,11 @@ public:
         const OmmLangevinMiddleIntegrator& i = *static_cast<const OmmLangevinMiddleIntegrator*>(object);
         node.setIntProperty("version", 1).setDoubleProperty("stepSize", i.getStepSize()).setDoubleProperty("constraintTolerance", i.getConstraintTolerance())
             .setDoubleProperty("temperature", i.temperature).setDoubleProperty("friction", i.friction).setIntProperty("randomSeed", i.seed)
-            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
+            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
     }
     void* deserialize(const SerializationNode& node) const override {
         auto* i = new OmmLangevinMiddleIntegrator(node.getDoubleProperty("temperature"), node.getDoubleProperty("friction"),
-                                                  node.getDoubleProperty("stepSize"), node.getIntProperty("graphSteps", 50));
+                                                  node.getDoubleProperty("stepSize"), node.getIntProperty("graphSteps", 50), node.getIntProperty("tuneList", 1) != 0);
         i->setConstraintTolerance(node.getDoubleProperty("constraintTolerance", 1e-5)); i->seed = node.getIntProperty("randomSeed", 0);
         i->setIntegrationForceGroups(node.getIntProperty("integrationForceGroups", -1));
         return i;

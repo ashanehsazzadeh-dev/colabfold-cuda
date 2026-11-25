@@ -51,15 +51,17 @@ def updateParametersInContext(force, context):
     if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err)):
         raise openmm.OpenMMException(err.value.decode())
 
-def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5):
+def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True):
     """omm's LangevinMiddle integrator: OpenMM's scheme, its update fused into one kernel a constraint cluster (waters,
     X-H stars: HBonds) and runs of graph_steps steps - forces included - replayed as one CUDA graph when no force in the
     system needs the host every step (a barostat does: then a step at a time). temperature K, friction 1/ps, step ps
-    (plain floats or openmm.unit quantities)."""
+    (plain floats or openmm.unit quantities). tune_list: the force's pair-list settings (skin, skin_h, overflow), when
+    all three were left out, chosen by timing the run's first graphs - the steps are the run's own; the settings, and
+    with them the forces' last digits, can differ from run to run (False: the force's table by size and step)."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
     load()
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
            f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="{v(friction, 1/u.picosecond)!r}" '
-           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" integrationForceGroups="-1"/>')
+           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
