@@ -1277,3 +1277,17 @@ nm from OpenMM's VerletIntegrator after 100 steps (OpenMM's twice 7.8e-7). Its k
 velocities' (60529 against OpenMM's Verlet's 59788, which moves them half a step on by the forces): not matched.
 Not written: the older LangevinIntegrator's scheme (LangevinMiddle is its replacement) and NoseHoover (the chain needs
 the kinetic energy between the kick and the drift: the fused step in two passes).
+
+## omm_openmm.NoseHooverIntegrator (2026-11-25)
+
+OpenMM's NoseHooverIntegrator over omm's force: 673 ns/day on DHFR (stock 475). Its scheme is LangevinMiddle's with the
+chain's velocity scaling where the friction and noise are (its kernels read out of the library: noseHooverIntegrator's
+MiddlePart1-3, noseHooverChain.cc's propagateNoseHooverChain), and the chain needs the kinetic energy after the kick -
+so omm's step in two passes (ommIntegrate's phase: 1 the kick, the velocities' constraints and the kinetic energy into
+bins; ommChain, one thread, the chain as OpenMM's - the step and frequency through float as its kernel takes them -
+into a scale; 2 the drift, the scale, the drift, the constraints). 100 steps from one state: 6.5e-7 nm from OpenMM's
+(OpenMM's twice 5.7e-7 to 8.8e-7); 299 K after 20 ps. 1182 ns/day at first: the chain's thread was 31 us of a 147 us
+step - its beads read and written through device memory, and loops over a runtime length kept them out of registers.
+exp by its series under 0.03 (nothing by itself), the beads in locals (1206), the length a template argument (1337).
+Not native (constraints other than HBonds', single precision): an error, not OpenMM's kernel in its place. One chain
+over all atoms only; the chain's state is not in a State or a checkpoint.

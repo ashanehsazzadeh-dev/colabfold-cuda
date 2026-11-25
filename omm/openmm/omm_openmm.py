@@ -51,6 +51,20 @@ def updateParametersInContext(force, context):
     if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err)):
         raise openmm.OpenMMException(err.value.decode())
 
+def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_length=3, num_mts=3, num_yoshida_suzuki=7, graph_steps=50, constraint_tolerance=1e-5, tune_list=True):
+    """OpenMM's NoseHooverIntegrator (one chain over every atom, its leapfrog-middle scheme and chain arithmetic) under
+    omm's step kernel and graphs. temperature K, collision frequency 1/ps, step ps. What omm's step kernel does not take
+    (constraints other than HBonds', single precision) is an error here: openmm.NoseHooverIntegrator steps those. The
+    chain's state is not in a checkpoint or a State."""
+    import openmm.unit as u
+    v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
+    load()
+    xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
+           f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="0.0" randomSeed="0" graphSteps="{int(graph_steps)}" '
+           f'tuneList="{int(bool(tune_list))}" nhChain="{int(chain_length)}" nhMTS="{int(num_mts)}" nhYS="{int(num_yoshida_suzuki)}" '
+           f'nhFrequency="{v(collision_frequency, 1/u.picosecond)!r}" integrationForceGroups="-1"/>')
+    return openmm.XmlSerializer.deserialize(xml)
+
 def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True):
     """OpenMM's VerletIntegrator (leapfrog, no thermostat) under omm's step kernel and graphs: omm's LangevinMiddle
     integrator at zero friction, which is that scheme - the same positions as OpenMM's VerletIntegrator from the same

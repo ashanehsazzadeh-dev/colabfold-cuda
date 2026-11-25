@@ -77,6 +77,11 @@ integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps;
 for step (DHFR 1549 ns/day against 1242 with OpenMM's VerletIntegrator over omm's force, stock 698); its kinetic energy
 is the half-step velocities', ~1% from OpenMM's Verlet's.
 
+`omm_openmm.NoseHooverIntegrator(300, 1, 0.002)` (K, collision frequency 1/ps, ps; chain_length=3, num_mts=3,
+num_yoshida_suzuki=7) is OpenMM's NoseHooverIntegrator - one chain over every atom, its scheme and its chain's
+arithmetic - in the same kernel: the positions OpenMM's gives from the same state, step for step, at 1337 ns/day on DHFR
+against 671 with OpenMM's own over omm's force (stock 472). The chain's state is not kept in a checkpoint.
+
 `tune_list`: when the force's skin, skin_h and overflow were all left out (and there is no barostat), the run's first
 graphs are timed under a dozen or so list settings around the force's own choice and the fastest kept - a second or
 two of the run's own steps (a setting changes the list, not the forces), said once on stderr. The settings, and with

@@ -75,7 +75,11 @@ __global__ void ommAdvance(unsigned long long* step, long long* ctxStep, int by)
 // list bookkeeping (the force does its own) or its momentum removal (OpenMM's CMMotionRemover does that).
 template <typename P>
 __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* internal, P* posq, float4* corr, double4* velm,
-                             const long long* force, int padded, const double* invm, const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins) {
+                             const long long* force, int padded, const double* invm, const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins,
+                             int phase = 0, const double* scalePtr = nullptr, double* keBins = nullptr) {
+    // (phase, Nose-Hoover's two passes: 1 - the kick and the velocities' constraints alone, the velocities stored and
+    // their kinetic energy summed into keBins, which the chain turns into a scale; 2 - the rest of the step from those
+    // velocities, scaled by *scalePtr where the Langevin step has its friction and noise. 0: the whole Langevin step)
     const int u = blockIdx.x * blockDim.x + threadIdx.x;
     // the CMMotionRemover's removal, when this step is due one (ommMomentum summed the momentum): every atom with mass
     double3 vcm = make_double3(0, 0, 0);
@@ -112,16 +116,31 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
         if (corr) { x.x += cr[a].x; x.y += cr[a].y; x.z += cr[a].z; }
         x0[a] = x;
         double3 vv = make_double3(vm[a].x, vm[a].y, vm[a].z);
-        if (w[a] != 0) {
+        if (w[a] != 0 && phase != 2) {
             vv.x -= vcm.x; vv.y -= vcm.y; vv.z -= vcm.z;
             vv.x += omm::IC.dt * (fq[a][0] * scale) * w[a]; vv.y += omm::IC.dt * (fq[a][1] * scale) * w[a]; vv.z += omm::IC.dt * (fq[a][2] * scale) * w[a];
         }
         v0[a] = vv;
     }
+    if (phase != 2) {
     if (C.water) omm::velocityConstraints<true, 3>(x0, v0, w);
     else if (C.nc == 1) omm::velocityConstraints<false, 1>(x0, v0, w);
     else if (C.nc == 2) omm::velocityConstraints<false, 2>(x0, v0, w);
     else if (C.nc == 3) omm::velocityConstraints<false, 3>(x0, v0, w);
+    }
+    if (phase == 1) {
+        double e = 0;
+#pragma unroll
+        for (int a = 0; a < 4; a++) {
+            if (a >= C.na || !live) continue;
+            velm[k4[a]] = make_double4(v0[a].x, v0[a].y, v0[a].z, vm[a].w);
+            if (w[a] != 0) e += 0.5 * (v0[a].x * v0[a].x + v0[a].y * v0[a].y + v0[a].z * v0[a].z) / w[a];
+        }
+        for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(keBins + ((u >> 5) & (OMM_PBINS - 1)), e);
+        return;
+    }
+    const double oa = phase == 2 ? *scalePtr : omm::IC.a, ob2 = phase == 2 ? 0.0 : omm::IC.kT * (1 - omm::IC.a * omm::IC.a);
     const double hdt = 0.5 * omm::IC.dt;
 #pragma unroll
     for (int a = 0; a < 4; a++) {
@@ -130,8 +149,8 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
         if (w[a] != 0) {
             p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
             const double3 gn = omm::gauss3(omm::IC.seed, C.atom[a], st);
-            const double b = sqrt(omm::IC.kT * (1 - omm::IC.a * omm::IC.a) * w[a]);
-            vv.x = omm::IC.a * vv.x + b * gn.x; vv.y = omm::IC.a * vv.y + b * gn.y; vv.z = omm::IC.a * vv.z + b * gn.z;
+            const double b = sqrt(ob2 * w[a]);
+            vv.x = oa * vv.x + b * gn.x; vv.y = oa * vv.y + b * gn.y; vv.z = oa * vv.z + b * gn.z;
             p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
         }
         xp[a] = p; xu[a] = p; v0[a] = vv;
@@ -164,6 +183,62 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
         if ((threadIdx.x & 31) == 0) { double4* q = bins + ((u >> 5) & (OMM_PBINS - 1)); atomicAdd(&q->x, pm.x); atomicAdd(&q->y, pm.y); atomicAdd(&q->z, pm.z); atomicAdd(&q->w, pm.w); }
     }
 }
+// OpenMM's propagateNoseHooverChain (noseHooverChain.cc), one chain over every atom: the kinetic energy (keBins, summed
+// and zeroed here) into the chain's state and the velocities' scale for this step. Its arithmetic as OpenMM's, in
+// double: the time step and the frequency through float, as its kernel takes them.
+struct OmmChainConsts { int len, mts, nys, ndof; double w[7], kT; float dt, freq; };
+// (exp of the chain's small arguments - a weight's share of a step times a bead's velocity - by its series, exact to
+// double's rounding under 0.03: one thread runs the chain's ~300 exponentials between the step's two passes, and
+// through exp() that was most of Nose-Hoover's cost over the Langevin step)
+__device__ __forceinline__ double ommExpSmall(double x) {
+    if (fabs(x) > 0.03) return exp(x);
+    return 1 + x * (1 + x * (1.0 / 2) * (1 + x * (1.0 / 3) * (1 + x * (1.0 / 4) * (1 + x * (1.0 / 5) * (1 + x * (1.0 / 6) * (1 + x * (1.0 / 7) * (1 + x * (1.0 / 8))))))));
+}
+// (L, the chain's length, a template argument: with it known the beads stay in registers - 31 us to a few)
+template <int L>
+__global__ void ommChain(OmmChainConsts K, double* keBins, double* chain /* x, y a bead */, double* scaleOut) {
+    __shared__ double sh[OMM_PBINS / 32];
+    double e = keBins[threadIdx.x]; keBins[threadIdx.x] = 0;
+    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = e;
+    __syncthreads();
+    if (threadIdx.x) return;
+    double ke = 0; for (int k = 0; k < OMM_PBINS / 32; k++) ke += sh[k];
+    if (ke < 1e-8) return;
+    // (the beads in registers, the masses as reciprocals: through the device's memory a bead at a time this one thread
+    // took 31 us of a 147 us DHFR step)
+    double mass[L], im[L], frc[L], X[L], Y[L], scale = 1;
+#pragma unroll
+    for (int b = 0; b < L; b++) { mass[b] = K.kT / ((double)K.freq * (double)K.freq); X[b] = chain[2 * b]; Y[b] = chain[2 * b + 1]; }
+    mass[0] *= K.ndof;
+#pragma unroll
+    for (int b = 0; b < L; b++) im[b] = 1 / mass[b];
+    const double KE2 = 2.0 * ke, tm = (double)K.dt / K.mts;
+    frc[0] = (KE2 - K.ndof * K.kT) * im[0];
+#pragma unroll
+    for (int b = 0; b < L - 1; b++) frc[b + 1] = (mass[b] * Y[b] * Y[b] - K.kT) * im[b + 1];
+    for (int m = 0; m < K.mts; m++)
+        for (int y = 0; y < K.nys; y++) {
+            const double wdt = K.w[y] * tm;
+            Y[L - 1] += 0.5 * wdt * frc[L - 1];
+#pragma unroll
+            for (int b = L - 2; b >= 0; b--) { const double aa = ommExpSmall(-0.25 * wdt * Y[b + 1]); Y[b] = aa * (Y[b] * aa + 0.5 * wdt * frc[b]); }
+            scale *= ommExpSmall(-wdt * Y[0]);
+        #pragma unroll
+    for (int b = 0; b < L; b++) X[b] += Y[b] * wdt;
+            frc[0] = (scale * scale * KE2 - K.ndof * K.kT) * im[0];
+        #pragma unroll
+    for (int b = 0; b < L - 1; b++) {
+                const double aa = ommExpSmall(-0.25 * wdt * Y[b + 1]);
+                Y[b] = aa * (aa * Y[b] + 0.5 * wdt * frc[b]);
+                frc[b + 1] = (mass[b] * Y[b] * Y[b] - K.kT) * im[b + 1];
+            }
+            Y[L - 1] += 0.5 * wdt * frc[L - 1];
+        }
+#pragma unroll
+    for (int b = 0; b < L; b++) { chain[2 * b] = X[b]; chain[2 * b + 1] = Y[b]; }
+    *scaleOut = scale;
+}
 // the kinetic energy from the half-step velocities (as OpenMM reports its LangevinMiddleIntegrator's)
 __global__ void ommKinetic(int n, const double4* velm, double* ke) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -178,7 +253,7 @@ class IntegrateOmmLangevinMiddleKernel : public KernelImpl {
 public:
     static std::string Name() { return "IntegrateOmmLangevinMiddle"; }
     IntegrateOmmLangevinMiddleKernel(std::string name, const Platform& platform, CudaContext& cu) : KernelImpl(name, platform), cu(cu) {}
-    ~IntegrateOmmLangevinMiddleKernel() { for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); }
+    ~IntegrateOmmLangevinMiddleKernel() { for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); for (void* p : {(void*)nhState, (void*)keBins}) if (p) cudaFree(p); }
     void initialize(const System& system, const OmmLangevinMiddleIntegrator& integ);
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
@@ -187,7 +262,8 @@ private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
-    int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false;
+    int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false, nh = false;
+    OmmChainConsts nhK{}; double* nhState = nullptr /* the chain's beads (x, y each: 16 doubles), then the scale */; double* keBins = nullptr;
     long long* ctxStep = nullptr; double4* mom = nullptr; double4* momBins = nullptr;
     // a MonteCarloBarostat (OpenMM's): its updateContextState counts its calls and moves the box on every baroFreq-th.
     // That step is taken directly (OpenMM's barostat and omm's force see the move as on any direct step); the steps
@@ -260,6 +336,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         throw OmmNotNative("single precision (omm's step keeps positions and velocities in double: mixed or double precision)");
     n = system.getNumParticles(); K = integ.getGraphSteps();
     for (int i = 0; i < n && !vsites; i++) vsites = system.isVirtualSite(i);
+    nh = integ.nhChain > 0;
     if (K < 1) throw OpenMMException("OmmLangevinMiddleIntegrator: graphSteps must be at least 1");
     std::vector<double> mass(n), wv(n);
     for (int i = 0; i < n; i++) { mass[i] = system.getParticleMass(i); wv[i] = mass[i] == 0 ? 0 : 1 / mass[i]; }
@@ -352,6 +429,22 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         graphable = false;
     }
     icBox[0] = seenBox[0] = a; icBox[1] = seenBox[1] = b; icBox[2] = seenBox[2] = c;
+    if (nh) {
+        if (integ.nhChain > 8) throw OpenMMException("OmmNoseHooverIntegrator: a chain of at most 8 beads");
+        static const double W1[] = {1.0}, W3[] = {0.828981543588751, -0.657963087177502, 0.828981543588751},
+            W5[] = {0.2967324292201065, 0.2967324292201065, -0.186929716880426, 0.2967324292201065, 0.2967324292201065},
+            W7[] = {0.78451361047756, 0.235573213359357, -1.17767998417887, 1.31518632068391, -1.17767998417887, 0.235573213359357, 0.78451361047756};
+        const double* W = integ.nhYS == 1 ? W1 : integ.nhYS == 3 ? W3 : integ.nhYS == 5 ? W5 : integ.nhYS == 7 ? W7 : nullptr;
+        if (!W) throw OpenMMException("OmmNoseHooverIntegrator: the number of Yoshida-Suzuki weights must be 1, 3, 5 or 7");
+        if (integ.nhMTS < 1) throw OpenMMException("OmmNoseHooverIntegrator: at least one multiple time step");
+        // (OpenMM's count: three a particle with mass, less the constraints, less three with a CMMotionRemover)
+        int massive = 0; for (int i = 0; i < n; i++) massive += system.getParticleMass(i) > 0;
+        nhK.len = integ.nhChain; nhK.mts = integ.nhMTS; nhK.nys = integ.nhYS; nhK.ndof = 3 * massive - system.getNumConstraints() - (cmFreq ? 3 : 0);
+        for (int k = 0; k < integ.nhYS; k++) nhK.w[k] = W[k];
+        nhK.kT = kB * integ.getTemperature(); nhK.dt = (float)dt; nhK.freq = (float)integ.nhFrequency;
+        CK(cudaMalloc(&nhState, 17 * 8)); CK(cudaMemset(nhState, 0, 17 * 8)); { const double one = 1; CK(cudaMemcpy(nhState + 16, &one, 8, cudaMemcpyHostToDevice)); }
+        CK(cudaMalloc(&keBins, OMM_PBINS * 8)); CK(cudaMemset(keBins, 0, OMM_PBINS * 8));
+    }
     cu.popAsCurrent();
 }
 
@@ -372,10 +465,19 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     for (OmmLink* l : shared->links) if (l->pending) { CK(cudaStreamWaitEvent(st, l->done, 0)); l->pending = false; }   // (omm's forces, beside OpenMM's: OmmForce.cu)
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
-    if (cu.getUseDoublePrecision())
-        ommIntegrate<double4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, captured ? cmFreq : 0, captured && cmFreq ? momBins : nullptr);
-    else
-        ommIntegrate<float4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, captured ? cmFreq : 0, captured && cmFreq ? momBins : nullptr);
+    // (Nose-Hoover: the kick, the chain from its kinetic energy, the rest of the step - phases 1 and 2)
+    for (int phase = nh ? 1 : 0; phase <= (nh ? 2 : 0); phase++) {
+        const int cmf = captured && phase != 2 ? cmFreq : 0; double4* bins = captured && cmFreq && phase != 1 ? momBins : nullptr;
+        if (cu.getUseDoublePrecision())
+            ommIntegrate<double4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
+        else
+            ommIntegrate<float4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
+        if (phase == 1) switch (nhK.len) {
+#define OMM_CHAIN(L) case L: ommChain<L><<<1, OMM_PBINS, 0, st>>>(nhK, keBins, nhState, nhState + 16); break;
+            OMM_CHAIN(1) OMM_CHAIN(2) OMM_CHAIN(3) OMM_CHAIN(4) OMM_CHAIN(5) OMM_CHAIN(6) OMM_CHAIN(7) OMM_CHAIN(8)
+#undef OMM_CHAIN
+        }
+    }
     cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
     if (!captured) shared->evalsSinceStep = 0;
 }
@@ -501,6 +603,7 @@ void OmmLangevinMiddleIntegrator::initialize(ContextImpl& c) {
         kernel.getAs<IntegrateOmmLangevinMiddleKernel>().initialize(c.getSystem(), *this);
     } catch (OmmNotNative& e) { why = e.what(); kernel = Kernel(); }
     if (why.empty()) return;
+    if (nhChain > 0) throw OpenMMException("omm's NoseHooverIntegrator: " + why + " - openmm.NoseHooverIntegrator steps such a context");
     // OpenMM's LangevinMiddleIntegrator, the same scheme and settings, stepping this context in its stead (step below:
     // OpenMM's own step loop), omm's forces evaluated as under any of OpenMM's integrators
     fprintf(stderr, "OmmLangevinMiddleIntegrator: %s: OpenMM's LangevinMiddleIntegrator kernel steps this context\n", why.c_str());
@@ -540,12 +643,13 @@ public:
         const OmmLangevinMiddleIntegrator& i = *static_cast<const OmmLangevinMiddleIntegrator*>(object);
         node.setIntProperty("version", 1).setDoubleProperty("stepSize", i.getStepSize()).setDoubleProperty("constraintTolerance", i.getConstraintTolerance())
             .setDoubleProperty("temperature", i.temperature).setDoubleProperty("friction", i.friction).setIntProperty("randomSeed", i.seed)
-            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
+            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("nhChain", i.nhChain).setIntProperty("nhMTS", i.nhMTS).setIntProperty("nhYS", i.nhYS).setDoubleProperty("nhFrequency", i.nhFrequency).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
     }
     void* deserialize(const SerializationNode& node) const override {
         auto* i = new OmmLangevinMiddleIntegrator(node.getDoubleProperty("temperature"), node.getDoubleProperty("friction"),
                                                   node.getDoubleProperty("stepSize"), node.getIntProperty("graphSteps", 50), node.getIntProperty("tuneList", 1) != 0);
         i->setConstraintTolerance(node.getDoubleProperty("constraintTolerance", 1e-5)); i->seed = node.getIntProperty("randomSeed", 0);
+        i->nhChain = node.getIntProperty("nhChain", 0); i->nhMTS = node.getIntProperty("nhMTS", 3); i->nhYS = node.getIntProperty("nhYS", 7); i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
         i->setIntegrationForceGroups(node.getIntProperty("integrationForceGroups", -1));
         return i;
     }

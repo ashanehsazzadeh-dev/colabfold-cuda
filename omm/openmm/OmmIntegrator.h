@@ -28,6 +28,9 @@ public:
     double getVelocityTimeOffset() const override { return getStepSize() / 2; }
     double temperature, friction; int seed = 0, graphSteps = 50;
     bool tuneList = true;   // the force's list settings chosen by timing the run's first graphs (when they were left out)
+    // nhChain > 0: OpenMM's NoseHooverIntegrator's scheme in place of the Langevin thermostat - the same leapfrog-middle
+    // step with the chain's velocity scaling where the friction and noise are (temperature: the bath's; friction unused)
+    int nhChain = 0, nhMTS = 3, nhYS = 7; double nhFrequency = 1.0;
     // what changed in the context since the last step() (set by OpenMM through stateChanged, read by the kernel)
     mutable bool positionsChanged = false, parametersChanged = false;
     void stateChanged(OpenMM::State::DataType changed) override {

@@ -109,6 +109,19 @@ if want('verlet'):
     # (the kinetic energy is not the same number: omm's is the half-step velocities' as stored, OpenMM's Verlet's those moved half a step on by the forces)
     report('verlet', d < 20 * max(ctl, 1e-7) and abs(keo - ke1) < 0.03 * abs(ke1), f"omm's VerletIntegrator against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}), kinetic {keo:.0f} (half-step velocities) against {ke1:.0f}")
 
+if want('nosehoover'):
+    # omm_openmm.NoseHooverIntegrator against OpenMM's NoseHooverIntegrator (omm's force under both) from one state: the
+    # scheme is deterministic, so the positions after 100 steps are the same to the forces' rounding (the control:
+    # OpenMM's twice); then 20 ps, the temperature held
+    def run(mk, steps):
+        integ = mk(); c = mm.Context(S, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+        integ.step(steps); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); ke = c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole); del c, integ; return x, ke
+    ours = lambda: omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False)
+    xo, _ = run(ours, 100); x1, _ = run(lambda: mm.NoseHooverIntegrator(300, 10, 0.002), 100); x2, _ = run(lambda: mm.NoseHooverIntegrator(300, 10, 0.002), 100)
+    d, ctl = rms(xo, x1), rms(x1, x2)
+    _, ke = run(ours, 10000); T = ke * 2 / (0.00831446 * (3 * S.getNumParticles() - S.getNumConstraints() - 3))
+    report('nosehoover', d < 20 * max(ctl, 1e-7) and 295 < T < 305, f"omm's NoseHooverIntegrator against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}); after 20 ps {T:.1f} K")
+
 if want('blown'):
     # an unstable run stops with a message, as stock OpenMM's does (NaN), never on a CUDA error that ends the process:
     # a water thrown at 200 nm/ps (0.4 nm a step), under omm's integrator and under OpenMM's
