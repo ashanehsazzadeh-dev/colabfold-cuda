@@ -1300,16 +1300,16 @@ ns/day, LangevinMiddle, mixed precision, tolerance 1e-5, against OpenMM's integr
 
 | | omm | OpenMM's integrator |
 |---|---:|---:|
-| DHFR AllBonds | 633 | 371 |
-| DHFR HAngles | 548 | 338 |
-| DHFR AllBonds, 4 fs, hydrogens 1.5 amu | 970 | 711 |
-| DHFR HAngles, 4 fs, hydrogens 1.5 amu | 784 | 591 |
-| DHFR AllBonds, double precision | 372 | 280 |
-| DHFR HAngles, Monte Carlo barostat | 485 | 312 |
-| DHFR AllBonds, tolerance 1e-7 / 1e-9 | 411 / 299 | 296 / 234 |
-| JAC AllBonds | 522 | 360 |
-| ApoA1 AllBonds / HAngles (162 components) | 296 / 274 | 214 / 186 |
-| Cellulose AllBonds (108 components) | 123 | 78 |
+| DHFR AllBonds | 649 | 371 |
+| DHFR HAngles | 597 | 343 |
+| DHFR AllBonds, 4 fs, hydrogens 1.5 amu | 1035 | 697 |
+| DHFR HAngles, 4 fs, hydrogens 1.5 amu | 892 | 583 |
+| DHFR AllBonds, double precision | 384 | 278 |
+| DHFR HAngles, Monte Carlo barostat | 531 | 314 |
+| DHFR AllBonds, tolerance 1e-7 / 1e-9 | 434 / 378 | 297 / 239 |
+| JAC AllBonds | 550 | 361 |
+| ApoA1 AllBonds / HAngles (162 components) | 307 / 282 | 217 / 185 |
+| Cellulose AllBonds (108 components) | 123 | 77 |
 
 Right: Verlet over 100 steps is OpenMM's to rounding on each (6-9e-7 nm, OpenMM against itself 5-7e-7), the worst
 constraint within the tolerance, 296-305 K; test_integrator.py's `constraints` (AllBonds, HAngles, stars made rigid, a
@@ -1340,10 +1340,27 @@ How it got there, each measured (DHFR AllBonds, us a step in the kernel):
   and start again from zero - 1e-8 converged only some of the time without (a float's own rounding of a correction),
   and converges to 1e-10 with.
 
+The passes, counted (DHFR AllBonds; the worst constraint's log10 after each, averaged):
+- with the force field's angles: velocities -1.27, -2.86, -3.63, -4.23, -4.67, -5.09 - the first pass 0.03, the
+  later ones 0.17 rising to 0.38. Dropping fewer of K's elements changed nothing (0.005, 0.001: the same numbers,
+  wider rows). The constraints still over half the worst at the fifth: the five histidines' ring bonds, every time.
+  A five-ring's angles are not its force field's equilibrium ones (120 degrees each there, 105-110 in the ring), so K
+  was wrong exactly there.
+- K built at the first step, with the structure's own angle wherever it is more than 0.12 in its cosine from the
+  reference (596 of 9,122 couplings): velocities 5.2 passes to 4.5, positions 4.5 to 3.0 (-3.85, -4.77, -5.46), and
+  HAngles more. Every angle from the structure is worse than none (its thermal motion: HAngles 10 velocity passes),
+  0.06 worse on HAngles, 0.2 a little worse.
+- a little of the pass before added to each pass (0.012: the second-order iteration for K M within 0.22 of the
+  identity): another third of a velocity pass, 2.7% of a step. 0.02 and 0.03: no gain. A step of 1.1 or 0.9 times
+  K r: worse.
+- the velocities started from the last step's solution: the first residual -2.14 for -1.27, a pass less, 3% - and not
+  taken: it is state a checkpoint does not carry, so a run continued and the same run restarted would differ at the
+  tolerance, not at rounding. Extrapolated from two steps: no better.
+What is left is the angles' thermal motion about K's (0.2 a pass), which no K built once can know.
+
 Limits. A component's corrections must fit one block's shared memory (12 bytes an atom, 16 a constraint: ~5,800 atoms
 under AllBonds on sm_80's 163 KB, ~5,000 under HAngles): a larger one - a protein past ~370 residues in one chain -
-is OmmNotNative, OpenMM's kernel stepping the context as before. NoseHoover with such components raises. Not tried:
-fewer passes (Chebyshev or conjugate gradients around K: ~3.5 for 5), the atoms in and out as kernels over every SM
+is OmmNotNative, OpenMM's kernel stepping the context as before. NoseHoover with such components raises. Not tried: the atoms in and out as kernels over every SM
 (~15 us of 270), half-floats in shared memory (a component of ~8,000 atoms).
 
 Not ours to speed up: OpenMM builds its own CCMA matrix when the Context is made, whatever integrator steps it - 49 s

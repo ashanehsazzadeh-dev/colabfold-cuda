@@ -102,17 +102,17 @@ step. Mixed or double precision; seed 0 is a fresh seed, as OpenMM's.
 
 Constraints: waters (SETTLE) and X-H stars (SHAKE) in the unit kernel; anything else - AllBonds' chains, HAngles'
 triangles - a block a connected component, its constraints solved inside the kernel (CCMA's approximate inverse,
-computed once on the host; every pass and its convergence test on the GPU, where OpenMM's reads back each iteration).
+computed once on the host, at the first step - from the structure's angles where a ring's are not the force field's; every pass and its convergence test on the GPU, where OpenMM's reads back each iteration).
 OpenMM's positions step for step under Verlet, the constraints to the tolerance (down to 1e-10), and on DHFR
 
 | ns/day, LangevinMiddle | omm's integrator | OpenMM's, over omm's force |
 |---|---:|---:|
-| AllBonds, 2 fs | 633 | 371 |
-| HAngles, 2 fs | 548 | 338 |
-| AllBonds, 4 fs, hydrogens 1.5 amu | 970 | 711 |
-| HAngles, 4 fs, hydrogens 1.5 amu | 784 | 591 |
+| AllBonds, 2 fs | 649 | 371 |
+| HAngles, 2 fs | 597 | 343 |
+| AllBonds, 4 fs, hydrogens 1.5 amu | 1035 | 697 |
+| HAngles, 4 fs, hydrogens 1.5 amu | 892 | 583 |
 
-(ApoA1 AllBonds 296 against 214, Cellulose AllBonds 123 against 78.) A component must fit one block's shared memory -
+(ApoA1 AllBonds 307 against 217, Cellulose AllBonds 123 against 77.) A component must fit one block's shared memory -
 about 5,800 atoms under AllBonds, 5,000 under HAngles, on an A100: a single chain past ~370 residues does not. (The
 seconds a Context with HAngles takes to make are OpenMM's own constraint setup, with any integrator.)
 

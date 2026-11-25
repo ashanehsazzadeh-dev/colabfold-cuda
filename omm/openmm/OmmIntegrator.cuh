@@ -270,7 +270,7 @@ struct OmmBig {
     const int *aOff, *cOff /* a component's first atom and constraint (multiples of 32), */, *aCnt, *cCnt /* and their numbers */, *atom, *aiOff, *aiDeg /* a group of 32 atoms (shared order): its constraints' start, their number */, *aInc /* constraint << 1 | end */, *kOff, *kLen /* a group of 32 constraints */;
     const unsigned *kE;   // place | value << 16 (in kScale)
     const unsigned short *cA, *cB, *perm; const float *cS, *cInvD, *aWf /* shared order */; const double *cD, *aW;
-    float* cBv; double *cRV, *cDU;   // the step's, a constraint: its direction (3 arrays), B.(v_a - v_b) before the corrections, x_a - x_b before them (3 arrays)
+    float *cBv, *cPrev; double *cRV, *cDU;   // the step's, a constraint: its direction (3 arrays), its last pass's solution, B.(v_a - v_b) before the corrections, x_a - x_b before them (3 arrays)
     size_t NC; double *X, *V;   // 3 an atom
     int* flag; int maxIt; float tol;
 };
@@ -319,8 +319,11 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     }
     __syncthreads();
     zero();
-    // the residuals r in: each constraint's correction S (K r) B, then each atom moved by its constraints'
-    auto pass = [&]() {
+    // the residuals r in: each constraint's correction S (K r) B, then each atom moved by its constraints'. After a
+    // solve's first pass, a little of the pass before is added (a second-order iteration: for K M within 0.22 of the
+    // identity, as the later passes' factor says it is, 0.012 - measured: 0.012 a third of a pass less for the
+    // velocities and a sixth for the positions, 0.02 and 0.03 no better than none, a longer or shorter step worse)
+    auto pass = [&](bool first) {
         for (int c = t; c < nc; c += OMM_BIGT) {
             const int g = (c0 + c) >> 5, len = G.kLen[g]; const unsigned* E = G.kE + (size_t)G.kOff[g] + lane;
             float sol = 0;
@@ -331,7 +334,8 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
 #pragma unroll
                 for (int k = 0; k < 4; k++) sol += (float)((int)e[k] >> 16) * r[e[k] & 0xffffu];
             }
-            sol *= G.kScale * cS[c];
+            sol *= G.kScale; if (!first) sol += 0.012f * G.cPrev[c0 + c];
+            G.cPrev[c0 + c] = sol; sol *= cS[c];
             f[3 * c] = sol * bx[c]; f[3 * c + 1] = sol * by[c]; f[3 * c + 2] = sol * bz[c];
         }
         __syncthreads();
@@ -371,7 +375,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
             __syncthreads();
             zero(); it--; continue;
         }
-        pass();
+        pass(it == 0);
     }
     rebased = false;
     // the velocities corrected; half a drift, the thermostat, half a drift
@@ -417,7 +421,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
             __syncthreads();
             zero(); continue;
         }
-        pass();
+        pass(it == 0);
     }
     if (failed && t == 0) *G.flag = 1;
     // out: the velocities corrected by what the constraints moved, the positions, the momentum for the next removal
@@ -461,7 +465,7 @@ private:
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false, nh = false;
-    OmmBig big{}; size_t bigShared = 0; std::vector<void*> bigMem;   // (the constraint components past a water or a star: ommBigStep)
+    OmmBig big{}; size_t bigShared = 0; std::vector<void*> bigMem; std::function<void(const std::vector<Vec3>&)> bigBuild;   // (the constraint components past a water or a star: ommBigStep)
     void checkBig() { if (!big.ncomp) return; int f = 0; CK(cudaMemcpy(&f, big.flag, 4, cudaMemcpyDeviceToHost)); if (f) { int z = 0; CK(cudaMemcpy(big.flag, &z, 4, cudaMemcpyHostToDevice)); throw OpenMMException("OmmLangevinMiddleIntegrator: the constraints did not converge (to the constraint tolerance, in 60 passes): the time step, or a structure far from its constraints"); } }
     OmmChainConsts nhK{}; double* nhState = nullptr /* the chain's beads (x, y each: 16 doubles), then the scale */; double* keBins = nullptr;
     long long* ctxStep = nullptr; double4* mom = nullptr; double4* momBins = nullptr;
@@ -639,13 +643,26 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               }
           }
           acStart.push_back(acIdx.size());
+          { int maxA = 0, maxC = 0;   // (a component's corrections in one block's shared memory: said now, not at the first step)
+            for (int m = 0; m < ncomp; m++) { maxA = std::max(maxA, aOff[m + 1] - aOff[m]); maxC = std::max(maxC, cOff[m + 1] - cOff[m]); }
+            size_t sh = std::max((3 * (size_t)maxA + 4 * (size_t)maxC + 3) * 4, 24 * (size_t)maxA); int dev = 0, optin = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+            if (maxA > 65535 || maxC > 65535 || sh + 1032 > (size_t)optin) throw OmmNotNative("a constraint component of " + std::to_string(maxA) + " atoms and " + std::to_string(maxC) + " constraints (omm's step keeps a component's corrections in one block's shared memory: " + std::to_string(sh >> 10) + " KB of this card's " + std::to_string(optin >> 10) + ")"); }
+          // (the rest at the first step: K takes the structure's angles where they are not the force field's)
+          const System* sysp = &system; const double tolC = integ.getConstraintTolerance();
+          bigBuild = [=](const std::vector<Vec3>& pos) mutable {
           const size_t NA = atom.size(), NC = ca.size();
           // K: the inverse of the coupling matrix at the reference angles - where two constraints share an atom, the
-          // angle a third constraint between their other atoms fixes, else the HarmonicAngleForce term's, else (none
-          // known) no coupling: OpenMM's CCMA makes the same choices. M_cj = delta + w_shared S_c S_j cos(angle).
+          // angle a third constraint between their other atoms fixes, else the HarmonicAngleForce term's (OpenMM's CCMA
+          // makes those choices) - unless the structure's own angle, at the first step, is more than 0.12 in its cosine
+          // from that, and then the structure's: a ring's angles are not its force field's equilibrium ones (a
+          // histidine's five: 120 degrees each by the force field, 105-110 in the ring), and with those K was wrong
+          // exactly there - the rings' constraints were the last to converge, 0.37 a pass where the rest were 0.2
+          // (DHFR: 4.5 position passes a step to 3, 5.2 velocity passes to 4.5). Under 0.12 the difference is the
+          // structure's thermal motion, and the force field's angle is the better mean (every angle from the structure:
+          // HAngles 10 velocity passes for 6). M_cj = delta + w_shared S_c S_j cos(angle).
           std::map<std::pair<int, int>, double> consLen; std::map<std::tuple<int, int, int>, double> angle0;
           for (int k = 0; k < nc; k++) consLen[{std::min(ci[k], cj[k]), std::max(ci[k], cj[k])}] = cd[k];
-          for (int f = 0; f < system.getNumForces(); f++) if (auto* ha = dynamic_cast<const HarmonicAngleForce*>(&system.getForce(f)))
+          for (int f = 0; f < sysp->getNumForces(); f++) if (auto* ha = dynamic_cast<const HarmonicAngleForce*>(&sysp->getForce(f)))
               for (int q = 0; q < ha->getNumAngles(); q++) { int p1, p2, p3; double th, kk; ha->getAngleParameters(q, p1, p2, p3, th, kk); angle0[{std::min(p1, p3), p2, std::max(p1, p3)}] = th; }
           std::vector<std::vector<std::pair<int, double>>> Kof(NC);
           const double kCut = 0.02;
@@ -659,6 +676,10 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                   auto t3 = consLen.find({std::min(a1, a2), std::max(a1, a2)});
                   if (t3 != consLen.end()) { cs = (len[g] * len[g] + len[j] * len[j] - t3->second * t3->second) / (2 * len[g] * len[j]); known = true; }
                   else { auto an = angle0.find({std::min(a1, a2), as, std::max(a1, a2)}); if (an != angle0.end()) { cs = std::cos(an->second); known = true; } }
+                  { double v1[3], v2[3], n1 = 0, n2 = 0, dt = 0;   // (the angle as the structure has it)
+                    for (int k = 0; k < 3; k++) { v1[k] = pos[a1][k] - pos[as][k]; v2[k] = pos[a2][k] - pos[as][k]; n1 += v1[k] * v1[k]; n2 += v2[k] * v2[k]; dt += v1[k] * v2[k]; }
+                    const double sc = n1 * n2 > 0 ? dt / std::sqrt(n1 * n2) : cs;
+                    if (std::isfinite(sc) && (!known || std::fabs(sc - cs) > 0.12)) { cs = sc; known = true; } }
                   if (known) M[c].push_back({j - cbase, wv[as] * S[g] * S[j] * cs});
               }
               // reverse Cuthill-McKee, a banded Cholesky factor, a column of the inverse a constraint
@@ -752,10 +773,11 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           big.cA = (unsigned short*)up(cA.data(), NCP * 2); big.cB = (unsigned short*)up(cB.data(), NCP * 2); big.perm = (unsigned short*)up(perm.data(), NAP * 2);
           big.cS = (float*)up(cS.data(), NCP * 4); big.cInvD = (float*)up(cInvD.data(), NCP * 4); big.aWf = (float*)up(aWf.data(), NAP * 4);
           big.cD = (double*)up(cDd.data(), NCP * 8); big.aW = (double*)up(aW.data(), NAP * 8);
-          big.cBv = (float*)work(3 * NCP * 4); big.cRV = (double*)work(NCP * 8); big.cDU = (double*)work(3 * NCP * 8); big.X = (double*)work(3 * NAP * 8); big.V = (double*)work(3 * NAP * 8);
-          big.flag = (int*)work(16); big.maxIt = 60; big.tol = (float)integ.getConstraintTolerance();
+          big.cBv = (float*)work(3 * NCP * 4); big.cPrev = (float*)work(NCP * 4); big.cRV = (double*)work(NCP * 8); big.cDU = (double*)work(3 * NCP * 8); big.X = (double*)work(3 * NAP * 8); big.V = (double*)work(3 * NAP * 8);
+          big.flag = (int*)work(16); big.maxIt = 60; big.tol = (float)tolC;
           if (cu.getUseDoublePrecision()) CK(cudaFuncSetAttribute(ommBigStep<double4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
           else CK(cudaFuncSetAttribute(ommBigStep<float4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
+          };
       } }
     for (int i = 0; i < n; i++) if (!inCl[i]) { omm::Cluster U{}; U.atom[0] = i; U.na = 1; hc.push_back(U); }
     nunits = hc.size();
@@ -868,6 +890,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();
     relabel(st);   // (positions set, or the atoms reordered, since the last call)
+    if (bigBuild) { std::vector<Vec3> p; context.getPositions(p); bigBuild(p); bigBuild = nullptr; }
     if (barostat && !baro) for (ForceImpl* fi : context.getForceImpls()) if (&fi->getOwner() == baroForce) baro = fi;
     if (barostat && !baro) throw OpenMMException("OmmLangevinMiddleIntegrator: the System's barostat has no ForceImpl in the context");
     // what a user changed since the last call (OpenMM tells the integrator: stateChanged): new positions - the first steps
