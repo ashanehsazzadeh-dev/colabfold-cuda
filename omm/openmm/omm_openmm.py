@@ -51,6 +51,13 @@ def updateParametersInContext(force, context):
     if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err)):
         raise openmm.OpenMMException(err.value.decode())
 
+def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True):
+    """OpenMM's VerletIntegrator (leapfrog, no thermostat) under omm's step kernel and graphs: omm's LangevinMiddle
+    integrator at zero friction, which is that scheme - the same positions as OpenMM's VerletIntegrator from the same
+    state to the forces' rounding (test_integrator.py's verlet). The kinetic energy it reports is the stored half-step
+    velocities' (as LangevinMiddle's), ~1% from OpenMM's VerletIntegrator's, which moves them half a step on first."""
+    return LangevinMiddleIntegrator(0, 0, step_size, graph_steps=graph_steps, constraint_tolerance=constraint_tolerance, tune_list=tune_list)
+
 def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True):
     """omm's LangevinMiddle integrator: OpenMM's scheme, its update fused into one kernel a constraint cluster (waters,
     X-H stars: HBonds) and runs of graph_steps steps - forces included - replayed as one CUDA graph when no force in the

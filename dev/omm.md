@@ -1267,3 +1267,12 @@ steps: forces against a fresh context 3.8e-7 and 3.3e-7, density 1021.0 and 1022
 The flexible barostat: density over 60 ps 1011.9 under omm's integrator, 1010.3 with OpenMM's, stock 1005.3 - all
 three still climbing from ~998 (stock's isotropic 1021.8), the barostat's own slow start; forces 1.8e-4 from a fresh
 context under either integrator, a fresh engine's own mesh for the box now triclinic (not looked into further).
+
+## omm_openmm.VerletIntegrator (2026-11-25)
+
+OpenMM's VerletIntegrator over omm's force ran at 1242 ns/day on DHFR where omm's own integrator does 1543. omm's
+LangevinMiddle at zero friction is the leapfrog scheme, so omm_openmm.VerletIntegrator is that: 1549, positions 8.2e-7
+nm from OpenMM's VerletIntegrator after 100 steps (OpenMM's twice 7.8e-7). Its kinetic energy is the half-step
+velocities' (60529 against OpenMM's Verlet's 59788, which moves them half a step on by the forces): not matched.
+Not written: the older LangevinIntegrator's scheme (LangevinMiddle is its replacement) and NoseHoover (the chain needs
+the kinetic energy between the kick and the drift: the fused step in two passes).

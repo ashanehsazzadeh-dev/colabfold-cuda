@@ -97,6 +97,18 @@ if want('forces'):
     de = (st.getPotentialEnergy() - st2.getPotentialEnergy()).value_in_unit(u.kilojoule_per_mole); del c2
     report('forces', r < 1e-5 and abs(de) < 0.05, f'after 500 steps: forces {r:.2e} rel RMS, energy {de:+.4f} kJ/mol from a fresh context')
 
+if want('verlet'):
+    # omm_openmm.VerletIntegrator against OpenMM's VerletIntegrator (omm's force under both) from one state, 100 steps;
+    # the control: OpenMM's VerletIntegrator twice
+    def run(mk, steps):
+        integ = mk(); c = mm.Context(S, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+        integ.step(steps); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); ke = c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole); del c, integ; return x, ke
+    xo, keo = run(lambda: omm_openmm.VerletIntegrator(0.002, tune_list=False), 100)
+    x1, ke1 = run(lambda: mm.VerletIntegrator(0.002), 100); x2, _ = run(lambda: mm.VerletIntegrator(0.002), 100)
+    d, ctl = rms(xo, x1), rms(x1, x2)
+    # (the kinetic energy is not the same number: omm's is the half-step velocities' as stored, OpenMM's Verlet's those moved half a step on by the forces)
+    report('verlet', d < 20 * max(ctl, 1e-7) and abs(keo - ke1) < 0.03 * abs(ke1), f"omm's VerletIntegrator against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}), kinetic {keo:.0f} (half-step velocities) against {ke1:.0f}")
+
 if want('blown'):
     # an unstable run stops with a message, as stock OpenMM's does (NaN), never on a CUDA error that ends the process:
     # a water thrown at 200 nm/ps (0.4 nm a step), under omm's integrator and under OpenMM's
