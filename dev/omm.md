@@ -1358,10 +1358,30 @@ The passes, counted (DHFR AllBonds; the worst constraint's log10 after each, ave
   tolerance, not at rounding. Extrapolated from two steps: no better.
 What is left is the angles' thermal motion about K's (0.2 a pass), which no K built once can know.
 
-Limits. A component's corrections must fit one block's shared memory (12 bytes an atom, 16 a constraint: ~5,800 atoms
-under AllBonds on sm_80's 163 KB, ~5,000 under HAngles): a larger one - a protein past ~370 residues in one chain -
-is OmmNotNative, OpenMM's kernel stepping the context as before. NoseHoover with such components raises. Not tried: the atoms in and out as kernels over every SM
-(~15 us of 270), half-floats in shared memory (a component of ~8,000 atoms).
+A component past a block (2026-11-26). A block's shared memory holds ~5,800 atoms under AllBonds (12 bytes an atom,
+16 a constraint, of sm_80's 163 KB): a chain past ~370 residues did not fit and went to OpenMM's kernel. Now it is
+ommGrid*: the same passes, each loop a kernel over every SM (a kernel's end the barrier), the vectors in device memory
+and kept a constraint - the multiplier and F = S lam B in double, an atom's correction gathered from its constraints'
+where it is wanted (so no float correction to fold back: it converges to 1e-13).
+- A graph has no branch: a solve is P residual-and-pass pairs, each returning at once when the solve is done. With
+  P = 24: DHFR AllBonds 310 ns/day (the block 547, OpenMM's 372 in that harness) - the kernels that only return are
+  1.35 us each and there were 82 a step, 110 us, against 88 for the 16 that work.
+- P what the solves need (6 for the velocities, 5 for the positions, more for a tolerance under 1e-5), then one
+  kernel, a block, that finishes a solve the pairs did not - pass after pass behind barriers, no count to run out
+  of; and P raised by two when that kernel ran in more than a tenth of a call's steps (the graphs captured again).
+  DHFR, 30,000 steps: AllBonds 638 (block 626), JAC 652 (604), tolerance 1e-7 528 (475), double 437 (411), HAngles
+  at 4 fs 918 (955).
+- Many components: Cellulose AllBonds 86 on the grid, 123 in blocks - blocks finish each when it is done, the grid's
+  components all take the passes the worst needs. So the default (constraint_kernel='auto') is a block where the
+  component fits one, the grid where not; 'block' and 'grid' ask for one.
+- STMV AllBonds: its RNA is one component of 30,327 atoms (and 60 capsid chains of 2,266). Verlet over 100 steps
+  2.4-2.6e-6 nm from OpenMM's (OpenMM twice 1.8-1.9e-6); 39 ns/day with everything on the grid, 48 with the capsid
+  chains in blocks and the RNA on the grid (the default), against 31 with OpenMM's integrator (HBonds: 58).
+- A test that was not one: ApoA1's 162 components joined into one by a constraint between each and the next - rods
+  nanometres long with no angle term. OpenMM's applyConstraints returns NaN on it and omm's diverges. (And the NaN
+  positions were an illegal address in the force's setup - a column index from one: now its message.)
+NoseHoover with such components still raises. Not tried: the atoms in and out of the block kernel as kernels over
+every SM (~15 us of 270); CUDA's conditional graph nodes (a while loop in the graph: no P, no tail; CUDA 12.4).
 
 Not ours to speed up: OpenMM builds its own CCMA matrix when the Context is made, whatever integrator steps it - 49 s
 on ApoA1 with HAngles (1.5 s with AllBonds), 13 s on Cellulose AllBonds, the same with its own integrator. And STMV

@@ -328,7 +328,8 @@ if want('not-native'):
 
 if want('constraints'):
     # constraint components past a water or an X-H star, under omm's own step (ommBigStep): AllBonds' chains, HAngles'
-    # triangles on them, and stars made rigid (H-H added). Verlet from one state against OpenMM's VerletIntegrator (its
+    # triangles on them (each as a block a component, the default where one fits, and as kernels over the grid, a
+    # component past a block's), and stars made rigid (H-H added). Verlet from one state against OpenMM's VerletIntegrator (its
     # control: OpenMM's twice), the worst constraint after it, a Langevin run's temperature and constraints; and a
     # tolerance the solver cannot reach ending with its message
     import openmm.app as app
@@ -336,7 +337,8 @@ if want('constraints'):
         s = systems.make(a.system, 0.9, 5e-4, None, None, cons)[0]
         i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)); s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i); return s
     SH, nadd = hangles()
-    for name, sy in (('AllBonds', general(app.AllBonds)), ('HAngles', general(app.HAngles)), (f'rigid stars (+{nadd})', SH)):
+    SA = general(app.AllBonds)
+    for name, sy, kern in (('AllBonds', SA, 'auto'), ('AllBonds grid', SA, 'grid'), ('HAngles', general(app.HAngles), 'auto'), ('HAngles grid', general(app.HAngles), 'grid'), (f'rigid stars (+{nadd})', SH, 'auto')):
         cons = [sy.getConstraintParameters(k) for k in range(sy.getNumConstraints())]; ci = np.array([c[0] for c in cons]); cj = np.array([c[1] for c in cons]); cd = np.array([c[2].value_in_unit(u.nanometer) for c in cons])
         worst = lambda x: float(np.max(np.abs(np.linalg.norm(x[ci] - x[cj], axis=1) - cd) / cd))
         c = mm.Context(sy, mm.LangevinMiddleIntegrator(300, 1, 0.002), CUDA, {'Precision': 'mixed'}); c.setPositions(POS); c.applyConstraints(1e-7); c.setVelocitiesToTemperature(300, 3); c.applyVelocityConstraints(1e-7)
@@ -344,16 +346,17 @@ if want('constraints'):
         def go(ig, steps, tol=1e-5):
             ig.setConstraintTolerance(tol); c = mm.Context(sy, ig, CUDA, {'Precision': 'mixed'}); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); ig.step(steps)
             e = c.getState(getPositions=True, getEnergy=True); x = arr(e.getPositions(asNumpy=True)); ke = e.getKineticEnergy().value_in_unit(u.kilojoule_per_mole); del c, ig; return x, ke
-        xo, _ = go(omm_openmm.VerletIntegrator(0.002, tune_list=False), 100); x1, _ = go(mm.VerletIntegrator(0.002), 100); x2, _ = go(mm.VerletIntegrator(0.002), 100)
-        xl, ke = go(omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=5, tune_list=False), 3000)
+        xo, _ = go(omm_openmm.VerletIntegrator(0.002, tune_list=False, constraint_kernel=kern), 100); x1, _ = go(mm.VerletIntegrator(0.002), 100); x2, _ = go(mm.VerletIntegrator(0.002), 100)
+        xl, ke = go(omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=5, tune_list=False, constraint_kernel=kern), 3000)
         T = 2 * ke / ((3 * sy.getNumParticles() - sy.getNumConstraints() - 3) * 0.00831446261815324)
         d, ctl = rms(xo, x1), rms(x1, x2)
-        report(f'constraints {name.split()[0]}', d < 5 * max(ctl, 1e-7) and worst(xo) < 2e-5 and worst(xl) < 2e-5 and 285 < T < 315,
+        report(f'constraints {name if "grid" in name else name.split()[0]}', d < 5 * max(ctl, 1e-7) and worst(xo) < 2e-5 and worst(xl) < 2e-5 and 285 < T < 315,
                f'{name}: Verlet 100 steps against OpenMM {d:.2e} nm (control {ctl:.2e}), worst constraint {worst(xo):.1e} (OpenMM {worst(x1):.1e}); Langevin 3000 steps {T:.1f} K, worst constraint {worst(xl):.1e}')
-        if name == 'AllBonds':
-            try: go(omm_openmm.VerletIntegrator(0.002, tune_list=False), 50, tol=1e-13); msg = 'no exception'
+        if name.startswith('AllBonds'):
+            tolX = 1e-17 if kern == 'grid' else 1e-13   # (the grid's corrections are in double: it converges to 1e-13)
+            try: go(omm_openmm.VerletIntegrator(0.002, tune_list=False, constraint_kernel=kern), 50, tol=tolX); msg = 'no exception'
             except mm.OpenMMException as e: msg = str(e)
-            report('constraints tolerance', 'did not converge' in msg, f'a tolerance of 1e-13: {msg[:110]}')
+            report(f'constraints tolerance {kern}', 'did not converge' in msg, f'a tolerance of {tolX:g}: {msg[:110]}')
 
 if want('reference'):
     # the force on the Reference platform (where OpenMM's minimizer goes when forces are too large for mixed precision):

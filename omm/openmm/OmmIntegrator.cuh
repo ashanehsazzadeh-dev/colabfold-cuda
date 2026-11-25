@@ -441,6 +441,141 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         if (lane == 0) { double4* q = bins + ((m * 8 + (t >> 5)) & (OMM_PBINS - 1)); atomicAdd(&q->x, pm.x); atomicAdd(&q->y, pm.y); atomicAdd(&q->z, pm.z); atomicAdd(&q->w, pm.w); }
     }
 }
+// ---- the same step for a component too large for a block's shared memory (a chain past ~370 residues under
+// AllBonds), or asked for: each loop of the block kernel a kernel of its own over every SM, a kernel's end the barrier.
+// The vectors are in device memory - gathers spread over a hundred SMs, not one - and kept a constraint, not an atom:
+// its multiplier lam (the passes' solutions summed) and F = S lam B, an atom's correction w sum(+-F) gathered where it
+// is wanted (in double: no float correction to fold back for a tight tolerance). A graph has no branch, so a solve is
+// P residual-and-pass pairs, each kernel returning at once when the solve is done (done: set by the pass kernel that
+// finds the worst residual within the tolerance; a kernel that only returns is 1.3 us - with 24 pairs a solve they were
+// 110 us a step, more than the passes), then ommGridTail for a solve that needs more. P is what the solves need: one
+// more than a typical step's, raised when the tail runs in more than a step in ten (execute).
+struct OmmGrid {
+    int NA, NC, D, P[2] /* a solve's residual-and-pass pairs in a graph (the velocities', the positions') */; float tol;
+    const int *atom, *aInc /* [q * NA + atom]: constraint << 1 | end, -1 past its last */, *cA, *cB, *nbOff, *nbLen, *nbJ /* a group of 32 constraints: the constraints at its two atoms */, *kOff, *kLen, *kJ;
+    const float *nbC /* +-w: x_a - x_b's correction is sum nbC F[nbJ] */, *kV, *cS, *cInvD; const double *cD, *aW;
+    double *X, *V /* 3 an atom */, *B /* 3 arrays */, *rv, *du /* 3 arrays */, *lam, *F /* 3 a constraint */; float *r, *prev;
+    int *worst /* [phase][pass]: the worst residual's bits */, *done /* [phase] */, *tail /* [phase]: the solves that ran past their pairs */, *flag;
+};
+constexpr int OMM_GRIDW = 64;
+__device__ __forceinline__ double3 ommGridU(const OmmGrid& G, int i) {
+    double x = 0, y = 0, z = 0;
+    for (int q = 0; q < G.D; q++) { const int e = G.aInc[(size_t)q * G.NA + i]; if (e < 0) continue; const int c = e >> 1; const double sg = (e & 1) ? 1.0 : -1.0; x += sg * G.F[3 * c]; y += sg * G.F[3 * c + 1]; z += sg * G.F[3 * c + 2]; }
+    const double w = G.aW[i]; return make_double3(w * x, w * y, w * z);
+}
+template <typename P>
+__global__ void ommGridIn(OmmGrid G, const int* internal, const P* posq, const float4* corr, const double4* velm, const long long* force, int padded, const double4* mom, const long long* ctxStep, int stepOffset, int cmFreq) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= G.NA) return;
+    double3 vcm = make_double3(0, 0, 0);
+    if (cmFreq) { const long long ts = *ctxStep + stepOffset; if (ts % cmFreq == 0) { const double4 mm = mom[(ts / cmFreq) & 1]; if (mm.w != 0) vcm = make_double3(mm.x / mm.w, mm.y / mm.w, mm.z / mm.w); } }
+    const double scale = 1.0 / 4294967296.0; const int k = internal[G.atom[i]]; const double w = G.aW[i]; const P p = posq[k]; const double4 v = velm[k];
+    double x = p.x, y = p.y, z = p.z; if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
+    double vx = v.x, vy = v.y, vz = v.z;
+    if (w != 0) { vx += omm::IC.dt * (force[k] * scale) * w - vcm.x; vy += omm::IC.dt * (force[k + padded] * scale) * w - vcm.y; vz += omm::IC.dt * (force[k + 2 * padded] * scale) * w - vcm.z; }
+    G.X[3 * i] = x; G.X[3 * i + 1] = y; G.X[3 * i + 2] = z; G.V[3 * i] = vx; G.V[3 * i + 1] = vy; G.V[3 * i + 2] = vz;
+}
+// phase 0: the directions and the velocities along them; 1: x_a - x_b after the drift. Both: the multipliers from zero
+__global__ void ommGridStart(OmmGrid G, int phase) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < OMM_GRIDW) G.worst[phase * OMM_GRIDW + c] = 0;
+    if (c == 0) G.done[phase] = 0;
+    if (c >= G.NC) return;
+    const int a = G.cA[c], b = G.cB[c]; const size_t N = G.NC;
+    const double dx = G.X[3 * a] - G.X[3 * b], dy = G.X[3 * a + 1] - G.X[3 * b + 1], dz = G.X[3 * a + 2] - G.X[3 * b + 2];
+    if (phase == 0) {
+        const double ir = rsqrt(dx * dx + dy * dy + dz * dz), ex = dx * ir, ey = dy * ir, ez = dz * ir;
+        G.B[c] = ex; G.B[N + c] = ey; G.B[2 * N + c] = ez;
+        G.rv[c] = ex * (G.V[3 * a] - G.V[3 * b]) + ey * (G.V[3 * a + 1] - G.V[3 * b + 1]) + ez * (G.V[3 * a + 2] - G.V[3 * b + 2]);
+    } else { G.du[c] = dx; G.du[N + c] = dy; G.du[2 * N + c] = dz; }
+    G.lam[c] = 0; G.F[3 * c] = G.F[3 * c + 1] = G.F[3 * c + 2] = 0;
+}
+__device__ __forceinline__ float ommGridResOf(const OmmGrid& G, int phase, int pass, int c) {   // the constraint's residual into r; its size against the tolerance
+    const int g = c >> 5, len = G.nbLen[g]; const size_t o = (size_t)G.nbOff[g] + (c & 31), N = G.NC;
+    double ux = 0, uy = 0, uz = 0;   // what the constraints so far moved x_a - x_b (v_a - v_b) by
+    for (int q = 0; q < len; q++) { const int j = G.nbJ[o + (size_t)q * 32]; const double cf = G.nbC[o + (size_t)q * 32]; ux += cf * G.F[3 * j]; uy += cf * G.F[3 * j + 1]; uz += cf * G.F[3 * j + 2]; }
+    const double S = G.cS[c];
+    if (phase == 0) { const double rv = G.rv[c] + G.B[c] * ux + G.B[N + c] * uy + G.B[2 * N + c] * uz; G.r[c] = (float)(S * rv); return (float)(fabs(rv) * omm::IC.dt) * G.cInvD[c]; }
+    const double d = G.cD[c], dx = G.du[c] + ux, dy = G.du[N + c] + uy, dz = G.du[2 * N + c] + uz;
+    if (pass == 0) { G.r[c] = (float)(S * (G.B[c] * dx + G.B[N + c] * dy + G.B[2 * N + c] * dz - d)); return 1.f; }
+    const double l2 = dx * dx + dy * dy + dz * dz, p2 = 2 * d * d - l2; G.r[c] = (float)(S * (d - (p2 > 0 ? sqrt(p2) : 0.0))); return (float)fabs(sqrt(l2) - d) * G.cInvD[c];
+}
+__device__ __forceinline__ void ommGridPassOf(const OmmGrid& G, int pass, int c) {   // the constraint's solution K r, into its multiplier and F
+    const int g = c >> 5, len = G.kLen[g]; const size_t o = (size_t)G.kOff[g] + (c & 31), N = G.NC;
+    float sol = 0;
+    for (int q = 0; q < len; q += 4) {
+        int j[4]; float v[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) { j[k] = G.kJ[o + (size_t)(q + k) * 32]; v[k] = G.kV[o + (size_t)(q + k) * 32]; }
+#pragma unroll
+        for (int k = 0; k < 4; k++) sol += v[k] * G.r[j[k]];
+    }
+    if (pass) sol += 0.012f * G.prev[c];   // (the second-order pass: ommBigStep's)
+    G.prev[c] = sol;
+    const double lam = G.lam[c] + sol, sl = G.cS[c] * lam; G.lam[c] = lam;
+    G.F[3 * c] = sl * G.B[c]; G.F[3 * c + 1] = sl * G.B[N + c]; G.F[3 * c + 2] = sl * G.B[2 * N + c];
+}
+__global__ void ommGridRes(OmmGrid G, int phase, int pass) {
+    if (G.done[phase]) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x; float worst = c < G.NC ? ommGridResOf(G, phase, pass, c) : 0.f;
+    for (int o = 16; o; o >>= 1) worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, o));
+    if ((threadIdx.x & 31) == 0 && worst > 0) atomicMax(G.worst + phase * OMM_GRIDW + pass, __float_as_int(worst));
+}
+__global__ void ommGridPass(OmmGrid G, int phase, int pass) {
+    if (G.done[phase]) return;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (__int_as_float(G.worst[phase * OMM_GRIDW + pass]) < G.tol) { if (c == 0) G.done[phase] = 1; return; }
+    if (c < G.NC) ommGridPassOf(G, pass, c);
+}
+// after a solve's P pairs: done, or (a harder step than the pairs were captured for) the rest of the solve in this one
+// block, pass after pass behind barriers - an SM's worth of gathers a pass, but no pass count a step can run out of
+__global__ void __launch_bounds__(1024) ommGridTail(OmmGrid G, int phase) {
+    __shared__ float shm[32];
+    const int t = threadIdx.x, P = G.P[phase]; const bool solved = G.done[phase] || __int_as_float(G.worst[phase * OMM_GRIDW + P]) < G.tol;
+    __syncthreads();
+    if (solved) { if (t == 0) G.done[phase] = 1; return; }
+    if (t == 0) G.tail[phase]++;
+    for (int pass = P;; pass++) {
+        for (int c = t; c < G.NC; c += 1024) ommGridPassOf(G, pass, c);
+        __syncthreads();
+        float worst = 0; for (int c = t; c < G.NC; c += 1024) worst = fmaxf(worst, ommGridResOf(G, phase, pass + 1, c));
+        for (int o = 16; o; o >>= 1) worst = fmaxf(worst, __shfl_xor_sync(0xffffffffu, worst, o));
+        if ((t & 31) == 0) shm[t >> 5] = worst;
+        __syncthreads(); worst = 0; for (int k = 0; k < 32; k++) worst = fmaxf(worst, shm[k]); __syncthreads();
+        if (worst < G.tol) { if (t == 0) G.done[phase] = 1; break; }
+        if (pass == P + 60) { if (t == 0) *G.flag = 1; break; }
+    }
+}
+__global__ void ommGridMid(OmmGrid G, const unsigned long long* stepPtr, int stepOffset) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= G.NA) return;
+    const unsigned long long st = *stepPtr + stepOffset + 1; const double hdt = 0.5 * omm::IC.dt, w = G.aW[i]; const double3 u = ommGridU(G, i);
+    double x = G.X[3 * i], y = G.X[3 * i + 1], z = G.X[3 * i + 2], vx = G.V[3 * i] + u.x, vy = G.V[3 * i + 1] + u.y, vz = G.V[3 * i + 2] + u.z;
+    if (w != 0) {
+        x += vx * hdt; y += vy * hdt; z += vz * hdt;
+        const double3 gn = omm::gauss3(omm::IC.seed, G.atom[i], st); const double b = sqrt(omm::IC.kT * (1 - omm::IC.a * omm::IC.a) * w);
+        vx = omm::IC.a * vx + b * gn.x; vy = omm::IC.a * vy + b * gn.y; vz = omm::IC.a * vz + b * gn.z;
+        x += vx * hdt; y += vy * hdt; z += vz * hdt;
+    }
+    G.X[3 * i] = x; G.X[3 * i + 1] = y; G.X[3 * i + 2] = z; G.V[3 * i] = vx; G.V[3 * i + 1] = vy; G.V[3 * i + 2] = vz;
+}
+template <typename P>
+__global__ void ommGridOut(OmmGrid G, const int* internal, P* posq, float4* corr, double4* velm, double4* bins) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; double4 pm = make_double4(0, 0, 0, 0);
+    if (i < G.NA) {
+        const int k = internal[G.atom[i]]; const double w = G.aW[i]; const double3 u = ommGridU(G, i);
+        const double x = G.X[3 * i] + u.x, y = G.X[3 * i + 1] + u.y, z = G.X[3 * i + 2] + u.z;
+        const double vx = G.V[3 * i] + u.x * omm::IC.inv_dt, vy = G.V[3 * i + 1] + u.y * omm::IC.inv_dt, vz = G.V[3 * i + 2] + u.z * omm::IC.inv_dt;
+        P p = posq[k];
+        if (corr) { const float fx = (float)x, fy = (float)y, fz = (float)z; p.x = fx; p.y = fy; p.z = fz; corr[k] = make_float4((float)(x - fx), (float)(y - fy), (float)(z - fz), 0.f); }
+        else { p.x = x; p.y = y; p.z = z; }
+        posq[k] = p; velm[k] = make_double4(vx, vy, vz, velm[k].w);
+        if (w != 0) { const double ms = 1 / w; pm.x = ms * vx; pm.y = ms * vy; pm.z = ms * vz; pm.w = ms; }
+    }
+    if (bins) {
+        for (int o = 16; o; o >>= 1) { pm.x += __shfl_xor_sync(0xffffffffu, pm.x, o); pm.y += __shfl_xor_sync(0xffffffffu, pm.y, o); pm.z += __shfl_xor_sync(0xffffffffu, pm.z, o); pm.w += __shfl_xor_sync(0xffffffffu, pm.w, o); }
+        if ((threadIdx.x & 31) == 0) { double4* q = bins + ((blockIdx.x * 8 + (threadIdx.x >> 5) + 3) & (OMM_PBINS - 1)); atomicAdd(&q->x, pm.x); atomicAdd(&q->y, pm.y); atomicAdd(&q->z, pm.z); atomicAdd(&q->w, pm.w); }
+    }
+}
 // the kinetic energy from the half-step velocities (as OpenMM reports its LangevinMiddleIntegrator's)
 __global__ void ommKinetic(int n, const double4* velm, double* ke) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -465,8 +600,8 @@ private:
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false, nh = false;
-    OmmBig big{}; size_t bigShared = 0; std::vector<void*> bigMem; std::function<void(const std::vector<Vec3>&)> bigBuild;   // (the constraint components past a water or a star: ommBigStep)
-    void checkBig() { if (!big.ncomp) return; int f = 0; CK(cudaMemcpy(&f, big.flag, 4, cudaMemcpyDeviceToHost)); if (f) { int z = 0; CK(cudaMemcpy(big.flag, &z, 4, cudaMemcpyHostToDevice)); throw OpenMMException("OmmLangevinMiddleIntegrator: the constraints did not converge (to the constraint tolerance, in 60 passes): the time step, or a structure far from its constraints"); } }
+    OmmBig big{}; size_t bigShared = 0; std::vector<void*> bigMem; std::function<void(const std::vector<Vec3>&)> bigBuild; OmmGrid grid{}; int gridTail[2] = {0, 0}, gridSteps = 0;   // (the constraint components past a water or a star: ommBigStep)
+    void checkBig() { int f = 0, g = 0; if (big.ncomp) CK(cudaMemcpy(&f, big.flag, 4, cudaMemcpyDeviceToHost)); if (grid.NC) CK(cudaMemcpy(&g, grid.flag, 4, cudaMemcpyDeviceToHost)); if (f || g) { int z = 0; if (f) CK(cudaMemcpy(big.flag, &z, 4, cudaMemcpyHostToDevice)); if (g) CK(cudaMemcpy(grid.flag, &z, 4, cudaMemcpyHostToDevice)); throw OpenMMException("OmmLangevinMiddleIntegrator: the constraints did not converge (to the constraint tolerance, in its passes): the time step, or a structure far from its constraints"); } }
     OmmChainConsts nhK{}; double* nhState = nullptr /* the chain's beads (x, y each: 16 doubles), then the scale */; double* keBins = nullptr;
     long long* ctxStep = nullptr; double4* mom = nullptr; double4* momBins = nullptr;
     // a MonteCarloBarostat (OpenMM's): its updateContextState counts its calls and moves the box on every baroFreq-th.
@@ -611,7 +746,23 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     std::vector<char> inCl(n, 0); for (auto& C : hc) for (int a = 0; a < C.na; a++) inCl[C.atom[a]] = 1;
     // the big components' arrays
     { std::vector<int> compOf(n, -1), order; int ncomp = 0;
-      for (int k = 0; k < nc; k++) { const int r = root(ci[k]); if (bigRoot[r] && compOf[r] < 0) compOf[r] = ncomp++; }
+      // the components that are a block each first (ommBigStep: those that fit one's shared memory, or all by
+      // constraint_kernel='block'), then the others (ommGrid*). A block where it fits: many components are many blocks
+      // side by side, each done when it is done (Cellulose's 108 chains: 123 ns/day in blocks, 86 on the grid, where
+      // every component takes the passes the worst needs); one component is about the same either way (DHFR: the grid
+      // 2-10% ahead in most settings, 4% behind at 4 fs)
+      int nb = 0;
+      { std::vector<int> cntA(n, 0), cntC(n, 0); int dev = 0, optin = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+        for (int i = 0; i < n; i++) cntA[root(i)]++;
+        for (int k = 0; k < nc; k++) cntC[root(ci[k])]++;
+        auto fits = [&](int r) { const size_t A = cntA[r], C = cntC[r]; return A <= 65535 && C <= 65535 && std::max((3 * A + 4 * C + 3) * 4, 24 * A) + 1032 <= (size_t)optin; };
+        for (int pass = 0; pass < 2; pass++) {
+            for (int k = 0; k < nc; k++) { const int r = root(ci[k]); if (!bigRoot[r] || compOf[r] >= 0) continue;
+                const bool block = integ.constraintKernel == 1 || (integ.constraintKernel == 0 && fits(r));
+                if (block && !fits(r)) throw OpenMMException("OmmLangevinMiddleIntegrator: constraint_kernel='block' with a constraint component of " + std::to_string(cntA[r]) + " atoms and " + std::to_string(cntC[r]) + " constraints - past one block's shared memory on this card (" + std::to_string(optin >> 10) + " KB): 'auto' or 'grid'");
+                if (block == (pass == 0)) compOf[r] = ncomp++; }
+            if (pass == 0) nb = ncomp;
+        } }
       if (ncomp) {
           if (nh) throw OpenMMException("omm's NoseHooverIntegrator: constraints other than HBonds' (AllBonds, HAngles) - openmm.NoseHooverIntegrator steps such a context");
           std::vector<std::vector<int>> atomsOf(ncomp), consOf(ncomp);
@@ -643,10 +794,6 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               }
           }
           acStart.push_back(acIdx.size());
-          { int maxA = 0, maxC = 0;   // (a component's corrections in one block's shared memory: said now, not at the first step)
-            for (int m = 0; m < ncomp; m++) { maxA = std::max(maxA, aOff[m + 1] - aOff[m]); maxC = std::max(maxC, cOff[m + 1] - cOff[m]); }
-            size_t sh = std::max((3 * (size_t)maxA + 4 * (size_t)maxC + 3) * 4, 24 * (size_t)maxA); int dev = 0, optin = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-            if (maxA > 65535 || maxC > 65535 || sh + 1032 > (size_t)optin) throw OmmNotNative("a constraint component of " + std::to_string(maxA) + " atoms and " + std::to_string(maxC) + " constraints (omm's step keeps a component's corrections in one block's shared memory: " + std::to_string(sh >> 10) + " KB of this card's " + std::to_string(optin >> 10) + ")"); }
           // (the rest at the first step: K takes the structure's angles where they are not the force field's)
           const System* sysp = &system; const double tolC = integ.getConstraintTolerance();
           bigBuild = [=](const std::vector<Vec3>& pos) mutable {
@@ -726,21 +873,19 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           // of K's layout, and of the atoms' constraints'); the constraints are numbered by their rows' lengths, the
           // atoms (in the shared arrays) by their constraints' number, the longest first
           int maxA = 0, maxC = 0; std::vector<int> cOffP(1, 0), aOffP(1, 0), aCnt, cCnt;
-          for (int m = 0; m < ncomp; m++) {
+          for (int m = 0; m < nb; m++) {
               const int A = aOff[m + 1] - aOff[m], C = cOff[m + 1] - cOff[m]; maxA = std::max(maxA, A); maxC = std::max(maxC, C); aCnt.push_back(A); cCnt.push_back(C);
               aOffP.push_back(aOffP.back() + A); cOffP.push_back(cOffP.back() + C);
-              if (m + 1 < ncomp) { aOffP.back() = (aOffP.back() + 31) & ~31; cOffP.back() = (cOffP.back() + 31) & ~31; }
+              if (m + 1 < nb) { aOffP.back() = (aOffP.back() + 31) & ~31; cOffP.back() = (cOffP.back() + 31) & ~31; }
           }
           // (shared: the atoms' corrections, the residuals, the constraints' corrections - and under them, the atoms' positions in double)
           bigShared = std::max((3 * (size_t)maxA + 4 * (size_t)maxC + 3) * 4, 24 * (size_t)maxA); bigShared = (bigShared + 7) & ~(size_t)7;
-          { int dev = 0, optin = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-            if (maxA > 65535 || maxC > 65535 || bigShared + 1024 > (size_t)optin) throw OmmNotNative("a constraint component of " + std::to_string(maxA) + " atoms and " + std::to_string(maxC) + " constraints (omm's step keeps a component's corrections in one block's shared memory: " + std::to_string(bigShared >> 10) + " KB of this card's " + std::to_string(optin >> 10) + ")"); }
           const size_t NAP = aOffP.back(), NCP = cOffP.back(), NGA = (NAP + 31) / 32, NGC = (NCP + 31) / 32;
           std::vector<unsigned short> cA(NCP, 0), cB(NCP, 0), perm(NAP, 0); std::vector<float> cS(NCP, 0), cInvD(NCP, 0), aWf(NAP, 0); std::vector<double> cDd(NCP, 1), aW(NAP, 0);
           std::vector<int> kOff(NGC, 0), kLen(NGC, 0), aiOff(NGA, 0), aiDeg(NGA, 0), aInc, atomP(NAP, 0), newOf(NC); std::vector<unsigned> kE;
           double kMax = 0; for (auto& row : Kof) for (auto& e : row) kMax = std::max(kMax, std::fabs(e.second));
           const double kScale = kMax / 32767;
-          for (int m = 0; m < ncomp; m++) {
+          for (int m = 0; m < nb; m++) {
               const int cb0 = cOff[m], N = cOff[m + 1] - cb0, ab0 = aOff[m], A = aOff[m + 1] - ab0; std::vector<int> ord(N), aord(A), aNew(A);
               for (int c = 0; c < N; c++) ord[c] = cb0 + c;
               std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return Kof[x].size() > Kof[y].size(); });
@@ -766,7 +911,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           }
           auto up = [&](const void* h, size_t bytes) { void* d; CK(cudaMalloc(&d, std::max<size_t>(bytes, 8))); if (bytes) CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); bigMem.push_back(d); return d; };
           auto work = [&](size_t bytes) { void* d; CK(cudaMalloc(&d, bytes)); CK(cudaMemset(d, 0, bytes)); bigMem.push_back(d); return d; };
-          big.ncomp = ncomp; big.maxA = maxA; big.maxC = maxC; big.kScale = (float)kScale; big.NC = NCP;
+          big.ncomp = nb; big.maxA = maxA; big.maxC = maxC; big.kScale = (float)kScale; big.NC = NCP;
           big.aOff = (int*)up(aOffP.data(), aOffP.size() * 4); big.cOff = (int*)up(cOffP.data(), cOffP.size() * 4); big.aCnt = (int*)up(aCnt.data(), aCnt.size() * 4); big.cCnt = (int*)up(cCnt.data(), cCnt.size() * 4); big.atom = (int*)up(atomP.data(), NAP * 4);
           big.aiOff = (int*)up(aiOff.data(), NGA * 4); big.aiDeg = (int*)up(aiDeg.data(), NGA * 4); big.aInc = (int*)up(aInc.data(), aInc.size() * 4);
           big.kOff = (int*)up(kOff.data(), NGC * 4); big.kLen = (int*)up(kLen.data(), NGC * 4); big.kE = (unsigned*)up(kE.data(), kE.size() * 4);
@@ -777,6 +922,36 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           big.flag = (int*)work(16); big.maxIt = 60; big.tol = (float)tolC;
           if (cu.getUseDoublePrecision()) CK(cudaFuncSetAttribute(ommBigStep<double4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
           else CK(cudaFuncSetAttribute(ommBigStep<float4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
+          // the components past a block: ommGrid*'s arrays, the same K (its rows a group of 32 constraints at a time)
+          const int ga0 = aOff[nb], gc0 = cOff[nb], GA = (int)NA - ga0, GC = (int)NC - gc0;
+          if (GC) {
+              std::vector<int> ord(GC), gnew(GC); for (int c = 0; c < GC; c++) ord[c] = gc0 + c;
+              std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return Kof[x].size() > Kof[y].size(); });
+              for (int c = 0; c < GC; c++) gnew[ord[c] - gc0] = c;
+              const int NG = (GC + 31) / 32; int D = 0; for (int i = ga0; i < (int)NA; i++) D = std::max(D, acStart[i + 1] - acStart[i]);
+              std::vector<int> gA(GC), gB(GC), kOff(NG), kLen(NG), nOff(NG), nLen(NG), kJ, nJ, gInc((size_t)D * GA, -1), gAtom(GA); std::vector<float> gS(GC), gInvD(GC), kV, nC; std::vector<double> gD(GC), gW(GA);
+              for (int i = 0; i < GA; i++) { gAtom[i] = atom[ga0 + i]; gW[i] = wv[atom[ga0 + i]]; for (int q = acStart[ga0 + i]; q < acStart[ga0 + i + 1]; q++) gInc[(size_t)(q - acStart[ga0 + i]) * GA + i] = gnew[(acIdx[q] >> 1) - gc0] << 1 | (acIdx[q] & 1); }
+              for (int c = 0; c < GC; c++) { const int o = ord[c]; gA[c] = ca[o] - ga0; gB[c] = cb[o] - ga0; gS[c] = (float)S[o]; gInvD[c] = (float)(1 / len[o]); gD[c] = len[o]; }
+              for (int g0 = 0; g0 < GC; g0 += 32) {
+                  const int g1 = std::min(GC, g0 + 32); int L = 0, Ln = 0;
+                  for (int c = g0; c < g1; c++) { const int o = ord[c]; L = std::max(L, (int)Kof[o].size()); Ln = std::max(Ln, acStart[ca[o] + 1] - acStart[ca[o]] + acStart[cb[o] + 1] - acStart[cb[o]]); }
+                  L = (L + 3) & ~3; size_t at = kJ.size(); kOff[g0 >> 5] = (int)at; kLen[g0 >> 5] = L; kJ.resize(at + (size_t)L * 32, 0); kV.resize(at + (size_t)L * 32, 0.f);
+                  for (int c = g0; c < g1; c++) { const auto& row = Kof[ord[c]]; for (size_t q = 0; q < row.size(); q++) { kJ[at + q * 32 + (c - g0)] = gnew[row[q].first - gc0]; kV[at + q * 32 + (c - g0)] = (float)row[q].second; } }
+                  at = nJ.size(); nOff[g0 >> 5] = (int)at; nLen[g0 >> 5] = Ln; nJ.resize(at + (size_t)Ln * 32, 0); nC.resize(at + (size_t)Ln * 32, 0.f);
+                  for (int c = g0; c < g1; c++) { const int o = ord[c]; int q = 0;   // x_a - x_b's correction: + w_a sum over a's constraints, - w_b over b's (each +-F by its end there)
+                      for (int end = 0; end < 2; end++) { const int ap = end ? cb[o] : ca[o];
+                          for (int e = acStart[ap]; e < acStart[ap + 1]; e++, q++) { nJ[at + (size_t)q * 32 + (c - g0)] = gnew[(acIdx[e] >> 1) - gc0]; nC[at + (size_t)q * 32 + (c - g0)] = (float)((end ? -1.0 : 1.0) * ((acIdx[e] & 1) ? 1.0 : -1.0) * wv[atom[ap]]); } } }
+              }
+              grid.NA = GA; grid.NC = GC; grid.D = D; grid.tol = (float)tolC;
+              { const int extra = tolC < 1e-5 ? (int)std::ceil(std::log10(1e-5 / tolC) / 0.65) : 0; grid.P[0] = std::min(OMM_GRIDW - 2, 6 + extra); grid.P[1] = std::min(OMM_GRIDW - 2, 5 + extra); }
+              grid.atom = (int*)up(gAtom.data(), GA * 4); grid.aInc = (int*)up(gInc.data(), gInc.size() * 4); grid.cA = (int*)up(gA.data(), GC * 4); grid.cB = (int*)up(gB.data(), GC * 4);
+              grid.nbOff = (int*)up(nOff.data(), NG * 4); grid.nbLen = (int*)up(nLen.data(), NG * 4); grid.nbJ = (int*)up(nJ.data(), nJ.size() * 4); grid.nbC = (float*)up(nC.data(), nC.size() * 4);
+              grid.kOff = (int*)up(kOff.data(), NG * 4); grid.kLen = (int*)up(kLen.data(), NG * 4); grid.kJ = (int*)up(kJ.data(), kJ.size() * 4); grid.kV = (float*)up(kV.data(), kV.size() * 4);
+              grid.cS = (float*)up(gS.data(), GC * 4); grid.cInvD = (float*)up(gInvD.data(), GC * 4); grid.cD = (double*)up(gD.data(), GC * 8); grid.aW = (double*)up(gW.data(), GA * 8);
+              grid.X = (double*)work(3 * (size_t)GA * 8); grid.V = (double*)work(3 * (size_t)GA * 8); grid.B = (double*)work(3 * (size_t)GC * 8); grid.rv = (double*)work((size_t)GC * 8); grid.du = (double*)work(3 * (size_t)GC * 8);
+              grid.lam = (double*)work((size_t)GC * 8); grid.F = (double*)work(3 * (size_t)GC * 8); grid.r = (float*)work((size_t)GC * 4); grid.prev = (float*)work((size_t)GC * 4);
+              grid.worst = (int*)work(2 * OMM_GRIDW * 4); grid.done = (int*)work(8); grid.tail = (int*)work(8); grid.flag = (int*)work(16);
+          }
           };
       } }
     for (int i = 0; i < n; i++) if (!inCl[i]) { omm::Cluster U{}; U.atom[0] = i; U.na = 1; hc.push_back(U); }
@@ -872,10 +1047,26 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
 #undef OMM_CHAIN
         }
     }
-    if (big.ncomp) {   // (the components past a water or a star: their whole step, beside the units')
-        const int cmf = captured ? cmFreq : 0; double4* bins = captured && cmFreq ? momBins : nullptr; const int pad = cu.getPaddedNumAtoms();
-if (cu.getUseDoublePrecision()) ommBigStep<double4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins);
-        else ommBigStep<float4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins);
+    if (big.ncomp || grid.NC) {   // (the components past a water or a star: their whole step, beside the units')
+        const int cmf = captured ? cmFreq : 0; double4* bins = captured && cmFreq ? momBins : nullptr; const int pad = cu.getPaddedNumAtoms(); const bool dbl = cu.getUseDoublePrecision();
+        void* posq = (void*)cu.getPosq().getDevicePointer(); float4* corr = dbl ? nullptr : (float4*)cu.getPosqCorrection().getDevicePointer();
+        if (big.ncomp) {
+            if (dbl) ommBigStep<double4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (double4*)posq, nullptr, velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins);
+            else ommBigStep<float4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (float4*)posq, corr, velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins);
+        }
+        if (grid.NC) {
+            const int cb = (grid.NC + 255) / 256, ab = (grid.NA + 255) / 256;
+            if (dbl) ommGridIn<double4><<<ab, 256, 0, st>>>(grid, internal, (double4*)posq, nullptr, velm, force, pad, mom, ctxStep, offset, cmf);
+            else ommGridIn<float4><<<ab, 256, 0, st>>>(grid, internal, (float4*)posq, corr, velm, force, pad, mom, ctxStep, offset, cmf);
+            for (int phase = 0; phase < 2; phase++) {
+                ommGridStart<<<cb, 256, 0, st>>>(grid, phase);
+                for (int k = 0; k <= grid.P[phase]; k++) { ommGridRes<<<cb, 256, 0, st>>>(grid, phase, k); if (k < grid.P[phase]) ommGridPass<<<cb, 256, 0, st>>>(grid, phase, k); }
+                ommGridTail<<<1, 1024, 0, st>>>(grid, phase);
+                if (phase == 0) ommGridMid<<<ab, 256, 0, st>>>(grid, stepCount, offset);
+            }
+            if (dbl) ommGridOut<double4><<<ab, 256, 0, st>>>(grid, internal, (double4*)posq, nullptr, velm, bins);
+            else ommGridOut<float4><<<ab, 256, 0, st>>>(grid, internal, (float4*)posq, corr, velm, bins);
+        }
     }
 
     cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
@@ -890,6 +1081,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();
     relabel(st);   // (positions set, or the atoms reordered, since the last call)
+    gridSteps = steps;
     if (bigBuild) { std::vector<Vec3> p; context.getPositions(p); bigBuild(p); bigBuild = nullptr; }
     if (barostat && !baro) for (ForceImpl* fi : context.getForceImpls()) if (&fi->getOwner() == baroForce) baro = fi;
     if (barostat && !baro) throw OpenMMException("OmmLangevinMiddleIntegrator: the System's barostat has no ForceImpl in the context");
@@ -977,7 +1169,12 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         cu.reorderAtoms(); if (cu.getAtomsWereReordered()) relabel(st);
         if (cu.getAtomsWereReordered()) warm = 0;   // (a step taken directly next, so the force sees the reordering)
     }
-    if (big.ncomp) { CK(cudaStreamSynchronize(st)); CK(cudaStreamSynchronize(gs)); checkBig(); }
+    if (big.ncomp || grid.NC) { CK(cudaStreamSynchronize(st)); CK(cudaStreamSynchronize(gs)); checkBig(); }
+    if (grid.NC) {   // (a solve's pairs: two more where the tail ran in over a tenth of this call's steps)
+        int tl[2]; CK(cudaMemcpy(tl, grid.tail, 8, cudaMemcpyDeviceToHost)); bool more = false;
+        for (int ph = 0; ph < 2; ph++) { if (gridSteps >= 50 && (tl[ph] - gridTail[ph]) * 10 > gridSteps && grid.P[ph] < OMM_GRIDW - 3) { grid.P[ph] += 2; more = true; } gridTail[ph] = tl[ph]; }
+        if (more) dropGraphs();
+    }
     if (launches) { CK(cudaStreamSynchronize(gs)); for (OmmLink* l : shared->links) l->nb->checkFlags("OmmLangevinMiddleIntegrator"); }
     cu.popAsCurrent();
 }
@@ -1045,13 +1242,13 @@ public:
         const OmmLangevinMiddleIntegrator& i = *static_cast<const OmmLangevinMiddleIntegrator*>(object);
         node.setIntProperty("version", 1).setDoubleProperty("stepSize", i.getStepSize()).setDoubleProperty("constraintTolerance", i.getConstraintTolerance())
             .setDoubleProperty("temperature", i.temperature).setDoubleProperty("friction", i.friction).setIntProperty("randomSeed", i.seed)
-            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("nhChain", i.nhChain).setIntProperty("nhMTS", i.nhMTS).setIntProperty("nhYS", i.nhYS).setDoubleProperty("nhFrequency", i.nhFrequency).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
+            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("constraintKernel", i.constraintKernel).setIntProperty("nhChain", i.nhChain).setIntProperty("nhMTS", i.nhMTS).setIntProperty("nhYS", i.nhYS).setDoubleProperty("nhFrequency", i.nhFrequency).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
     }
     void* deserialize(const SerializationNode& node) const override {
         auto* i = new OmmLangevinMiddleIntegrator(node.getDoubleProperty("temperature"), node.getDoubleProperty("friction"),
                                                   node.getDoubleProperty("stepSize"), node.getIntProperty("graphSteps", 50), node.getIntProperty("tuneList", 1) != 0);
         i->setConstraintTolerance(node.getDoubleProperty("constraintTolerance", 1e-5)); i->seed = node.getIntProperty("randomSeed", 0);
-        i->nhChain = node.getIntProperty("nhChain", 0); i->nhMTS = node.getIntProperty("nhMTS", 3); i->nhYS = node.getIntProperty("nhYS", 7); i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
+        i->constraintKernel = node.getIntProperty("constraintKernel", 0); i->nhChain = node.getIntProperty("nhChain", 0); i->nhMTS = node.getIntProperty("nhMTS", 3); i->nhYS = node.getIntProperty("nhYS", 7); i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
         i->setIntegrationForceGroups(node.getIntProperty("integrationForceGroups", -1));
         return i;
     }

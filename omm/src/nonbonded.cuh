@@ -309,6 +309,7 @@ struct Nonbonded {
         std::vector<std::vector<float>> cz(ncols);
         for (int i = 0; i < n; i++) {   // (fractional, as columnKeys)
             const double x = pos[3 * i], y = pos[3 * i + 1], z = pos[3 * i + 2];
+            if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z))) omm::fail("omm: particle %d's position is not a number (%g %g %g)", i, x, y, z);   // (a column index from one: an illegal address)
             double f[3] = {x / box[0] + y * m10() + z * m20(), y / box[1] + z * m21(), z / box[2]};
             for (int k = 0; k < 3; k++) f[k] -= std::floor(f[k]);
             int cx = std::min(ncx - 1, (int)(f[0] * ncx)), cy = std::min(ncy - 1, (int)(f[1] * ncy));

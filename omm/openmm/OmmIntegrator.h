@@ -11,8 +11,7 @@
 #include <memory>
 
 namespace OmmPlugin {
-// what omm's own step kernel does not take - a constraint component past one block's shared memory (ommBigStep),
-// single precision, a context over several GPUs, a platform other than CUDA: such a system is stepped by OpenMM's own
+// what omm's own step kernel does not take - single precision, a context over several GPUs, a platform other than CUDA: such a system is stepped by OpenMM's own
 // LangevinMiddleIntegrator kernel, the same scheme, and the reason said once (initialize)
 struct OmmNotNative : OpenMM::OpenMMException { using OpenMM::OpenMMException::OpenMMException; };
 
@@ -28,6 +27,7 @@ public:
     double getVelocityTimeOffset() const override { return getStepSize() / 2; }
     double temperature, friction; int seed = 0, graphSteps = 50;
     bool tuneList = true;   // the force's list settings chosen by timing the run's first graphs (when they were left out)
+    int constraintKernel = 0;   // constraint components past a water or a star: 0 a block each where it fits one's shared memory and kernels over the grid where not, 1 blocks, 2 the grid
     // nhChain > 0: OpenMM's NoseHooverIntegrator's scheme in place of the Langevin thermostat - the same leapfrog-middle
     // step with the chain's velocity scaling where the friction and noise are (temperature: the bath's; friction unused)
     int nhChain = 0, nhMTS = 3, nhYS = 7; double nhFrequency = 1.0;

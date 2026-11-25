@@ -70,7 +70,7 @@ own NonbondedForce kernel computes the force, saying so - stock's numbers, whate
 1e-8 in mixed precision is 1.1e16 kJ/mol from stock's kernel; classical Ewald or double precision is the way there).
 
 ```python
-integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True
+integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto'
 ```
 
 `omm_openmm.VerletIntegrator(0.002)` is the same kernel with no thermostat - OpenMM's VerletIntegrator's positions step
@@ -112,11 +112,13 @@ OpenMM's positions step for step under Verlet, the constraints to the tolerance 
 | AllBonds, 4 fs, hydrogens 1.5 amu | 1035 | 697 |
 | HAngles, 4 fs, hydrogens 1.5 amu | 892 | 583 |
 
-(ApoA1 AllBonds 307 against 217, Cellulose AllBonds 123 against 77.) A component must fit one block's shared memory -
-about 5,800 atoms under AllBonds, 5,000 under HAngles, on an A100: a single chain past ~370 residues does not. (The
-seconds a Context with HAngles takes to make are OpenMM's own constraint setup, with any integrator.)
+(ApoA1 AllBonds 307 against 217, Cellulose AllBonds 123 against 77, STMV AllBonds 48 against 31.) A component that
+fits one block's shared memory (about 5,800 atoms under AllBonds on an A100) is solved in that block; a larger one - a
+chain past ~370 residues, STMV's 30,327-atom RNA - by the same passes as kernels over the whole GPU
+(`constraint_kernel='auto'`; `'block'` or `'grid'` for one of them). (The seconds a Context with HAngles takes to make
+are OpenMM's own constraint setup, with any integrator.)
 
-What its step kernel does not take - single precision, a constraint component past that size, a context over
+What its step kernel does not take - single precision, a context over
 several GPUs, a platform other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead, the
 same scheme and settings, with the reason printed once (test_integrator.py's not-native: the same dynamics as
 OpenMM's integrator to the forces' summation order). The NoseHooverIntegrator takes HBonds' constraints only.

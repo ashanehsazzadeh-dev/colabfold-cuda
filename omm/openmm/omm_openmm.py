@@ -65,24 +65,28 @@ def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_leng
            f'nhFrequency="{v(collision_frequency, 1/u.picosecond)!r}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
 
-def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True):
+def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto'):
     """OpenMM's VerletIntegrator (leapfrog, no thermostat) under omm's step kernel and graphs: omm's LangevinMiddle
     integrator at zero friction, which is that scheme - the same positions as OpenMM's VerletIntegrator from the same
     state to the forces' rounding (test_integrator.py's verlet). The kinetic energy it reports is the stored half-step
     velocities' (as LangevinMiddle's), ~1% from OpenMM's VerletIntegrator's, which moves them half a step on first."""
-    return LangevinMiddleIntegrator(0, 0, step_size, graph_steps=graph_steps, constraint_tolerance=constraint_tolerance, tune_list=tune_list)
+    return LangevinMiddleIntegrator(0, 0, step_size, graph_steps=graph_steps, constraint_tolerance=constraint_tolerance, tune_list=tune_list, constraint_kernel=constraint_kernel)
 
-def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True):
+def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto'):
     """omm's LangevinMiddle integrator: OpenMM's scheme, its update fused into one kernel a constraint cluster (waters,
     X-H stars: HBonds) and runs of graph_steps steps - forces included - replayed as one CUDA graph when no force in the
     system needs the host every step (a barostat does: then a step at a time). temperature K, friction 1/ps, step ps
     (plain floats or openmm.unit quantities). tune_list: the force's pair-list settings (skin, skin_h, overflow), when
     all three were left out, chosen by timing the run's first graphs - the steps are the run's own; the settings, and
-    with them the forces' last digits, can differ from run to run (False: the force's table by size and step)."""
+    with them the forces' last digits, can differ from run to run (False: the force's table by size and step).
+    constraint_kernel: how constraint components past a water or an X-H star (AllBonds, HAngles) are solved - 'auto': a
+    component in one block where it fits its shared memory (faster), in kernels over the whole GPU where it does not (a
+    chain past ~370 residues); 'block' or 'grid': that one for every component."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
+    if constraint_kernel not in ('auto', 'block', 'grid'): raise ValueError(f"constraint_kernel={constraint_kernel!r}: 'auto', 'block' or 'grid'")
     load()
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
            f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="{v(friction, 1/u.picosecond)!r}" '
-           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" integrationForceGroups="-1"/>')
+           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
