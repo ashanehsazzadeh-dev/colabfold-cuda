@@ -1145,3 +1145,13 @@ are twice as many. Flat against the settings: skins 0.088/0.12 1259 us, 0.10/0.1
 across relists - a margin that outlasts one more relist (~0.2 nm on a reach of ~1 nm) is ~1.7x the candidates in
 PH2's first stage, about what PH1 costs every other relist. What would close it is a rebuild 40% cheaper again.
 (the export: tools/export_system.py --system=cellulose --hmass=1.5 --ref-tolerance=1e-5; at 1e-6 OpenMM's PME breaks)
+
+## The pair kernel, profiled (2026-11-25)
+
+groupForcesT on Cellulose, per instruction (ncu source counters): 861 us, 0.68 instructions a scheduler cycle, no warp
+eligible 32% of cycles; 18% of the samples on the instruction after the next list entry's load (the entry read and
+used for its j's address in the same pass). Tried: the entry loaded a pass before (ent2). The wait went (largest
+3.8%) and the kernel did not get faster: 876 us, a step 1169 -> 1189. Not taken. With the wait gone the samples follow
+the instruction counts - FFMA 27% of instructions, FMUL 16%, FADD 10% - so the kernel is bound by its arithmetic, and
+a warp parked on that load was one the scheduler did not need. What is left is the count: 150M pair evaluations a step
+for 408,609 atoms, 368 an atom against ~153 inside the cutoff (the skins ~1.4x, the groups of 8 the rest).

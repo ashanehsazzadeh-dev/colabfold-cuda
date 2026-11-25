@@ -140,9 +140,9 @@ omm-md against cuPotential with its own integrator (its fastest configuration):
 | DHFR (amber14, TIP3P) | 23,558 | 2 fs | **1716** | 1446-1481 | 655 |
 | JAC (Amber20 suite) | 23,558 | 2 fs | **1743** | 1380-1448 | 685 |
 | ApoA1 | 92,224 | 2 fs | **588** | 523-530 | 242 |
-| DHFR | 23,558 | 4 fs, H 1.5 amu | **3011** | 2875-2943 | |
-| JAC | 23,558 | 4 fs, H 1.5 amu | **3163** | 2818-2821 | |
-| ApoA1 | 92,224 | 4 fs, H 1.5 amu | **1053** | 1039-1048 | |
+| DHFR | 23,558 | 4 fs, H 1.5 amu | **3080** | 2847-2943 | |
+| JAC | 23,558 | 4 fs, H 1.5 amu | **3214** | 2780-2821 | |
+| ApoA1 | 92,224 | 4 fs, H 1.5 amu | **1100** | 1039-1048 | |
 | Cellulose (Amber20 suite) | 408,609 | 2 fs | 147.3 | **148.2** | 66.1 |
 | STMV (Amber20 suite) | 1,067,095 | 2 fs | **60.9** | 57.9 | 23.1 |
 
