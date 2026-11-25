@@ -855,7 +855,7 @@ extern "C" OPENMM_EXPORT int ommUpdateParametersInContext(void* nonbonded, void*
     try { OmmPlugin::OmmNonbondedForce::updateFromNonbondedForce(*static_cast<const NonbondedForce*>(nonbonded), *static_cast<Context*>(context)); return 0; }
     catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
 }
-// the device barostat's state (omm_openmm.barostat_state): 0 and out[0..21], 2 when the context's integrator makes no
+// the device barostat's state (omm_openmm.barostat_state): 0 and out[0..27], 2 when the context's integrator makes no
 // moves on the device, 1 with the exception's message in err
 extern "C" OPENMM_EXPORT int ommBarostatState(void* context, double* out, char* err, int errLen) {
     try {

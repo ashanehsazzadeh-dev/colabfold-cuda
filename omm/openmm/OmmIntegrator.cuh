@@ -625,12 +625,13 @@ public:
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
-    // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..21]
+    // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..27]
     bool baroState(double* out) {
         if (!baroS) return false;
         cu.pushAsCurrent(); CK(cudaStreamSynchronize(gs)); OmmBaroState h; CK(cudaMemcpy(&h, baroS, sizeof h, cudaMemcpyDeviceToHost)); cu.popAsCurrent();
-        out[0] = (double)h.nTried; out[1] = (double)h.nAccepted; out[2] = (double)h.nTight; out[3] = h.volScale; out[4] = h.accept; out[5] = h.scale; out[6] = h.dV; out[7] = h.eOld; out[8] = h.eNew; out[9] = h.eVol;
+        out[0] = (double)h.nTried; out[1] = (double)h.nAccepted; out[2] = (double)h.nTight; out[3] = h.accept; out[4] = h.axis; out[5] = h.dV; out[6] = h.dA; out[7] = h.eOld; out[8] = h.eNew; out[9] = h.eVol;
         for (int k = 0; k < 6; k++) { out[10 + k] = h.old[k]; out[16 + k] = h.box[k]; }
+        for (int k = 0; k < 3; k++) { out[22 + k] = h.volScale[k]; out[25 + k] = h.scale[k]; }
         return true;
     }
 private:
@@ -654,7 +655,7 @@ private:
     // device; the engine's forces and influence function saved across a trial (baroF, baroG: words)
     bool devBaroOk = false, baroSaid = false, externalForce = false; int sinceMove = 0; long long baroTight = 0;
     OmmBaroState* baroS = nullptr; int* baroMol = nullptr; int* baroOrder = nullptr; double *baroCentre = nullptr, *baroInv = nullptr; int baroNM = 0;
-    unsigned *baroF = nullptr, *baroG = nullptr; size_t baroFW = 0, baroGW = 0; double baroUp[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}; bool baroUpSet = false;
+    unsigned *baroF = nullptr, *baroG = nullptr; size_t baroFW = 0, baroGW = 0; double baroUp[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; bool baroUpSet = false; int baroKind = 0;
     bool baroOn() const { return devBaroOk && baro && graphable && shared->links.size() == 1 && shared->links[0]->baroOk && shared->links[0]->baroOk(); }
     void baroSetup(ContextImpl& context) {   // (each atom's molecule, OpenMM's; the state, its largest change 1% of the volume as OpenMM's begins)
         const auto& mols = context.getMolecules(); std::vector<int> mo(n); std::vector<double> ic;
@@ -665,8 +666,12 @@ private:
         CK(cudaMalloc(&baroMol, n * sizeof(int))); CK(cudaMalloc(&baroCentre, 3 * (size_t)baroNM * 8)); CK(cudaMalloc(&baroInv, (size_t)baroNM * 8)); CK(cudaMalloc(&baroS, sizeof(OmmBaroState)));
         CK(cudaMemcpy(baroMol, mo.data(), n * sizeof(int), cudaMemcpyHostToDevice)); CK(cudaMemcpy(baroInv, ic.data(), (size_t)baroNM * 8, cudaMemcpyHostToDevice));
         OmmBaroState h{}; Vec3 b[3]; context.getPeriodicBoxVectors(b[0], b[1], b[2]);
-        h.volScale = 0.01 * b[0][0] * b[1][1] * b[2][2]; h.nMol = baroNM; h.scale = 1;
-        int seed = dynamic_cast<const MonteCarloBarostat&>(*baroForce).getRandomNumberSeed(); if (seed == 0) seed = (int)std::random_device{}();
+        for (int k = 0; k < 3; k++) { h.volScale[k] = 0.01 * b[0][0] * b[1][1] * b[2][2]; h.scale[k] = 1; }
+        h.nMol = baroNM; h.kind = baroKind; int seed = 0;
+        if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(baroForce)) seed = mc->getRandomNumberSeed();
+        else if (auto* ma = dynamic_cast<const MonteCarloAnisotropicBarostat*>(baroForce)) { seed = ma->getRandomNumberSeed(); h.flags = (ma->getScaleX() ? 1 : 0) | (ma->getScaleY() ? 2 : 0) | (ma->getScaleZ() ? 4 : 0); }
+        else if (auto* mb = dynamic_cast<const MonteCarloMembraneBarostat*>(baroForce)) { seed = mb->getRandomNumberSeed(); h.flags = (mb->getXYMode() == MonteCarloMembraneBarostat::XYIsotropic ? 1 : 0) | ((int)mb->getZMode() << 1); }
+        if (seed == 0) seed = (int)std::random_device{}();
         h.seed = (unsigned)seed;
         CK(cudaMemcpy(baroS, &h, sizeof h, cudaMemcpyHostToDevice));
     }
@@ -674,16 +679,24 @@ private:
     // when they are not what it has (the box a graph's moves left is the context's: executeIn)
     void baroUpload(ContextImpl& context, cudaStream_t st) {
         Vec3 b[3]; context.getPeriodicBoxVectors(b[0], b[1], b[2]);
-        const double v[9] = {b[0][0], b[1][1], b[2][2], b[1][0], b[2][0], b[2][1],
-                             context.getParameter(MonteCarloBarostat::Pressure()) * (6.02214076e23 * 1e-25), 0.00831446261815324 * context.getParameter(MonteCarloBarostat::Temperature()),
-                             shared->links[0]->volumeEnergy()};
-        bool same = baroUpSet; for (int k = 0; k < 9 && same; k++) same = v[k] == baroUp[k];
+        const double bar = 6.02214076e23 * 1e-25, kB_ = 0.00831446261815324;
+        double v[12] = {b[0][0], b[1][1], b[2][2], b[1][0], b[2][0], b[2][1], 0, 0, 0, 0, 0, shared->links[0]->volumeEnergy()};
+        if (baroKind == 0) { v[6] = context.getParameter(MonteCarloBarostat::Pressure()) * bar; v[10] = kB_ * context.getParameter(MonteCarloBarostat::Temperature()); }
+        else if (baroKind == 1) {
+            v[6] = context.getParameter(MonteCarloAnisotropicBarostat::PressureX()) * bar; v[7] = context.getParameter(MonteCarloAnisotropicBarostat::PressureY()) * bar;
+            v[8] = context.getParameter(MonteCarloAnisotropicBarostat::PressureZ()) * bar; v[10] = kB_ * context.getParameter(MonteCarloAnisotropicBarostat::Temperature());
+        } else {
+            v[6] = context.getParameter(MonteCarloMembraneBarostat::Pressure()) * bar; v[9] = context.getParameter(MonteCarloMembraneBarostat::SurfaceTension()) * bar;
+            v[10] = kB_ * context.getParameter(MonteCarloMembraneBarostat::Temperature());
+        }
+        bool same = baroUpSet; for (int k = 0; k < 12 && same; k++) same = v[k] == baroUp[k];
         if (same) return;
-        for (int k = 0; k < 9; k++) baroUp[k] = v[k]; baroUpSet = true;
+        for (int k = 0; k < 12; k++) baroUp[k] = v[k]; baroUpSet = true;
         CK(cudaStreamSynchronize(st));   // (baroUp is read by the copies: none in flight when it changes)
         CK(cudaMemcpyAsync(baroS, baroUp, 6 * 8, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync((char*)baroS + offsetof(OmmBaroState, pressure), baroUp + 6, 3 * 8, cudaMemcpyHostToDevice, st));
-        static_assert(offsetof(OmmBaroState, kT) == offsetof(OmmBaroState, pressure) + 8 && offsetof(OmmBaroState, eVol) == offsetof(OmmBaroState, pressure) + 16 && offsetof(OmmBaroState, box) == 0, "the state's layout");
+        CK(cudaMemcpyAsync((char*)baroS + offsetof(OmmBaroState, pressure), baroUp + 6, 6 * 8, cudaMemcpyHostToDevice, st));
+        static_assert(offsetof(OmmBaroState, tension) == offsetof(OmmBaroState, pressure) + 24 && offsetof(OmmBaroState, kT) == offsetof(OmmBaroState, pressure) + 32 &&
+                      offsetof(OmmBaroState, eVol) == offsetof(OmmBaroState, pressure) + 40 && offsetof(OmmBaroState, box) == 0, "the state's layout");
     }
     bool baroStale = false;   // (graphs with moves launched since the host last read the device's box)
     void baroCatchUp(ContextImpl& context, cudaStream_t st) {
@@ -1101,9 +1114,9 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         // (OpenMM's four Monte Carlo barostats count their calls the same way and move the box through the same kernel;
         // two in one System, or one with frequency 0, and the steps are taken one at a time)
         { int fq = -1;
-          if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(&f)) { fq = mc->getFrequency(); devBaroOk = integ.deviceBarostat && !barostat; }
-          else if (auto* ma = dynamic_cast<const MonteCarloAnisotropicBarostat*>(&f)) fq = ma->getFrequency();
-          else if (auto* mb = dynamic_cast<const MonteCarloMembraneBarostat*>(&f)) fq = mb->getFrequency();
+          if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(&f)) { fq = mc->getFrequency(); devBaroOk = integ.deviceBarostat && !barostat; baroKind = 0; }
+          else if (auto* ma = dynamic_cast<const MonteCarloAnisotropicBarostat*>(&f)) { fq = ma->getFrequency(); devBaroOk = integ.deviceBarostat && !barostat && (ma->getScaleX() || ma->getScaleY() || ma->getScaleZ()); baroKind = 1; }
+          else if (auto* mb = dynamic_cast<const MonteCarloMembraneBarostat*>(&f)) { fq = mb->getFrequency(); devBaroOk = integ.deviceBarostat && !barostat; baroKind = 2; }
           else if (auto* mf = dynamic_cast<const MonteCarloFlexibleBarostat*>(&f)) fq = mf->getFrequency();
           if (fq > 0 && !barostat) { barostat = true; baroFreq = fq; baroForce = &f; continue; } }
         if (!dynamic_cast<const OmmNonbondedForce*>(&f) && f.usesPeriodicBoundaryConditions()) boxInGraphs = false;
@@ -1115,7 +1128,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         if (graphable) fprintf(stderr, "OmmLangevinMiddleIntegrator: the System's %s needs the host between steps: stepping one at a time\n", f.getName().c_str());
         graphable = false;
     }
-    if (!dynamic_cast<const MonteCarloBarostat*>(baroForce) || externalForce || vsites || !boxInGraphs || !graphable) devBaroOk = false;
+    if (!baroForce || dynamic_cast<const MonteCarloFlexibleBarostat*>(baroForce) || externalForce || vsites || !boxInGraphs || !graphable) devBaroOk = false;
     if (barostat && !boxInGraphs && graphable) {
         fprintf(stderr, "OmmLangevinMiddleIntegrator: a periodic force beside the barostat takes the box as a launch argument: stepping one at a time\n");
         graphable = false;
@@ -1251,7 +1264,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         // (a call's last steps: a graph of their length, not one at a time - however few when the device's barostat's
         // move is due, which only a graph makes: a run stepped a step a call would never move its box)
         if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
-        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: a MonteCarloBarostat, one omm force whole in the integration's groups, no virtual sites, no CustomExternalForce, a box with room for the list's skins)\n"); }
+        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: a MonteCarloBarostat, MonteCarloAnisotropicBarostat or MonteCarloMembraneBarostat, one omm force whole in the integration's groups, no virtual sites, no CustomExternalForce, a box with room for the list's skins)\n"); }
         if (dev && !baroS) baroSetup(context);
         if (baro && baroFreq > 0 && !dev) len = std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
         // (the device's moves: offset s of a graph moves when it is the baroFreq-th step since the last move)

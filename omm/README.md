@@ -93,14 +93,14 @@ for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation
 graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
 beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
 bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; with
-an `openmm.MonteCarloBarostat` its moves are made on the GPU inside the graphs (`barostat='device'`, below); with
-one of OpenMM's other Monte Carlo barostats (anisotropic, membrane, flexible), or `barostat='openmm'`, the step that
+OpenMM's MonteCarloBarostat, MonteCarloAnisotropicBarostat or MonteCarloMembraneBarostat its moves are made on the GPU
+inside the graphs (`barostat='device'`, below); with the flexible one, or `barostat='openmm'`, the step that
 moves the box is taken directly (OpenMM's barostat as ever) and the steps between are one graph; anything else
 (another plugin's force) and it steps one at a time OpenMM's way, the forces' updates included.
 
-The barostat on the device: OpenMM's MonteCarloBarostat's move - a volume change drawn, each molecule moved rigidly
-by its centre, accepted on dE + P dV - N kT ln(V'/V), the largest change adapted to accept a quarter to three
-quarters - with no host in it. The trial's energy and forces come from omm's pairs and mesh alone, on the list as it
+The barostat on the device: OpenMM's barostats' move - an axis chosen (the anisotropic and membrane ones'), a volume
+change drawn, each molecule moved rigidly by its centre, accepted on dE + P dV - tension dA - N kT ln(V'/V), the
+largest change adapted an axis to accept a quarter to three quarters, each barostat's own rules - with no host in it. The trial's energy and forces come from omm's pairs and mesh alone, on the list as it
 stands (rebuilt just before, and a trial whose change the list's skins do not cover is not taken): the bonded terms
 are inside molecules, which do not change. An accepted move's step integrates from the trial's forces; a rejected
 one's from the forces it had. The System's barostat object is read for its pressure, temperature (the context's
@@ -109,10 +109,11 @@ parameters, as they are at each `step()` call), frequency and seed, and its own 
 has one omm force (whole in the integration's force groups), no virtual sites and no CustomExternalForce; otherwise
 the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
 cuPotential with its own barostat 1312); ApoA1 498 against 435 (465), Cellulose 128.8 against 117.1 (131.6), STMV
-53.4 against 48.3 (51.1). The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
+53.4 against 48.3 (51.1); DHFR under the anisotropic and membrane barostats 1397 and 1398 against 1142 and 1145. The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
 context's at the two states (exact in double precision), and the positions 42 steps on - through an accepted move or a
-rejected one - to rounding (test_integrator.py's barostat-move); the density over 400 ps of DHFR 1023.2 kg/m^3 +-
-0.3 against 1022.6-1023.2 with OpenMM's moves. Under OpenMM's own integrators, or `barostat='openmm'`, a move scales
+rejected one - to rounding (test_integrator.py's barostat-move, which also holds each barostat's scales, area change
+and choice to OpenMM's rule); the density over 400 ps of DHFR 1023.2 kg/m^3 +- 0.3 against 1022.6-1023.2 with OpenMM's
+moves (anisotropic 1023.9 +- 0.4 against 1023.5 +- 0.7, membrane 1022.5 +- 0.7 against 1023.2 +- 0.5). Under OpenMM's own integrators, or `barostat='openmm'`, a move scales
 the molecules on the GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a
 protein's chain).
 Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each

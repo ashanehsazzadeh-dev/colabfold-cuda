@@ -34,17 +34,23 @@ __global__ void ommBaroScale(int n, P* posq, const int* __restrict__ atomIndex, 
 // choice; rejected, the engine's forces, influence function and box go back (ommCopyWords); accepted, OpenMM's
 // positions are scaled (ommBaroApply) before the step integrates. The bonded terms are not evaluated again: every one is
 // inside a molecule, which moves rigidly, so neither their energy nor their forces change.
-// The trial reuses the list as it stands: a pair's distance changes by |s - 1| (r + rho_i + rho_j) at most (rho: an
+// The trial reuses the list as it stands: a pair's distance changes by |s - 1| (r + rho_i + rho_j) at most (s: the
+// axes' scale furthest from 1; rho: an
 // atom's distance from its molecule's centre), and a pair is listed out to the cutoff plus both atoms' half skins - so
 // each atom needs |s - 1| (reach / 2 + rho) within its half skin; a trial past that (tight) is not taken, and the
 // largest volume change tried cut by a tenth.
+// kind: OpenMM's MonteCarloBarostat (0: the three axes together), MonteCarloAnisotropicBarostat (1: one axis a move,
+// chosen among those it scales) or MonteCarloMembraneBarostat (2: x and y together or apart, z free, fixed or keeping
+// the volume, a surface tension) - each its own Impl's arithmetic: the axis, the volume change from that axis's largest,
+// the scales, w = dE + P dV - tension dA - N kT ln(V'/V), the largest adapted an axis.
 struct OmmBaroState {
     double box[6], old[6];        // the box (the diagonal, then b_x, c_x, c_y); and before the trial
-    double scale, dV, eOld, eNew; // the trial's length scale and volume change; the energies before and at the trial
-    double volScale;              // the largest volume change tried (OpenMM's: 1% of the volume at first, adapted to accept a quarter to three quarters)
-    double pressure, kT, eVol;    // kJ/mol/nm^3, kJ/mol; the energy's part over the volume (the background's and the dispersion correction's: eVol / V)
+    double scale[3], dV, dA, eOld, eNew;   // the trial's length scales, volume and area changes; the energies before and at the trial
+    double volScale[3];           // the largest volume change tried, an axis (OpenMM's: 1% of the volume at first, adapted to accept a quarter to three quarters)
+    double pressure[3], tension, kT, eVol;   // kJ/mol/nm^3 (an axis: the anisotropic barostat's), kJ/mol/nm^2, kJ/mol; the energy's part over the volume (the background's and the dispersion correction's: eVol / V)
     long long count, nTried, nAccepted, nTight;   // the draws' counter; totals
-    int nMol, tried, accepted, accept, tight; unsigned seed;
+    int nMol, tried[3], accepted[3], accept, tight, axis; unsigned seed;
+    int kind, flags;              // flags - anisotropic: bit k set, axis k is scaled; membrane: bit 0 x and y together, bits 1-2 its z mode (0 free, 1 fixed, 2 the volume kept)
 };
 __device__ __forceinline__ double ommBaroUniform(unsigned seed, long long count, unsigned which) {
     const uint4 r = omm::philox(make_uint4((unsigned)count, (unsigned)(count >> 32), which, 0x6261726fu), make_uint2(seed, 0xba05u));
@@ -74,9 +80,26 @@ __global__ void ommBaroPropose(OmmBaroState* S, const double* energy) {
     S->eOld = *energy; S->tight = 0;
     for (int k = 0; k < 6; k++) S->old[k] = S->box[k];
     const double V = S->box[0] * S->box[1] * S->box[2];
-    const double dV = S->volScale * 2 * (ommBaroUniform(S->seed, S->count, 0u) - 0.5), s = cbrt((V + dV) / V);
-    S->dV = dV; S->scale = s;
-    for (int k = 0; k < 6; k++) S->box[k] = S->old[k] * s;
+    // the axis (OpenMM's loops: a third each, drawn again when the barostat does not move that one)
+    int axis = 0; const bool xyTogether = S->flags & 1; const int zMode = S->flags >> 1;
+    for (unsigned it = 0; S->kind && it < 256; it++) {
+        const double rnd = ommBaroUniform(S->seed, S->count, 2u + it) * 3.0; const int a = rnd < 1.0 ? 0 : rnd < 2.0 ? 1 : 2;
+        if (S->kind == 1) { if ((S->flags >> a) & 1) { axis = a; break; } }
+        else if (a == 0) { axis = 0; break; }
+        else if (a == 1) { axis = xyTogether ? 0 : 1; break; }
+        else if (zMode == 0) { axis = 2; break; }
+    }
+    double dV = S->volScale[axis] * 2 * (ommBaroUniform(S->seed, S->count, 0u) - 0.5); const double r = (V + dV) / V;
+    double s[3] = {1, 1, 1};
+    if (S->kind == 0) s[0] = s[1] = s[2] = cbrt(r);
+    else if (S->kind == 1) s[axis] = r;
+    else {
+        if (axis < 2 && xyTogether) s[0] = s[1] = sqrt(r); else s[axis] = r;
+        if (zMode == 2) { s[2] = 1.0 / (s[0] * s[1]); dV = 0; }
+    }
+    S->dV = dV; S->axis = axis; S->dA = S->old[0] * s[0] * S->old[1] * s[1] - S->old[0] * S->old[1];
+    for (int k = 0; k < 3; k++) { S->scale[k] = s[k]; S->box[k] = S->old[k] * s[k]; }
+    S->box[3] = S->old[3] * s[0]; S->box[4] = S->old[4] * s[0]; S->box[5] = S->old[5] * s[1];   // (each vector's components by their axes, as the atoms': b_x, c_x; c_y)
 }
 // the trial's positions into the engine's system-order array (the charge kept), each atom moved by its molecule's
 // centre times (s - 1) - what ommBaroApply does to OpenMM's own on acceptance
@@ -84,32 +107,33 @@ template <typename P>
 __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __restrict__ corr, const int* __restrict__ atomIndex, const int* __restrict__ molOf,
                              const double* __restrict__ centre, const double* __restrict__ invCount, OmmBaroState* S, float4* out, double4* outD, const float* halfSkin) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k >= n) return;
-    const int a = atomIndex[k], m = molOf[a]; const double w = invCount[m], s1 = S->scale - 1;
+    const int a = atomIndex[k], m = molOf[a]; const double w = invCount[m], sx = S->scale[0] - 1, sy = S->scale[1] - 1, sz = S->scale[2] - 1;
+    const double s1 = fmax(fabs(sx), fmax(fabs(sy), fabs(sz)));
     const P p = pos[k]; double x = p.x, y = p.y, z = p.z;
     const double cx = centre[3 * m] * w, cy = centre[3 * m + 1] * w, cz = centre[3 * m + 2] * w;
     const double rho = sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz));
-    if (fabs(s1) * (0.5 * omm::PC.reach + rho) > 0.9 * halfSkin[a]) S->tight = 1;
+    if (s1 * (0.5 * omm::PC.reach + rho) > 0.9 * halfSkin[a]) S->tight = 1;
     if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
-    x += cx * s1; y += cy * s1; z += cz * s1;
+    x += cx * sx; y += cy * sy; z += cz * sz;
     float4 o = out[a]; o.x = (float)x; o.y = (float)y; o.z = (float)z; out[a] = o;
     if (outD) { double4 d = outD[a]; d.x = x; d.y = y; d.z = z; outD[a] = d; }
 }
 __global__ void ommBaroDecide(OmmBaroState* S, const double* energy) {
     S->eNew = *energy;
-    const double V = S->old[0] * S->old[1] * S->old[2], newV = V + S->dV;
+    const double V = S->old[0] * S->old[1] * S->old[2], newV = V + S->dV; const int ax = S->axis;
     bool acc = false;
-    if (S->tight) { S->volScale /= 1.1; S->nTight++; }
+    if (S->tight) { S->volScale[ax] /= 1.1; S->nTight++; }
     else {
-        const double w = (S->eNew - S->eOld) + S->eVol * (1 / newV - 1 / V) + S->pressure * S->dV - S->nMol * S->kT * log(newV / V);
+        const double w = (S->eNew - S->eOld) + S->eVol * (1 / newV - 1 / V) + S->pressure[S->kind == 1 ? ax : 0] * S->dV - S->tension * S->dA - S->nMol * S->kT * log(newV / V);
         acc = !(w > 0 && ommBaroUniform(S->seed, S->count, 1u) > exp(-w / S->kT));
-        S->tried++; S->nTried++; if (acc) { S->accepted++; S->nAccepted++; }
-        if (S->tried >= 10) {   // (OpenMM's adaptation)
-            if (S->accepted < 0.25 * S->tried) { S->volScale /= 1.1; S->tried = S->accepted = 0; }
-            else if (S->accepted > 0.75 * S->tried) { S->volScale = fmin(S->volScale * 1.1, (acc ? newV : V) * 0.3); S->tried = S->accepted = 0; }
+        S->tried[ax]++; S->nTried++; if (acc) { S->accepted[ax]++; S->nAccepted++; }
+        if (S->tried[ax] >= 10) {   // (OpenMM's adaptation)
+            if (S->accepted[ax] < 0.25 * S->tried[ax]) { S->volScale[ax] /= 1.1; S->tried[ax] = S->accepted[ax] = 0; }
+            else if (S->accepted[ax] > 0.75 * S->tried[ax]) { S->volScale[ax] = fmin(S->volScale[ax] * 1.1, V * 0.3); S->tried[ax] = S->accepted[ax] = 0; }
         }
     }
     S->count++; S->accept = acc;
-    if (!acc) { for (int k = 0; k < 6; k++) S->box[k] = S->old[k]; S->scale = 1; }
+    if (!acc) for (int k = 0; k < 6; k++) S->box[k] = S->old[k];
 }
 // n 4-byte words copied - unless *unless (a rejected move's restores: unless accepted)
 __global__ void ommCopyWords(size_t n, const unsigned* __restrict__ src, unsigned* __restrict__ dst, const int* unless) {
@@ -122,9 +146,9 @@ __global__ void ommBaroApply(int n, P* posq, const int* __restrict__ atomIndex, 
                              const double* __restrict__ invCount, const OmmBaroState* S) {
     if (!S->accept) return;
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k >= n) return;
-    const int m = molOf[atomIndex[k]]; const double w = invCount[m] * (S->scale - 1);
+    const int m = molOf[atomIndex[k]]; const double w = invCount[m];
     P p = posq[k];
-    p.x += centre[3 * m] * w; p.y += centre[3 * m + 1] * w; p.z += centre[3 * m + 2] * w;
+    p.x += centre[3 * m] * w * (S->scale[0] - 1); p.y += centre[3 * m + 1] * w * (S->scale[1] - 1); p.z += centre[3 * m + 2] * w * (S->scale[2] - 1);
     posq[k] = p;
 }
 // the step kernel's box (IC: wrapd, wrapv) from the device's

@@ -1444,6 +1444,15 @@ moves rigidly (so no CustomExternalForce, and no virtual sites yet).
   at the first step to say it takes the moves), so a move came on the 31st step, not the 30th.
 - A call of fewer than four steps is taken directly, and a move needs a graph: a due move makes the call's steps a
   graph whatever their number (130 calls of one step: 5 moves).
+- The anisotropic and membrane barostats the same way (after: OpenMM 8.4's Impls read from its source - the axis
+  loop, lengthScale = V'/V along one axis or its root along x and y, the volume kept by z, dA, the largest change
+  and the counts an axis, every vector's components scaled by their axes; and MonteCarloBarostat's cap is 0.3 of the
+  volume before the move, which the first version had as the volume after an accepted one). DHFR 1397 and 1398
+  ns/day against 1142 and 1145 with OpenMM's moves; density over 300 ps 1023.91 +- 0.43 against 1023.53 +- 0.65
+  (anisotropic), 1022.45 +- 0.70 against 1023.24 +- 0.53 (membrane). A one-axis move's first tries - 1% of the
+  volume in one length - are past the skins for DHFR's protein: 2-5 not taken in 6,000, the largest cut to fit.
+  test_integrator's barostat-move holds six configurations' scales, dA and choice to OpenMM's rule (no move of w <=
+  0 rejected, none over 30 kT accepted) beside the energies.
 Not done: the overflow atoms' path with energy (the move step's relist would then be conditional: ~1 relist in 25
-steps, ~3%); the anisotropic, membrane and flexible barostats (their moves are still OpenMM's, on direct steps);
-virtual sites; the barostat's adapted step in a checkpoint.
+steps, ~3%); the flexible barostat (its moves are still OpenMM's, on direct steps); virtual sites; the barostat's
+adapted step in a checkpoint.
