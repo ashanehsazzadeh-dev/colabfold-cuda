@@ -361,8 +361,13 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     if (cnpAllPairs) prm.reactionField = true;
     if (force->method == NonbondedForce::LJPME) { prm.ljpme = true; prm.ljBeta = force->ljAlpha > 0 ? force->ljAlpha : ljpmeBeta(force->ewaldTolerance, force->cutoff); prm.ljShiftAtBeta = true; }
     const bool small = n < 50000, mid = n < 200000;
-    prm.skin = force->skin >= 0 ? force->skin : (small ? 0.06 : mid ? 0.05 : 0.088);
-    prm.skinH = force->skinH >= 0 ? force->skinH : (small ? 0.17 : mid ? 0.12 : 0.15);
+    // (the skins left out: by the system's size and the integrator's step as it is now - an atom's way between rebuilds
+    // grows with the step, and the 2 fs skins at 4 fs (hydrogens 1.5 amu) rebuilt the list too often: DHFR 2410 ns/day
+    // under omm's integrator, 2825 with these, ApoA1 936 -> 997; between 2 and 4 fs in proportion)
+    const double stepF = std::min(1.0, std::max(0.0, (context.getIntegrator().getStepSize() - 0.002) / 0.002));
+    auto byStep = [&](double at2, double at4) { return at2 + stepF * (at4 - at2); };
+    prm.skin = force->skin >= 0 ? force->skin : (small ? byStep(0.06, 0.13) : mid ? byStep(0.05, 0.11) : byStep(0.088, 0.13));
+    prm.skinH = force->skinH >= 0 ? force->skinH : (small ? byStep(0.17, 0.20) : mid ? byStep(0.12, 0.17) : byStep(0.15, 0.20));
     // (a small box: the list's reach, the cutoff and the larger skin, under half its width - OpenMM's own bound is the
     // cutoff alone - so the skins chosen here are cut to fit, a tenth to spare for a barostat's squeeze; given ones that
     // do not fit are refused)

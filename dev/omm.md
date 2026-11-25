@@ -1124,3 +1124,13 @@ are in termForces), ommIn 38 us and ommOut 19. ommIn folded into the gather was 
 Not usable: the plugin timed without the bonded forces - the system flies apart (cuPotential's too).
 Seen and not followed: at 4 fs (H 1.5 amu) the plugin under omm's integrator is 2410 on DHFR, 2445 on JAC and 936 on
 ApoA1 against cuPotential's 2896, 2811 and 1041 - behind there, where at 2 fs it is ahead.
+
+## The plugin at 4 fs (2026-11-25)
+
+The plugin's skins came from the system's size alone, fitted at 2 fs; at 4 fs (H 1.5 amu) the list rebuilt too often.
+Left out, they now follow the integrator's step as it is at setup (OmmForce.cu, byStep; 2 fs unchanged, 4 fs: 0.13 /
+0.20 under 50,000 atoms, 0.11 / 0.17 under 200,000, 0.13 / 0.20 above; between in proportion). Under omm's integrator
+against cuPotential with its own, one sitting, ns/day: DHFR 2410 -> 2819 (2847), JAC 2445 -> 2856 (2780), ApoA1 936 ->
+997 (1043), Cellulose 258.2 -> 260.7 (296.8), STMV 106.5 (115.9). omm-md, which times its skins, at 4 fs: DHFR 3080,
+JAC 3214, ApoA1 1100. Cellulose and STMV do not move with the skins: open.
+(omm-md's --dt is in ps: --dt=4 is 4 ps and ends in an illegal memory access, not a message.)
