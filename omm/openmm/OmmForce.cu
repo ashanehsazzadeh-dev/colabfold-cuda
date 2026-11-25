@@ -134,6 +134,7 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
 //     it integrates (pending: recorded and not yet waited on)
 //   generation: moved when a force joins or leaves, so the others capture their graphs again (with or without the
 //     constants' upload)
+constexpr int OMM_RESORT = 50;   // a force's evaluations between re-sorts (omm's integrator places them in its graphs: OmmIntegrator.cuh)
 struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* sinceSort = nullptr; cudaEvent_t done = nullptr; bool pending = false;
                  std::function<bool()> wantsDirect;
                  // the list's settings by timing (omm's integrator, OmmIntegrator.cuh): tunable when the skins and the
@@ -212,7 +213,7 @@ private:
     int orderIdentity = -1;   // (OpenMM's atom order the system's: 1, not: 0, unknown: -1 - checked at a reorder, outside captures)
     double4* posqD = nullptr; double* qd = nullptr; std::vector<double> qdh;   // (double precision: positions and charges in double)
     double box[3] = {0, 0, 0}, boxO[3] = {0, 0, 0} /* a triclinic box's off-diagonal */, dispCoef = 0; int n = 0, cap = 0, sinceSort = 0, nexcFree = 0, lastReorderCount = 0; bool rebuildNext = true, virtualSites = false;
-    static constexpr int RESORT = 50;
+    static constexpr int RESORT = OMM_RESORT;
     // an evaluation's kernels as CUDA graphs, replayed on OpenMM's stream (launched one by one, the host was a quarter of
     // a DHFR step): the ordinary one and the rebuild, captured for the pointers and box they were captured with
     // (one a part set: the direct space, the mesh, both - OpenMM's reciprocal-space force group asking for them apart)

@@ -1245,3 +1245,14 @@ at a routine re-sort; none after a jump or after OpenMM reorders its atoms), giv
 one's place and sets a flag checkFlags raises on - "a particle's position is not a number, or it moved more than half
 the box between two builds of the pair list". A water thrown at 20 nm/ps: forces 3e-7 from a fresh context; at 60,
 200, 2000: the exception, under either integrator (test_integrator.py's blown). omm-md: not yet.
+
+## A call's last steps, and an energy read between calls (2026-11-25)
+
+Under omm's integrator, DHFR with the energy read every 100 steps ran at 935 ns/day (1549 never read). Two causes: a
+step() call's steps past its last whole graph were taken one at a time, and the graphs were kept by the force's count
+toward its next re-sort, which each energy read moved by one - fifty graphs of 50 steps captured, one after another.
+Now a graph is kept by its length and by whether its first step re-sorts (the integrator sets the force's count: a
+re-sort at the first step when the count is within half the graph of the interval, none otherwise), and a call's last
+steps (4 or more) are a graph of their length. Read every 1000 steps 1490 -> 1552, every 100: 935 -> 1508, every 10:
+1067 -> 1187 (stock 656, 647, 602). graphSteps 25 and 30 as 50 still; forces after 20,000 steps at 25 a graph 3.7e-7
+from a fresh context, Cellulose at 30 4.7e-7.
