@@ -241,6 +241,7 @@ struct Nonbonded {
     int *gcand = nullptr, *gnc = nullptr, *zbin = nullptr;         // the list build's candidate groups (phase 1 -> phase 2)
     float4* sortRef = nullptr; unsigned* driftBits = nullptr; unsigned* maxHz = nullptr; float* sortZ = nullptr;   // positions at the last re-sort; the largest drift since (float bits)
     int *slotAtom = nullptr, *list = nullptr, *llen = nullptr, *ovf = nullptr, *spov = nullptr, *moved = nullptr;
+    int* blown = nullptr;   // set by the caller's kernel that hands positions in: one was not finite, or far from where the list has it (checkFlags fails)
     Mask* lexcl = nullptr;
     int4* img = nullptr; float4 *spos = nullptr, *fslot = nullptr, *ref = nullptr; GBox* gbox = nullptr;
     float2* slj = nullptr;
@@ -396,7 +397,7 @@ struct Nonbonded {
             up(inv, id); up(slotAtom, id);
             CK(dmalloc(&img, n * sizeof(int4))); CK(cudaMemset(img, 0, n * sizeof(int4)));
             CK(dmalloc(&spos, n * sizeof(float4))); CK(dmalloc(&fslot, n * sizeof(float4))); CK(dmalloc(&energy, 8));
-            for (int** q : {&ovf, &spov, &moved}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
+            for (int** q : {&ovf, &spov, &moved, &blown}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
             allPairSetup(hs);
             CK(cudaMemset(fslot, 0, n * sizeof(float4)));
             if (p.dbl) { CK(dmalloc(&sposD, n * sizeof(double4))); CK(dmalloc(&fslotD, n * sizeof(double4))); CK(cudaMemset(fslotD, 0, n * sizeof(double4))); uploadD(0); }
@@ -452,7 +453,7 @@ struct Nonbonded {
         CK(dmalloc(&govf, (2 * (size_t)maxGroups + 2) * 4)); CK(cudaMemset(govf, 0, (2 * (size_t)maxGroups + 2) * 4));
         CK(dmalloc(&ref, n * sizeof(float4))); CK(dmalloc(&sortRef, n * sizeof(float4))); CK(dmalloc(&driftBits, 4)); CK(cudaMemset(driftBits, 0, 4));
         CK(dmalloc(&maxHz, 4)); CK(dmalloc(&sortZ, maxGroups * sizeof(float)));
-        for (int** q : {&ovf, &spov, &moved}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
+        for (int** q : {&ovf, &spov, &moved, &blown}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
         CK(dmalloc(&energy, 8));
         if (p.sorted) {
             sorted = true;
@@ -944,6 +945,8 @@ struct Nonbonded {
         growLists();
         int a = 0, b = 0;
         CK(cudaMemcpy(&a, ovf, 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&b, spov, 4, cudaMemcpyDeviceToHost));
+        if (blown) { int z = 0; CK(cudaMemcpy(&z, blown, 4, cudaMemcpyDeviceToHost));
+                     if (z) { int o = 0; CK(cudaMemcpy(blown, &o, 4, cudaMemcpyHostToDevice)); omm::fail("omm (%s): a particle's position is not a number, or it moved more than half the box between two builds of the pair list - the simulation is unstable (the time step, the constraints, the starting structure)", where); } }
         // a layout past its room (a column past what its sort takes, the slots past theirs) was not taken (layoutCommit):
         // for an owner that can, the engine built again for where the atoms are (needSetup)
         if (growOnOverflow && ((a >= 500000 && a < 600000) || (a >= 200000 && a < 300000))) { int z = 0; CK(cudaMemcpy(ovf, &z, 4, cudaMemcpyHostToDevice)); needSetup = listsStale = true; a = 0; }

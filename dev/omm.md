@@ -1224,3 +1224,24 @@ Three ways on, each measured or read off timelines already taken, none built:
   box), not the skin.
 - **The plugin's copies folded away** (ommIn into the gather, ommOut into the integration): 38 + 19 us of a 1237 us
   Cellulose step are on its critical path and perhaps 30 would go: ~2.5% there, nothing on a small system.
+
+## What else is OpenMM's, timed; and an unstable run that ended the process (2026-11-25)
+
+DHFR by configuration, ns/day (stock OpenMM / omm's force under OpenMM's integrator / omm's force and integrator):
+- constraints: HBonds 656 / 1115 / 1543; HAngles 284 / 347 / 342; AllBonds 309 / 372 / 369 (omm's integrator steps
+  aside for both: OpenMM's constraint solver is most of the step); none (rigid water), 1 fs 367 / 629 / 840.
+- OpenMM's integrators with omm's force: Verlet 703 -> 1249, Langevin 653 -> 1118, NoseHoover 475 -> 677 (omm's own,
+  LangevinMiddle, 1543).
+- barostats: MonteCarloBarostat 543 / 826 / 1134; Anisotropic 536 / 819 / 944, Membrane 533 / 818 / 943, Flexible 501
+  / 735 / 832 (omm's integrator steps these three one at a time).
+- precision: single 679 / 1185 / 1193 (omm's integrator steps aside), mixed 657 / 1108 / 1547, double 317 / 551 / 654.
+- the energy read every N steps: never 652 / 1110 / 1549; 1000: 658 / 1105 / 1490; 100: 652 / 1057 / 935; 10: 597 /
+  894 / 1067. Under omm's integrator a step() call's steps past its last whole graph are taken one at a time.
+- LocalEnergyMinimizer, 200 iterations: 1.72 s stock, 1.65 with omm's force.
+Found by it: BrownianIntegrator at 2 fs and HAngles at 4 fs blow up - stock OpenMM says "Particle coordinate is NaN" -
+and with omm's force the process ended on CUDA_ERROR_ILLEGAL_ADDRESS (as omm-md does at --dt=4, ps). Fixed in the
+plugin: ommIn holds each position to finite and to half the box from the list's reference for it (the last re-sort's
+at a routine re-sort; none after a jump or after OpenMM reorders its atoms), gives the engine the reference in a bad
+one's place and sets a flag checkFlags raises on - "a particle's position is not a number, or it moved more than half
+the box between two builds of the pair list". A water thrown at 20 nm/ps: forces 3e-7 from a fresh context; at 60,
+200, 2000: the exception, under either integrator (test_integrator.py's blown). omm-md: not yet.

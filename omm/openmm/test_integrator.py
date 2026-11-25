@@ -97,6 +97,19 @@ if want('forces'):
     de = (st.getPotentialEnergy() - st2.getPotentialEnergy()).value_in_unit(u.kilojoule_per_mole); del c2
     report('forces', r < 1e-5 and abs(de) < 0.05, f'after 500 steps: forces {r:.2e} rel RMS, energy {de:+.4f} kJ/mol from a fresh context')
 
+if want('blown'):
+    # an unstable run stops with a message, as stock OpenMM's does (NaN), never on a CUDA error that ends the process:
+    # a water thrown at 200 nm/ps (0.4 nm a step), under omm's integrator and under OpenMM's
+    msgs = []
+    for own in (True, False):
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0.0, 0.002, tune_list=False) if own else mm.LangevinMiddleIntegrator(300, 0.0, 0.002)
+        c = mm.Context(S, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(60)
+        v = arr(c.getState(getVelocities=True).getVelocities(asNumpy=True), u.nanometer / u.picosecond); w = S.getNumParticles() - 300; v[w:w + 3] = [200., 60., 20.]; c.setVelocities(v)
+        try: integ.step(400); c.getState(getEnergy=True); msgs.append('no error')
+        except mm.OpenMMException as e: msgs.append('raised' if 'unstable' in str(e) else 'another error: ' + str(e)[:60])
+        del c, integ
+    report('blown', msgs == ['raised', 'raised'], f"a water at 200 nm/ps: omm's integrator {msgs[0]}, OpenMM's {msgs[1]}")
+
 if want('tune'):
     # the list's settings chosen by timing: the same comparison part of the way through the candidates (each a new
     # list) and after the choice

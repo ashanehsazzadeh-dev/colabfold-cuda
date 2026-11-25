@@ -257,7 +257,11 @@ void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedFor
 // a float's bits in an order unsigned comparison keeps (atomicMin / atomicMax over floats of either sign)
 __device__ __forceinline__ unsigned orderedBits(float f) { const unsigned u = __float_as_uint(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 __device__ __forceinline__ float fromOrdered(unsigned u) { return __uint_as_float((u & 0x80000000u) ? (u & 0x7fffffffu) : ~u); }
-struct ExtentArgs { unsigned* bbox = nullptr; unsigned* done = nullptr; volatile float* ext = nullptr; const float* limit = nullptr; int* fallback = nullptr; };
+struct ExtentArgs { unsigned* bbox = nullptr; unsigned* done = nullptr; volatile float* ext = nullptr; const float* limit = nullptr; int* fallback = nullptr;
+                    // (a position that is not finite, or further than sqrt(far2) from the list's reference for it: *blown set,
+                    // and the engine given the reference (or the origin) in its place - a NaN or a far position indexed past
+                    // the engine's arrays, and the process ended on a CUDA error where stock OpenMM says the coordinate is NaN)
+                    int* blown = nullptr; float far2 = 3e38f; bool fromSort = false; };   // (fromSort: no list reference - a routine re-sort - so against the last re-sort's)
 template <typename P>
 __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out,
                       const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits, ExtentArgs X,
@@ -270,7 +274,15 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
         const int a = atomIndex[k]; const P p = pos[k];
         double x = p.x, y = p.y, z = p.z;
         if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
-        const float4 pq = make_float4((float)x, (float)y, (float)z, q[a]);
+        float4 pq = make_float4((float)x, (float)y, (float)z, q[a]);
+        bool bad = !(fabsf(pq.x) < 1e6f && fabsf(pq.y) < 1e6f && fabsf(pq.z) < 1e6f);
+        const float4* from = ref ? ref : (X.fromSort ? sortRef : nullptr);
+        if (from && !bad) { const float4 r = from[a]; const float dx = pq.x - r.x, dy = pq.y - r.y, dz = pq.z - r.z; bad = !(dx * dx + dy * dy + dz * dz < X.far2); }
+        if (bad) {
+            if (X.blown) *X.blown = 1;
+            if (from) { const float4 r = from[a]; pq.x = r.x; pq.y = r.y; pq.z = r.z; } else pq.x = pq.y = pq.z = 0.f;
+            x = pq.x; y = pq.y; z = pq.z;
+        }
         out[a] = pq;
         if (oidx) oidx[a] = k;
         if (outD) outD[a] = make_double4(x, y, z, qd[a]);   // (double precision: the positions and charges in double too)
@@ -496,6 +508,8 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     if (nb->sharedConsts) nb->uploadConsts(st);   // (another omm force in this context: its constants are on the device)
     const float4* ref = rebuild ? nullptr : nb->ref;
     ExtentArgs X; if (bbox) { X.bbox = bbox; X.done = (unsigned*)(bbox + 6); X.ext = extDev; X.limit = extLimit; X.fallback = nb->fallback; }
+    X.blown = nb->blown; if (periodic) { double w = std::min({nb->width(0), nb->width(1), nb->width(2)}); X.far2 = (float)(0.25 * w * w); }   // (half the box since the reference: no stable run's atom, a blown one's at once)
+    X.fromSort = rebuild && !cu.getAtomsWereReordered();   // (a jump's rebuild is rebuildChecked's, with no reference to hold it to; nor has a re-sort after OpenMM reordered its atoms, which wraps molecules by whole boxes)
     if (nb->prm.allPairs) {   // (all pairs: the short way - no slots, no list; the pair and exception kernels add into
                               // OpenMM's buffer themselves at each atom's OpenMM index, so no ommOut: 2.7 us of a 2,489-atom
                               // solute's ~30 us force)
@@ -589,6 +603,7 @@ void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t s
         const int G = (n + 255) / 256;
         if (nb->sharedConsts) nb->uploadConsts(st);
         ExtentArgs X; if (bbox) { X.bbox = bbox; X.done = (unsigned*)(bbox + 6); X.ext = extDev; X.limit = extLimit; X.fallback = nb->fallback; }
+    X.blown = nb->blown; if (periodic) { double w = std::min({nb->width(0), nb->width(1), nb->width(2)}); X.far2 = (float)(0.25 * w * w); }   // (half the box since the reference: no stable run's atom, a blown one's at once)
         if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, 0, flags, nb->driftBits, X, posqD, qd);
         else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, nullptr, nb->sortRef, nb->halfSkin, 0, flags, nb->driftBits, X, posqD, qd);
         nb->rebuild(posq, st);
