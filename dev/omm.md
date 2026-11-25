@@ -1380,7 +1380,12 @@ where it is wanted (so no float correction to fold back: it converges to 1e-13).
 - A test that was not one: ApoA1's 162 components joined into one by a constraint between each and the next - rods
   nanometres long with no angle term. OpenMM's applyConstraints returns NaN on it and omm's diverges. (And the NaN
   positions were an illegal address in the force's setup - a column index from one: now its message.)
-NoseHoover with such components still raises. Not tried: the atoms in and out of the block kernel as kernels over
+NoseHoover with such components (2026-11-26): the two phases ommIntegrate has. The block kernel takes the phase (1: to
+the velocities' constraints, their kinetic energy into the chain's bins, the velocities, positions and directions
+kept in its arrays; 2: the rest, scaled by the chain's factor), the grid's kernels split where they already were (an
+ommGridKE between the velocities' solve and the chain). OpenMM's NoseHooverIntegrator's positions over 100 steps to
+rounding (6-8e-7 nm, OpenMM twice 5-6e-7); DHFR AllBonds 596 (block) / 662 (grid) ns/day, HAngles 549 / 624, against
+303 and 286 with OpenMM's own over omm's force. Not tried: the atoms in and out of the block kernel as kernels over
 every SM (~15 us of 270); CUDA's conditional graph nodes (a while loop in the graph: no P, no tail; CUDA 12.4).
 
 Not ours to speed up: OpenMM builds its own CCMA matrix when the Context is made, whatever integrator steps it - 49 s

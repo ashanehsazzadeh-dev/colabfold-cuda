@@ -277,7 +277,11 @@ struct OmmBig {
 constexpr int OMM_BIGT = 1024;
 template <typename P>
 __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* internal, P* posq, float4* corr, double4* velm, const long long* force, int padded,
-                                                       const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins) {
+                                                       const unsigned long long* stepPtr, int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins,
+                                                       int phase = 0, const double* scalePtr = nullptr, double* keBins = nullptr) {
+    // (phase: ommIntegrate's - 0 the whole Langevin step; Nose-Hoover's 1, to the velocities' constraints, their kinetic
+    // energy into keBins for the chain, and 2, the rest from those velocities (kept in V, the positions in X, the
+    // directions in cBv) scaled by *scalePtr)
     extern __shared__ double shd[];
     __shared__ float shm[OMM_BIGT / 32];
     float *u = (float*)shd, *r = u + 3 * G.maxA, *f = r + G.maxC;   // an atom's correction (3), a constraint's residual, a constraint's correction S sol B (3; one more, zero)
@@ -294,6 +298,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         if (ts % cmFreq == 0) { const double4 mm = mom[(ts / cmFreq) & 1]; if (mm.w != 0) vcm = make_double3(mm.x / mm.w, mm.y / mm.w, mm.z / mm.w); }
     }
     const unsigned long long st = *stepPtr + stepOffset + 1; const double scale = 1.0 / 4294967296.0, hdt = 0.5 * omm::IC.dt;
+    if (phase != 2) {
     // the atoms in: positions, the kick
     for (int i = t; i < na; i += OMM_BIGT) {
         const int k = internal[G.atom[a0 + i]], li = perm[i]; const double w = W[i]; const P p = posq[k]; const double4 v = velm[k];
@@ -319,6 +324,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     }
     __syncthreads();
     zero();
+    }
     // the residuals r in: each constraint's correction S (K r) B, then each atom moved by its constraints'. After a
     // solve's first pass, a little of the pass before is added (a second-order iteration: for K M within 0.22 of the
     // identity, as the later passes' factor says it is, 0.012 - measured: 0.012 a third of a pass less for the
@@ -354,6 +360,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     // they correct and start again from zero - a float correction's own rounding (6e-8 of it) was where a tolerance
     // of 1e-8 stopped converging
     const bool tight = G.tol < 1e-6f; bool failed = false, rebased = false;
+    if (phase != 2) {
     // the velocities' constraints: B . (v_a - v_b) = 0, to the tolerance as a length over a step
     for (int it = 0;; it++) {
         float worst = 0;
@@ -381,13 +388,23 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     // the velocities corrected; half a drift, the thermostat, half a drift
     for (int i = t; i < na; i += OMM_BIGT) { const int li = perm[i]; V[3 * i] += u[3 * li]; V[3 * i + 1] += u[3 * li + 1]; V[3 * i + 2] += u[3 * li + 2]; }
     __syncthreads();
+    }
+    if (phase == 1) {   // (Nose-Hoover: the constrained velocities' kinetic energy to the chain; the rest of the step is phase 2's)
+        double e = 0;
+        for (int i = t; i < na; i += OMM_BIGT) { const double w = W[i]; if (w != 0) e += 0.5 * (V[3 * i] * V[3 * i] + V[3 * i + 1] * V[3 * i + 1] + V[3 * i + 2] * V[3 * i + 2]) / w; }
+        for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+        if (lane == 0) atomicAdd(keBins + ((m * 8 + (t >> 5)) & (OMM_PBINS - 1)), e);
+        if (failed && t == 0) *G.flag = 1;
+        return;
+    }
+    const double oa = phase == 2 ? *scalePtr : omm::IC.a, ob2 = phase == 2 ? 0.0 : omm::IC.kT * (1 - omm::IC.a * omm::IC.a);
     for (int i = t; i < na; i += OMM_BIGT) {
         const int at = G.atom[a0 + i], li = perm[i]; const double w = W[i];
         double x = X[3 * i], y = X[3 * i + 1], z = X[3 * i + 2], vx = V[3 * i], vy = V[3 * i + 1], vz = V[3 * i + 2];
         if (w != 0) {
             x += vx * hdt; y += vy * hdt; z += vz * hdt;
-            const double3 gn = omm::gauss3(omm::IC.seed, at, st); const double b = sqrt(omm::IC.kT * (1 - omm::IC.a * omm::IC.a) * w);
-            vx = omm::IC.a * vx + b * gn.x; vy = omm::IC.a * vy + b * gn.y; vz = omm::IC.a * vz + b * gn.z;
+            const double3 gn = ob2 != 0 ? omm::gauss3(omm::IC.seed, at, st) : make_double3(0, 0, 0); const double b = sqrt(ob2 * w);
+            vx = oa * vx + b * gn.x; vy = oa * vy + b * gn.y; vz = oa * vz + b * gn.z;
             x += vx * hdt; y += vy * hdt; z += vz * hdt;
         }
         X[3 * i] = x; X[3 * i + 1] = y; X[3 * i + 2] = z; V[3 * i] = vx; V[3 * i + 1] = vy; V[3 * i + 2] = vz;
@@ -545,15 +562,28 @@ __global__ void __launch_bounds__(1024) ommGridTail(OmmGrid G, int phase) {
         if (pass == P + 60) { if (t == 0) *G.flag = 1; break; }
     }
 }
-__global__ void ommGridMid(OmmGrid G, const unsigned long long* stepPtr, int stepOffset) {
+// Nose-Hoover: the velocities' constraints into V, their kinetic energy to the chain (ommGridMid then takes V as it is)
+__global__ void ommGridKE(OmmGrid G, double* keBins) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; double e = 0;
+    if (i < G.NA) {
+        const double3 u = ommGridU(G, i); const double w = G.aW[i], vx = G.V[3 * i] + u.x, vy = G.V[3 * i + 1] + u.y, vz = G.V[3 * i + 2] + u.z;
+        G.V[3 * i] = vx; G.V[3 * i + 1] = vy; G.V[3 * i + 2] = vz;
+        if (w != 0) e = 0.5 * (vx * vx + vy * vy + vz * vz) / w;
+    }
+    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+    if ((threadIdx.x & 31) == 0) atomicAdd(keBins + ((blockIdx.x * 8 + (threadIdx.x >> 5) + 5) & (OMM_PBINS - 1)), e);
+}
+__global__ void ommGridMid(OmmGrid G, const unsigned long long* stepPtr, int stepOffset, const double* scalePtr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= G.NA) return;
-    const unsigned long long st = *stepPtr + stepOffset + 1; const double hdt = 0.5 * omm::IC.dt, w = G.aW[i]; const double3 u = ommGridU(G, i);
+    const unsigned long long st = *stepPtr + stepOffset + 1; const double hdt = 0.5 * omm::IC.dt, w = G.aW[i];
+    const double3 u = scalePtr ? make_double3(0, 0, 0) : ommGridU(G, i);   // (Nose-Hoover: ommGridKE added it)
+    const double oa = scalePtr ? *scalePtr : omm::IC.a, ob2 = scalePtr ? 0.0 : omm::IC.kT * (1 - omm::IC.a * omm::IC.a);
     double x = G.X[3 * i], y = G.X[3 * i + 1], z = G.X[3 * i + 2], vx = G.V[3 * i] + u.x, vy = G.V[3 * i + 1] + u.y, vz = G.V[3 * i + 2] + u.z;
     if (w != 0) {
         x += vx * hdt; y += vy * hdt; z += vz * hdt;
-        const double3 gn = omm::gauss3(omm::IC.seed, G.atom[i], st); const double b = sqrt(omm::IC.kT * (1 - omm::IC.a * omm::IC.a) * w);
-        vx = omm::IC.a * vx + b * gn.x; vy = omm::IC.a * vy + b * gn.y; vz = omm::IC.a * vz + b * gn.z;
+        const double3 gn = ob2 != 0 ? omm::gauss3(omm::IC.seed, G.atom[i], st) : make_double3(0, 0, 0); const double b = sqrt(ob2 * w);
+        vx = oa * vx + b * gn.x; vy = oa * vy + b * gn.y; vz = oa * vz + b * gn.z;
         x += vx * hdt; y += vy * hdt; z += vz * hdt;
     }
     G.X[3 * i] = x; G.X[3 * i + 1] = y; G.X[3 * i + 2] = z; G.V[3 * i] = vx; G.V[3 * i + 1] = vy; G.V[3 * i + 2] = vz;
@@ -764,7 +794,6 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
             if (pass == 0) nb = ncomp;
         } }
       if (ncomp) {
-          if (nh) throw OpenMMException("omm's NoseHooverIntegrator: constraints other than HBonds' (AllBonds, HAngles) - openmm.NoseHooverIntegrator steps such a context");
           std::vector<std::vector<int>> atomsOf(ncomp), consOf(ncomp);
           for (int i = 0; i < n; i++) { const int r = root(i); if (bigRoot[r] && compOf[r] >= 0) { bool has = false; for (int k = 0; k < 1; k++) has = true; if (has) atomsOf[compOf[r]].push_back(i); } }
           for (int k = 0; k < nc; k++) { const int r = root(ci[k]); if (bigRoot[r]) consOf[compOf[r]].push_back(k); }
@@ -1041,34 +1070,41 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
             ommIntegrate<double4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
         else
             ommIntegrate<float4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
+    if (big.ncomp || grid.NC) {   // (the components past a water or a star: their step, beside the units')
+        const int pad = cu.getPaddedNumAtoms(); const bool dbl = cu.getUseDoublePrecision();
+        void* posq = (void*)cu.getPosq().getDevicePointer(); float4* corr = dbl ? nullptr : (float4*)cu.getPosqCorrection().getDevicePointer();
+        if (big.ncomp) {
+            if (dbl) ommBigStep<double4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (double4*)posq, nullptr, velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
+            else ommBigStep<float4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (float4*)posq, corr, velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
+        }
+        if (grid.NC) {
+            const int cb = (grid.NC + 255) / 256, ab = (grid.NA + 255) / 256;
+            auto solve = [&](int ph) {
+                ommGridStart<<<cb, 256, 0, st>>>(grid, ph);
+                for (int k = 0; k <= grid.P[ph]; k++) { ommGridRes<<<cb, 256, 0, st>>>(grid, ph, k); if (k < grid.P[ph]) ommGridPass<<<cb, 256, 0, st>>>(grid, ph, k); }
+                ommGridTail<<<1, 1024, 0, st>>>(grid, ph);
+            };
+            if (phase != 2) {
+                if (dbl) ommGridIn<double4><<<ab, 256, 0, st>>>(grid, internal, (double4*)posq, nullptr, velm, force, pad, mom, ctxStep, offset, cmf);
+                else ommGridIn<float4><<<ab, 256, 0, st>>>(grid, internal, (float4*)posq, corr, velm, force, pad, mom, ctxStep, offset, cmf);
+                solve(0);
+                if (phase == 1) ommGridKE<<<ab, 256, 0, st>>>(grid, keBins);
+            }
+            if (phase != 1) {
+                ommGridMid<<<ab, 256, 0, st>>>(grid, stepCount, offset, phase == 2 ? nhState + 16 : nullptr);
+                solve(1);
+                if (dbl) ommGridOut<double4><<<ab, 256, 0, st>>>(grid, internal, (double4*)posq, nullptr, velm, bins);
+                else ommGridOut<float4><<<ab, 256, 0, st>>>(grid, internal, (float4*)posq, corr, velm, bins);
+            }
+        }
+    }
+
         if (phase == 1) switch (nhK.len) {
 #define OMM_CHAIN(L) case L: ommChain<L><<<1, OMM_PBINS, 0, st>>>(nhK, keBins, nhState, nhState + 16); break;
             OMM_CHAIN(1) OMM_CHAIN(2) OMM_CHAIN(3) OMM_CHAIN(4) OMM_CHAIN(5) OMM_CHAIN(6) OMM_CHAIN(7) OMM_CHAIN(8)
 #undef OMM_CHAIN
         }
     }
-    if (big.ncomp || grid.NC) {   // (the components past a water or a star: their whole step, beside the units')
-        const int cmf = captured ? cmFreq : 0; double4* bins = captured && cmFreq ? momBins : nullptr; const int pad = cu.getPaddedNumAtoms(); const bool dbl = cu.getUseDoublePrecision();
-        void* posq = (void*)cu.getPosq().getDevicePointer(); float4* corr = dbl ? nullptr : (float4*)cu.getPosqCorrection().getDevicePointer();
-        if (big.ncomp) {
-            if (dbl) ommBigStep<double4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (double4*)posq, nullptr, velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins);
-            else ommBigStep<float4><<<big.ncomp, OMM_BIGT, bigShared, st>>>(big, internal, (float4*)posq, corr, velm, force, pad, stepCount, offset, mom, ctxStep, cmf, bins);
-        }
-        if (grid.NC) {
-            const int cb = (grid.NC + 255) / 256, ab = (grid.NA + 255) / 256;
-            if (dbl) ommGridIn<double4><<<ab, 256, 0, st>>>(grid, internal, (double4*)posq, nullptr, velm, force, pad, mom, ctxStep, offset, cmf);
-            else ommGridIn<float4><<<ab, 256, 0, st>>>(grid, internal, (float4*)posq, corr, velm, force, pad, mom, ctxStep, offset, cmf);
-            for (int phase = 0; phase < 2; phase++) {
-                ommGridStart<<<cb, 256, 0, st>>>(grid, phase);
-                for (int k = 0; k <= grid.P[phase]; k++) { ommGridRes<<<cb, 256, 0, st>>>(grid, phase, k); if (k < grid.P[phase]) ommGridPass<<<cb, 256, 0, st>>>(grid, phase, k); }
-                ommGridTail<<<1, 1024, 0, st>>>(grid, phase);
-                if (phase == 0) ommGridMid<<<ab, 256, 0, st>>>(grid, stepCount, offset);
-            }
-            if (dbl) ommGridOut<double4><<<ab, 256, 0, st>>>(grid, internal, (double4*)posq, nullptr, velm, bins);
-            else ommGridOut<float4><<<ab, 256, 0, st>>>(grid, internal, (float4*)posq, corr, velm, bins);
-        }
-    }
-
     cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
     if (!captured) shared->evalsSinceStep = 0;
 }

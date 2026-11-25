@@ -121,7 +121,8 @@ are OpenMM's own constraint setup, with any integrator.)
 What its step kernel does not take - single precision, a context over
 several GPUs, a platform other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead, the
 same scheme and settings, with the reason printed once (test_integrator.py's not-native: the same dynamics as
-OpenMM's integrator to the forces' summation order). The NoseHooverIntegrator takes HBonds' constraints only.
+OpenMM's integrator to the forces' summation order). The NoseHooverIntegrator takes the same constraints (DHFR
+AllBonds 596-662 ns/day against 303 with OpenMM's NoseHooverIntegrator over omm's force, HAngles 549-624 against 286).
 
 On a platform other than CUDA (OpenMM's minimizer moves to Reference when a clashing start's forces are too large for
 mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. The

@@ -350,6 +350,10 @@ if want('constraints'):
         xl, ke = go(omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=5, tune_list=False, constraint_kernel=kern), 3000)
         T = 2 * ke / ((3 * sy.getNumParticles() - sy.getNumConstraints() - 3) * 0.00831446261815324)
         d, ctl = rms(xo, x1), rms(x1, x2)
+        # (and Nose-Hoover's two phases around the chain: against OpenMM's NoseHooverIntegrator from the same state)
+        xn, _ = go(omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False, constraint_kernel=kern), 100); n1, _ = go(mm.NoseHooverIntegrator(300, 10, 0.002), 100); n2, _ = go(mm.NoseHooverIntegrator(300, 10, 0.002), 100)
+        dn, ctln = rms(xn, n1), rms(n1, n2)
+        report(f'constraints {name if "grid" in name else name.split()[0]} NH', dn < 5 * max(ctln, 1e-7) and worst(xn) < 2e-5, f"{name}: NoseHoover 100 steps against OpenMM's {dn:.2e} nm (control {ctln:.2e}), worst constraint {worst(xn):.1e}")
         report(f'constraints {name if "grid" in name else name.split()[0]}', d < 5 * max(ctl, 1e-7) and worst(xo) < 2e-5 and worst(xl) < 2e-5 and 285 < T < 315,
                f'{name}: Verlet 100 steps against OpenMM {d:.2e} nm (control {ctl:.2e}), worst constraint {worst(xo):.1e} (OpenMM {worst(x1):.1e}); Langevin 3000 steps {T:.1f} K, worst constraint {worst(xl):.1e}')
         if name.startswith('AllBonds'):
