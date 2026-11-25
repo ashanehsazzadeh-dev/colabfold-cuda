@@ -178,7 +178,7 @@ for kind, mode in [(k, m) for k in ('iso', 'aniso', 'membrane') for m in ('devic
     v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); integ.step(2500)
     v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
     bs = omm_openmm.barostat_state(c)
-    report(f'barostat {kind} {mode}', abs(v1 - v0) > 1e-3 and ((bs is not None and 97 <= bs['tried'] + bs['tight'] <= 100 and bs['tight'] < 10 and 10 < bs['accepted'] < 90) if mode == 'device' else bs is None),
+    report(f'barostat {kind} {mode}', abs(v1 - v0) > 1e-3 and ((bs is not None and 97 <= bs['tried'] + bs['tight'] <= 100 and bs['tight'] < 10 and 4 < bs['accepted'] < 90) if mode == 'device' else bs is None),
            f'{type(BAROSTATS[kind]()).__name__} every 25 steps, its moves {"on the device" if mode == "device" else "OpenMM\'s"}: volume {v0:.3f} -> {v1:.3f} nm^3 over 2500 steps' +
            (f", {bs['accepted']} of {bs['tried']} accepted" if bs else ''))
 

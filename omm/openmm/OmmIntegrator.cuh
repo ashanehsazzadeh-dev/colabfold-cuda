@@ -1225,6 +1225,10 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
         }
     }
     cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
+    if (captured) {   // (the step's end, for the next step's forces to start from: OmmShared's evPrev)
+        if (!shared->evPrev) CK(cudaEventCreateWithFlags(&shared->evPrev, cudaEventDisableTiming));
+        CK(cudaEventRecord(shared->evPrev, st)); shared->prevSet = true;
+    }
     if (!captured) shared->evalsSinceStep = 0;
 }
 
@@ -1286,7 +1290,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 // our stream - blocking, so ordered with the default stream's work - for the capture, and the graph runs there)
                 cu.setCurrentQueue(gq);
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
-                shared->dynamicsOnly = true;   // (omm's forces leave out what the constraints take: OmmForce.cu)
+                shared->dynamicsOnly = true; shared->prevSet = false;   // (omm's forces leave out what the constraints take: OmmForce.cu)
                 try {
                     for (int s = 0; s < len; s++) {
                         const bool mv = dev && (phase + s) % baroFreq == baroFreq - 1;
@@ -1297,7 +1301,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                     }
                     ommAdvance<<<1, 1, 0, gs>>>(stepCount, ctxStep, len);
                 } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
-                shared->dynamicsOnly = false; for (OmmLink* l : shared->links) l->pending = false;
+                shared->dynamicsOnly = false; shared->prevSet = false; for (OmmLink* l : shared->links) l->pending = false;
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
                 if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, cudaGraphInstantiateFlagUseNodePriority) != cudaSuccess) {

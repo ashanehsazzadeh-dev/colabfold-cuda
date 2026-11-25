@@ -154,7 +154,12 @@ struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int g
                    // when accepted; when rejected, the ones saved beside the coordinates, put back with them), and the
                    // step taken directly after it needs no third evaluation. evalsSinceStep: omm's force called since the
                    // last integration (the save is only good if the first energy came before it)
-                   int evalsSinceStep = 0; bool baroMoved = false, baroRejected = false, baroForcesOk = false; };
+                   int evalsSinceStep = 0; bool baroMoved = false, baroRejected = false, baroForcesOk = false;
+                   // inside omm's integrator's capture, from a graph's second step on: the end of the step before (evPrev,
+                   // recorded on OpenMM's stream after its step kernels). An omm force's kernels wait for that alone - not for
+                   // what OpenMM queues at a step's start (the momentum's removal, its buffers cleared: ~5 us of DHFR's 100),
+                   // which only the forces' way out needs (evaluate's waitOut)
+                   cudaEvent_t evPrev = nullptr; bool prevSet = false; };
 static std::mutex ommSharedMu;
 static std::map<const void*, std::unique_ptr<OmmShared>> ommShared;
 static OmmShared& ommSharedOf(const CudaContext& cu) {
@@ -230,6 +235,7 @@ private:
     OmmShared* shared = nullptr; OmmLink link; int seenGeneration = -1;
     omm::HostSystem hsMass; double skinRoom = 1e9;   // (setList: the masses setSkins sorts hydrogens by; the skin a periodic box has room for)
     cudaStream_t holdSt = nullptr; cudaEvent_t evHold = nullptr;   // (evaluate: OpenMM's stream, held until the pairs)
+    cudaEvent_t waitOut = nullptr;   // (evaluate: what the forces' way out into OpenMM's buffer waits for - its clearing, on OpenMM's stream)
     // a context over several GPUs: OpenMM clears each device's force buffer on that device's own thread, which this
     // force - called on the context's thread - must wait for before it adds into the first device's (and the sum of the
     // devices' forces, on that thread after, is ordered after this force's kernels on the same stream)
@@ -575,6 +581,7 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     nb->forces(energy, st, true, parts);
     nb->beforePairs = nullptr; nb->overflow = nullptr;
     if (beforeOut) (*beforeOut)(st);
+    if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
     if (nb->prm.dbl) {   // (double precision: the slots' forces in double)
         if (atomicOut) ommOut<true, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);
         else ommOut<false, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);
@@ -719,7 +726,9 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         } else if (shared->dynamicsOnly) {
             if (!sDyn) { CK(cudaStreamCreateWithFlags(&sDyn, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&evDyn, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&link.done, cudaEventDisableTiming)); }
             nb->nexcNow = nexcFree;
-            CK(cudaEventRecord(evDyn, st)); CK(cudaStreamWaitEvent(sDyn, evDyn, 0));
+            CK(cudaEventRecord(evDyn, st));
+            if (shared->prevSet) { CK(cudaStreamWaitEvent(sDyn, shared->evPrev, 0)); waitOut = evDyn; }
+            else CK(cudaStreamWaitEvent(sDyn, evDyn, 0));   // (a graph's first step: the stream joins the capture here)
             if (!evHold) CK(cudaEventCreateWithFlags(&evHold, cudaEventDisableTiming));
             holdSt = nb->prm.allPairs ? nullptr : st;
             if (link.beforeOut) {   // (a barostat's move this step: the energy with the forces, no overflow atoms - the list whole)
@@ -727,7 +736,7 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
                 evaluate(sDyn, rebuild, true, pos, corr, atomIndex, force, 0, true, parts, &link.beforeOut);
             } else
             evaluate(sDyn, rebuild, false, pos, corr, atomIndex, force, cap, true, parts);
-            holdSt = nullptr;
+            holdSt = nullptr; waitOut = nullptr;
             CK(cudaEventRecord(link.done, sDyn)); link.pending = true;
             nb->nexcNow = -1;
         } else evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);

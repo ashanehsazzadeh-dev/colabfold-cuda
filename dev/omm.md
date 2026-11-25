@@ -1456,3 +1456,22 @@ moves rigidly (so no CustomExternalForce, and no virtual sites yet).
 Not done: the overflow atoms' path with energy (the move step's relist would then be conditional: ~1 relist in 25
 steps, ~3%); the flexible barostat (its moves are still OpenMM's, on direct steps); virtual sites; the barostat's
 adapted step in a checkpoint.
+
+## A plain step on DHFR, laid out (2026-11-25)
+
+Where a 100 us step goes (nsys, graph nodes; plain steps' medians): the momentum's bins 0-2.5 us, OpenMM's buffers
+cleared to 4.7, positions in to 8.1, the gather to 10.9, the relist's four kernels returning at once to 21, the pairs
+21.8-79.4, the mesh beside them (the spread 11-32, then its transforms and interpolation in the gaps the pairs leave,
+done at 82), the forces out at 85, the step kernel to 98.6.
+- **Taken: omm's force starts from the end of the step before** (OmmShared's evPrev), not from OpenMM's stream as the
+  force is called - behind the momentum kernel and OpenMM's clear, which only the forces' way out needs (evaluate's
+  waitOut). From a graph's second step on; the first joins the capture as before. Against the commit before, one
+  sitting: DHFR 1491 -> 1525 ns/day, ApoA1 536 -> 541, Cellulose 138.5 -> 138.5.
+- **Measured and not taken: the pairs beside the relist's kernels.** The pair kernel launched twice, gated on the
+  relist flag - at once, running when the flag is clear, and after the relist's kernels, running when it is set - so
+  the nine steps in ten with no relist do not wait for four early exits. The pairs then started at 9.4 us, not 21.8,
+  and the step was no shorter (1528 -> 1535, inside the noise): they ended at 71.8 for 79.4 and the mesh at 78.4 for
+  82 - the device is full while the pairs run (their blocks hold every SM's registers), so the mesh's small kernels
+  wait for blocks to finish either way, and a step is its kernels' work, not their order. What is left on a system
+  this size is work: the step kernel alone at the end (13.7 us, 2.6 warps an SM: its own chain of double
+  arithmetic), the spread (21), OpenMM's bonded kernel (27 beside the pairs).
