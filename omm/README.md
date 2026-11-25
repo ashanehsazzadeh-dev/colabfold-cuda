@@ -98,11 +98,28 @@ directly (OpenMM's barostat as ever) and the steps between are one graph; anythi
 way, the forces' updates included. With omm's force in the System the barostat's move scales the molecules on the
 GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a protein's chain).
 Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
-step. Mixed or double precision; HBonds-style constraints (waters and X-H stars); seed 0 is a fresh seed, as OpenMM's.
-What its step kernel does not take - single precision, other constraint shapes (HAngles, AllBonds), a context over
+step. Mixed or double precision; seed 0 is a fresh seed, as OpenMM's.
+
+Constraints: waters (SETTLE) and X-H stars (SHAKE) in the unit kernel; anything else - AllBonds' chains, HAngles'
+triangles - a block a connected component, its constraints solved inside the kernel (CCMA's approximate inverse,
+computed once on the host; every pass and its convergence test on the GPU, where OpenMM's reads back each iteration).
+OpenMM's positions step for step under Verlet, the constraints to the tolerance (down to 1e-10), and on DHFR
+
+| ns/day, LangevinMiddle | omm's integrator | OpenMM's, over omm's force |
+|---|---:|---:|
+| AllBonds, 2 fs | 633 | 371 |
+| HAngles, 2 fs | 548 | 338 |
+| AllBonds, 4 fs, hydrogens 1.5 amu | 970 | 711 |
+| HAngles, 4 fs, hydrogens 1.5 amu | 784 | 591 |
+
+(ApoA1 AllBonds 296 against 214, Cellulose AllBonds 123 against 78.) A component must fit one block's shared memory -
+about 5,800 atoms under AllBonds, 5,000 under HAngles, on an A100: a single chain past ~370 residues does not. (The
+seconds a Context with HAngles takes to make are OpenMM's own constraint setup, with any integrator.)
+
+What its step kernel does not take - single precision, a constraint component past that size, a context over
 several GPUs, a platform other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead, the
 same scheme and settings, with the reason printed once (test_integrator.py's not-native: the same dynamics as
-OpenMM's integrator to the forces' summation order).
+OpenMM's integrator to the forces' summation order). The NoseHooverIntegrator takes HBonds' constraints only.
 
 On a platform other than CUDA (OpenMM's minimizer moves to Reference when a clashing start's forces are too large for
 mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. The

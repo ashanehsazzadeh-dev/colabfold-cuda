@@ -292,27 +292,27 @@ if want('vsites'):
     T = 2 * np.mean(ke) / ((3 * (sv.getNumParticles() - nv) - sv.getNumConstraints() - 3) * 0.00831446261815324)
     report('vsites', nv > 0 and worst < 1e-5 and 285 < T < 315, f'{nv} TIP4P-Ew M sites after 6000 steps: furthest {worst:.1e} nm from where their water puts them, temperature {T:.1f} K')
 
+def hangles():
+    """S with each X-H star's H-H pairs constrained too (as HAngles does to CH2 and CH3): rigid triangles and tetrahedra"""
+    s2 = mm.XmlSerializer.clone(S); x = arr(POS); star = {}; have = set()
+    for k in range(s2.getNumConstraints()):
+        i, j, d = s2.getConstraintParameters(k); have.add((min(i, j), max(i, j)))
+        hi, hj = s2.getParticleMass(i).value_in_unit(u.dalton) < 2, s2.getParticleMass(j).value_in_unit(u.dalton) < 2
+        if hi != hj: star.setdefault(j if hi else i, []).append(i if hi else j)
+    added = 0
+    for c, hs in star.items():
+        if len(hs) < 2: continue
+        for p in range(len(hs)):
+            for q in range(p + 1, len(hs)):
+                if (min(hs[p], hs[q]), max(hs[p], hs[q])) not in have: s2.addConstraint(hs[p], hs[q], float(np.linalg.norm(x[hs[p]] - x[hs[q]]))); added += 1
+    return s2, added
+
 if want('not-native'):
     # what omm's step kernel does not take, stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead: single
-    # precision, constraint clusters that are neither waters nor X-H stars (here each star's H-H pairs constrained too,
-    # as HAngles does to CH2 and CH3), and the CPU platform. Each against OpenMM's LangevinMiddleIntegrator with the same
-    # seed - the same kernel, so the same dynamics to the summation order of the forces (its control: OpenMM's twice)
-    def hangles():
-        s2 = mm.XmlSerializer.clone(S); x = arr(POS); star = {}; have = set()
-        for k in range(s2.getNumConstraints()):
-            i, j, d = s2.getConstraintParameters(k); have.add((min(i, j), max(i, j)))
-            hi, hj = s2.getParticleMass(i).value_in_unit(u.dalton) < 2, s2.getParticleMass(j).value_in_unit(u.dalton) < 2
-            if hi != hj: star.setdefault(j if hi else i, []).append(i if hi else j)
-        added = 0
-        for c, hs in star.items():
-            if len(hs) < 2: continue
-            for p in range(len(hs)):
-                for q in range(p + 1, len(hs)):
-                    if (min(hs[p], hs[q]), max(hs[p], hs[q])) not in have: s2.addConstraint(hs[p], hs[q], float(np.linalg.norm(x[hs[p]] - x[hs[q]]))); added += 1
-        return s2, added
+    # precision and the CPU platform. Each against OpenMM's LangevinMiddleIntegrator with the same seed - the same
+    # kernel, so the same dynamics to the summation order of the forces (its control: OpenMM's twice)
     plat = mm.Platform.getPlatformByName('CPU') if 'CPU' in [mm.Platform.getPlatform(k).getName() for k in range(mm.Platform.getNumPlatforms())] else mm.Platform.getPlatformByName('Reference')
-    SH, nadd = hangles()
-    for name, sy, prec, platform, steps in (('single', S, 'single', CUDA, 100), ('hangles', SH, 'mixed', CUDA, 100), (plat.getName().lower(), S, None, plat, 10)):
+    for name, sy, prec, platform, steps in (('single', S, 'single', CUDA, 100), (plat.getName().lower(), S, None, plat, 10)):
         def go(ommInteg):
             ig = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=7) if ommInteg else mm.LangevinMiddleIntegrator(300, 1, 0.002)
             if not ommInteg: ig.setRandomNumberSeed(7)
@@ -324,7 +324,36 @@ if want('not-native'):
         (xo, keo), (xr, ker), (xr2, _) = go(True), go(False), go(False)
         d, ctl = rms(xo, xr), rms(xr2, xr)
         report(f'not-native {name}', d < 20 * max(ctl, 1e-7) and np.isfinite(keo) and abs(keo - ker) < 0.01 * abs(ker) + 50,
-               f"OpenMM's kernel stepping it{f' ({nadd} H-H constraints added)' if name == 'hangles' else ''}: {steps} steps against OpenMM's integrator {d:.2e} nm (control {ctl:.2e}), kinetic {keo:.0f} against {ker:.0f}")
+               f"OpenMM's kernel stepping it: {steps} steps against OpenMM's integrator {d:.2e} nm (control {ctl:.2e}), kinetic {keo:.0f} against {ker:.0f}")
+
+if want('constraints'):
+    # constraint components past a water or an X-H star, under omm's own step (ommBigStep): AllBonds' chains, HAngles'
+    # triangles on them, and stars made rigid (H-H added). Verlet from one state against OpenMM's VerletIntegrator (its
+    # control: OpenMM's twice), the worst constraint after it, a Langevin run's temperature and constraints; and a
+    # tolerance the solver cannot reach ending with its message
+    import openmm.app as app
+    def general(cons):
+        s = systems.make(a.system, 0.9, 5e-4, None, None, cons)[0]
+        i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)); s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i); return s
+    SH, nadd = hangles()
+    for name, sy in (('AllBonds', general(app.AllBonds)), ('HAngles', general(app.HAngles)), (f'rigid stars (+{nadd})', SH)):
+        cons = [sy.getConstraintParameters(k) for k in range(sy.getNumConstraints())]; ci = np.array([c[0] for c in cons]); cj = np.array([c[1] for c in cons]); cd = np.array([c[2].value_in_unit(u.nanometer) for c in cons])
+        worst = lambda x: float(np.max(np.abs(np.linalg.norm(x[ci] - x[cj], axis=1) - cd) / cd))
+        c = mm.Context(sy, mm.LangevinMiddleIntegrator(300, 1, 0.002), CUDA, {'Precision': 'mixed'}); c.setPositions(POS); c.applyConstraints(1e-7); c.setVelocitiesToTemperature(300, 3); c.applyVelocityConstraints(1e-7)
+        c.getIntegrator().step(300); st = state(c); del c
+        def go(ig, steps, tol=1e-5):
+            ig.setConstraintTolerance(tol); c = mm.Context(sy, ig, CUDA, {'Precision': 'mixed'}); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); ig.step(steps)
+            e = c.getState(getPositions=True, getEnergy=True); x = arr(e.getPositions(asNumpy=True)); ke = e.getKineticEnergy().value_in_unit(u.kilojoule_per_mole); del c, ig; return x, ke
+        xo, _ = go(omm_openmm.VerletIntegrator(0.002, tune_list=False), 100); x1, _ = go(mm.VerletIntegrator(0.002), 100); x2, _ = go(mm.VerletIntegrator(0.002), 100)
+        xl, ke = go(omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=5, tune_list=False), 3000)
+        T = 2 * ke / ((3 * sy.getNumParticles() - sy.getNumConstraints() - 3) * 0.00831446261815324)
+        d, ctl = rms(xo, x1), rms(x1, x2)
+        report(f'constraints {name.split()[0]}', d < 5 * max(ctl, 1e-7) and worst(xo) < 2e-5 and worst(xl) < 2e-5 and 285 < T < 315,
+               f'{name}: Verlet 100 steps against OpenMM {d:.2e} nm (control {ctl:.2e}), worst constraint {worst(xo):.1e} (OpenMM {worst(x1):.1e}); Langevin 3000 steps {T:.1f} K, worst constraint {worst(xl):.1e}')
+        if name == 'AllBonds':
+            try: go(omm_openmm.VerletIntegrator(0.002, tune_list=False), 50, tol=1e-13); msg = 'no exception'
+            except mm.OpenMMException as e: msg = str(e)
+            report('constraints tolerance', 'did not converge' in msg, f'a tolerance of 1e-13: {msg[:110]}')
 
 if want('reference'):
     # the force on the Reference platform (where OpenMM's minimizer goes when forces are too large for mixed precision):

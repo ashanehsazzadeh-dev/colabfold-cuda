@@ -11,7 +11,7 @@
 #include <memory>
 
 namespace OmmPlugin {
-// what omm's own step kernel does not take - a constraint cluster other than a water or an X-H star (HAngles, AllBonds),
+// what omm's own step kernel does not take - a constraint component past one block's shared memory (ommBigStep),
 // single precision, a context over several GPUs, a platform other than CUDA: such a system is stepped by OpenMM's own
 // LangevinMiddleIntegrator kernel, the same scheme, and the reason said once (initialize)
 struct OmmNotNative : OpenMM::OpenMMException { using OpenMM::OpenMMException::OpenMMException; };

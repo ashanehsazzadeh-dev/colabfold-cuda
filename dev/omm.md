@@ -1291,3 +1291,61 @@ step - its beads read and written through device memory, and loops over a runtim
 exp by its series under 0.03 (nothing by itself), the beads in locals (1206), the length a template argument (1337).
 Not native (constraints other than HBonds', single precision): an error, not OpenMM's kernel in its place. One chain
 over all atoms only; the chain's state is not in a State or a checkpoint.
+
+## AllBonds / HAngles under omm's step (2026-11-25)
+
+The constraint components past a water or a star, each a block of ommBigStep: the whole step with the constraints
+solved in the kernel behind barriers, no host in the loop (OpenMM's CCMA reads its convergence back every iteration).
+ns/day, LangevinMiddle, mixed precision, tolerance 1e-5, against OpenMM's integrator over omm's force:
+
+| | omm | OpenMM's integrator |
+|---|---:|---:|
+| DHFR AllBonds | 633 | 371 |
+| DHFR HAngles | 548 | 338 |
+| DHFR AllBonds, 4 fs, hydrogens 1.5 amu | 970 | 711 |
+| DHFR HAngles, 4 fs, hydrogens 1.5 amu | 784 | 591 |
+| DHFR AllBonds, double precision | 372 | 280 |
+| DHFR HAngles, Monte Carlo barostat | 485 | 312 |
+| DHFR AllBonds, tolerance 1e-7 / 1e-9 | 411 / 299 | 296 / 234 |
+| JAC AllBonds | 522 | 360 |
+| ApoA1 AllBonds / HAngles (162 components) | 296 / 274 | 214 / 186 |
+| Cellulose AllBonds (108 components) | 123 | 78 |
+
+Right: Verlet over 100 steps is OpenMM's to rounding on each (6-9e-7 nm, OpenMM against itself 5-7e-7), the worst
+constraint within the tolerance, 296-305 K; test_integrator.py's `constraints` (AllBonds, HAngles, stars made rigid, a
+tolerance that cannot be reached ending with its message).
+
+How it got there, each measured (DHFR AllBonds, us a step in the kernel):
+- LINCS's series, then conjugate gradients on the step's own coupling matrix: 44 passes a step (86 on HAngles), 815
+  us. The passes were not the cost, though - what follows was:
+- CCMA's idea (Eastman & Pande): K, the inverse of the coupling matrix at the reference angles (a third constraint's
+  triangle, else the HarmonicAngleForce's angle), computed once on the host - reverse Cuthill-McKee, a banded Cholesky
+  (the bandwidth is 14-15 on DHFR), a column a constraint on 16 threads, elements under 0.02 dropped (10-16 a row):
+  0.3-0.5 s on ApoA1 and Cellulose. A pass is then r -> K r -> the atoms moved: 5.2 passes for the velocities, 4.5
+  for the positions. And still 1140 us: 10 passes cost what 44 had.
+- Why: a block is one SM, and an SM reads about ONE CACHE LINE of device memory a cycle. A load whose 32 lanes are on
+  32 lines is 32 cycles, and every vector here was a gather through device memory: 115,000 lines a pass. Timed by
+  repeating one part of a pass ten times (ncu will not run OpenMM under sudo: 'Invalid or unsupported charset').
+- The gathered vectors (the atoms' corrections, the residuals, the constraints' corrections) in the block's shared
+  memory, in float, a constraint's fields in one 64-byte record: 420 us. The multiply by K was 221 of it - a record a
+  thread is still a line a lane.
+- Every array a field with a warp's 32 lanes side by side; K a warp's 32 rows at a time, element q of the 32 on one
+  line (place and value in 16 bits each), the constraints numbered by their rows' lengths so the padding to the
+  longest of 32 is small; the atoms' constraints the same way, the atoms numbered by how many they have; where the
+  constraints need positions or velocities in double, the atoms put them in the shared memory first: 162 us.
+- What is left is ~7 us a pass (the residuals 1.7, K 3.7, the atoms 1.9) at ten passes, and ~45 us of the atoms in
+  and out and the drift. K's multiply is no longer memory: a (warp, element) is ~5 cycles, the gather from shared
+  memory's bank conflicts and the instructions themselves.
+- A tolerance under 1e-6: the float corrections are added into the doubles once the worst constraint is within 1e-5
+  and start again from zero - 1e-8 converged only some of the time without (a float's own rounding of a correction),
+  and converges to 1e-10 with.
+
+Limits. A component's corrections must fit one block's shared memory (12 bytes an atom, 16 a constraint: ~5,800 atoms
+under AllBonds on sm_80's 163 KB, ~5,000 under HAngles): a larger one - a protein past ~370 residues in one chain -
+is OmmNotNative, OpenMM's kernel stepping the context as before. NoseHoover with such components raises. Not tried:
+fewer passes (Chebyshev or conjugate gradients around K: ~3.5 for 5), the atoms in and out as kernels over every SM
+(~15 us of 270), half-floats in shared memory (a component of ~8,000 atoms).
+
+Not ours to speed up: OpenMM builds its own CCMA matrix when the Context is made, whatever integrator steps it - 49 s
+on ApoA1 with HAngles (1.5 s with AllBonds), 13 s on Cellulose AllBonds, the same with its own integrator. And STMV
+with HAngles spends over ten minutes in app.AmberPrmtopFile.createSystem (Python) before any of this: not run.
