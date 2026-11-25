@@ -26,18 +26,17 @@ def load():
     _loaded = True
 
 def NonbondedForce(force, skin=None, skin_h=None, overflow=None, window_points=None, split=None, window_shape=None):
-    """an OmmNonbondedForce standing in for `force` (an openmm.NonbondedForce): its XML under omm's type. window_points
-    (5, 6; 8, 10 in double), split (the ESP split's shape c) and window_shape (c1) set omm's mesh by hand - an expert's
-    setting: left out, they are chosen from the Ewald error tolerance"""
+    """an OmmNonbondedForce standing in for `force` (an openmm.NonbondedForce), copied from it in the plugin (the
+    force's address handed over in a node of omm's type: no XML of its particles - 19 s of an STMV run's start).
+    window_points (5, 6; 8, 10 in double), split (the ESP split's shape c) and window_shape (c1) set omm's mesh by hand
+    - an expert's setting: left out, they are chosen from the Ewald error tolerance"""
     load()
-    xml = openmm.XmlSerializer.serialize(force)
-    head, n = re.subn(r'type="NonbondedForce"', 'type="OmmNonbondedForce"', xml, count=1)
-    if n != 1: raise ValueError('not a NonbondedForce')
-    extra = (f' ommSkin="{-1 if skin is None else skin}" ommSkinH="{-1 if skin_h is None else skin_h}"'
-             f' ommOverflow="{-1 if overflow is None else int(overflow)}"'
-             f' ommP="{-1 if window_points is None else int(window_points)}" ommC="{-1 if split is None else split}" ommC1="{-1 if window_shape is None else window_shape}"')
-    head = head.replace('type="OmmNonbondedForce"', 'type="OmmNonbondedForce"' + extra, 1)
-    return openmm.XmlSerializer.deserialize(head)
+    if not isinstance(force, openmm.NonbondedForce): raise ValueError('not a NonbondedForce')
+    xml = (f'<?xml version="1.0" ?>\n<Force type="OmmNonbondedForce" version="1" ommFrom="{int(force.this)}"'
+           f' ommSkin="{-1 if skin is None else skin}" ommSkinH="{-1 if skin_h is None else skin_h}"'
+           f' ommOverflow="{-1 if overflow is None else int(overflow)}"'
+           f' ommP="{-1 if window_points is None else int(window_points)}" ommC="{-1 if split is None else split}" ommC1="{-1 if window_shape is None else window_shape}"/>')
+    return openmm.XmlSerializer.deserialize(xml)
 
 def updateParametersInContext(force, context):
     """after changing `force` - the openmm.NonbondedForce an omm force in `context` was made from (its particles' and

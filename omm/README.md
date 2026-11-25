@@ -29,7 +29,9 @@ system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 ```
 
 `omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
-system's size and the integrator's step - and under omm's integrator by timing (below). The force goes through OpenMM's XmlSerializer, so there is no wrapper to build. It takes everything a
+system's size and the integrator's step - and under omm's integrator by timing (below). The force is OpenMM's own Force
+class in the plugin, made from the NonbondedForce in place and saved and loaded by OpenMM's XmlSerializer, so there is
+no wrapper to build (making it: 0.08 s for STMV's million atoms). It takes everything a
 NonbondedForce can be set to:
 
 - every nonbonded method: PME and Ewald (omm's mesh); LJPME (the dispersion's long range on a second mesh: DHFR 1105

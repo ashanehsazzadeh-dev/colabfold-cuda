@@ -1475,3 +1475,13 @@ done at 82), the forces out at 85, the step kernel to 98.6.
   wait for blocks to finish either way, and a step is its kernels' work, not their order. What is left on a system
   this size is work: the step kernel alone at the end (13.7 us, 2.6 warps an SM: its own chain of double
   arithmetic), the spread (21), OpenMM's bonded kernel (27 beside the pairs).
+
+## A run's start (2026-11-25)
+
+Timed from the import to the 200th step, omm's force and integrator against stock: nothing of omm's own is slow
+(its engine ~0.6 s on STMV) but one line was - `omm_openmm.NonbondedForce(nb)`: DHFR 0.33 s, ApoA1 2.0, Cellulose
+8.6, STMV 19.4. It wrote the NonbondedForce as XML in Python, changed the type and read it back: every particle and
+exception through text, twice. Now the node handed to the XmlSerializer carries the force's address (ommFrom) and
+omm's settings, and the plugin's proxy copies the force in C++: STMV 0.08 s, Cellulose 0.06. A serialized
+OmmNonbondedForce is the whole force as before (test_parity's serialize). What is left of a start is OpenMM's:
+createSystem (STMV 36 s, in Python) and setPositions (4 s).

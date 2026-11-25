@@ -843,8 +843,12 @@ public:
         node.setIntProperty("ommP", f.meshP).setDoubleProperty("ommC", f.splitC).setDoubleProperty("ommC1", f.windowC1);
     }
     void* deserialize(const SerializationNode& node) const override {
-        NonbondedForce* nbf = static_cast<NonbondedForce*>(SerializationProxy::getProxy("NonbondedForce").deserialize(node));
-        OmmNonbondedForce* f = new OmmNonbondedForce(*nbf); delete nbf;
+        // (ommFrom: the address of a NonbondedForce in this process, the node carrying omm's settings alone -
+        // omm_openmm.NonbondedForce, which has the force itself: its XML written and read back was 19 s for STMV's
+        // million particles. A serialized OmmNonbondedForce never has it: serialize writes the force whole)
+        OmmNonbondedForce* f;
+        if (node.hasProperty("ommFrom")) f = new OmmNonbondedForce(*reinterpret_cast<const NonbondedForce*>((uintptr_t)std::stoull(node.getStringProperty("ommFrom"))));
+        else { NonbondedForce* nbf = static_cast<NonbondedForce*>(SerializationProxy::getProxy("NonbondedForce").deserialize(node)); f = new OmmNonbondedForce(*nbf); delete nbf; }
         f->skin = node.getDoubleProperty("ommSkin", -1); f->skinH = node.getDoubleProperty("ommSkinH", -1); f->overflowCap = node.getIntProperty("ommOverflow", -1);
         f->meshP = node.getIntProperty("ommP", -1); f->splitC = node.getDoubleProperty("ommC", -1); f->windowC1 = node.getDoubleProperty("ommC1", -1);
         return f;
