@@ -1134,3 +1134,14 @@ against cuPotential with its own, one sitting, ns/day: DHFR 2410 -> 2819 (2847),
 997 (1043), Cellulose 258.2 -> 260.7 (296.8), STMV 106.5 (115.9). omm-md, which times its skins, at 4 fs: DHFR 3080,
 JAC 3214, ApoA1 1100. Cellulose and STMV do not move with the skins: open.
 (omm-md's --dt is in ps: --dt=4 is 4 ps and ends in an illegal memory access, not a message.)
+
+## Cellulose at 4 fs: the engine, not the plugin (2026-11-25)
+
+omm-md on Cellulose with H 1.5 amu at 4 fs: 274.1 ns/day (1261 us a step, the list rebuilt every 5.6 steps), the
+plugin under omm's integrator 260.7, cuPotential 296.8 - 1165 us a step, the same as at 2 fs (148.4), so its cost does
+not move with the step and omm's does: a step without list work is ~1049 us, a rebuild adds ~857, and at 4 fs there
+are twice as many. Flat against the settings: skins 0.088/0.12 1259 us, 0.10/0.14 1263, 0.12/0.16 1265, 0.14/0.18
+1267, 0.07/0.12 1297; EXCAP 8192 at 0.088/0.12 1258, 16384 1281. Sized and not written: PH1's candidate groups kept
+across relists - a margin that outlasts one more relist (~0.2 nm on a reach of ~1 nm) is ~1.7x the candidates in
+PH2's first stage, about what PH1 costs every other relist. What would close it is a rebuild 40% cheaper again.
+(the export: tools/export_system.py --system=cellulose --hmass=1.5 --ref-tolerance=1e-5; at 1e-6 OpenMM's PME breaks)
