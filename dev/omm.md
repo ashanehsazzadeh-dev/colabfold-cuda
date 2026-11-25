@@ -1110,3 +1110,17 @@ Measured and not taken:
 What a rebuild still is: 739 candidate atoms a group for 342 entries, each tested against 8 atoms - the groups'
 granularity - at 0.81 instructions a scheduler cycle. A cycle on Cellulose is now 5 plain steps at 1049 us, three with
 overflow atoms (+11, +47, +102) and the relist step at +855.
+
+## The plugin's step on Cellulose (2026-11-25)
+
+Standalone omm-md 147.3 ns/day, the plugin under omm's integrator 132.8: a step's kernels side by side (nsys, graph
+nodes). OpenMM's bonded kernel started with the step, on OpenMM's stream, beside omm's positions in, gather and relist:
+gatherSlots 20 -> 117 us, ommIn 38 -> 67, and the pair kernel - the step's long one - started at 416 us where omm-md's
+starts at 212. Taken: OpenMM's stream waits on an event recorded after the relist (OmmForce.cu, `release`), so its
+bonded kernel runs beside the pairs: 132.7 -> 138.8 (138.9 in the table's sitting); DHFR, ApoA1 and STMV within 1%.
+Holding it only to the gather: 137.4. Not taken: the relist ahead of the mesh's fork as well (139.6, an engine flag for
+0.4%). What is left against omm-md is work, not order: the exceptions' own kernel (~70 us beside the others; omm-md's
+are in termForces), ommIn 38 us and ommOut 19. ommIn folded into the gather was sized at 1-2% and not written.
+Not usable: the plugin timed without the bonded forces - the system flies apart (cuPotential's too).
+Seen and not followed: at 4 fs (H 1.5 amu) the plugin under omm's integrator is 2410 on DHFR, 2445 on JAC and 936 on
+ApoA1 against cuPotential's 2896, 2811 and 1041 - behind there, where at 2 fs it is ahead.

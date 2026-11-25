@@ -210,6 +210,7 @@ private:
     void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex, long long* force, int capNow, bool atomicOut = false, int parts = 3);
     cudaStream_t sDyn = nullptr; cudaEvent_t evDyn = nullptr;
     OmmShared* shared = nullptr; OmmLink link; int seenGeneration = -1;
+    cudaStream_t holdSt = nullptr; cudaEvent_t evHold = nullptr;   // (evaluate: OpenMM's stream, held until the pairs)
     // a context over several GPUs: OpenMM clears each device's force buffer on that device's own thread, which this
     // force - called on the context's thread - must wait for before it adds into the first device's (and the sum of the
     // devices' forces, on that thread after, is ordered after this force's kernels on the same stream)
@@ -497,16 +498,20 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         nb->forcesAllPairs(energy, st, posq, posqD, omm::FixedOut{(unsigned long long*)force, oidx, cu.getPaddedNumAtoms()});
         return;
     }
+    // (beside OpenMM's kernels, holdSt: OpenMM's stream held until the pair kernel is next - its bonded kernel, started with
+    // the step, slowed the positions' way in, the gather and the relist ahead of the pairs (gatherSlots 20 -> 117 us on
+    // Cellulose) and the pairs started 130 us later for it; held, it runs beside the pairs: 132.7 -> 138.8 ns/day there)
+    auto release = [&](cudaStream_t s1) { if (holdSt) { CK(cudaEventRecord(evHold, s1)); CK(cudaStreamWaitEvent(holdSt, evHold, 0)); } };
     if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
     if (rebuild) {   // (a layout that did not fit is not taken: the old one's lists then relisted from where the atoms are)
         nb->rebuild(posq, st); nb->gatherAndClear(posq, nullptr, 0, st);
-        nb->beforePairs = [&](cudaStream_t s1) { nb->relistIfNotTaken(posq, s1); };
+        nb->beforePairs = [&](cudaStream_t s1) { nb->relistIfNotTaken(posq, s1); release(s1); };
     }
     else {
         nb->gatherAndClear(posq, nullptr, 0, st);
-        nb->beforePairs = [&](cudaStream_t s1) { nb->relist(posq, s1, flags, nullptr); };
+        nb->beforePairs = [&](cudaStream_t s1) { nb->relist(posq, s1, flags, nullptr); release(s1); };
         if (capNow > 0) nb->overflow = flags;
     }
     nb->forces(energy, st, true, parts);
@@ -654,7 +659,10 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
             if (!sDyn) { CK(cudaStreamCreateWithFlags(&sDyn, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&evDyn, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&link.done, cudaEventDisableTiming)); }
             nb->nexcNow = nexcFree;
             CK(cudaEventRecord(evDyn, st)); CK(cudaStreamWaitEvent(sDyn, evDyn, 0));
+            if (!evHold) CK(cudaEventCreateWithFlags(&evHold, cudaEventDisableTiming));
+            holdSt = nb->prm.allPairs ? nullptr : st;
             evaluate(sDyn, rebuild, false, pos, corr, atomIndex, force, cap, true, parts);
+            holdSt = nullptr;
             CK(cudaEventRecord(link.done, sDyn)); link.pending = true;
             nb->nexcNow = -1;
         } else evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);

@@ -151,18 +151,18 @@ under omm's integrator against cuPotential's force with its own:
 
 | system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|---:|---:|---:|
-| DHFR | 655 | 1107 | **1108** | **1559** | 1475 |
-| JAC | 684 | 1068 | **1089** | **1476** | 1366 |
-| ApoA1 | 242 | **441** | 388 | **536** | 524 |
-| Cellulose | 66.1 | **115.3** | 109.2 | 132.8 | **148.5** |
-| STMV | 23.1 | **47.1** | 41.8 | 57.8 | **57.9** |
-| DHFR, NPT (MonteCarloBarostat) | 541 | 811 | | 1115 | 1310 (its barostat) |
+| DHFR | 655 | **1123** | 1112 | **1565** | 1474 |
+| JAC | 684 | 1068 | **1086** | **1476** | 1403 |
+| ApoA1 | 242 | **439** | 390 | **538** | 525 |
+| Cellulose | 66.1 | **115.4** | 109.2 | 138.9 | **148.4** |
+| STMV | 23.1 | **47.1** | 41.8 | **58.1** | 57.9 |
+| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | 1111 | 1267 (its barostat) |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
 
 omm-md is 0.6% behind cuPotential on Cellulose and 5% ahead of it on STMV. On Cellulose a step with no list work takes
 less than cuPotential's mean; the list's rebuilds (every 10 steps, each most of a step's time) are what is left.
-Inside OpenMM the plugin under omm's integrator is 11% behind on Cellulose and level on STMV: there a step also pays for
+Inside OpenMM the plugin under omm's integrator is 6% behind on Cellulose and level on STMV: there a step also pays for
 OpenMM's own bonded kernel and for the copies between its arrays and omm's. (This table is one sitting; the one
 above it mixes two, ~1% apart.) Under a barostat cuPotential's own barostat is still the
 fastest arm: each of omm's moves rebuilds the list for the trial box (and again for the old one when the move is
