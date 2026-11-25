@@ -1169,5 +1169,7 @@ MonteCarloBarostat's flow (two energies, then the step's forces) cannot be: a ba
 device inside the graph. Not started.
 Seen on the way: graphSteps other than 50 costs 5% in NVT (DHFR 1564 at 50; 1482-1497 at 5, 10, 25, 200). The force's
 re-sort is counted at capture (every RESORT = 50 evaluations), so a graph of another length replays a re-sort every
-graph or never. A barostat's 24-step graphs are not affected (each move rebuilds). Not fixed.
+graph or never. A barostat's 24-step graphs are not affected (each move rebuilds). Fixed after: the integrator's
+graphs are kept by length and by each force's count at the graph's first step (25: 1474 -> 1549, 30: 1545, 10: 1538,
+7 - fifty graphs - 1519, 50: 1556).
 (nsys --cuda-graph-trace=node makes cudaGraphLaunch ~500 us with the device idle: not real - without it 82 us.)

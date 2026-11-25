@@ -193,8 +193,11 @@ private:
     // written when it changes) unless another captured force takes the box as a launch argument (periodic custom forces)
     bool boxInGraphs = true; Vec3 icBox[3], seenBox[3];
     omm::Cluster* units = nullptr; double* invm = nullptr; int* internal = nullptr; unsigned long long* stepCount = nullptr; double* ke = nullptr;
-    std::map<int, cudaGraphExec_t> graphs; const void *gPos = nullptr, *gForce = nullptr; cudaStream_t gs = nullptr; ComputeQueue gq;   // (by length)
-    void dropGraphs() { for (auto& [len, g] : graphs) CK(cudaGraphExecDestroy(g)); graphs.clear(); }
+    // (by length and by where each omm force is in its re-sort cycle at the graph's first step: a force counts its
+    // evaluations to the next re-sort as it is captured, so a graph replayed from another count re-sorted every graph
+    // or never - graphSteps 25 cost 5% of DHFR's NVT against 50; sortEnd: each force's count after the graph)
+    std::map<long long, cudaGraphExec_t> graphs; std::map<long long, std::vector<int>> sortEnd; const void *gPos = nullptr, *gForce = nullptr; cudaStream_t gs = nullptr; ComputeQueue gq;   // (by length)
+    void dropGraphs() { for (auto& [len, g] : graphs) CK(cudaGraphExecDestroy(g)); graphs.clear(); sortEnd.clear(); }
     void setBoxConstants(const Vec3* b, cudaStream_t st) {   // (the step kernel's box: wrapd)
         double L[6] = {b[0][0], b[1][1], b[2][2], 1 / b[0][0], 1 / b[1][1], 1 / b[2][2]};
         CK(cudaMemcpyToSymbolAsync(omm::IC, L, sizeof L, offsetof(omm::IntegratorConsts, L), cudaMemcpyHostToDevice, st)); for (int k = 0; k < 3; k++) icBox[k] = b[k];
@@ -351,7 +354,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         for (OmmLink* l : shared->links) if (l->wantsDirect && l->wantsDirect()) warm = 0;   // (a force to be called: OmmForce.cu)
         if (shared->generation != seenGeneration) { dropGraphs(); seenGeneration = shared->generation; }   // (a force joined, left or was built again)
         if (graphable && warm >= 2 && len > 0 && steps >= len) {
-            cudaGraphExec_t& graph = graphs[len];
+            long long key = len; for (OmmLink* l : shared->links) key = key * 64 + *l->sinceSort;
+            cudaGraphExec_t& graph = graphs[key];
             if (!graph) {
                 // len steps, OpenMM's force evaluation with them, captured from OpenMM's stream; a force that synchronises or
                 // reads back on the host breaks the capture, and the steps are then taken one at a time from here on
@@ -366,13 +370,15 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
                 if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, cudaGraphInstantiateFlagUseNodePriority) != cudaSuccess) {
-                    cudaGetLastError(); if (g) cudaGraphDestroy(g); graphs.erase(len); dropGraphs(); graphable = false;
+                    cudaGetLastError(); if (g) cudaGraphDestroy(g); graphs.erase(key); dropGraphs(); graphable = false;
                     fprintf(stderr, "OmmLangevinMiddleIntegrator: a force cannot be captured into a graph; stepping one at a time\n");
                     continue;
                 }
                 CK(cudaGraphDestroy(g));
+                for (OmmLink* l : shared->links) sortEnd[key].push_back(*l->sinceSort);
             }
             CK(cudaGraphLaunch(graph, gs));
+            { const std::vector<int>& e = sortEnd[key]; for (size_t i = 0; i < shared->links.size(); i++) *shared->links[i]->sinceSort = e[i]; }
             // (the barostat's calls for these steps: each only counts - the next that moves is this run's next step)
             if (baro) { bool invalid = false; for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len; }
             // (the force's flags - a list or spread tile past its room - every few graphs: a synchronisation, ~0.1% of the run)

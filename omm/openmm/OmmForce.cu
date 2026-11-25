@@ -134,7 +134,7 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
 //     it integrates (pending: recorded and not yet waited on)
 //   generation: moved when a force joins or leaves, so the others capture their graphs again (with or without the
 //     constants' upload)
-struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; cudaEvent_t done = nullptr; bool pending = false;
+struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* sinceSort = nullptr; cudaEvent_t done = nullptr; bool pending = false;
                  std::function<bool()> wantsDirect; };   // (true: the force wants to be called directly before more graphed steps)
 struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0; };
 static std::mutex ommSharedMu;
@@ -395,7 +395,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     }
     for (int k = 0; k < 3; k++) box[k] = hs.box[k];
     nb = std::make_unique<omm::Nonbonded>(); nb->setup(hs, prm); nb->ovCap = cap; nb->exceptionsHere = true; nb->growOnOverflow = true;
-    shared = &ommSharedOf(cu); link.nb = nb.get(); link.seenReorder = &lastReorderCount;
+    shared = &ommSharedOf(cu); link.nb = nb.get(); link.seenReorder = &lastReorderCount; link.sinceSort = &sinceSort;
     if (internalBox) {
         const unsigned init[6] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0u, 0u, 0u};
         if (!bbox) { CK(cudaMalloc(&bbox, 28)); CK(cudaHostAlloc(&ext, 12, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer(&extDev, ext, 0)); CK(cudaMalloc(&extLimit, 12)); }
