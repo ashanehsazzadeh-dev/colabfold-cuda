@@ -1528,3 +1528,35 @@ createSystem (STMV 36 s, in Python) and setPositions (4 s).
   any integrator's kernel: a plugin has no way in, and taking the constraints out of the System would change what
   OpenMM reports and minimises (its degrees of freedom; a constrained bond has no force term). The fix is OpenMM's:
   invert a connected component at a time. createSystem (STMV 36 s) is OpenMM's Python reader.
+
+## The list at 4 fs: two designs built, neither kept (2026-11-25)
+
+Cellulose, hydrogens 1.5 amu, 4 fs, omm-md at skins 0.088 / 0.12 and 4096 overflow atoms: 1265 us a step (273 ns/day;
+cuPotential 297). By step (nsys): plain 1065 us (24% of steps), with overflow atoms 1105 (56%), with a relist 2003
+(20%: every fifth) - the list 188 us a step, the overflow atoms 22. By instructions (ncu, a window of steps): the pair
+kernel 273M warp instructions a step (65%), a relist 350M (64M a step, 15%), the spread 31M, the interpolation 22M,
+the step kernel 9M, the bonded terms 7M.
+
+- **Two lists** (an outer list with wider half skins - each atom's plus a slack - built from the columns only when
+  enough atoms are past their slack; the pair kernel's list pruned from it, no search, at each relist flag; an atom
+  past its slack at a prune an overflow atom until the next outer build). Written whole in a scratch copy (outerCount,
+  pruneLists, recordRefLatch; --check 3.4e-7 against a fresh list). A prune of today's list is 253 us for a build's
+  917, and a build at skins 0.25 / 0.30 only 1137 - which is what suggested it. But for the outer list to last 25-50
+  steps its slack must be 0.12-0.15 nm (fewer than a quarter of the cap past it), its skins 0.39 / 0.48, and then it
+  holds 2-3 times the inner list and a prune is 658 us where a build is 950; the atoms past their slack are overflow
+  atoms on every step besides. Cellulose at 4 fs: 1280 us a step with the outer list built every 50 steps, 1300 at
+  25, 1312-1322 at 12-17, against 1265 with one list. DHFR 117-121 for 103. The earlier sizing ("the outer list's
+  entries are the build's candidates") was right.
+- **The list in two runs by Lennard-Jones** (the atoms with a term first, the build partitioning as it writes; the
+  pair kernel's passes past them without the LJ arithmetic). LJ is 27% of the pair kernel's instructions (it without
+  any: 271M -> 198M, 866 -> 786 us alone), and half of Cellulose's entries are water hydrogens. Built: forces and
+  energy unchanged, the kernel's instructions 266M -> 238M - and its time 856 -> 932 us, a step on DHFR 104 -> 117.
+  A pass's 32 atoms are no longer neighbours in the slots (every third slot, the oxygens): three times the cache
+  lines for its gathers and its force atomics, and warps with nothing eligible 33% -> 45% of cycles. The kernel answers
+  to the lines it touches more than to its instructions.
+- (And before these: the re-sort every 25 or 100 steps for 50, 257 and 258 ns/day for 260 under the plugin.)
+
+What the numbers say: a relist is 1.3 pair kernels of instructions and within ~2.4x of its own arithmetic, and it
+comes every fifth step because 1% of the atoms pass their half skins in 20 fs whatever the step; a list that lasts
+longer is a list that much bigger. cuPotential keeps no list and pays ~10% more for its pairs every step: at 2 fs
+the two come out level, at 4 fs the list is rebuilt twice as often and it does not.
