@@ -1186,3 +1186,26 @@ where the table was right it is kept or a neighbour within the noise is. The sea
 two at within a few percent of the table's speed (DHFR's 20,000 steps from a cold start: 1494 against 1560).
 bench_openmm.py --warm: the steps before the timed ones. test_integrator.py: its cases run with tune off (they compare
 runs); 'tune' compares forces against a fresh context mid-search and after it (3.3e-7).
+
+## The barostat, tried from inside OpenMM's flow (2026-11-25)
+
+A move's wall time on DHFR, timed in the plugin (us; ~1200 with the timers): the first energy 370 (omm's force 264 -
+its kernels launched one by one, 80 - OpenMM's bonded energy, read-back and kinetic energy ~100), the save and scale
+55, the trial box's energy 575 (the influence function, a full re-sort and list, the evaluation, two
+synchronisations), the rest ~200. Three moves in four are rejected (OpenMM holds the acceptance between a quarter and
+three quarters).
+- **Taken: the step after a move takes no third evaluation.** Every kernel behind the barostat's two energies fills
+  the force buffer too, so after the move it holds the forces of the state the move left: the trial's when accepted,
+  and when rejected the ones the barostat kernel now saves and puts back beside the coordinates (OmmBarostat.cuh);
+  the list alone is brought back to the old box (executeIn's listOnly). Not with virtual sites; only if omm's force
+  was called between the last integration and the save. 1106-1114 -> 1128-1135 ns/day. Density over 90 ps 1023.3
+  kg/m^3 (sd 2.5), 300.1 K; test_integrator's npt-forces 1.1e-7.
+- **Not taken: a second engine for the trial box** (its own list and constants; the first never sees a rejected box).
+  It worked - 300 trials, none fell back, the first engine rebuilt only on the 86 accepted - and gained nothing
+  (1118-1126): the first engine, no longer rebuilt at every move, is due its routine re-sort every 50 steps again, and
+  that lands on the barostat's first energy. Rebuilds a move: 0.75 x 2 + 0.25 before; 1 + 0.5 + 0.25 with it. Twice
+  the engine's memory for the same count. (The patch: not kept.)
+- UseBlockingSync is not it: 'true' is slower (904), the default here does not block.
+What is left is the list: a rebuild is two to three steps of DHFR and a trial needs one, where cuPotential's whole move
+is about two steps (its cost a step does not move with the list at all). Inside OpenMM's MonteCarloBarostat, with two
+energies and a list for the trial box, the floor is ~800 us a move; ~1100 now.

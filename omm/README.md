@@ -162,7 +162,7 @@ under omm's integrator against cuPotential's force with its own:
 | ApoA1 | 242 | **439** | 390 | **538** | 525 |
 | Cellulose | 66.1 | **115.4** | 109.2 | 138.9 | **148.4** |
 | STMV | 23.1 | **47.1** | 41.8 | **58.1** | 57.9 |
-| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | 1111 | 1267 (its barostat) |
+| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | 1132 | 1267 (its barostat) |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
 (JAC's last two columns: after 30,000 steps, the list's settings timed by then - 1476 at the force's own.)

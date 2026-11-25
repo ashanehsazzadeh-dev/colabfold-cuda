@@ -138,8 +138,16 @@ struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* 
                  std::function<bool()> wantsDirect;
                  // the list's settings by timing (omm's integrator, OmmIntegrator.cuh): tunable when the skins and the
                  // overflow cap were all left out; setList takes new ones (the list rebuilt at the force's next call)
+                 std::function<void(ContextImpl&)> listOnly;   // (the list rebuilt for the context as it is, no forces: executeIn)
                  std::function<bool()> tunable; std::function<void(double&, double&, int&)> getList; std::function<void(double, double, int)> setList; };   // (true: the force wants to be called directly before more graphed steps)
-struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0; };
+struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0;
+                   // a barostat's move and the step after it (OmmBarostat.cuh, OmmIntegrator.cuh): OpenMM's barostat asks for
+                   // the energy before and after its scaling, and every kernel behind those evaluations fills the force
+                   // buffer too - so the buffer after the move holds the forces of the state the move left (the trial's
+                   // when accepted; when rejected, the ones saved beside the coordinates, put back with them), and the
+                   // step taken directly after it needs no third evaluation. evalsSinceStep: omm's force called since the
+                   // last integration (the save is only good if the first energy came before it)
+                   int evalsSinceStep = 0; bool baroMoved = false, baroRejected = false, baroForcesOk = false; };
 static std::mutex ommSharedMu;
 static std::map<const void*, std::unique_ptr<OmmShared>> ommShared;
 static OmmShared& ommSharedOf(const CudaContext& cu) {
@@ -183,7 +191,7 @@ public:
     void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) override {
         try { copyParametersIn(context, force); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); }
     }
-    double executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal);
+    double executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal, bool listOnly = false);
     void copyParametersIn(ContextImpl& context, const OmmNonbondedForce& force);
 private:
     void setup(ContextImpl& context);
@@ -411,6 +419,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     // exception pairs changed by updateParametersInContext)
     link.wantsDirect = [this] { return exceptionsChanged || (internalBox && wantsGrowth()); };
     hsMass = omm::HostSystem(); hsMass.n = n; hsMass.full = true; hsMass.mass = hs.mass;
+    link.listOnly = [this](ContextImpl& c) { try { executeIn(c, true, false, false, false, true); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); } };
     link.tunable = [this] { return force->skin < 0 && force->skinH < 0 && force->overflowCap < 0 && periodic && !nb->prm.allPairs; };
     link.getList = [this](double& a, double& b, int& c) { a = nb->skin0; b = nb->skinH0; c = cap; };
     link.setList = [this](double a, double b, int c) {
@@ -591,9 +600,10 @@ void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t s
         setup(context);   // (the engine for where the atoms are: its columns and slots counted from them)
     }
 }
-double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) {
+double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal, bool listOnly) {
     const int parts = (includeDirect ? 1 : 0) | (includeReciprocal ? 2 : 0);
-    if (!parts) return 0;
+    if (!parts && !listOnly) return 0;   // (listOnly: the list brought up to the box and positions as they are, no forces - after a barostat's rejected move)
+    if (shared) shared->evalsSinceStep++;
     if (multiDevice) cu.getWorkThread().flush();
     cu.pushAsCurrent();
     if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }

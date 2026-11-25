@@ -184,7 +184,7 @@ private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
-    int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true;
+    int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false;
     long long* ctxStep = nullptr; double4* mom = nullptr; double4* momBins = nullptr;
     // a MonteCarloBarostat (OpenMM's): its updateContextState counts its calls and moves the box on every baroFreq-th.
     // That step is taken directly (OpenMM's barostat and omm's force see the move as on any direct step); the steps
@@ -253,6 +253,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     if (cu.getUseDoublePrecision() == false && cu.getUseMixedPrecision() == false)
         throw OmmNotNative("single precision (omm's step keeps positions and velocities in double: mixed or double precision)");
     n = system.getNumParticles(); K = integ.getGraphSteps();
+    for (int i = 0; i < n && !vsites; i++) vsites = system.isVirtualSite(i);
     if (K < 1) throw OpenMMException("OmmLangevinMiddleIntegrator: graphSteps must be at least 1");
     std::vector<double> mass(n), wv(n);
     for (int i = 0; i < n; i++) { mass[i] = system.getParticleMass(i); wv[i] = mass[i] == 0 ? 0 : 1 / mass[i]; }
@@ -344,13 +345,17 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
 void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured) {
     // the step's start as OpenMM's integrators take it: the forces' updates (a CMMotionRemover, a barostat), or inside a
     // graph the CMMotionRemover's removal on the device
-    if (!captured) { context.updateContextState(); if (baro) baroCalls++; }
+    if (!captured) { shared->baroMoved = false; context.updateContextState(); if (baro) baroCalls++; }
     else if (cmFreq) {
         double4* velm = (double4*)cu.getVelm().getDevicePointer();
         ommMomentumBins<<<1, OMM_PBINS, 0, st>>>(momBins, mom, ctxStep, offset, cmFreq, offset > 0);
         if (offset == 0) ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, ctxStep, offset, cmFreq);
     }
-    context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
+    // (after a barostat's move the buffer holds this state's forces already - OmmShared - and a rejected move leaves only
+    // the list to bring back to the old box; not with virtual sites, whose forces OpenMM moves at an evaluation's end)
+    if (!captured && shared->baroMoved && shared->baroForcesOk && graphable && !vsites) {
+        if (shared->baroRejected) for (OmmLink* l : shared->links) l->listOnly(context);
+    } else context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
     for (OmmLink* l : shared->links) if (l->pending) { CK(cudaStreamWaitEvent(st, l->done, 0)); l->pending = false; }   // (omm's forces, beside OpenMM's: OmmForce.cu)
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
@@ -359,6 +364,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     else
         ommIntegrate<float4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, captured ? cmFreq : 0, captured && cmFreq ? momBins : nullptr);
     cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
+    if (!captured) shared->evalsSinceStep = 0;
 }
 
 void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps) {
