@@ -1256,3 +1256,14 @@ re-sort at the first step when the count is within half the graph of the interva
 steps (4 or more) are a graph of their length. Read every 1000 steps 1490 -> 1552, every 100: 935 -> 1508, every 10:
 1067 -> 1187 (stock 656, 647, 602). graphSteps 25 and 30 as 50 still; forces after 20,000 steps at 25 a graph 3.7e-7
 from a fresh context, Cellulose at 30 4.7e-7.
+
+## The other Monte Carlo barostats in graphs (2026-11-25)
+
+omm's integrator took only MonteCarloBarostat's steps between moves as graphs; the anisotropic, membrane and flexible
+ones count their calls the same way and move the box through the same kernel, and now get the same (the barostat's
+ForceImpl found by its owner; a move on a call that should only count is an exception). DHFR, ns/day under omm's
+integrator: anisotropic 944 -> 1123, membrane 943 -> 1126, flexible 832 -> 973 (stock 536, 535, 508). After 45,000
+steps: forces against a fresh context 3.8e-7 and 3.3e-7, density 1021.0 and 1022.7 kg/m^3 (anisotropic, membrane).
+The flexible barostat: density over 60 ps 1011.9 under omm's integrator, 1010.3 with OpenMM's, stock 1005.3 - all
+three still climbing from ~998 (stock's isotropic 1021.8), the barostat's own slow start; forces 1.8e-4 from a fresh
+context under either integrator, a fresh engine's own mesh for the box now triclinic (not looked into further).

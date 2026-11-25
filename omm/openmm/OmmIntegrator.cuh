@@ -5,6 +5,9 @@
 #include "openmm/OpenMMException.h"
 #include "openmm/CMMotionRemover.h"
 #include "openmm/MonteCarloBarostat.h"
+#include "openmm/MonteCarloAnisotropicBarostat.h"
+#include "openmm/MonteCarloMembraneBarostat.h"
+#include "openmm/MonteCarloFlexibleBarostat.h"
 #include "openmm/internal/MonteCarloBarostatImpl.h"
 #include <map>
 #include <array>
@@ -190,7 +193,7 @@ private:
     // That step is taken directly (OpenMM's barostat and omm's force see the move as on any direct step); the steps
     // between are graphs of exactly the gap, the barostat's counter moved on by calls that cannot fire. baroCalls: its
     // calls since this kernel began (the context's barostat begins at zero with it)
-    ForceImpl* baro = nullptr; int baroFreq = 0; long long baroCalls = 0; bool barostat = false;
+    ForceImpl* baro = nullptr; const Force* baroForce = nullptr; int baroFreq = 0; long long baroCalls = 0; bool barostat = false;
     // a new box keeps the graphs (omm's force reads its box from the device; the box in the step kernel's constants is
     // written when it changes) unless another captured force takes the box as a launch argument (periodic custom forces)
     bool boxInGraphs = true; Vec3 icBox[3], seenBox[3];
@@ -328,7 +331,14 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     for (int i = 0; i < system.getNumForces(); i++) {
         const Force& f = system.getForce(i);
         if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) { cmFreq = std::max(1, cm->getFrequency()); continue; }
-        if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(&f)) { barostat = true; baroFreq = mc->getFrequency(); continue; }
+        // (OpenMM's four Monte Carlo barostats count their calls the same way and move the box through the same kernel;
+        // two in one System, or one with frequency 0, and the steps are taken one at a time)
+        { int fq = -1;
+          if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(&f)) fq = mc->getFrequency();
+          else if (auto* ma = dynamic_cast<const MonteCarloAnisotropicBarostat*>(&f)) fq = ma->getFrequency();
+          else if (auto* mb = dynamic_cast<const MonteCarloMembraneBarostat*>(&f)) fq = mb->getFrequency();
+          else if (auto* mf = dynamic_cast<const MonteCarloFlexibleBarostat*>(&f)) fq = mf->getFrequency();
+          if (fq > 0 && !barostat) { barostat = true; baroFreq = fq; baroForce = &f; continue; } }
         if (!dynamic_cast<const OmmNonbondedForce*>(&f) && f.usesPeriodicBoundaryConditions()) boxInGraphs = false;
         if (dynamic_cast<const HarmonicBondForce*>(&f) || dynamic_cast<const HarmonicAngleForce*>(&f) || dynamic_cast<const PeriodicTorsionForce*>(&f) ||
             dynamic_cast<const RBTorsionForce*>(&f) || dynamic_cast<const CMAPTorsionForce*>(&f) || dynamic_cast<const CustomBondForce*>(&f) ||
@@ -378,8 +388,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();
     relabel(st);   // (positions set, or the atoms reordered, since the last call)
-    if (barostat && !baro) for (ForceImpl* fi : context.getForceImpls()) if (dynamic_cast<MonteCarloBarostatImpl*>(fi)) baro = fi;
-    if (barostat && !baro) throw OpenMMException("OmmLangevinMiddleIntegrator: the System's MonteCarloBarostat has no ForceImpl in the context");
+    if (barostat && !baro) for (ForceImpl* fi : context.getForceImpls()) if (&fi->getOwner() == baroForce) baro = fi;
+    if (barostat && !baro) throw OpenMMException("OmmLangevinMiddleIntegrator: the System's barostat has no ForceImpl in the context");
     // what a user changed since the last call (OpenMM tells the integrator: stateChanged): new positions - the first steps
     // taken directly, so the force sees them (and rebuilds its list); new parameters, which OpenMM's kernels take as
     // arguments - captured again; a new box - the first steps taken directly too, so omm's force takes it (captured
@@ -435,7 +445,11 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             const bool tuning = tuneOn && tune.state < 2 && len == K && !baro && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable();
             for (size_t i = 0; i < since.size(); i++) *shared->links[i]->sinceSort = sortFirst ? (len - 1) % OMM_RESORT : since[i] + len;
             // (the barostat's calls for these steps: each only counts - the next that moves is this run's next step)
-            if (baro) { bool invalid = false; for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len; }
+            if (baro) {
+                bool invalid = false; shared->baroMoved = false;
+                for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len;
+                if (shared->baroMoved) throw OpenMMException("OmmLangevinMiddleIntegrator: the barostat moved the box on a call that only counts (its frequency is not what its Force says)");
+            }
             // (the force's flags - a list or spread tile past its room - every few graphs: a synchronisation, ~0.1% of the run)
             if (!shared->links.empty() && ++launches % 4 == 0) {
                 CK(cudaStreamSynchronize(gs));

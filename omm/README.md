@@ -84,8 +84,8 @@ for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation
 graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
 beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
 bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; with
-OpenMM's MonteCarloBarostat the step that moves the box is taken directly (OpenMM's barostat as ever) and the steps
-between are one graph; anything else (another barostat, another plugin's force) and it steps one at a time OpenMM's
+one of OpenMM's Monte Carlo barostats (isotropic, anisotropic, membrane, flexible) the step that moves the box is taken
+directly (OpenMM's barostat as ever) and the steps between are one graph; anything else (another plugin's force) and it steps one at a time OpenMM's
 way, the forces' updates included. With omm's force in the System the barostat's move scales the molecules on the
 GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a protein's chain).
 Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
