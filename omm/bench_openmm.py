@@ -16,6 +16,7 @@ ap.add_argument('--npt', action='store_true'); ap.add_argument('--profile', acti
 ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--hmass', type=float, default=None, help='hydrogen mass, amu')
 ap.add_argument('--amber-suite', default=None)
 ap.add_argument('--tolerance', type=float, default=5e-4, help="the NonbondedForce's Ewald error tolerance (stock's PME and omm's both take it)")
+ap.add_argument('--barostat', default='device', help="omm+int with --npt: the barostat's moves on the device ('device') or OpenMM's own ('openmm')")
 ap.add_argument('--omm-list', default=None, help="the omm arms' list settings skin,skin_h,overflow (default: chosen from the system's size)")
 ap.add_argument('--ref-tolerance', type=float, default=1e-6, help="--check's reference PME tolerance (1e-5 on Cellulose, 3e-5 on STMV: OpenMM in double breaks below)")
 a = ap.parse_args()
@@ -43,7 +44,7 @@ def arm(s, name):
         i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
         kw = dict(zip(('skin', 'skin_h', 'overflow'), (float(a.omm_list.split(',')[0]), float(a.omm_list.split(',')[1]), int(a.omm_list.split(',')[2])))) if a.omm_list else {}
         s.addForce(omm_openmm.NonbondedForce(src, **kw)); s.removeForce(i)
-        if name == 'omm+int': return s, omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3)
+        if name == 'omm+int': return s, omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3, barostat=a.barostat)
         return s, stockInteg()
     import nv_openmm_plugin as nv
     i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]

@@ -70,7 +70,7 @@ own NonbondedForce kernel computes the force, saying so - stock's numbers, whate
 1e-8 in mixed precision is 1.1e16 kJ/mol from stock's kernel; classical Ewald or double precision is the way there).
 
 ```python
-integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto'
+integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto', barostat='device'
 ```
 
 `omm_openmm.VerletIntegrator(0.002)` is the same kernel with no thermostat - OpenMM's VerletIntegrator's positions step
@@ -93,10 +93,28 @@ for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation
 graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
 beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
 bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; with
-one of OpenMM's Monte Carlo barostats (isotropic, anisotropic, membrane, flexible) the step that moves the box is taken
-directly (OpenMM's barostat as ever) and the steps between are one graph; anything else (another plugin's force) and it steps one at a time OpenMM's
-way, the forces' updates included. With omm's force in the System the barostat's move scales the molecules on the
-GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a protein's chain).
+an `openmm.MonteCarloBarostat` its moves are made on the GPU inside the graphs (`barostat='device'`, below); with
+one of OpenMM's other Monte Carlo barostats (anisotropic, membrane, flexible), or `barostat='openmm'`, the step that
+moves the box is taken directly (OpenMM's barostat as ever) and the steps between are one graph; anything else
+(another plugin's force) and it steps one at a time OpenMM's way, the forces' updates included.
+
+The barostat on the device: OpenMM's MonteCarloBarostat's move - a volume change drawn, each molecule moved rigidly
+by its centre, accepted on dE + P dV - N kT ln(V'/V), the largest change adapted to accept a quarter to three
+quarters - with no host in it. The trial's energy and forces come from omm's pairs and mesh alone, on the list as it
+stands (rebuilt just before, and a trial whose change the list's skins do not cover is not taken): the bonded terms
+are inside molecules, which do not change. An accepted move's step integrates from the trial's forces; a rejected
+one's from the forces it had. The System's barostat object is read for its pressure, temperature (the context's
+parameters, as they are at each `step()` call), frequency and seed, and its own moves are never called;
+`omm_openmm.barostat_state(context)` gives the moves tried and accepted and the last move. Taken when the System
+has one omm force (whole in the integration's force groups), no virtual sites and no CustomExternalForce; otherwise
+the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
+cuPotential with its own barostat 1312); ApoA1 498 against 435 (465), Cellulose 128.8 against 117.1 (131.6), STMV
+53.4 against 48.3 (51.1). The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
+context's at the two states (exact in double precision), and the positions 42 steps on - through an accepted move or a
+rejected one - to rounding (test_integrator.py's barostat-move); the density over 400 ps of DHFR 1023.2 kg/m^3 +-
+0.3 against 1022.6-1023.2 with OpenMM's moves. Under OpenMM's own integrators, or `barostat='openmm'`, a move scales
+the molecules on the GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a
+protein's chain).
 Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
 step. Mixed or double precision; seed 0 is a fresh seed, as OpenMM's.
 
@@ -191,7 +209,10 @@ under omm's integrator against cuPotential's force with its own:
 | ApoA1 | 242 | **439** | 390 | **538** | 525 |
 | Cellulose | 66.1 | **115.4** | 109.2 | 138.9 | **148.4** |
 | STMV | 23.1 | **47.1** | 41.8 | **58.1** | 57.9 |
-| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | 1132 | 1267 (its barostat) |
+| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | **1402** | 1312 (its barostat) |
+| ApoA1, NPT | | | | **498** | 465 |
+| Cellulose, NPT | | | | 128.8 | **131.6** |
+| STMV, NPT | | | | **53.4** | 51.1 |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
 (JAC's last two columns: after 30,000 steps, the list's settings timed by then - 1476 at the force's own.)
@@ -210,9 +231,8 @@ omm-md is 0.6% behind cuPotential on Cellulose and 5% ahead of it on STMV. On Ce
 less than cuPotential's mean; the list's rebuilds (every 10 steps, each most of a step's time) are what is left.
 Inside OpenMM the plugin under omm's integrator is 6% behind on Cellulose and level on STMV: there a step also pays for
 OpenMM's own bonded kernel and for the copies between its arrays and omm's. (This table is one sitting; the one
-above it mixes two, ~1% apart.) Under a barostat cuPotential's own barostat is still the
-fastest arm: each of omm's moves rebuilds the list for the trial box (and again for the old one when the move is
-rejected) - a list kept across the change was tried and missed pairs across the box's faces (dev/omm.md). Density
+above it mixes two, ~1% apart.) Under a barostat the moves are made on the device inside the graphs (above): a move costs about three
+steps, most of it the list rebuilt before it and the trial's own evaluation. Density
 over 120 ps of DHFR at 1 bar: 1023.9 kg/m^3 under omm's integrator, 1024.4 stock OpenMM, 1024.3 omm's force under
 OpenMM's integrator.
 

@@ -51,43 +51,63 @@ def updateParametersInContext(force, context):
     if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err)):
         raise openmm.OpenMMException(err.value.decode())
 
-def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_length=3, num_mts=3, num_yoshida_suzuki=7, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto'):
+def barostat_state(context):
+    """the device barostat of `context`'s omm integrator (barostat='device'): a dict - its moves tried and accepted,
+    those not taken for the pair list's skins (tight), the largest volume change it tries (nm^3), and its last move
+    (accepted, the length scale, dV, the engine's energies before and at the trial, the energy's volume term times the
+    volume, the box before and after: the diagonal then b_x, c_x, c_y) - or None when the moves are OpenMM's own"""
+    import ctypes
+    load()
+    lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
+    out = (ctypes.c_double * 22)(); err = ctypes.create_string_buffer(1024)
+    r = lib.ommBarostatState(ctypes.c_void_p(int(context.this)), out, err, len(err))
+    if r == 1: raise openmm.OpenMMException(err.value.decode())
+    if r: return None
+    return dict(tried=int(out[0]), accepted=int(out[1]), tight=int(out[2]), volume_scale=out[3], last_accepted=bool(out[4]), last_scale=out[5], last_dV=out[6],
+                last_e_old=out[7], last_e_new=out[8], e_volume=out[9], last_box_old=list(out[10:16]), box=list(out[16:22]))
+
+def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_length=3, num_mts=3, num_yoshida_suzuki=7, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
     """OpenMM's NoseHooverIntegrator (one chain over every atom, its leapfrog-middle scheme and chain arithmetic) under
     omm's step kernel and graphs. temperature K, collision frequency 1/ps, step ps. What omm's step kernel does not take
     (single precision) is an error here: openmm.NoseHooverIntegrator steps that. The chain's state is not in a
     checkpoint or a State. constraint_kernel: LangevinMiddleIntegrator's."""
     if constraint_kernel not in ('auto', 'block', 'grid'): raise ValueError(f"constraint_kernel={constraint_kernel!r}: 'auto', 'block' or 'grid'")
+    if barostat not in ('device', 'openmm'): raise ValueError(f"barostat={barostat!r}: 'device' or 'openmm'")
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
     load()
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
            f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="0.0" randomSeed="0" graphSteps="{int(graph_steps)}" '
-           f'tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" nhChain="{int(chain_length)}" nhMTS="{int(num_mts)}" nhYS="{int(num_yoshida_suzuki)}" '
+           f'tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" deviceBarostat="{('openmm', 'device').index(barostat)}" nhChain="{int(chain_length)}" nhMTS="{int(num_mts)}" nhYS="{int(num_yoshida_suzuki)}" '
            f'nhFrequency="{v(collision_frequency, 1/u.picosecond)!r}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
 
-def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto'):
+def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
     """OpenMM's VerletIntegrator (leapfrog, no thermostat) under omm's step kernel and graphs: omm's LangevinMiddle
     integrator at zero friction, which is that scheme - the same positions as OpenMM's VerletIntegrator from the same
     state to the forces' rounding (test_integrator.py's verlet). The kinetic energy it reports is the stored half-step
     velocities' (as LangevinMiddle's), ~1% from OpenMM's VerletIntegrator's, which moves them half a step on first."""
-    return LangevinMiddleIntegrator(0, 0, step_size, graph_steps=graph_steps, constraint_tolerance=constraint_tolerance, tune_list=tune_list, constraint_kernel=constraint_kernel)
+    return LangevinMiddleIntegrator(0, 0, step_size, graph_steps=graph_steps, constraint_tolerance=constraint_tolerance, tune_list=tune_list, constraint_kernel=constraint_kernel, barostat=barostat)
 
-def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto'):
+def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
     """omm's LangevinMiddle integrator: OpenMM's scheme, its update fused into one kernel a constraint cluster (waters,
     X-H stars: HBonds) and runs of graph_steps steps - forces included - replayed as one CUDA graph when no force in the
-    system needs the host every step (a barostat does: then a step at a time). temperature K, friction 1/ps, step ps
+    system needs the host every step (another plugin's force does: then a step at a time). temperature K, friction 1/ps, step ps
     (plain floats or openmm.unit quantities). tune_list: the force's pair-list settings (skin, skin_h, overflow), when
     all three were left out, chosen by timing the run's first graphs - the steps are the run's own; the settings, and
     with them the forces' last digits, can differ from run to run (False: the force's table by size and step).
     constraint_kernel: how constraint components past a water or an X-H star (AllBonds, HAngles) are solved - 'auto': a
     component in one block where it fits its shared memory (faster), in kernels over the whole GPU where it does not (a
-    chain past ~370 residues); 'block' or 'grid': that one for every component."""
+    chain past ~370 residues); 'block' or 'grid': that one for every component.
+    barostat: a System's openmm.MonteCarloBarostat's moves - 'device': made on the GPU inside the graphs (the same move
+    and acceptance rule, its random numbers omm's own) where they can be: one omm force, no virtual sites, no
+    CustomExternalForce; 'openmm': OpenMM's barostat's own, each on a step taken directly."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
     if constraint_kernel not in ('auto', 'block', 'grid'): raise ValueError(f"constraint_kernel={constraint_kernel!r}: 'auto', 'block' or 'grid'")
+    if barostat not in ('device', 'openmm'): raise ValueError(f"barostat={barostat!r}: 'device' or 'openmm'")
     load()
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
            f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="{v(friction, 1/u.picosecond)!r}" '
-           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" integrationForceGroups="-1"/>')
+           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" deviceBarostat="{('openmm', 'device').index(barostat)}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)

@@ -1391,3 +1391,59 @@ every SM (~15 us of 270); CUDA's conditional graph nodes (a while loop in the gr
 Not ours to speed up: OpenMM builds its own CCMA matrix when the Context is made, whatever integrator steps it - 49 s
 on ApoA1 with HAngles (1.5 s with AllBonds), 13 s on Cellulose AllBonds, the same with its own integrator. And STMV
 with HAngles spends over ten minutes in app.AmberPrmtopFile.createSystem (Python) before any of this: not run.
+
+## The barostat's move on the device (2026-11-25)
+
+NPT was the slowest common ensemble against NVT (DHFR 1133 ns/day for 1543) and against cuPotential's own barostat
+(1312): OpenMM's MonteCarloBarostat asks for two energies around its scaling, on the host, with a list rebuilt for
+the trial box and again for a rejected move - ~1130 us a move, most of it waiting. Now the move is kernels in the
+integrator's graphs (OmmBarostat.cuh; `barostat='device'`, the default; `'openmm'`: the old way), ns/day:
+
+| NPT, MonteCarloBarostat every 25 steps | OpenMM's moves | on the device | cuPotential, its barostat |
+|---|---:|---:|---:|
+| DHFR | 1133 | 1402 | 1312 |
+| ApoA1 | 435 | 498 | 465 |
+| Cellulose | 117.1 | 128.8 | 131.6 |
+| STMV | 48.3 | 53.4 | 51.1 |
+
+What a step that moves does (the 25th since the last): the forces as ever but with omm's energy and the list rebuilt
+whatever the drift (evaluate's beforeOut; no overflow atoms - their path has no energy); then, before the forces go
+out to OpenMM's buffer: the volume change drawn (Philox, the barostat's seed), the molecules' centres summed, the
+engine's forces and influence function saved, the trial's positions written into the engine's system-order array
+(each atom by its molecule's centre times s - 1), the box's constants written where the kernels read them (a kernel
+writes PC, MC, IC through their symbols' addresses: a later kernel of the same graph reads it), the influence function
+for the trial box, the gather, pairs and mesh again with energy, the choice; rejected, the box, the forces and the
+influence function go back; accepted, OpenMM's positions are scaled after its bonded kernel has read them, and the
+next step's relist flag is set. The bonded terms are not evaluated at the trial: each is inside a molecule, which
+moves rigidly (so no CustomExternalForce, and no virtual sites yet).
+- The list is not rebuilt for the trial. A pair's distance changes by |s - 1| (r + rho_i + rho_j) at most (rho: an
+  atom's distance from its molecule's centre) and the list holds pairs to the cutoff plus both half skins, built at
+  these positions a moment before: each atom needs |s - 1| (reach / 2 + rho) under 0.9 of its half skin. A trial past
+  that is not taken and the largest change cut by a tenth, said once (never seen: DHFR's protein allows 1.5% in
+  length, a move is ~0.03%). The earlier kept-list attempt failed on keeping the list through later steps; here
+  the step after an accepted move relists (a flag kernel beside ommIn), so nothing measures drift across the change.
+- The host reads the device's box every fourth graph (and before a direct step, and at a call's end): until then the
+  context's box is behind the device's, which nothing reads between graphs (OpenMM reorders atoms, by the host's box,
+  only with a cutoff of its own utilities - then every graph). setBox(deviceHas) moves the engine's mirrors alone.
+- Right: the last move's dE as the device had it against a second context's energies at the two states, 0.01-0.04
+  kJ/mol in mixed precision on DHFR (LJPME, a 1e-5 tolerance, a reaction field, the dodecahedron and octahedron) and
+  0.0000 in double; ApoA1 0.12 against a double-precision context and 0.01 against a mixed one - the float kernels'
+  own difference from the double ones, not the move's (the pair energy's per-thread sum in double changed nothing).
+  Positions 42 steps on, a move at the 30th, against a run with no barostat stepped to there, scaled by hand and
+  stepped on: 1.5-2.4e-6 nm accepted or rejected (control 1.2-2.1e-6; 1e-12 in double; AllBonds, HAngles, NoseHoover,
+  LJPME, the dodecahedron). Density over 400 ps of DHFR: 1023.16 +- 0.23 and 1023.24 +- 0.32 kg/m^3; OpenMM's moves
+  under omm's integrator 1022.62 +- 0.35 and 1023.15 +- 0.23; OpenMM's integrator 1023.36 +- 0.43; 28-33% accepted.
+- A move step on DHFR is ~360 us for a plain step's 100 (nsys): the relist 98, the two evaluations with energy (the
+  pair kernel 63-67 each for ~45), the trial's mesh ~65, the influence function 15. Taken on the way: the centres by
+  warps (a molecule's lanes summed by prefix sums, one atomic a run: the protein's 2,489 atomics on three addresses
+  were 18 us, now 3.5); the influence function over a quarter of a rectangular box's wavevectors, mirrored, and each
+  wavevector's 48-point quadrature across 8 lanes (one thread a wavevector was a 42 us chain however few there were:
+  14.6); a conditional relist after an accepted move where a re-sort after every move was (1338 -> 1396); the host's
+  read-back every fourth graph and its mirrors without the influence kernel (-> 1402-1413).
+- Found by the test: the count to the next move began a step late on a new context (the force's engine is not there
+  at the first step to say it takes the moves), so a move came on the 31st step, not the 30th.
+- A call of fewer than four steps is taken directly, and a move needs a graph: a due move makes the call's steps a
+  graph whatever their number (130 calls of one step: 5 moves).
+Not done: the overflow atoms' path with energy (the move step's relist would then be conditional: ~1 relist in 25
+steps, ~3%); the anisotropic, membrane and flexible barostats (their moves are still OpenMM's, on direct steps);
+virtual sites; the barostat's adapted step in a checkpoint.

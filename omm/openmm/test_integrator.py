@@ -31,9 +31,9 @@ def build(barostat=False, cm=True, skin=None):
     if barostat: s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
     return s, pos
 
-def ctx(s, friction=1.0, seed=1, prec='mixed', tune=False):
+def ctx(s, friction=1.0, seed=1, prec='mixed', tune=False, barostat='device', dt=0.002):
     # (tune off: the cases compare runs, and settings chosen by timing differ between them; 'tune' is the case with it on)
-    integ = omm_openmm.LangevinMiddleIntegrator(300, friction, 0.002, seed=seed, tune_list=tune)
+    integ = omm_openmm.LangevinMiddleIntegrator(300, friction, dt, seed=seed, tune_list=tune, barostat=barostat)
     return mm.Context(s, integ, CUDA, {'Precision': prec}), integ
 
 def arr(q, unit=u.nanometer): return np.array(q.value_in_unit(unit))
@@ -165,19 +165,22 @@ if want('cmmotion'):
     report('cmmotion', vc[0] < 3 * step_noise and vc[1] > 3 * step_noise,
            f'centre-of-mass speed after 5000 steps {vc[0]:.2e} nm/ps (one step\'s noise {step_noise:.2e}; without the remover {vc[1]:.2e})')
 
-if want('barostat'):
+for mode in ('device', 'openmm') if want('barostat') else ():
     sb, _ = build(barostat=True)
-    c, integ = ctx(sb); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+    c, integ = ctx(sb, barostat=mode); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
     v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); integ.step(2500)
     v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
-    report('barostat', abs(v1 - v0) > 1e-3, f'MonteCarloBarostat every 25 steps: volume {v0:.3f} -> {v1:.3f} nm^3 over 2500 steps')
+    bs = omm_openmm.barostat_state(c)
+    report(f'barostat {mode}', abs(v1 - v0) > 1e-3 and ((bs is not None and 97 <= bs['tried'] <= 100 and 10 < bs['accepted'] < 90) if mode == 'device' else bs is None),
+           f'MonteCarloBarostat every 25 steps, its moves {"on the device" if mode == "device" else "OpenMM\'s"}: volume {v0:.3f} -> {v1:.3f} nm^3 over 2500 steps' +
+           (f", {bs['accepted']} of {bs['tried']} accepted" if bs else ''))
 
-if want('npt-forces'):
-    # under the barostat the force keeps its list across the box's moves (nonbonded.cuh's rescaleBox): at points along an
-    # NPT run, the running list's forces and energy against a list built at that box from the same positions (the same
-    # positions set again: a rebuild - one omm context a process); the control is that against a second rebuild
+for mode in ('device', 'openmm') if want('npt-forces') else ():
+    # under the barostat (its moves on the device inside the graphs, or OpenMM's own): at points along an NPT run, the
+    # running list's forces and energy against a list built at that box from the same positions (the same positions set
+    # again: a rebuild - one omm context a process); the control is that against a second rebuild
     sb, _ = build(barostat=True)
-    c, integ = ctx(sb); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+    c, integ = ctx(sb, barostat=mode); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
     worst, wctl, edif = 0.0, 0.0, 0.0
     rel = lambda x, y: np.sqrt(((x - y) ** 2).sum() / (y ** 2).sum())
     fe = lambda st: (arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))
@@ -191,9 +194,68 @@ if want('npt-forces'):
         c.setVelocities(st.getVelocities())
         worst = max(worst, rel(f, fr[0][0])); wctl = max(wctl, rel(fr[1][0], fr[0][0])); edif = max(edif, abs(e - fr[0][1]))
     v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
-    report('npt-forces', worst < 3 * max(wctl, 1e-6) + 1e-6 and edif < 0.5 and abs(v1 - v0) > 1e-3,
+    report(f'npt-forces {mode}', worst < 3 * max(wctl, 1e-6) + 1e-6 and edif < 0.5 and abs(v1 - v0) > 1e-3,
            f'12 points over 3000 NPT steps (volume {v0:.2f} -> {v1:.2f} nm^3): forces against a rebuilt list rel RMS <= {worst:.1e} '
            f'(rebuilt against rebuilt {wctl:.1e}), energy within {edif:.3f} kJ/mol')
+
+if want('barostat-move'):
+    # the device's move (OmmBarostat.cuh) against the same move made from the host.
+    def scaled(x, mols, f):
+        y = x.copy()
+        for m in mols: y[m] += x[m].mean(axis=0) * (f - 1)
+        return y
+    sb, _ = build(barostat=True)
+    # its energies: a step so small nothing moves, and after each run of steps the last move's dE as the device had it
+    # against a second context's energies at the old and the trial states (the molecules' centres scaled, the box with them)
+    c, integ = ctx(sb, friction=0, dt=1e-9); c.setPositions(ST0.getPositions())
+    c2, _ = ctx(S, friction=0); mols = [np.array(m) for m in c.getMolecules()]
+    def energy(x, b6):
+        c2.setPeriodicBoxVectors(mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])); c2.setPositions(x)
+        return c2.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    worst, seen, boxok = 0.0, set(), True
+    for rnd in range(8):
+        integ.step(77 if rnd == 0 else 75)
+        st = omm_openmm.barostat_state(c); sta = c.getState(getPositions=True)
+        x = arr(sta.getPositions(asNumpy=True)); bv = arr(sta.getPeriodicBoxVectors(asNumpy=True))
+        boxok &= max(abs(bv[0][0] - st['box'][0]), abs(bv[1][1] - st['box'][1]), abs(bv[2][2] - st['box'][2])) == 0
+        old = np.array(st['last_box_old']); V = old[0] * old[1] * old[2]; f = ((V + st['last_dV']) / V) ** (1 / 3)
+        xo, xn = (scaled(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled(x, mols, f))
+        dev = st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / (V + st['last_dV']) - 1 / V)
+        worst = max(worst, abs(dev - (energy(xn, old * f) - energy(xo, old)))); seen.add(st['last_accepted'])
+    report('barostat-move energy', worst < 0.1 and boxok and st['tried'] == 24 and st['tight'] == 0,
+           f"the last move's dE of 8 runs against a second context's energies at the two states: within {worst:.4f} kJ/mol ({st['accepted']} of {st['tried']} accepted)")
+    del c, integ
+    # its dynamics: zero friction, one move in 42 steps (at the 30th), accepted or rejected as its seed has it; and a run
+    # with no barostat stepped to the move, its centres and box scaled by hand if the move was accepted, and stepped on
+    def nvt(steps_list, st0, box=None, pos=None):
+        c, integ = ctx(S, friction=0); c.setPeriodicBoxVectors(*(box or st0.getPeriodicBoxVectors())); c.setPositions(pos if pos is not None else st0.getPositions()); c.setVelocities(st0.getVelocities())
+        for k in steps_list: integ.step(k)
+        return c.getState(getPositions=True, getVelocities=True)
+    at29 = nvt([2, 27], ST0); x29 = arr(at29.getPositions(asNumpy=True)); ctl = arr(nvt([2, 40], ST0).getPositions(asNumpy=True))
+    got = {}
+    for seed in range(1, 16):
+        sb2, _ = build(barostat=True)
+        for f in sb2.getForces():
+            if isinstance(f, mm.MonteCarloBarostat): f.setFrequency(30); f.setRandomNumberSeed(seed)
+        c, integ = ctx(sb2, friction=0); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(2); integ.step(40)
+        st = omm_openmm.barostat_state(c); xb = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); del c, integ
+        acc = st['last_accepted']
+        if acc in got or st['tried'] != 1: continue
+        f = st['last_scale'] if acc else 1.0
+        end = nvt([13], at29, box=[v * f for v in at29.getPeriodicBoxVectors()], pos=scaled(x29, mols, f) if acc else None)
+        got[acc] = (np.abs(xb - arr(end.getPositions(asNumpy=True))).max(), np.abs(xb - ctl).max(), f)
+        if len(got) == 2: break
+    c_ = np.abs(arr(nvt([13], at29).getPositions(asNumpy=True)) - ctl).max()   # (the control: the unmoved run broken at step 29 against unbroken)
+    ok = len(got) == 2 and all(v[0] < 3 * max(c_, 1e-6) + 1e-6 for v in got.values()) and got.get(True, (0, 0))[1] > 30 * c_
+    report('barostat-move steps', ok, 'a move inside a graph against the same move made from the host, positions after 42 steps: ' +
+           ', '.join(f"{'accepted (scale %.6f)' % v[2] if k else 'rejected'} {v[0]:.2e} nm" for k, v in sorted(got.items())) +
+           f" (control {c_:.2e}; an accepted move against no move {got.get(True, (0, 0))[1]:.1e})")
+    # a run stepped a step a call: its moves are made all the same
+    c, integ = ctx(sb); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+    for k in range(130): integ.step(1)
+    st = omm_openmm.barostat_state(c)
+    report('barostat-move single', st is not None and st['tried'] >= 4, f"130 calls of one step: {st['tried'] if st else 0} moves tried")
+    del c, integ
 
 if want('box-keep'):
     # a new box: the first forces after (forces alone - the list as the force left it after the change: rebuilt today;

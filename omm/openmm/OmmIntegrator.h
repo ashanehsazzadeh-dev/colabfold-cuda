@@ -1,8 +1,8 @@
 // omm's LangevinMiddle integrator for OpenMM: the same scheme as OpenMM's LangevinMiddleIntegrator (BAOAB-like, the
 // thermostat in the middle, half-step velocities), its update fused into one kernel a constraint cluster (waters by
 // SETTLE, X-H stars by SHAKE: the shapes HBonds gives), and whole runs of steps - OpenMM's force evaluation with them -
-// replayed as one CUDA graph when every force in the system can be captured (no barostat: a barostat's moves are host
-// decisions, and with one the steps are taken one at a time).
+// replayed as one CUDA graph when every force in the system can be captured (a MonteCarloBarostat's moves made on the
+// device inside the graphs, OmmBarostat.cuh, or - OpenMM's own - each on a step taken directly between graphs).
 #pragma once
 #include "openmm/Integrator.h"
 #include "openmm/Kernel.h"
@@ -24,9 +24,11 @@ public:
     void setRandomNumberSeed(int s) { seed = s; }
     int getGraphSteps() const { return graphSteps; }
     void step(int steps) override;
+    bool barostatState(double* out);   // (the device barostat's counts, largest change and last move: OmmIntegrator.cuh's baroState; false: no moves on the device)
     double getVelocityTimeOffset() const override { return getStepSize() / 2; }
     double temperature, friction; int seed = 0, graphSteps = 50;
     bool tuneList = true;   // the force's list settings chosen by timing the run's first graphs (when they were left out)
+    bool deviceBarostat = true;   // a MonteCarloBarostat's moves made on the device inside the graphs (OmmBarostat.cuh) where they can be; false: OpenMM's barostat's own, on steps taken directly
     int constraintKernel = 0;   // constraint components past a water or a star: 0 a block each where it fits one's shared memory and kernels over the grid where not, 1 blocks, 2 the grid
     // nhChain > 0: OpenMM's NoseHooverIntegrator's scheme in place of the Langevin thermostat - the same leapfrog-middle
     // step with the chain's velocity scaling where the friction and noise are (temperature: the bath's; friction unused)

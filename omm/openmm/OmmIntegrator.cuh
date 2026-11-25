@@ -625,8 +625,16 @@ public:
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
+    // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..21]
+    bool baroState(double* out) {
+        if (!baroS) return false;
+        cu.pushAsCurrent(); CK(cudaStreamSynchronize(gs)); OmmBaroState h; CK(cudaMemcpy(&h, baroS, sizeof h, cudaMemcpyDeviceToHost)); cu.popAsCurrent();
+        out[0] = (double)h.nTried; out[1] = (double)h.nAccepted; out[2] = (double)h.nTight; out[3] = h.volScale; out[4] = h.accept; out[5] = h.scale; out[6] = h.dV; out[7] = h.eOld; out[8] = h.eNew; out[9] = h.eVol;
+        for (int k = 0; k < 6; k++) { out[10 + k] = h.old[k]; out[16 + k] = h.box[k]; }
+        return true;
+    }
 private:
-    void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured);
+    void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured, bool move = false);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false, nh = false;
@@ -639,6 +647,90 @@ private:
     // between are graphs of exactly the gap, the barostat's counter moved on by calls that cannot fire. baroCalls: its
     // calls since this kernel began (the context's barostat begins at zero with it)
     ForceImpl* baro = nullptr; const Force* baroForce = nullptr; int baroFreq = 0; long long baroCalls = 0; bool barostat = false;
+    // ...or, a MonteCarloBarostat with one omm force that can take it (devBaroOk: the System; baroOn: the context now),
+    // the moves made on the device inside the graphs (OmmBarostat.cuh): OpenMM's barostat is then never called, and a
+    // step moves when it is the baroFreq-th since the last that did (sinceMove; a move that falls on a step taken
+    // directly waits for the next graph's first step). The state, each atom's molecule and the molecules' centres on the
+    // device; the engine's forces and influence function saved across a trial (baroF, baroG: words)
+    bool devBaroOk = false, baroSaid = false, externalForce = false; int sinceMove = 0; long long baroTight = 0;
+    OmmBaroState* baroS = nullptr; int* baroMol = nullptr; int* baroOrder = nullptr; double *baroCentre = nullptr, *baroInv = nullptr; int baroNM = 0;
+    unsigned *baroF = nullptr, *baroG = nullptr; size_t baroFW = 0, baroGW = 0; double baroUp[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}; bool baroUpSet = false;
+    bool baroOn() const { return devBaroOk && baro && graphable && shared->links.size() == 1 && shared->links[0]->baroOk && shared->links[0]->baroOk(); }
+    void baroSetup(ContextImpl& context) {   // (each atom's molecule, OpenMM's; the state, its largest change 1% of the volume as OpenMM's begins)
+        const auto& mols = context.getMolecules(); std::vector<int> mo(n); std::vector<double> ic;
+        for (size_t m = 0; m < mols.size(); m++) { for (int a : mols[m]) mo[a] = (int)m; ic.push_back(1.0 / mols[m].size()); }
+        baroNM = (int)ic.size();
+        std::vector<int> ord; ord.reserve(n); for (const auto& ml : mols) for (int a : ml) ord.push_back(a);
+        CK(cudaMalloc(&baroOrder, n * sizeof(int))); CK(cudaMemcpy(baroOrder, ord.data(), n * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&baroMol, n * sizeof(int))); CK(cudaMalloc(&baroCentre, 3 * (size_t)baroNM * 8)); CK(cudaMalloc(&baroInv, (size_t)baroNM * 8)); CK(cudaMalloc(&baroS, sizeof(OmmBaroState)));
+        CK(cudaMemcpy(baroMol, mo.data(), n * sizeof(int), cudaMemcpyHostToDevice)); CK(cudaMemcpy(baroInv, ic.data(), (size_t)baroNM * 8, cudaMemcpyHostToDevice));
+        OmmBaroState h{}; Vec3 b[3]; context.getPeriodicBoxVectors(b[0], b[1], b[2]);
+        h.volScale = 0.01 * b[0][0] * b[1][1] * b[2][2]; h.nMol = baroNM; h.scale = 1;
+        int seed = dynamic_cast<const MonteCarloBarostat&>(*baroForce).getRandomNumberSeed(); if (seed == 0) seed = (int)std::random_device{}();
+        h.seed = (unsigned)seed;
+        CK(cudaMemcpy(baroS, &h, sizeof h, cudaMemcpyHostToDevice));
+    }
+    // the box, the pressure and temperature (the context's parameters) and the energy's volume term, onto the device
+    // when they are not what it has (the box a graph's moves left is the context's: executeIn)
+    void baroUpload(ContextImpl& context, cudaStream_t st) {
+        Vec3 b[3]; context.getPeriodicBoxVectors(b[0], b[1], b[2]);
+        const double v[9] = {b[0][0], b[1][1], b[2][2], b[1][0], b[2][0], b[2][1],
+                             context.getParameter(MonteCarloBarostat::Pressure()) * (6.02214076e23 * 1e-25), 0.00831446261815324 * context.getParameter(MonteCarloBarostat::Temperature()),
+                             shared->links[0]->volumeEnergy()};
+        bool same = baroUpSet; for (int k = 0; k < 9 && same; k++) same = v[k] == baroUp[k];
+        if (same) return;
+        for (int k = 0; k < 9; k++) baroUp[k] = v[k]; baroUpSet = true;
+        CK(cudaStreamSynchronize(st));   // (baroUp is read by the copies: none in flight when it changes)
+        CK(cudaMemcpyAsync(baroS, baroUp, 6 * 8, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync((char*)baroS + offsetof(OmmBaroState, pressure), baroUp + 6, 3 * 8, cudaMemcpyHostToDevice, st));
+        static_assert(offsetof(OmmBaroState, kT) == offsetof(OmmBaroState, pressure) + 8 && offsetof(OmmBaroState, eVol) == offsetof(OmmBaroState, pressure) + 16 && offsetof(OmmBaroState, box) == 0, "the state's layout");
+    }
+    bool baroStale = false;   // (graphs with moves launched since the host last read the device's box)
+    void baroCatchUp(ContextImpl& context, cudaStream_t st) {
+        if (!baroStale) return;
+        baroStale = false;
+        CK(cudaStreamSynchronize(gs)); OmmBaroState h; CK(cudaMemcpy(&h, baroS, sizeof h, cudaMemcpyDeviceToHost));
+        if (h.nTight != baroTight) { if (!baroTight) fprintf(stderr, "OmmLangevinMiddleIntegrator: a barostat move's volume change was past what the pair list's skins cover for the system's largest molecule: not taken, and the largest change tried cut by a tenth (said once)\n"); baroTight = h.nTight; }
+        bool same = true; for (int k = 0; k < 6; k++) same &= h.box[k] == baroUp[k];
+        if (same) return;
+        const Vec3 v[3] = {Vec3(h.box[0], 0, 0), Vec3(h.box[3], h.box[1], 0), Vec3(h.box[4], h.box[5], h.box[2])};
+        context.setPeriodicBoxVectors(v[0], v[1], v[2]); shared->links[0]->boxMoved(h.box, h.box + 3, st);
+        for (int k = 0; k < 3; k++) { seenBox[k] = v[k]; icBox[k] = v[k]; }
+        for (int k = 0; k < 6; k++) baroUp[k] = h.box[k];
+    }
+    // the move, between the engine's forces and their way out (OmmForce.cu's evaluate, on its stream)
+    void baroHook(cudaStream_t s1) {
+        omm::Nonbonded* nb = shared->links[0]->nb; const bool dbl = nb->prm.dbl, mesh = nb->meshOn();
+        const size_t fw = (size_t)nb->maxSlots * (dbl ? 8 : 4), g1 = mesh ? (size_t)nb->nspec * (dbl ? 2 : 1) : 0, gw = g1 * (nb->prm.ljpme ? 2 : 1);
+        if (fw != baroFW || gw != baroGW) {   // (a new engine's sizes: the graphs holding the old were dropped with it)
+            if (baroF) CK(cudaFree(baroF)); if (baroG) CK(cudaFree(baroG)); baroG = nullptr;
+            CK(cudaMalloc(&baroF, fw * 4)); if (gw) CK(cudaMalloc(&baroG, gw * 4)); baroFW = fw; baroGW = gw;
+        }
+        const unsigned* F = dbl ? (const unsigned*)nb->fslotD : (const unsigned*)nb->fslot;
+        const unsigned* G = dbl ? (const unsigned*)nb->GD : (const unsigned*)nb->G; const unsigned* G6 = dbl ? (const unsigned*)nb->G6D : (const unsigned*)nb->G6;
+        auto copy = [&](size_t w, const unsigned* from, unsigned* to, const int* unless) { if (w) ommCopyWords<<<(unsigned)((w + 255) / 256), 256, 0, s1>>>(w, from, to, unless); };
+        const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer(); const int G256 = (n + 255) / 256;
+        const double* box = (const double*)baroS;
+        ommBaroPropose<<<1, 1, 0, s1>>>(baroS, nb->energy);
+        CK(cudaMemsetAsync(baroCentre, 0, 3 * (size_t)baroNM * 8, s1));
+        copy(fw, F, baroF, nullptr); copy(g1, G, baroG, nullptr); if (nb->prm.ljpme) copy(g1, G6, baroG + g1, nullptr);
+        if (cu.getUseDoublePrecision()) {
+            const double4* p = (const double4*)cu.getPosq().getDevicePointer();
+            ommBaroCentresSorted<double4><<<G256, 256, 0, s1>>>(n, p, baroOrder, internal, baroMol, baroCentre);
+            ommBaroTrial<double4><<<G256, 256, 0, s1>>>(n, p, nullptr, atomIndex, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos), const_cast<double4*>(nb->sysPosD), nb->halfSkin);
+        } else {
+            const float4* p = (const float4*)cu.getPosq().getDevicePointer();
+            ommBaroCentresSorted<float4><<<G256, 256, 0, s1>>>(n, p, baroOrder, internal, baroMol, baroCentre);
+            ommBaroTrial<float4><<<G256, 256, 0, s1>>>(n, p, (const float4*)cu.getPosqCorrection().getDevicePointer(), atomIndex, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos), dbl ? const_cast<double4*>(nb->sysPosD) : nullptr, nb->halfSkin);
+        }
+        nb->boxConstsFrom(box, s1); nb->influenceFrom(box, s1);
+        nb->gatherAndClear(nb->sysPos, nullptr, 0, s1);
+        nb->forces(true, s1, true, 3);
+        ommBaroDecide<<<1, 1, 0, s1>>>(baroS, nb->energy);
+        nb->boxConstsFrom(box, s1);
+        copy(fw, baroF, const_cast<unsigned*>(F), &baroS->accept); copy(g1, baroG, const_cast<unsigned*>(G), &baroS->accept); if (nb->prm.ljpme) copy(g1, baroG + g1, const_cast<unsigned*>(G6), &baroS->accept);
+        CK(cudaGetLastError());
+    }
     // a new box keeps the graphs (omm's force reads its box from the device; the box in the step kernel's constants is
     // written when it changes) unless another captured force takes the box as a launch argument (periodic custom forces)
     bool boxInGraphs = true; Vec3 icBox[3], seenBox[3];
@@ -1009,12 +1101,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         // (OpenMM's four Monte Carlo barostats count their calls the same way and move the box through the same kernel;
         // two in one System, or one with frequency 0, and the steps are taken one at a time)
         { int fq = -1;
-          if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(&f)) fq = mc->getFrequency();
+          if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(&f)) { fq = mc->getFrequency(); devBaroOk = integ.deviceBarostat && !barostat; }
           else if (auto* ma = dynamic_cast<const MonteCarloAnisotropicBarostat*>(&f)) fq = ma->getFrequency();
           else if (auto* mb = dynamic_cast<const MonteCarloMembraneBarostat*>(&f)) fq = mb->getFrequency();
           else if (auto* mf = dynamic_cast<const MonteCarloFlexibleBarostat*>(&f)) fq = mf->getFrequency();
           if (fq > 0 && !barostat) { barostat = true; baroFreq = fq; baroForce = &f; continue; } }
         if (!dynamic_cast<const OmmNonbondedForce*>(&f) && f.usesPeriodicBoundaryConditions()) boxInGraphs = false;
+        if (dynamic_cast<const CustomExternalForce*>(&f)) externalForce = true;   // (its energy is not a rigid molecule's to keep: the barostat's moves are OpenMM's)
         if (dynamic_cast<const HarmonicBondForce*>(&f) || dynamic_cast<const HarmonicAngleForce*>(&f) || dynamic_cast<const PeriodicTorsionForce*>(&f) ||
             dynamic_cast<const RBTorsionForce*>(&f) || dynamic_cast<const CMAPTorsionForce*>(&f) || dynamic_cast<const CustomBondForce*>(&f) ||
             dynamic_cast<const CustomAngleForce*>(&f) || dynamic_cast<const CustomTorsionForce*>(&f) || dynamic_cast<const CustomExternalForce*>(&f) ||
@@ -1022,6 +1115,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         if (graphable) fprintf(stderr, "OmmLangevinMiddleIntegrator: the System's %s needs the host between steps: stepping one at a time\n", f.getName().c_str());
         graphable = false;
     }
+    if (!dynamic_cast<const MonteCarloBarostat*>(baroForce) || externalForce || vsites || !boxInGraphs || !graphable) devBaroOk = false;
     if (barostat && !boxInGraphs && graphable) {
         fprintf(stderr, "OmmLangevinMiddleIntegrator: a periodic force beside the barostat takes the box as a launch argument: stepping one at a time\n");
         graphable = false;
@@ -1046,10 +1140,12 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     cu.popAsCurrent();
 }
 
-void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured) {
+void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured, bool move) {
     // the step's start as OpenMM's integrators take it: the forces' updates (a CMMotionRemover, a barostat), or inside a
     // graph the CMMotionRemover's removal on the device
-    if (!captured) { shared->baroMoved = false; context.updateContextState(); if (baro) baroCalls++; }
+    // (the barostat's moves on the device: OpenMM's barostat is not called - the other forces' updates as ContextImpl makes them)
+    if (!captured && baroOn()) { bool invalid = false; for (ForceImpl* fi : context.getForceImpls()) if (fi != baro) fi->updateContextState(context, invalid); shared->baroMoved = false; }
+    else if (!captured) { shared->baroMoved = false; context.updateContextState(); if (baro) baroCalls++; }
     else if (cmFreq) {
         double4* velm = (double4*)cu.getVelm().getDevicePointer();
         ommMomentumBins<<<1, OMM_PBINS, 0, st>>>(momBins, mom, ctxStep, offset, cmFreq, offset > 0);
@@ -1059,8 +1155,18 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     // the list to bring back to the old box; not with virtual sites, whose forces OpenMM moves at an evaluation's end)
     if (!captured && shared->baroMoved && shared->baroForcesOk && graphable && !vsites) {
         if (shared->baroRejected) for (OmmLink* l : shared->links) l->listOnly(context);
-    } else context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups());
+    } else {
+        if (move) shared->links[0]->beforeOut = [this](cudaStream_t s1) { baroHook(s1); };
+        try { context.calcForcesAndEnergy(true, false, integ.getIntegrationForceGroups()); } catch (...) { if (move) shared->links[0]->beforeOut = nullptr; throw; }
+        if (move) shared->links[0]->beforeOut = nullptr;
+    }
     for (OmmLink* l : shared->links) if (l->pending) { CK(cudaStreamWaitEvent(st, l->done, 0)); l->pending = false; }   // (omm's forces, beside OpenMM's: OmmForce.cu)
+    if (move) {   // (an accepted move: OpenMM's positions scaled - after its bonded kernel has read them - and the step kernel's box)
+        const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
+        if (cu.getUseDoublePrecision()) ommBaroApply<double4><<<(n + 255) / 256, 256, 0, st>>>(n, (double4*)cu.getPosq().getDevicePointer(), atomIndex, baroMol, baroCentre, baroInv, baroS);
+        else ommBaroApply<float4><<<(n + 255) / 256, 256, 0, st>>>(n, (float4*)cu.getPosq().getDevicePointer(), atomIndex, baroMol, baroCentre, baroInv, baroS);
+        void* ic; CK(cudaGetSymbolAddress(&ic, omm::IC)); ommBaroIC<<<1, 1, 0, st>>>(baroS, (omm::IntegratorConsts*)ic);
+    }
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
     // (Nose-Hoover: the kick, the chain from its kinetic energy, the rest of the step - phases 1 and 2)
@@ -1141,13 +1247,21 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         if (bx[0] != icBox[0] || bx[1] != icBox[1] || bx[2] != icBox[2]) setBoxConstants(bx, st);
         // the run's next graph: K steps, or with a barostat the steps up to its next move (0: this step moves it)
         int len = K;
-        if (steps < len && steps >= 4) len = steps;   // (a call's last steps: a graph of their length, not one at a time)
-        if (baro && baroFreq > 0) len = std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
+        const bool dev = baroOn();
+        // (a call's last steps: a graph of their length, not one at a time - however few when the device's barostat's
+        // move is due, which only a graph makes: a run stepped a step a call would never move its box)
+        if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
+        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: a MonteCarloBarostat, one omm force whole in the integration's groups, no virtual sites, no CustomExternalForce, a box with room for the list's skins)\n"); }
+        if (dev && !baroS) baroSetup(context);
+        if (baro && baroFreq > 0 && !dev) len = std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
+        // (the device's moves: offset s of a graph moves when it is the baroFreq-th step since the last move)
+        const int phase = dev ? sinceMove % baroFreq : 0; const bool moves = dev && phase + len >= baroFreq;
         for (OmmLink* l : shared->links) if (l->wantsDirect && l->wantsDirect()) warm = 0;   // (a force to be called: OmmForce.cu)
         if (shared->generation != seenGeneration) { dropGraphs(); seenGeneration = shared->generation; }   // (a force joined, left or was built again)
         if (graphable && warm >= 2 && len > 0 && steps >= len) {
             bool sortFirst = false; for (OmmLink* l : shared->links) sortFirst |= *l->sinceSort + len / 2 >= OMM_RESORT;
-            const long long key = 2LL * len + sortFirst;
+            const long long key = 2LL * len + sortFirst + (dev ? (long long)(phase + 1) << 32 : 0);
+            if (moves) baroUpload(context, st);
             std::vector<int> since; for (OmmLink* l : shared->links) since.push_back(*l->sinceSort);
             cudaGraphExec_t& graph = graphs[key]; const bool capturedNow = !graph;
             if (!graph) {
@@ -1160,7 +1274,16 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 cu.setCurrentQueue(gq);
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
                 shared->dynamicsOnly = true;   // (omm's forces leave out what the constraints take: OmmForce.cu)
-                try { for (int s = 0; s < len; s++) oneStep(context, integ, gs, s, true); ommAdvance<<<1, 1, 0, gs>>>(stepCount, ctxStep, len); } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
+                try {
+                    for (int s = 0; s < len; s++) {
+                        const bool mv = dev && (phase + s) % baroFreq == baroFreq - 1;
+                        // (the step after a move: the list, the old box's, rebuilt if the move was accepted)
+                        if (dev && s > 0 && (phase + s - 1) % baroFreq == baroFreq - 1) shared->links[0]->relistIf = &baroS->accept;
+                        try { oneStep(context, integ, gs, s, true, mv); } catch (...) { if (dev) shared->links[0]->relistIf = nullptr; throw; }
+                        if (dev) shared->links[0]->relistIf = nullptr;
+                    }
+                    ommAdvance<<<1, 1, 0, gs>>>(stepCount, ctxStep, len);
+                } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
                 shared->dynamicsOnly = false; for (OmmLink* l : shared->links) l->pending = false;
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
@@ -1175,8 +1298,15 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             CK(cudaGraphLaunch(graph, gs));
             const bool tuning = tuneOn && tune.state < 2 && len == K && !baro && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable();
             for (size_t i = 0; i < since.size(); i++) *shared->links[i]->sinceSort = sortFirst ? (len - 1) % OMM_RESORT : since[i] + len;
+            if (moves) {
+                // (a move the graph's last step: the list is rebuilt after an accepted one by the step that follows, which
+                // may be any - a re-sort there, whichever way the move went)
+                if ((phase + len) % baroFreq == 0) *shared->links[0]->sinceSort = OMM_RESORT;
+                baroStale = true;
+            }
+            if (dev) sinceMove = (phase + len) % baroFreq;
             // (the barostat's calls for these steps: each only counts - the next that moves is this run's next step)
-            if (baro) {
+            if (baro && !dev) {
                 bool invalid = false; shared->baroMoved = false;
                 for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len;
                 if (shared->baroMoved) throw OpenMMException("OmmLangevinMiddleIntegrator: the barostat moved the box on a call that only counts (its frequency is not what its Force says)");
@@ -1186,6 +1316,11 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 CK(cudaStreamSynchronize(gs));
                 for (OmmLink* l : shared->links) { l->nb->checkFlags("OmmLangevinMiddleIntegrator"); if (l->nb->listsStale) { shared->generation++; warm = 0; } }   // (a list grown: steps taken directly, the force rebuilding it, graphs captured again)
             }
+            // the box the moves left, for the host's mirrors - every few graphs (a synchronisation; until then the
+            // device's box is ahead of the host's, which nothing between graphs reads: OpenMM reorders its atoms, by the
+            // host's box, only with a cutoff of its own utilities - then every graph), before a step taken directly
+            // and at the call's end
+            if (baroStale && (cu.getNonbondedUtilities().getUseCutoff() || launches % 4 == 0 || warm < 2)) baroCatchUp(context, st);
             context.setTime(context.getTime() + len * dt); context.setStepCount(context.getStepCount() + len); steps -= len;
             cu.reorderAtoms(); if (cu.getAtomsWereReordered()) { relabel(st); warm = 0; }
             for (OmmLink* l : shared->links) *l->seenReorder = cu.getStepsSinceReorder() - 1;   // (as the run's last step would have left it: OmmForce.cu)
@@ -1198,13 +1333,16 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             }
             continue;
         } else {
+            baroCatchUp(context, st);
             oneStep(context, integ, st, 0, false); ommAdvance<<<1, 1, 0, st>>>(stepCount, ctxStep, 1);
+            if (devBaroOk && sinceMove < baroFreq - 1) sinceMove++;   // (counted from the first step, before the force's engine is there to say it can take the moves)
             context.setTime(context.getTime() + dt); context.setStepCount(context.getStepCount() + 1); steps--; warm++;
             context.getPeriodicBoxVectors(seenBox[0], seenBox[1], seenBox[2]);   // (the box omm's force took on this step)
         }
         cu.reorderAtoms(); if (cu.getAtomsWereReordered()) relabel(st);
         if (cu.getAtomsWereReordered()) warm = 0;   // (a step taken directly next, so the force sees the reordering)
     }
+    baroCatchUp(context, st);
     if (big.ncomp || grid.NC) { CK(cudaStreamSynchronize(st)); CK(cudaStreamSynchronize(gs)); checkBig(); }
     if (grid.NC) {   // (a solve's pairs: two more where the tail ran in over a tenth of this call's steps)
         int tl[2]; CK(cudaMemcpy(tl, grid.tail, 8, cudaMemcpyDeviceToHost)); bool more = false;
@@ -1266,6 +1404,10 @@ void OmmLangevinMiddleIntegrator::step(int steps) {
     }
     kernel.getAs<IntegrateOmmLangevinMiddleKernel>().execute(*context, *this, steps);
 }
+bool OmmLangevinMiddleIntegrator::barostatState(double* out) {
+    if (openmmInteg || context == nullptr) return false;
+    return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().baroState(out);
+}
 double OmmLangevinMiddleIntegrator::computeKineticEnergy() {
     if (openmmInteg) return kernel.getAs<IntegrateLangevinMiddleStepKernel>().computeKineticEnergy(*context, *openmmInteg);
     return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergy();
@@ -1278,13 +1420,13 @@ public:
         const OmmLangevinMiddleIntegrator& i = *static_cast<const OmmLangevinMiddleIntegrator*>(object);
         node.setIntProperty("version", 1).setDoubleProperty("stepSize", i.getStepSize()).setDoubleProperty("constraintTolerance", i.getConstraintTolerance())
             .setDoubleProperty("temperature", i.temperature).setDoubleProperty("friction", i.friction).setIntProperty("randomSeed", i.seed)
-            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("constraintKernel", i.constraintKernel).setIntProperty("nhChain", i.nhChain).setIntProperty("nhMTS", i.nhMTS).setIntProperty("nhYS", i.nhYS).setDoubleProperty("nhFrequency", i.nhFrequency).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
+            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("constraintKernel", i.constraintKernel).setIntProperty("deviceBarostat", i.deviceBarostat).setIntProperty("nhChain", i.nhChain).setIntProperty("nhMTS", i.nhMTS).setIntProperty("nhYS", i.nhYS).setDoubleProperty("nhFrequency", i.nhFrequency).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
     }
     void* deserialize(const SerializationNode& node) const override {
         auto* i = new OmmLangevinMiddleIntegrator(node.getDoubleProperty("temperature"), node.getDoubleProperty("friction"),
                                                   node.getDoubleProperty("stepSize"), node.getIntProperty("graphSteps", 50), node.getIntProperty("tuneList", 1) != 0);
         i->setConstraintTolerance(node.getDoubleProperty("constraintTolerance", 1e-5)); i->seed = node.getIntProperty("randomSeed", 0);
-        i->constraintKernel = node.getIntProperty("constraintKernel", 0); i->nhChain = node.getIntProperty("nhChain", 0); i->nhMTS = node.getIntProperty("nhMTS", 3); i->nhYS = node.getIntProperty("nhYS", 7); i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
+        i->constraintKernel = node.getIntProperty("constraintKernel", 0); i->deviceBarostat = node.getIntProperty("deviceBarostat", 1) != 0; i->nhChain = node.getIntProperty("nhChain", 0); i->nhMTS = node.getIntProperty("nhMTS", 3); i->nhYS = node.getIntProperty("nhYS", 7); i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
         i->setIntegrationForceGroups(node.getIntProperty("integrationForceGroups", -1));
         return i;
     }
