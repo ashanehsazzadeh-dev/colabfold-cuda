@@ -1209,3 +1209,18 @@ three quarters).
 What is left is the list: a rebuild is two to three steps of DHFR and a trial needs one, where cuPotential's whole move
 is about two steps (its cost a step does not move with the list at all). Inside OpenMM's MonteCarloBarostat, with two
 energies and a list for the trial box, the floor is ~800 us a move; ~1100 now.
+
+## What is left, sized (2026-11-25)
+
+Three ways on, each measured or read off timelines already taken, none built:
+- **The bonded terms in omm's own kernel under the plugin** (OpenMM's computeBondedForces replaced in the graphs by
+  termForces + sumSlots, the exceptions with them): not a gain. Beside the pair kernel on Cellulose OpenMM's bonded
+  kernel is 140 us and omm's exceptionForces 68; omm-md's termForces + sumSlotsChunk, exceptions included, 190 + 49.
+- **A dual list** (an outer list built at the re-sort, pruned every few steps to a small inner skin): the pair kernel
+  hardly moves with the skins. A step with no list work on Cellulose, by skins: 0.14 / 0.20 1116 us, 0.10 / 0.16 1078,
+  0.07 / 0.12 1049, 0.05 / 0.09 1033, 0.035 / 0.06 1018, 0.02 / 0.04 1007. A list pruned every step to no skin at all
+  would save ~45 us of the pairs, and the prunes and the wider outer build must come out of the 89 us the relists cost
+  now: 2-3% at best at 2 fs, ~5% at 4 fs. The pairs computed beyond the cutoff are the groups' extent (8 atoms'
+  box), not the skin.
+- **The plugin's copies folded away** (ommIn into the gather, ommOut into the integration): 38 + 19 us of a 1237 us
+  Cellulose step are on its critical path and perhaps 30 would go: ~2.5% there, nothing on a small system.
