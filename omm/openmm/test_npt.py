@@ -17,6 +17,7 @@ if a.arm == 'omm':
     s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
 s.addForce({'iso': lambda: mm.MonteCarloBarostat(1*u.bar, 300*u.kelvin, 25),
             'aniso': lambda: mm.MonteCarloAnisotropicBarostat(mm.Vec3(1, 1, 1)*u.bar, 300*u.kelvin, True, True, True, 25),
+            'flexible': lambda: mm.MonteCarloFlexibleBarostat(1*u.bar, 300*u.kelvin, 25),
             'membrane': lambda: mm.MonteCarloMembraneBarostat(1*u.bar, 0*u.bar*u.nanometer, 300*u.kelvin, mm.MonteCarloMembraneBarostat.XYIsotropic, mm.MonteCarloMembraneBarostat.ZFree, 25)}[a.kind]())
 integ = (omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3, barostat=a.barostat) if a.integrator == 'omm' else
          mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds))

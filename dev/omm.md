@@ -1457,9 +1457,16 @@ moves rigidly (so no CustomExternalForce, and no virtual sites yet).
   molecule's own geometry, which a rigid move keeps - so the same move, through the force's other branch (with sites
   its kernels are on OpenMM's stream). A TIP4P-Ew box of 28,496 particles: 1179 ns/day against 966 with OpenMM's
   moves (NVT 1270); density over 200 ps 994.32 +- 0.51 against 994.40 +- 0.30; dE within 0.02 kJ/mol.
-Not done: the overflow atoms' path with energy (the move step's relist would then be conditional: ~1 relist in 25
-steps, ~3%); the flexible barostat (its moves are still OpenMM's, on direct steps); the barostat's adapted step in a
-checkpoint.
+- The flexible barostat (after; OpenMM 8.4's Impl and its kernel read): six draws move the box's elements by up to a
+  length (0.01 V^(1/3) at first), the molecules' centres are scaled by the diagonal's ratios alone, and w = dE + P dV
+  - (N - 2) kT ln(V'/V) - kT ln(a_x'^2 b_y' / a_x^2 b_y). The shear moves no atom, so a pair across a face changes by
+  it: half of it an atom is added to what the skins must cover; a trial that leaves reduced form is not taken (its
+  images are the list's). boxConsts sets PC.tric. DHFR 1427 ns/day against 1009; density over 300 ps 1017.16 +- 0.32
+  against 1017.12 +- 0.89 (both still settling: its first changes are 0.06 nm an element, none accepted - by either -
+  until it has cut them); dE within 0.07 kJ/mol at triclinic trial boxes. (OpenMM takes a triclinic box only in a
+  context whose System has this barostat: the test's reference is the same System, its barostat's frequency 0.)
+Not done: the overflow atoms' path with energy at a move step (sized again: an atom near its half skin fails the
+trial's criterion, so nearly every move step would relist anyway); the barostat's adapted step in a checkpoint.
 
 ## A plain step on DHFR, laid out (2026-11-25)
 
@@ -1489,3 +1496,35 @@ exception through text, twice. Now the node handed to the XmlSerializer carries 
 omm's settings, and the plugin's proxy copies the force in C++: STMV 0.08 s, Cellulose 0.06. A serialized
 OmmNonbondedForce is the whole force as before (test_parity's serialize). What is left of a start is OpenMM's:
 createSystem (STMV 36 s, in Python) and setPositions (4 s).
+
+## What was left, each taken up (2026-11-25)
+
+- **A crash in d3ac702, fixed.** The step's-end event (evPrev) was made once in OmmShared, which is kept by the
+  CudaContext's address and outlives it: a later context at the same address recorded a dead context's event - a
+  segmentation fault in test_integrator's 35th case, not in the cases run alone. The event is the integrator kernel's
+  now, published to the shared record at each captured step.
+- **The forces' way out folded into the step kernel** (no ommOut: ommIntegrate reads each atom's share from the
+  engine's slots): DHFR 1525 -> 1537, ApoA1 541 -> 539, Cellulose 138.5 -> 138.8. Under 1%: not taken.
+- **The step kernel's chain.** ncu on omm-md's stepUnits (the same kernel; ncu will not run OpenMM): 2,024
+  instructions a warp, a warp eligible on 12% of cycles, 2.3 warps an SM - a unit's work is one dependent chain of
+  double arithmetic (the noise alone 2.3 of 13.7 us, timed by removing it). A lane an atom, not a unit, would shorten
+  the per-atom parts (~3 us of a 95 us DHFR step) and cost a large system a third more lanes where the kernel is bound
+  by the bytes it moves: not written.
+- **The list at 4 fs (Cellulose 260 against cuPotential's 297).** The re-sort every 25 or 100 steps for 50: 257 and
+  258 for 260. Group sizes of 4 and 16 were measured before (both worse). Sized and not written:
+  - a relist of only the atoms past their half skins (a pair can be missing only if one of its atoms is past): every
+    atom passes within a re-sort's 50 steps, 1-2% of them a step, each in a different group - 8-15% of the groups
+    rebuilt every step is the full relist's cost again; and appending such an atom to other groups' lists needs "is it
+    there already", which the references alone do not say once lists have been appended to (a scan of 340 entries a
+    candidate group: more than the relist).
+  - light relists filtering the old list and a shell kept beside it, a full build every third: ~19% of the list's work
+    (~2% of a step at 2 fs) for gathers where the build reads runs.
+  - the build's 8 distance tests behind one test against a central atom: ~10% of the atom phase.
+  What a tie at 4 fs needs is list work of ~116 us a step for 153; none of these reaches it.
+- **OpenMM's own start-up.** A Context with HAngles (49 s on ApoA1): IntegrationUtilities builds a
+  ReferenceCCMAAlgorithm over every constraint that is not a water's or a lone X-H star's - 101,114 on ApoA1 - which
+  inverts the coupling matrix a column at a time against a dense right-hand side: quadratic in their number, though
+  the matrix is thousands of 3-6 constraint blocks. It is built in the CudaContext for the Context's own System, before
+  any integrator's kernel: a plugin has no way in, and taking the constraints out of the System would change what
+  OpenMM reports and minimises (its degrees of freedom; a constrained bond has no force term). The fix is OpenMM's:
+  invert a connected component at a time. createSystem (STMV 36 s) is OpenMM's Python reader.

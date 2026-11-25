@@ -95,8 +95,8 @@ for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation
 graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
 beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
 bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; with
-OpenMM's MonteCarloBarostat, MonteCarloAnisotropicBarostat or MonteCarloMembraneBarostat its moves are made on the GPU
-inside the graphs (`barostat='device'`, below); with the flexible one, or `barostat='openmm'`, the step that
+one of OpenMM's four Monte Carlo barostats (isotropic, anisotropic, membrane, flexible) its moves are made on the GPU
+inside the graphs (`barostat='device'`, below); with `barostat='openmm'` the step that
 moves the box is taken directly (OpenMM's barostat as ever) and the steps between are one graph; anything else
 (another plugin's force) and it steps one at a time OpenMM's way, the forces' updates included.
 
@@ -111,7 +111,9 @@ parameters, as they are at each `step()` call), frequency and seed, and its own 
 has one omm force (whole in the integration's force groups) and no CustomExternalForce - virtual sites move with their
 molecules (a TIP4P-Ew box: 1179 ns/day against 966, NVT 1270) - otherwise the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
 cuPotential with its own barostat 1312); ApoA1 498 against 435 (465), Cellulose 128.8 against 117.1 (131.6), STMV
-53.4 against 48.3 (51.1); DHFR under the anisotropic and membrane barostats 1397 and 1398 against 1142 and 1145. The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
+53.4 against 48.3 (51.1); DHFR under the anisotropic, membrane and flexible barostats 1397, 1398 and 1427 against
+1142, 1145 and 1009 (the flexible one moving molecules rigidly, its default; a trial that shears the box past what the
+list's skins cover, or out of reduced form, is not taken). The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
 context's at the two states (exact in double precision), and the positions 42 steps on - through an accepted move or a
 rejected one - to rounding (test_integrator.py's barostat-move, which also holds each barostat's scales, area change
 and choice to OpenMM's rule); the density over 400 ps of DHFR 1023.2 kg/m^3 +- 0.3 against 1022.6-1023.2 with OpenMM's

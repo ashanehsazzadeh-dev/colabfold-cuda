@@ -162,7 +162,7 @@ __global__ void boxConsts(const double* B, PairConsts* pc, PairConstsD* pcd, Mes
     double M00, M10, M11, M20, M21, M22, invV; boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
     for (int k = 0; k < 3; k++) { pc->L[k] = (float)B[k]; pc->invL[k] = (float)(1 / B[k]); }
     pc->colw[0] = (float)(B[0] / ncx); pc->colw[1] = (float)(B[1] / ncy);
-    pc->bx = (float)B[3]; pc->cx = (float)B[4]; pc->cy = (float)B[5];
+    pc->bx = (float)B[3]; pc->cx = (float)B[4]; pc->cy = (float)B[5]; pc->tric = B[3] != 0 || B[4] != 0 || B[5] != 0;
     pc->m10 = (float)M10; pc->m20 = (float)M20; pc->m21 = (float)M21;
     pc->gfx = (float)sqrt(M00 * M00 + M10 * M10 + M20 * M20); pc->gfy = (float)sqrt(M11 * M11 + M21 * M21);
     if (pcd) { for (int k = 0; k < 3; k++) { pcd->L[k] = B[k]; pcd->invL[k] = 1 / B[k]; } pcd->bx = B[3]; pcd->cx = B[4]; pcd->cy = B[5]; }

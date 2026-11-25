@@ -54,17 +54,18 @@ def barostat_state(context):
     """the device barostat of `context`'s omm integrator (barostat='device'): a dict - its moves tried and accepted,
     those not taken for the pair list's skins (tight), the largest volume change it tries along each axis (nm^3; an
     isotropic barostat's is the first), and its last move (accepted, its axis, the three length scales, dV and dA, the
-    engine's energies before and at the trial, the energy's volume term times the volume, the box before and after:
-    the diagonal then b_x, c_x, c_y) - or None when the moves are OpenMM's own"""
+    engine's energies before and at the trial, the energy's volume term times the volume, the box before the move, the
+    trial's and the one now: the diagonal then b_x, c_x, c_y; a flexible barostat's volume_scale[0] is its largest
+    change of a box element, nm) - or None when the moves are OpenMM's own"""
     import ctypes
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
-    out = (ctypes.c_double * 28)(); err = ctypes.create_string_buffer(1024)
+    out = (ctypes.c_double * 34)(); err = ctypes.create_string_buffer(1024)
     r = lib.ommBarostatState(ctypes.c_void_p(int(context.this)), out, err, len(err))
     if r == 1: raise openmm.OpenMMException(err.value.decode())
     if r: return None
     return dict(tried=int(out[0]), accepted=int(out[1]), tight=int(out[2]), volume_scale=list(out[22:25]), last_accepted=bool(out[3]), last_axis=int(out[4]),
-                last_scale=list(out[25:28]), last_dV=out[5], last_dA=out[6], last_e_old=out[7], last_e_new=out[8], e_volume=out[9], last_box_old=list(out[10:16]), box=list(out[16:22]))
+                last_scale=list(out[25:28]), last_dV=out[5], last_dA=out[6], last_e_old=out[7], last_e_new=out[8], e_volume=out[9], last_box_old=list(out[10:16]), last_box_trial=list(out[28:34]), box=list(out[16:22]))
 
 def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_length=3, num_mts=3, num_yoshida_suzuki=7, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
     """OpenMM's NoseHooverIntegrator (one chain over every atom, its leapfrog-middle scheme and chain arithmetic) under
@@ -99,10 +100,10 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     constraint_kernel: how constraint components past a water or an X-H star (AllBonds, HAngles) are solved - 'auto': a
     component in one block where it fits its shared memory (faster), in kernels over the whole GPU where it does not (a
     chain past ~370 residues); 'block' or 'grid': that one for every component.
-    barostat: the moves of a System's MonteCarloBarostat, MonteCarloAnisotropicBarostat or MonteCarloMembraneBarostat -
+    barostat: the moves of a System's Monte Carlo barostat (OpenMM's isotropic, anisotropic, membrane or flexible one) -
     'device': made on the GPU inside the graphs (the same move and acceptance rule, its random numbers omm's own) where
     they can be: one omm force, no CustomExternalForce; 'openmm': OpenMM's barostat's own, each on a
-    step taken directly (as a MonteCarloFlexibleBarostat's always are)."""
+    step taken directly."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
     if constraint_kernel not in ('auto', 'block', 'grid'): raise ValueError(f"constraint_kernel={constraint_kernel!r}: 'auto', 'block' or 'grid'")
