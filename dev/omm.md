@@ -1453,9 +1453,13 @@ moves rigidly (so no CustomExternalForce, and no virtual sites yet).
   volume in one length - are past the skins for DHFR's protein: 2-5 not taken in 6,000, the largest cut to fit.
   test_integrator's barostat-move holds six configurations' scales, dA and choice to OpenMM's rule (no move of w <=
   0 rejected, none over 30 kT accepted) beside the energies.
+- Virtual sites (after): a site is in its molecule and moves with it, and OpenMM spreads a site's force by its
+  molecule's own geometry, which a rigid move keeps - so the same move, through the force's other branch (with sites
+  its kernels are on OpenMM's stream). A TIP4P-Ew box of 28,496 particles: 1179 ns/day against 966 with OpenMM's
+  moves (NVT 1270); density over 200 ps 994.32 +- 0.51 against 994.40 +- 0.30; dE within 0.02 kJ/mol.
 Not done: the overflow atoms' path with energy (the move step's relist would then be conditional: ~1 relist in 25
-steps, ~3%); the flexible barostat (its moves are still OpenMM's, on direct steps); virtual sites; the barostat's
-adapted step in a checkpoint.
+steps, ~3%); the flexible barostat (its moves are still OpenMM's, on direct steps); the barostat's adapted step in a
+checkpoint.
 
 ## A plain step on DHFR, laid out (2026-11-25)
 

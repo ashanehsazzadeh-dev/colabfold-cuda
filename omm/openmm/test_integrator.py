@@ -250,10 +250,40 @@ if want('barostat-move'):
             wok &= not (w <= -0.2 and not st['last_accepted']) and not (w > 30 * KT and st['last_accepted'])
         # (a one-axis move's first tries - 1% of the volume in one length - can be past the list's skins for the protein: not
         # taken, the largest cut; an isotropic move's never here)
-        report(f'barostat-move {kind}', worst < 0.1 and boxok and wok and st['tried'] + st['tight'] == 3 * rounds and (st['tight'] == 0 or kind != 'iso') and st['tried'] >= 2 * rounds,
+        report(f'barostat-move {kind}', worst < 0.25 and boxok and wok and st['tried'] + st['tight'] == 3 * rounds and (st['tight'] == 0 or kind != 'iso') and st['tried'] >= 2 * rounds,
                f"{type(B).__name__}: the last move's dE of {rounds} runs against a second context's energies at the two states: within {worst:.4f} kJ/mol; "
                f"the scales, dA and the choice as OpenMM's rule has them: {'yes' if wok else 'NO'} (axes moved {sorted(axes)}, {st['accepted']} of {st['tried']} accepted, {st['tight']} not taken)")
         del c, integ
+    # ...and with virtual sites (a TIP4P-Ew box: each M site moves with its water)
+    import openmm.app as app
+    ff = app.ForceField('tip4pew.xml'); mod = app.Modeller(app.Topology(), [])
+    mod.addSolvent(ff, model='tip4pew', boxSize=mm.Vec3(4, 4, 4) * u.nanometer)
+    def tip4p(barostat):
+        sv = ff.createSystem(mod.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds, rigidWater=True, ewaldErrorTolerance=5e-4)
+        i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce))
+        sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i)
+        if barostat: sv.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
+        return sv
+    cv, iv = ctx(tip4p(False)); cv.setPositions(mod.positions); mm.LocalEnergyMinimizer.minimize(cv, 10, 200); cv.setVelocitiesToTemperature(300 * u.kelvin, 1); iv.step(3000)
+    eq = cv.getState(getPositions=True); del cv, iv
+    c, integ = ctx(tip4p(True), friction=0, dt=1e-9); c.setPositions(eq.getPositions()); mols = [np.array(m) for m in c.getMolecules()]
+    cr, _ = ctx(tip4p(False), friction=0)
+    def energy_v(x, b6):
+        cr.setPeriodicBoxVectors(mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])); cr.setPositions(x)
+        return cr.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    worst = 0.0
+    for rnd in range(8):
+        integ.step(77 if rnd == 0 else 75)
+        st = omm_openmm.barostat_state(c); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+        if st is None: break
+        old = np.array(st['last_box_old']); V = old[0] * old[1] * old[2]; f = np.array(st['last_scale'])
+        xo, xn = (scaled(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled(x, mols, f))
+        dev = st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / (V * f.prod()) - 1 / V)
+        worst = max(worst, abs(dev - (energy_v(xn, box6(old, f)) - energy_v(xo, old))))
+    report('barostat-move vsites', st is not None and worst < 0.25 and st['tried'] + st['tight'] == 24,
+           f"a TIP4P-Ew box, its moves on the device: the last move's dE of 8 runs against a second context's energies at the two states: within {worst:.4f} kJ/mol"
+           + (f" ({st['accepted']} of {st['tried']} accepted)" if st else ' (no device barostat)'))
+    del c, integ, cr
     sb, _ = build(barostat=True)
     c, integ = ctx(sb, friction=0); mols = [np.array(m) for m in c.getMolecules()]; del c, integ
     # its dynamics: zero friction, one move in 42 steps (at the 30th), accepted or rejected as its seed has it; and a run

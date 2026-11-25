@@ -101,7 +101,7 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     chain past ~370 residues); 'block' or 'grid': that one for every component.
     barostat: the moves of a System's MonteCarloBarostat, MonteCarloAnisotropicBarostat or MonteCarloMembraneBarostat -
     'device': made on the GPU inside the graphs (the same move and acceptance rule, its random numbers omm's own) where
-    they can be: one omm force, no virtual sites, no CustomExternalForce; 'openmm': OpenMM's barostat's own, each on a
+    they can be: one omm force, no CustomExternalForce; 'openmm': OpenMM's barostat's own, each on a
     step taken directly (as a MonteCarloFlexibleBarostat's always are)."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)

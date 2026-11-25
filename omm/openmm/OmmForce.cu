@@ -446,7 +446,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     // exception pairs changed by updateParametersInContext)
     // (...and its box with room: a box squeezed to where the skins are cut to fit - setBox's fitSkins, the host's - is OpenMM's barostat's)
     link.baroOk = [this] {
-        if (!periodic || nb->prm.allPairs || nb->sorted || nb->sharedConsts || virtualSites || multiDevice || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
+        if (!periodic || nb->prm.allPairs || nb->sorted || nb->sharedConsts || multiDevice || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
         const double w = std::min({nb->width(0), nb->width(1), nb->width(2)});
         return 0.9 * (0.97 * w / 2 - nb->rc) >= std::max(nb->skin0, nb->skinH0);
     };
@@ -721,6 +721,10 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         // (and with another omm force in the context, on OpenMM's stream: the two share the device's constants)
         if (shared->dynamicsOnly && (virtualSites || nb->sharedConsts)) {
             nb->nexcNow = nexcFree;
+            if (link.beforeOut) {   // (a barostat's move this step, as below - the sites move with their molecules)
+                if (parts != 3) throw OpenMMException("OmmNonbondedForce: a barostat's move on the device needs the force whole in the integration's force groups");
+                evaluate(st, rebuild, true, pos, corr, atomIndex, force, 0, false, parts, &link.beforeOut);
+            } else
             evaluate(st, rebuild, false, pos, corr, atomIndex, force, cap, false, parts);
             nb->nexcNow = -1;
         } else if (shared->dynamicsOnly) {

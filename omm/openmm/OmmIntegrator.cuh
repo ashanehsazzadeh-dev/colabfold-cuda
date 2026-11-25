@@ -1128,7 +1128,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         if (graphable) fprintf(stderr, "OmmLangevinMiddleIntegrator: the System's %s needs the host between steps: stepping one at a time\n", f.getName().c_str());
         graphable = false;
     }
-    if (!baroForce || dynamic_cast<const MonteCarloFlexibleBarostat*>(baroForce) || externalForce || vsites || !boxInGraphs || !graphable) devBaroOk = false;
+    if (!baroForce || dynamic_cast<const MonteCarloFlexibleBarostat*>(baroForce) || externalForce || !boxInGraphs || !graphable) devBaroOk = false;
     if (barostat && !boxInGraphs && graphable) {
         fprintf(stderr, "OmmLangevinMiddleIntegrator: a periodic force beside the barostat takes the box as a launch argument: stepping one at a time\n");
         graphable = false;
@@ -1268,7 +1268,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         // (a call's last steps: a graph of their length, not one at a time - however few when the device's barostat's
         // move is due, which only a graph makes: a run stepped a step a call would never move its box)
         if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
-        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: a MonteCarloBarostat, MonteCarloAnisotropicBarostat or MonteCarloMembraneBarostat, one omm force whole in the integration's groups, no virtual sites, no CustomExternalForce, a box with room for the list's skins)\n"); }
+        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: a MonteCarloBarostat, MonteCarloAnisotropicBarostat or MonteCarloMembraneBarostat, one omm force whole in the integration's groups, no CustomExternalForce, a box with room for the list's skins)\n"); }
         if (dev && !baroS) baroSetup(context);
         if (baro && baroFreq > 0 && !dev) len = std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
         // (the device's moves: offset s of a graph moves when it is the baroFreq-th step since the last move)

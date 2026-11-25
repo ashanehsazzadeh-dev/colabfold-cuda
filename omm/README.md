@@ -108,8 +108,8 @@ are inside molecules, which do not change. An accepted move's step integrates fr
 one's from the forces it had. The System's barostat object is read for its pressure, temperature (the context's
 parameters, as they are at each `step()` call), frequency and seed, and its own moves are never called;
 `omm_openmm.barostat_state(context)` gives the moves tried and accepted and the last move. Taken when the System
-has one omm force (whole in the integration's force groups), no virtual sites and no CustomExternalForce; otherwise
-the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
+has one omm force (whole in the integration's force groups) and no CustomExternalForce - virtual sites move with their
+molecules (a TIP4P-Ew box: 1179 ns/day against 966, NVT 1270) - otherwise the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
 cuPotential with its own barostat 1312); ApoA1 498 against 435 (465), Cellulose 128.8 against 117.1 (131.6), STMV
 53.4 against 48.3 (51.1); DHFR under the anisotropic and membrane barostats 1397 and 1398 against 1142 and 1145. The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
 context's at the two states (exact in double precision), and the positions 42 steps on - through an accepted move or a
