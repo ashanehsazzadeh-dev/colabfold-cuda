@@ -1244,7 +1244,8 @@ plugin: ommIn holds each position to finite and to half the box from the list's 
 at a routine re-sort; none after a jump or after OpenMM reorders its atoms), gives the engine the reference in a bad
 one's place and sets a flag checkFlags raises on - "a particle's position is not a number, or it moved more than half
 the box between two builds of the pair list". A water thrown at 20 nm/ps: forces 3e-7 from a fresh context; at 60,
-200, 2000: the exception, under either integrator (test_integrator.py's blown). omm-md: not yet.
+200, 2000: the exception, under either integrator (test_integrator.py's blown). omm-md after: its step kernel holds
+its positions the same way, and --dt=4 (ps) ends with that message and exit 1 (speeds unchanged: 1712, 147.5).
 
 ## A call's last steps, and an energy read between calls (2026-11-25)
 

@@ -286,6 +286,7 @@ static int run(int argc, char** argv) {
         nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
         StepArgs sa{nU, dU, dShape, x, v, f, nb.fslot, nb.inv, posq, nb.sorted ? nullptr : nb.ref, (float)(0.25 * prm.skin * prm.skin), mine, Pprev, Pnext, 1.0 / totalMass[0], step,
                     nb.sortRef, nb.driftBits, nb.ovCap};
+        sa.blown = nb.blown; { const double w = std::min({nb.width(0), nb.width(1), nb.width(2)}); sa.far2 = (float)(0.25 * w * w); }
         stepUnits<<<(nU + 31) / 32, 32, 0, st>>>(sa);
     }
     CK(cudaStreamEndCapture(st, &g)); CK(cudaGraphInstantiate(&ge, g, 0)); CK(cudaGraphDestroy(g));

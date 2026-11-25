@@ -272,6 +272,8 @@ struct StepArgs {
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
     int ovCap;                                      // overflow atoms a step at most (past it: a relist)
+    int* blown = nullptr; float far2 = 3e38f;       // a position not finite, or past sqrt(far2) from the list's reference: *blown set
+                                                    // and the engine given the reference in its place (Nonbonded::checkFlags fails)
 };
 // the bond pairs of a shape: water (0,1) (0,2) (1,2); star (0,1) (0,2) (0,3)
 template <bool WATER> __device__ __forceinline__ int pa(int c) { return WATER ? (c == 2 ? 1 : 0) : 0; }
@@ -417,7 +419,11 @@ __global__ void stepUnits(StepArgs A) {
 #pragma unroll
             for (int a = 0; a < 4; a++) {
                 if (a >= C.na) continue;
-                const float dx = pf[a].x - r0[a].x, dy = pf[a].y - r0[a].y, dz = pf[a].z - r0[a].z;
+                float dx = pf[a].x - r0[a].x, dy = pf[a].y - r0[a].y, dz = pf[a].z - r0[a].z;
+                if (!(dx * dx + dy * dy + dz * dz < A.far2)) {   // (a blown run: a NaN or a far position indexed past the engine's arrays)
+                    if (A.blown) *A.blown = 1;
+                    pf[a] = make_float3(r0[a].x, r0[a].y, r0[a].z); float4* q4 = A.posq + ia[a]; q4->x = pf[a].x; q4->y = pf[a].y; q4->z = pf[a].z; dx = dy = dz = 0.f;
+                }
                 if (dx * dx + dy * dy + dz * dz > hsk[a] * hsk[a]) {   // past its half skin: an overflow atom next step (moved[1] the
                     const int k = atomicAdd(A.moved + 1, 1);           // count, from moved[2]), or a relist past EXCAP
                     if (k < A.ovCap) A.moved[2 + k] = ia[a]; else mv = true;
