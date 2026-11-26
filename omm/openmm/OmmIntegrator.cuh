@@ -1269,6 +1269,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
 #undef OMM_CHAIN
         }
     }
+    CK(cudaGetLastError());   // (a step kernel that could not be launched - its block past the device's registers - is an error here, not a run that integrates nothing)
     cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
     if (captured) {   // (the step's end, for the next step's forces to start from: OmmShared's evPrev - this kernel's
                       // event, made in its CUDA context and gone with it: the shared record outlives a context, and a

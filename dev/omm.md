@@ -1631,3 +1631,31 @@ tenth, a dozen times over (12 of the first 30 one-axis moves; 28 of 1,200 in a r
 - barostat_state's `last_tight`; the test holds a move's energy to the reference only when it was taken (a trial past
   the list has no energy to hold to: the flexible barostat's 0.74 kJ/mol was that), and counts those it checked.
 ApoA1: 0 failed of the barostat cases; DHFR 50 of 50.
+
+## The step kernel under OpenMM: five ways measured, none taken; a launch that failed in silence (2026-11-26)
+
+After the copies were folded away the plugin's step kernel is 119 us of Cellulose's 1111 (omm-md's stepUnits 98).
+Each of these against 140.4 ns/day on Cellulose, 559 on ApoA1, 1633 on DHFR, 58.8 on STMV, one sitting:
+- The sort's reference not read (timing only - the drift bounded per atom by the reference's own, 16 bytes an atom
+  fewer): 140.4, 560, 1638. Not written.
+- The inverse mass from velm.w (8 bytes an atom fewer): 140.7, 558, 1634.
+- The stores of what changed alone (a position's and a correction's xyz, a velocity's xyz): 139.2, 545, 1631 - three
+  scalar stores for one vector's.
+- omm-md's Unit and UnitShape for the Cluster and the inverse masses (80 and 8 bytes a unit and an atom to 20 and a
+  table): 140.8, 556, 1617, STMV 59.1.
+- Its blocks 64, 128, 256 threads for 32: 140.3 / 140.1 / 138.3, DHFR 1615 / 1613 / 1524.
+So under OpenMM's arrays the kernel does not answer to its bytes as stepUnits did (dev notes, 2026-11-24); it is the
+double state and the fixed-point forces, four atoms a thread, at 8 blocks an SM.
+- **Blocks of 384 threads and more read 145.5 ns/day on Cellulose - and integrated nothing**: past the device's
+  registers the launch fails, nothing checked it, and the run went on with the forces alone. Now
+  `CK(cudaGetLastError())` behind the step's kernels: "too many resources requested for launch", seen with the block
+  put at 512.
+- The mesh's transforms held until the pairs are done (omm-md's order, by its launch order's accident): Cellulose
+  137.1, ApoA1 506, DHFR 1328.
+
+What is left between the plugin and omm-md (Cellulose 140.4 against 147.5, ApoA1 559 / 587, DHFR 1633 / 1741) is
+omm-md's loop whole - its own state, its bonded terms on the exception stream, no buffer cleared - and no part of it
+taken alone came to anything. Running that loop inside the plugin's graphs (the System's bonds, angles and torsions
+as omm's terms, read again when OpenMM says a parameter changed - Integrator::stateChanged - the state written to
+OpenMM's arrays at a call's end) would be NVT without a barostat, Langevin, HBonds, one omm force: ~5% there for a
+second integrator beside the first. Sized, not built.
