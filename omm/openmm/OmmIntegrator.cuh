@@ -1139,7 +1139,7 @@ private:
             const bool mv = dev && (phase + s) % baroFreq == baroFreq - 1;   // (this step moves the box: OmmBarostat.cuh)
             // (the step after a move: the list, the old box's, rebuilt if the move was accepted)
             if (dev && s > 0 && (phase + s - 1) % baroFreq == baroFreq - 1) ommOrFlag<<<1, 1, 0, gs>>>(seen, &baroS->accept);
-            nb.gatherAndClear(posq, nat.f, n, gs, omm::StepStart{mine, stepCount, nat.P, nullptr, nat.P + 3, nat.bwork});
+            nb.gatherAndClear(posq, nat.f, n, gs, omm::StepStart{mine, stepCount, nat.P, nullptr, nat.P + 3, nat.bwork, std::max(1, cmFreq)});
             if (s > 0) nb.beforePairs = [&nb, posq, seen, mv](cudaStream_t s1) { nb.relist(posq, s1, mv ? nullptr : seen, nullptr); };   // (before a move the list is rebuilt whatever the drift: its trial reuses it)
             else nb.beforePairs = [&nb, posq](cudaStream_t s1) { nb.relistIfNotTaken(posq, s1); };   // (a layout that did not fit is not taken: the old one's lists from where the atoms are)
             nb.extra = [&](cudaStream_t s2) {
@@ -1161,6 +1161,17 @@ private:
             }
             omm::StepArgs sa{nat.nU, nat.dU, nat.dShape, nat.x, nat.v, nat.f, nb.fslot, nb.inv, posq, nb.ref, 0.f, mine, nat.P, nat.P + 3, nat.invM, stepCount, nb.sortRef, nb.driftBits, cap};
             sa.blown = nb.blown; sa.far2 = (float)(0.25 * w * w);
+            if (nh) {   // (Nose-Hoover: the kick, the chain from its kinetic energy, the rest of the step)
+                static_assert(OMM_PBINS == omm::PBINS, "the kinetic energy's bins");
+                sa.nhScale = nhState + 16; sa.keBins = keBins;
+                omm::stepUnitsKick<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+                switch (nhK.len) {
+#define OMM_CHAIN(L) case L: ommChain<L><<<1, OMM_PBINS, 0, gs>>>(nhK, keBins, nhState, nhState + 16); break;
+                    OMM_CHAIN(1) OMM_CHAIN(2) OMM_CHAIN(3) OMM_CHAIN(4) OMM_CHAIN(5) OMM_CHAIN(6) OMM_CHAIN(7) OMM_CHAIN(8)
+#undef OMM_CHAIN
+                }
+                omm::stepUnitsRest<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+            } else
             omm::stepUnits<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
         }
         ommAdvanceCtx<<<1, 1, 0, gs>>>(ctxStep, len);   // (the noise's counter moved with each step's gather)
@@ -1512,14 +1523,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     // omm-md's loop in the graphs (Native): what the System must be for it
     { auto no = [&](const std::string& w) { if (nat.why.empty()) nat.why = w; };
       if (!integ.nativeLoop) no("nativeLoop is off");
-      if (nh) no("a Nose-Hoover chain");
       if (cu.getUseDoublePrecision()) no("double precision");
       if (vsites) no("virtual sites");
       if (std::find(bigRoot.begin(), bigRoot.end(), 1) != bigRoot.end()) no("constraints past waters and X-H stars");
       const int groups = integ.getIntegrationForceGroups(); int ommForces = 0;
       for (int i = 0; i < system.getNumForces(); i++) {
           const Force& f = system.getForce(i);
-          if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) { if (cm->getFrequency() != 1) no("a CMMotionRemover of a frequency other than 1"); continue; }
+          if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) continue;   // (every frequency: the step's start zeroes the momentum it removes on the steps between)
           if (&f == baroForce) continue;   // (the barostat, its moves on the device: nativeOn)
           if (dynamic_cast<const OmmNonbondedForce*>(&f)) ommForces++;
           else if (!dynamic_cast<const HarmonicBondForce*>(&f) && !dynamic_cast<const HarmonicAngleForce*>(&f) && !dynamic_cast<const PeriodicTorsionForce*>(&f) && !dynamic_cast<const CMAPTorsionForce*>(&f) && !dynamic_cast<const RBTorsionForce*>(&f) && !dynamic_cast<const CustomExternalForce*>(&f) &&

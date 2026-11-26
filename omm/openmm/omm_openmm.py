@@ -103,11 +103,11 @@ def native_loop(context):
     if r == 1: raise openmm.OpenMMException(err.value.decode())
     return (r == 0, err.value.decode())
 
-def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_length=3, num_mts=3, num_yoshida_suzuki=7, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
+def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_length=3, num_mts=3, num_yoshida_suzuki=7, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True):
     """OpenMM's NoseHooverIntegrator (one chain over every atom, its leapfrog-middle scheme and chain arithmetic) under
     omm's step kernel and graphs. temperature K, collision frequency 1/ps, step ps. What omm's step kernel does not take
     (single precision) is an error here: openmm.NoseHooverIntegrator steps that. The chain's state is not in a
-    checkpoint or a State. constraint_kernel: LangevinMiddleIntegrator's."""
+    checkpoint or a State. constraint_kernel, native_loop: LangevinMiddleIntegrator's."""
     if constraint_kernel not in ('auto', 'block', 'grid'): raise ValueError(f"constraint_kernel={constraint_kernel!r}: 'auto', 'block' or 'grid'")
     if barostat not in ('device', 'openmm'): raise ValueError(f"barostat={barostat!r}: 'device' or 'openmm'")
     import openmm.unit as u
@@ -115,7 +115,7 @@ def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_leng
     load()
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
            f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="0.0" randomSeed="0" graphSteps="{int(graph_steps)}" '
-           f'tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" deviceBarostat="{('openmm', 'device').index(barostat)}" nhChain="{int(chain_length)}" nhMTS="{int(num_mts)}" nhYS="{int(num_yoshida_suzuki)}" '
+           f'tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" deviceBarostat="{('openmm', 'device').index(barostat)}" nhChain="{int(chain_length)}" nhMTS="{int(num_mts)}" nhYS="{int(num_yoshida_suzuki)}" nativeLoop="{int(bool(native_loop))}" '
            f'nhFrequency="{v(collision_frequency, 1/u.picosecond)!r}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
 

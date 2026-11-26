@@ -197,12 +197,15 @@ if want('nosehoover'):
     # OpenMM's twice); then 20 ps, the temperature held
     def run(mk, steps):
         integ = mk(); c = mm.Context(S, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
-        integ.step(steps); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); ke = c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole); del c, integ; return x, ke
-    ours = lambda: omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False)
+        integ.step(steps); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); ke = c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole)
+        NAT.append(omm_openmm.native_loop(c)[0] if not isinstance(integ, mm.NoseHooverIntegrator) else None); del c, integ; return x, ke
+    NAT = []; ours = lambda: omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False)
     xo, _ = run(ours, 100); x1, _ = run(lambda: mm.NoseHooverIntegrator(300, 10, 0.002), 100); x2, _ = run(lambda: mm.NoseHooverIntegrator(300, 10, 0.002), 100)
     d, ctl = rms(xo, x1), rms(x1, x2)
     _, ke = run(ours, 10000); T = ke * 2 / (0.00831446 * (3 * S.getNumParticles() - S.getNumConstraints() - 3))
-    report('nosehoover', d < 20 * max(ctl, 1e-7) and 295 < T < 305, f"omm's NoseHooverIntegrator against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}); after 20 ps {T:.1f} K")
+    report('nosehoover', NAT[0] is True and d < 20 * max(ctl, 1e-7) and 295 < T < 305, f"omm's NoseHooverIntegrator (omm-md's loop) against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}); after 20 ps {T:.1f} K")
+    NAT = []; xa, _ = run(lambda: omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False, native_loop=False), 100); da = rms(xa, x1)
+    report('nosehoover arrays', NAT[0] is False and da < 20 * max(ctl, 1e-7), f"the same on OpenMM's arrays (native_loop=False): {da:.2e} nm")
 
 if want('blown'):
     # an unstable run stops with a message, as stock OpenMM's does (NaN), never on a CUDA error that ends the process:
@@ -246,6 +249,21 @@ if want('cmmotion'):
         vc.append(np.linalg.norm((m[:, None] * v).sum(0) / m.sum()))
     report('cmmotion', vc[0] < 3 * step_noise and vc[1] > 3 * step_noise,
            f'centre-of-mass speed after 5000 steps {vc[0]:.2e} nm/ps (one step\'s noise {step_noise:.2e}; without the remover {vc[1]:.2e})')
+
+if want('cmmotion'):
+    # a CMMotionRemover every 10 steps in omm-md's loop: the centre of mass's velocity 6 steps after a removal is those
+    # steps' noise - the same noise in the loop and on OpenMM's arrays, so the two agree far inside it
+    s10, _ = build()
+    for f_ in s10.getForces():
+        if isinstance(f_, mm.CMMotionRemover): f_.setFrequency(10)
+    vc = []; nat = []
+    for native in (True, False):
+        c, integ = ctx(s10, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(96)
+        v = arr(c.getState(getVelocities=True).getVelocities(asNumpy=True), u.nanometer / u.picosecond); nat.append(omm_openmm.native_loop(c)[0]); del c, integ
+        vc.append((m[:, None] * v).sum(0) / m.sum())
+    d = np.linalg.norm(vc[0] - vc[1])
+    report('cmmotion every 10', nat[0] and not nat[1] and d < 0.1 * step_noise and np.linalg.norm(vc[0]) > step_noise,
+           f"a remover every 10 steps, 96 steps: the centre of mass's velocity in omm-md's loop {np.linalg.norm(vc[0]):.2e} nm/ps, {d:.2e} from the step on OpenMM's arrays (one step's noise {step_noise:.2e})")
 
 for kind, mode in [(k, m) for k in ('iso', 'aniso', 'membrane', 'flexible') for m in ('device', 'openmm')] if want('barostat') else ():
     sb, _ = build(barostat=kind)

@@ -39,7 +39,7 @@ namespace omm {
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
 constexpr int PBINS = 256;   // the momentum's bins (integrate.cuh)
-struct StepStart { int* clear; unsigned long long* step; double* Ptot; int* work = nullptr; double* Pbins = nullptr; int* work2 = nullptr; };   // the step's bookkeeping, done by thread 0 (clear:
+struct StepStart { int* clear; unsigned long long* step; double* Ptot; int* work = nullptr; double* Pbins = nullptr; int* work2 = nullptr; int cmFreq = 1; };   // the step's bookkeeping, done by thread 0 (clear:
                                                                               // the relist flag and the overflow count)
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
                             float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
@@ -55,6 +55,8 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
         if ((threadIdx.x & 31) == 0) { sh[threadIdx.x >> 5][0] = b.x; sh[threadIdx.x >> 5][1] = b.y; sh[threadIdx.x >> 5][2] = b.z; }
         __syncthreads();
         if (threadIdx.x == 0) for (int k = 0; k < 3; k++) { double t = 0; for (int w = 0; w < 8; w++) t += sh[w][k]; ss.Ptot[k] = t; }
+        // (cmFreq: the momentum is removed on the steps whose count divides by it alone - OpenMM's CMMotionRemover's frequency)
+        if (threadIdx.x == 0 && ss.cmFreq > 1 && ss.step && (*ss.step - 1) % ss.cmFreq != 0) ss.Ptot[0] = ss.Ptot[1] = ss.Ptot[2] = 0;
     }
     if (s < n && f) f[s] = make_float4(0.f, 0.f, 0.f, 0.f);
     if (s < ngrid && grid) grid[s] = 0.f;
