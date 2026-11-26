@@ -17,6 +17,8 @@ ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--
 ap.add_argument('--amber-suite', default=None)
 ap.add_argument('--tolerance', type=float, default=5e-4, help="the NonbondedForce's Ewald error tolerance (stock's PME and omm's both take it)")
 ap.add_argument('--barostat', default='device', help="omm+int with --npt: the barostat's moves on the device ('device') or OpenMM's own ('openmm')")
+ap.add_argument('--no-tune-list', action='store_true', help="omm+int: the force's own list settings, not those timed in the run's first graphs")
+ap.add_argument('--no-native-loop', action='store_true', help="omm+int: the step on OpenMM's arrays, not omm-md's loop in the graphs")
 ap.add_argument('--omm-list', default=None, help="the omm arms' list settings skin,skin_h,overflow (default: chosen from the system's size)")
 ap.add_argument('--ref-tolerance', type=float, default=1e-6, help="--check's reference PME tolerance (1e-5 on Cellulose, 3e-5 on STMV: OpenMM in double breaks below)")
 a = ap.parse_args()
@@ -44,7 +46,7 @@ def arm(s, name):
         i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
         kw = dict(zip(('skin', 'skin_h', 'overflow'), (float(a.omm_list.split(',')[0]), float(a.omm_list.split(',')[1]), int(a.omm_list.split(',')[2])))) if a.omm_list else {}
         s.addForce(omm_openmm.NonbondedForce(src, **kw)); s.removeForce(i)
-        if name == 'omm+int': return s, omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3, barostat=a.barostat)
+        if name == 'omm+int': return s, omm_openmm.LangevinMiddleIntegrator(300, 1, a.dt * 1e-3, barostat=a.barostat, native_loop=not a.no_native_loop, tune_list=not a.no_tune_list)
         return s, stockInteg()
     import nv_openmm_plugin as nv
     i, src = [(i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)][0]
@@ -78,6 +80,7 @@ if a.check:
     rel = np.sqrt(((f-fr)**2).sum()/(fr**2).sum())
     print(f'  energy {e:.2f} vs ref {er:.2f} kJ/mol (diff {e-er:+.2f}); force rel RMS error {rel:.2e}')
 if a.steps:
+    c.setVelocitiesToTemperature(300 * u.kelvin, 1)   # (as OpenMM's benchmark.py: from rest the first picoseconds relist less, and omm's integrator's first list timings - the force's own choice - read fast)
     integ.step(a.warm)   # warm (graph capture, tuning)
     c.getState(getEnergy=True)
     if a.profile:   # nsys --capture-range=cudaProfilerApi: the timed steps only, not setup or autotuning
@@ -85,3 +88,4 @@ if a.steps:
     t = time.perf_counter(); integ.step(a.steps); c.getState(getEnergy=True); dt = time.perf_counter() - t
     if a.profile: rt.cudaProfilerStop()
     print(f'  {a.steps} steps {dt:.2f} s  ->  {a.steps*a.dt*1e-6/dt*86400:.1f} ns/day')
+    if name == 'omm+int': import omm_openmm; on, why = omm_openmm.native_loop(c); print("  omm-md's loop in the graphs" if on else f'  the step on OpenMM\'s arrays ({why})')

@@ -1659,3 +1659,59 @@ taken alone came to anything. Running that loop inside the plugin's graphs (the 
 as omm's terms, read again when OpenMM says a parameter changed - Integrator::stateChanged - the state written to
 OpenMM's arrays at a call's end) would be NVT without a barostat, Langevin, HBonds, one omm force: ~5% there for a
 second integrator beside the first. Sized, not built.
+
+
+## omm-md's loop inside the plugin's graphs (2026-11-26)
+
+Built: OmmIntegrator.cuh's Native (LangevinMiddleIntegrator's `native_loop`, on by default). Where the System is what
+omm-md runs - one omm force, HarmonicBond / HarmonicAngle / PeriodicTorsion forces, a CMMotionRemover of frequency 1 or
+none, waters and X-H stars, no barostat, no virtual sites, mixed precision, no cutoff of OpenMM's own (it would reorder
+the atoms) - a graph is md.cu's: the re-sort, then each step's gatherAndClear, the engine's forces with termForces and
+sumSlotsChunk on its exception stream, and integrate.cuh's stepUnits on x, v in double in system order. No kernel of
+OpenMM's runs in it.
+- **OpenMM's arrays** are read (ommNativeIn: posq + its correction, velm; the momentum into the bins the first gather
+  sums) before a call's first such graph and after a step taken directly, and written (ommNativeOut) before anything
+  else reads them - a step taken directly, the call's end. Between calls everything is OpenMM's as before.
+- **The noise** is the step on OpenMM's arrays': the same counter (the context's step count, moved by each step's
+  gather), the same atoms' indices. 100 steps without noise 6.5e-7 nm from that step (the loop twice 6.3e-7); 30 with
+  the thermostat and one seed 1.2e-7.
+- **The bonded terms** from the System's forces, read again when OpenMM says a force changed (ContextImpl::systemChanged
+  reaches an integrator as stateChanged(State::Energy)) or a parameter did. **The exceptions** the constraints leave
+  among the terms too (the engine's own values, read back from the device; OmmShared::paramGeneration moves when the
+  force changes them or builds its engine again - then steps taken directly first, which bring the force's charges in).
+  With LJPME or no mesh they stay the engine's kernel's.
+- termForces takes every term by the nearest image, OpenMM's bonded forces as they stand unless told otherwise: the
+  same until a term is half a box wide. ommNativeSpan: the widest such term (and exception) as a part of the box, at a
+  call's ends; at 0.4 the loop is left for that context, said once (test_integrator.py's native wide-bond).
+- TermSet moved from md.cu to bonded.cuh for both.
+
+What each part was worth, ns/day (omm-md beside; `native_loop=False` the step on OpenMM's arrays):
+
+| | on OpenMM's arrays | the loop, the engine's exception kernel | + the exceptions among the terms | + the graph's priorities by size | omm-md |
+|---|---:|---:|---:|---:|---:|
+| DHFR | 1630 | 1652 | 1684 | 1680 | 1707 |
+| JAC | 1635 | 1632 | | 1684 | 1742 |
+| ApoA1 | 559 | 566 | 578 | 579 | 587 |
+| Cellulose | 140.4 | 143.1 | | 148.6 | 147.7 |
+| STMV | 58.8 | 60.3 | | 60.8 | 60.9 |
+
+At 4 fs (hydrogens 1.5 amu): DHFR 3040 (2916 on OpenMM's arrays), JAC 3166 (3065), ApoA1 1083 (1034), Cellulose 277.2
+(262.9), STMV 111.0 (108.0); cuPotential 2900, 2777, 1043, 296.9, 115.8.
+
+- **The graph's node priorities** (the mesh's stream above the pairs'): with them the transforms and the interpolation
+  run beside the pair kernel and both slow (ApoA1's pairs 183 us against 163, the step the same 277); without, as
+  md.cu's graph, the mesh waits for the pairs' last blocks. Once the exceptions were among the terms: ApoA1 566 with,
+  580 without; Cellulose 148.6 with, 145.5 without; STMV 60.8 / 60.4; DHFR the same. NATIVE_PRIORITY_MIN = 200,000 atoms.
+- The relist beside the mesh in the loop (relistFirst off), as omm-md.
+- The flags' check every 20 graphs for every 4: DHFR +0.25%. Not taken.
+- JAC's 3% to omm-md is the list: omm-md's grid finds skins 0.136 / 0.136, the integrator's ring around the force's
+  0.094 / 0.109 does not reach them (1687 with them given, before the exceptions moved).
+
+**The benchmark's numbers before this were short of a warm-up.** bench_openmm.py's --warm=5000 ended inside the
+list's timing on DHFR and JAC (a candidate is 0.05 s - 500 steps there - and there are twenty or so), and partly on
+ApoA1: the timed steps held captures and steps taken directly (ApoA1's call of 8,000: 2 captures, 2 direct steps). With
+3,000 timed steps DHFR read 1499 for 1680. Now 25,000 / 12,000 / 8,000 / 6,000 by size.
+**And it started from rest**, where the first picoseconds relist less: the list's first candidate - the force's own
+choice - read 283 us a step on ApoA1 for the 298 it runs at, 5% ahead of every other. Now from velocities at 300 K, as
+OpenMM's benchmark.py (the first candidate 291-295).
+

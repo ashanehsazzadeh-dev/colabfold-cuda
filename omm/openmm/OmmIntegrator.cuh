@@ -645,16 +645,57 @@ __global__ void ommKinetic(int n, const double4* velm, double* ke) {
     if ((threadIdx.x & 31) == 0) atomicAdd(ke, e);
 }
 
+// ---- omm-md's loop inside the graphs (the kernel's Native): its state from OpenMM's arrays at a call's start, back at its end
+// in: every atom's position (posq + its correction) and velocity into the loop's own arrays, system order; the engine's
+// float position; the momentum into the bins the first step's gather sums (the centre-of-mass removal)
+__global__ void ommNativeIn(int n, const int* internal, const float4* posq, const float4* corr, const double4* velm, double3* x, double3* v, float4* out, double* Pbins, int* blown) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double px = 0, py = 0, pz = 0;
+    if (i < n) {
+        const int k = internal[i]; const float4 p = posq[k], c = corr[k]; const double4 u = velm[k];
+        double3 r = make_double3((double)p.x + c.x, (double)p.y + c.y, (double)p.z + c.z);
+        x[i] = r; v[i] = make_double3(u.x, u.y, u.z);
+        float3 e = make_float3((float)r.x, (float)r.y, (float)r.z);
+        if (!(fabsf(e.x) < 1e6f && fabsf(e.y) < 1e6f && fabsf(e.z) < 1e6f)) { *blown = 1; e = make_float3(0.f, 0.f, 0.f); }
+        *(float3*)&out[i] = e;   // (its w, the charge, as it is)
+        if (u.w != 0) { const double m = 1 / u.w; px = m * u.x; py = m * u.y; pz = m * u.z; }
+    }
+    for (int o = 16; o; o >>= 1) { px += __shfl_xor_sync(0xffffffffu, px, o); py += __shfl_xor_sync(0xffffffffu, py, o); pz += __shfl_xor_sync(0xffffffffu, pz, o); }
+    if ((threadIdx.x & 31) == 0) { double* q = Pbins + 4 * ((i >> 5) & (omm::PBINS - 1)); atomicAdd(q, px); atomicAdd(q + 1, py); atomicAdd(q + 2, pz); }
+}
+__global__ void ommNativeOut(int n, const int* internal, const double3* x, const double3* v, float4* posq, float4* corr, double4* velm) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
+    const int k = internal[i]; const double3 r = x[i], u = v[i];
+    const float fx = (float)r.x, fy = (float)r.y, fz = (float)r.z;
+    *(float3*)&posq[k] = make_float3(fx, fy, fz);
+    corr[k] = make_float4((float)(r.x - fx), (float)(r.y - fy), (float)(r.z - fz), 0.f);
+    double4* w = velm + k; w->x = u.x; w->y = u.y; w->z = u.z;
+}
+// the widest of the bonded terms that OpenMM does not take by the nearest image, as a part of the box (the loop's bonded
+// kernel takes every term by the nearest image: the same until a term is half a box wide) - float bits, atomicMax
+__global__ void ommNativeSpan(int npairs, const int2* pairs, const double3* x, unsigned* worst) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x; float w = 0.f;
+    if (t < npairs) {
+        const int2 q = pairs[t]; const double3 a = x[q.x], b = x[q.y];
+        w = (float)fmax(fabs(a.x - b.x) * omm::IC.invL[0], fmax(fabs(a.y - b.y) * omm::IC.invL[1], fabs(a.z - b.z) * omm::IC.invL[2]));
+        if (!(w == w)) w = 0.f;   // (a position not a number is the engine's to report)
+    }
+    for (int o = 16; o; o >>= 1) w = fmaxf(w, __shfl_xor_sync(0xffffffffu, w, o));
+    if ((threadIdx.x & 31) == 0 && w > 0.f) atomicMax(worst, __float_as_uint(w));
+}
+__global__ void ommAdvanceCtx(long long* ctxStep, int by) { *ctxStep += by; }
+
 // ---- the kernel
 class IntegrateOmmLangevinMiddleKernel : public KernelImpl {
 public:
     static std::string Name() { return "IntegrateOmmLangevinMiddle"; }
     IntegrateOmmLangevinMiddleKernel(std::string name, const Platform& platform, CudaContext& cu) : KernelImpl(name, platform), cu(cu) {}
-    ~IntegrateOmmLangevinMiddleKernel() { shared->prevSet = false; shared->evPrev = nullptr; if (evPrev) cudaEventDestroy(evPrev); for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); for (void* p : {(void*)nhState, (void*)keBins, (void*)baroS, (void*)baroMol, (void*)baroOrder, (void*)baroCentre, (void*)baroInv, (void*)baroF, (void*)baroG}) if (p) cudaFree(p); for (void* p : bigMem) cudaFree(p); }
+    ~IntegrateOmmLangevinMiddleKernel() { shared->prevSet = false; shared->evPrev = nullptr; if (evPrev) cudaEventDestroy(evPrev); for (auto& [len, g] : graphs) cudaGraphExecDestroy(g); for (void* p : {(void*)nhState, (void*)keBins, (void*)baroS, (void*)baroMol, (void*)baroOrder, (void*)baroCentre, (void*)baroInv, (void*)baroF, (void*)baroG}) if (p) cudaFree(p); for (void* p : bigMem) cudaFree(p); nat.release(); }
     void initialize(const System& system, const OmmLangevinMiddleIntegrator& integ);
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
+    bool nativeInfo(std::string& why) { if (nat.used) return true; if (nativeOn(&why)) why = "no graph run yet"; return false; }
     // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..34]
     bool baroState(double* out) {
         if (!baroS) return false;
@@ -827,6 +868,120 @@ private:
             }
         }
         tuneApply(tune.cand[tune.i]);
+    }
+    // omm-md's loop in the graphs (OmmIntegrator.h's nativeLoop; md.cu's capture): the state its own - x, v in double,
+    // system order - read from OpenMM's arrays before a call's first such graph (and after a step taken directly) and
+    // written back before anything else reads them: a step taken directly, the call's end. The bonded terms omm's
+    // (termForces and sumSlotsChunk on the engine's exception stream, into f), read from the System's forces - again
+    // when OpenMM says a parameter or a force changed. A graph: the re-sort, then each step's gather, forces and stepUnits.
+    struct Native {
+        std::string why;             // why not, from the System (empty: it can)
+        bool off = false, dirty = true, live = false, used = false, checked = false, excTerms = false;   // (excTerms: the exceptions among the terms, not the engine's kernel)
+        int nU = 0, nSM = 0, npairs = 0; double invM = 0;
+        omm::Unit* dU = nullptr; omm::UnitShape* dShape = nullptr;
+        omm::BondTerm* dB = nullptr; omm::AngleTerm* dA = nullptr; omm::TorsionTerm* dT = nullptr; omm::TermSet ts;
+        double3 *x = nullptr, *v = nullptr; float4* f = nullptr; double* P = nullptr; int *flags = nullptr, *bwork = nullptr; int2* pairs = nullptr; unsigned* span = nullptr;
+        void releaseTerms() { for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs}) if (p) cudaFree(p); dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; ts.release(); }
+        void release() { releaseTerms(); for (void* p : {(void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span}) if (p) cudaFree(p); dU = nullptr; }
+    } nat;
+    int seenParam = -1;
+    static constexpr int NFL = 2 + omm::EXCAP;   // (a step's flags: relist, the overflow count, the overflow atoms)
+    static constexpr int NATIVE_PRIORITY_MIN = 200000;   // (atoms: from here the loop's graphs keep the streams' priorities - the mesh's above the pairs')
+    static constexpr float NATIVE_SPAN = 0.4f;   // (a bonded term this much of the box wide, where OpenMM takes it as it stands: the loop is left)
+    bool nativeOn(std::string* why = nullptr) {
+        auto no = [&](const char* w) { if (why) *why = w; return false; };
+        if (!nat.why.empty()) return no(nat.why.c_str());
+        if (nat.off) return no("a bonded term without periodic boundary conditions came to 0.4 of the box wide");
+        if (!graphable) return no("a force that cannot be captured into a graph");
+        if (shared->links.size() != 1 || !shared->links[0]->nextIn) return no("not one omm force in the context");
+        OmmNextIn N; if (!shared->links[0]->nextIn(N, false)) return no("the omm force's engine (not periodic, all pairs, another device's share, or its parts in separate force groups)");
+        if (cu.getNonbondedUtilities().getUseCutoff()) return no("a force with a cutoff of OpenMM's own (it reorders the atoms)");
+        if (!cu.getUseMixedPrecision()) return no("not mixed precision");
+        return true;
+    }
+    // the System's bonded forces as omm's terms (their parameters as the forces hold them now)
+    void nativeBuild(const System& system, cudaStream_t gs) {
+        CK(cudaStreamSynchronize(gs)); nat.releaseTerms();
+        std::vector<omm::BondTerm> hb; std::vector<omm::AngleTerm> ha; std::vector<omm::TorsionTerm> ht; std::vector<omm::ExceptionTerm> hx; std::vector<int2> pr;
+        for (int i = 0; i < system.getNumForces(); i++) {
+            const Force& f = system.getForce(i); const bool plain = !f.usesPeriodicBoundaryConditions();
+            if (auto* b = dynamic_cast<const HarmonicBondForce*>(&f))
+                for (int k = 0; k < b->getNumBonds(); k++) { int p, q; double r0, kk; b->getBondParameters(k, p, q, r0, kk); hb.push_back({p, q, (float)r0, (float)kk}); if (plain) pr.push_back(make_int2(p, q)); }
+            else if (auto* a = dynamic_cast<const HarmonicAngleForce*>(&f))
+                for (int k = 0; k < a->getNumAngles(); k++) { int p, q, r; double t0, kk; a->getAngleParameters(k, p, q, r, t0, kk); ha.push_back({p, q, r, (float)t0, (float)kk}); if (plain) { pr.push_back(make_int2(p, q)); pr.push_back(make_int2(q, r)); } }
+            else if (auto* t = dynamic_cast<const PeriodicTorsionForce*>(&f))
+                for (int k = 0; k < t->getNumTorsions(); k++) { int p, q, r, u, per; double ph, kk; t->getTorsionParameters(k, p, q, r, u, per, ph, kk); ht.push_back({p, q, r, u, per, (float)ph, (float)kk});
+                                                                if (plain) { pr.push_back(make_int2(p, q)); pr.push_back(make_int2(q, r)); pr.push_back(make_int2(r, u)); } }
+        }
+        auto up = [](const void* h, size_t bytes) { void* d; CK(cudaMalloc(&d, std::max<size_t>(bytes, 8))); if (bytes) CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); return d; };
+        nat.dB = (omm::BondTerm*)up(hb.data(), hb.size() * sizeof(omm::BondTerm)); nat.dA = (omm::AngleTerm*)up(ha.data(), ha.size() * sizeof(omm::AngleTerm));
+        nat.dT = (omm::TorsionTerm*)up(ht.data(), ht.size() * sizeof(omm::TorsionTerm));
+        // the exceptions the constraints leave, with the bonded terms (omm-md's way: no atomics, one kernel) - the engine's
+        // own values, as its kernel would take them; with LJPME or without a mesh they stay the engine's kernel's
+        OmmLink& L = *shared->links[0]; omm::Nonbonded& nb = *L.nb; const int nx = L.excFree();
+        nat.excTerms = nb.meshOn() && !nb.prm.ljpme && !nb.prm.dbl;
+        if (nat.excTerms && nx > 0) {
+            std::vector<int> ei(nx), ej(nx); std::vector<float4> ep(nx);
+            CK(cudaMemcpy(ei.data(), nb.ei, nx * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(ej.data(), nb.ej, nx * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(ep.data(), nb.eprm, nx * sizeof(float4), cudaMemcpyDeviceToHost));
+            for (int e = 0; e < nx; e++) { hx.push_back({ei[e], ej[e], ep[e].x, ep[e].y, ep[e].z}); if (!nb.prm.excPBC) pr.push_back(make_int2(ei[e], ej[e])); }
+        }
+        nat.pairs = (int2*)up(pr.data(), pr.size() * sizeof(int2)); nat.npairs = (int)pr.size();
+        nat.ts.build(n, hb, ha, ht, hx);
+        nat.dirty = false; nat.checked = false;
+    }
+    void nativeIn(cudaStream_t gs) {
+        OmmNextIn N; shared->links[0]->nextIn(N, false);
+        CK(cudaMemsetAsync(nat.P, 0, (3 + 4 * omm::PBINS) * 8, gs));
+        ommNativeIn<<<(n + 255) / 256, 256, 0, gs>>>(n, internal, (const float4*)cu.getPosq().getDevicePointer(), (const float4*)cu.getPosqCorrection().getDevicePointer(),
+                                                   (const double4*)cu.getVelm().getDevicePointer(), nat.x, nat.v, N.out, nat.P + 3, N.blown);
+        nat.live = true;
+    }
+    void nativeSpan(cudaStream_t gs) { if (nat.npairs) ommNativeSpan<<<(nat.npairs + 255) / 256, 256, 0, gs>>>(nat.npairs, nat.pairs, nat.x, nat.span); }
+    // (read after the stream is idle: the loop left for good where a term came that wide)
+    void nativeSpanRead() {
+        unsigned b; CK(cudaMemcpy(&b, nat.span, 4, cudaMemcpyDeviceToHost)); float w; memcpy(&w, &b, 4);
+        if (w > NATIVE_SPAN && !nat.off) {
+            nat.off = true; dropGraphs();
+            fprintf(stderr, "OmmLangevinMiddleIntegrator: a bonded term without periodic boundary conditions is %.2f of the box wide: the step on OpenMM's arrays from here (omm-md's loop takes bonded terms by the nearest image)\n", w);
+        }
+    }
+    void nativeOut(cudaStream_t gs) {
+        if (!nat.live) return;
+        ommNativeOut<<<(n + 255) / 256, 256, 0, gs>>>(n, internal, nat.x, nat.v, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), (double4*)cu.getVelm().getDevicePointer());
+        nativeSpan(gs);
+        nat.live = false;
+    }
+    // len steps of omm-md's loop into the capture on gs (md.cu's graph)
+    void nativeCapture(int len, cudaStream_t gs) {
+        OmmLink& L = *shared->links[0]; omm::Nonbonded& nb = *L.nb; OmmNextIn N; L.nextIn(N, false);
+        float4* posq = N.out; const int cap = std::min(N.cap, nb.ovCap);
+        const bool rf = nb.relistFirst, eh = nb.exceptionsHere; const int nx = nb.nexcNow;
+        nb.relistFirst = false; nb.nexcNow = L.excFree(); nb.exceptionsHere = !nat.excTerms;   // (the relist beside the mesh: ahead of it loses with the bonded terms on the exception stream; the exceptions the constraints leave - the engine's kernel's only where they are not among the terms)
+        struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; } } restore{nb, rf, eh, nx};
+        const omm::TermSet& T = nat.ts;
+        const int plain = (T.nTerms + 255) / 256; const bool persistent = plain > 16 * nat.nSM;   // (bonded.cuh: where the plain grid is many times what the device holds)
+        const double w = std::min({nb.width(0), nb.width(1), nb.width(2)});
+        nb.rebuild(posq, gs);
+        for (int s = 0; s < len; s++) {
+            int* seen = nat.flags + (s + 1) % 2 * NFL;   // set by the step before
+            int* mine = nat.flags + s % 2 * NFL;         // this step's integration sets it; cleared by its gather first
+            nb.gatherAndClear(posq, nat.f, n, gs, omm::StepStart{mine, stepCount, nat.P, nullptr, nat.P + 3, nat.bwork});
+            if (s > 0) nb.beforePairs = [&nb, posq, seen](cudaStream_t s1) { nb.relist(posq, s1, seen, nullptr); };
+            else nb.beforePairs = [&nb, posq](cudaStream_t s1) { nb.relistIfNotTaken(posq, s1); };   // (a layout that did not fit is not taken: the old one's lists from where the atoms are)
+            nb.extra = [&](cudaStream_t s2) {
+                if (!T.nTerms) return;
+                omm::termForces<false><<<persistent ? nat.nSM : plain, 256, 0, s2>>>(T.TB, nat.dB, nat.dA, nat.dT, T.x, T.tl, posq, T.slot, nullptr, persistent ? nat.bwork : nullptr);
+                omm::sumSlotsChunk<<<((T.nSlots + omm::SCH - 1) / omm::SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.slot, nat.f);
+            };
+            nb.overflow = s > 0 && cap > 0 ? seen : nullptr;   // (a graph starts with a re-sort: nothing overflows)
+            nb.forces(false, gs, true);
+            nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
+            omm::StepArgs sa{nat.nU, nat.dU, nat.dShape, nat.x, nat.v, nat.f, nb.fslot, nb.inv, posq, nb.ref, 0.f, mine, nat.P, nat.P + 3, nat.invM, stepCount, nb.sortRef, nb.driftBits, cap};
+            sa.blown = nb.blown; sa.far2 = (float)(0.25 * w * w);
+            omm::stepUnits<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+        }
+        ommAdvanceCtx<<<1, 1, 0, gs>>>(ctxStep, len);   // (the noise's counter moved with each step's gather)
+        CK(cudaGetLastError());
     }
     void setBoxConstants(const Vec3* b, cudaStream_t st) {   // (the step kernel's box: wrapd)
         double L[6] = {b[0][0], b[1][1], b[2][2], 1 / b[0][0], 1 / b[1][1], 1 / b[2][2]};
@@ -1168,6 +1323,44 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         graphable = false;
     }
     icBox[0] = seenBox[0] = a; icBox[1] = seenBox[1] = b; icBox[2] = seenBox[2] = c;
+    // omm-md's loop in the graphs (Native): what the System must be for it
+    { auto no = [&](const std::string& w) { if (nat.why.empty()) nat.why = w; };
+      if (!integ.nativeLoop) no("nativeLoop is off");
+      if (nh) no("a Nose-Hoover chain");
+      if (cu.getUseDoublePrecision()) no("double precision");
+      if (vsites) no("virtual sites");
+      if (std::find(bigRoot.begin(), bigRoot.end(), 1) != bigRoot.end()) no("constraints past waters and X-H stars");
+      if (barostat) no("a barostat");
+      const int groups = integ.getIntegrationForceGroups(); int ommForces = 0;
+      for (int i = 0; i < system.getNumForces(); i++) {
+          const Force& f = system.getForce(i);
+          if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) { if (cm->getFrequency() != 1) no("a CMMotionRemover of a frequency other than 1"); continue; }
+          if (dynamic_cast<const OmmNonbondedForce*>(&f)) ommForces++;
+          else if (!dynamic_cast<const HarmonicBondForce*>(&f) && !dynamic_cast<const HarmonicAngleForce*>(&f) && !dynamic_cast<const PeriodicTorsionForce*>(&f)) no("the System's " + f.getName());
+          if (!((groups >> f.getForceGroup()) & 1)) no("a force outside the integration's force groups");
+      }
+      if (ommForces != 1) no("not one omm force in the System");
+      if (nat.why.empty()) {
+          // the step kernel's units, compact (integrate.cuh's Unit and UnitShape; md.cu)
+          std::vector<omm::Unit> hU(nunits); std::vector<omm::UnitShape> hS; std::map<std::vector<double>, int> seen; double total = 0;
+          for (int i = 0; i < n; i++) total += mass[i];
+          for (int u = 0; u < nunits; u++) {
+              const omm::Cluster& C = hc[u]; omm::UnitShape S{}; S.na = C.na; S.nc = C.nc; S.water = C.water; S.dOH = C.dOH; S.dHH = C.dHH;
+              std::vector<double> key = {(double)C.na, (double)C.nc, (double)C.water, C.dOH, C.dHH};
+              for (int k = 0; k < 3; k++) { S.d2[k] = k < C.nc ? C.d2[k] : 0.f; key.push_back(S.d2[k]); }
+              for (int t = 0; t < 4; t++) { S.w[t] = t < C.na ? wv[C.atom[t]] : 0; key.push_back(S.w[t]); hU[u].atom[t] = C.atom[t < C.na ? t : 0]; }
+              auto it = seen.find(key); if (it == seen.end()) { it = seen.emplace(key, (int)hS.size()).first; hS.push_back(S); }
+              hU[u].shape = it->second;
+          }
+          nat.nU = nunits; nat.invM = cmFreq && total > 0 ? 1 / total : 0;   // (no CMMotionRemover: no removal)
+          CK(cudaMalloc(&nat.dU, nunits * sizeof(omm::Unit))); CK(cudaMemcpy(nat.dU, hU.data(), nunits * sizeof(omm::Unit), cudaMemcpyHostToDevice));
+          CK(cudaMalloc(&nat.dShape, hS.size() * sizeof(omm::UnitShape))); CK(cudaMemcpy(nat.dShape, hS.data(), hS.size() * sizeof(omm::UnitShape), cudaMemcpyHostToDevice));
+          CK(cudaMalloc(&nat.x, n * sizeof(double3))); CK(cudaMalloc(&nat.v, n * sizeof(double3))); CK(cudaMalloc(&nat.f, n * sizeof(float4)));
+          CK(cudaMalloc(&nat.P, (3 + 4 * omm::PBINS) * 8)); CK(cudaMemset(nat.P, 0, (3 + 4 * omm::PBINS) * 8));
+          CK(cudaMalloc(&nat.flags, 2 * NFL * 4)); CK(cudaMemset(nat.flags, 0, 2 * NFL * 4));
+          CK(cudaMalloc(&nat.bwork, 16)); CK(cudaMemset(nat.bwork, 0, 16)); CK(cudaMalloc(&nat.span, 4)); CK(cudaMemset(nat.span, 0, 4));
+          CK(cudaDeviceGetAttribute(&nat.nSM, cudaDevAttrMultiProcessorCount, cu.getDeviceIndex()));
+      } }
     if (nh) {
         if (integ.nhChain > 8) throw OpenMMException("OmmNoseHooverIntegrator: a chain of at most 8 beads");
         static const double W1[] = {1.0}, W3[] = {0.828981543588751, -0.657963087177502, 0.828981543588751},
@@ -1301,7 +1494,9 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     if (bx[0] != seenBox[0] || bx[1] != seenBox[1] || bx[2] != seenBox[2]) { warm = 0; if (!boxInGraphs) dropGraphs(); }
     if (integ.positionsChanged) warm = 0;
     if (integ.parametersChanged) { dropGraphs(); warm = 0; }   // (direct steps first: a force takes new values on a step it is called on)
-    integ.positionsChanged = integ.parametersChanged = false;
+    // (a force's updateParametersInContext, or a parameter: omm-md's loop's bonded terms read again before its next graph)
+    if (integ.systemChanged || integ.parametersChanged) { if (nat.why.empty()) dropGraphs(); nat.dirty = true; }
+    integ.positionsChanged = integ.parametersChanged = integ.systemChanged = false;
     tuneOn = integ.tuneList; if (tune.state == 1) tune.phase = 1;   // (a timing does not span two calls: the host's time between them)
     // (the noise's counter is the context's step count too: a checkpoint restores that, so a run loaded from one replays
     // the same noise - a counter of the integrator's own, from 0, drew a different stream: 0.11 nm apart in 200 steps)
@@ -1324,9 +1519,17 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         const int phase = dev ? sinceMove % baroFreq : 0; const bool moves = dev && phase + len >= baroFreq;
         for (OmmLink* l : shared->links) if (l->wantsDirect && l->wantsDirect()) warm = 0;   // (a force to be called: OmmForce.cu)
         if (shared->generation != seenGeneration) { dropGraphs(); seenGeneration = shared->generation; }   // (a force joined, left or was built again)
+        // (an omm force's parameters changed: omm-md's loop's terms and charges are its own copies - steps taken directly first, the force's charges in with them, and the terms read again)
+        if (shared->paramGeneration != seenParam) { seenParam = shared->paramGeneration; if (nat.why.empty()) { nat.dirty = true; if (nat.used) { dropGraphs(); warm = 0; } } }
         if (graphable && warm >= 2 && len > 0 && steps >= len) {
-            bool sortFirst = false; for (OmmLink* l : shared->links) sortFirst |= *l->sinceSort + len / 2 >= OMM_RESORT;
-            const long long key = 2LL * len + sortFirst + (dev ? (long long)(phase + 1) << 32 : 0);
+            const bool native = nativeOn();   // (omm-md's loop: a graph of it re-sorts at its start)
+            bool sortFirst = native; for (OmmLink* l : shared->links) sortFirst |= *l->sinceSort + len / 2 >= OMM_RESORT;
+            const long long key = 2LL * len + sortFirst + (dev ? (long long)(phase + 1) << 32 : 0) + (native ? 1LL << 62 : 0);
+            if (native) {
+                if (nat.dirty) nativeBuild(context.getSystem(), gs);
+                if (!nat.live) nativeIn(gs);
+                if (!nat.checked) { nativeSpan(gs); CK(cudaStreamSynchronize(gs)); nativeSpanRead(); nat.checked = true; if (nat.off) { nat.live = false; continue; } }   // (the positions as they came: nothing to write back)
+            } else nativeOut(gs);
             if (moves) baroUpload(context, st);
             std::vector<int> since; for (OmmLink* l : shared->links) since.push_back(*l->sinceSort);
             cudaGraphExec_t& graph = graphs[key]; const bool capturedNow = !graph;
@@ -1341,6 +1544,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
                 shared->dynamicsOnly = true; shared->prevSet = false;   // (omm's forces leave out what the constraints take: OmmForce.cu)
                 try {
+                    if (native) nativeCapture(len, gs);
+                    else {
                     for (int s = 0; s < len; s++) {
                         const bool mv = dev && (phase + s) % baroFreq == baroFreq - 1;
                         // (the step after a move: the list, the old box's, rebuilt if the move was accepted)
@@ -1350,11 +1555,14 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                         if (dev) shared->links[0]->relistIf = nullptr;
                     }
                     ommAdvance<<<1, 1, 0, gs>>>(stepCount, ctxStep, len);
+                    }
                 } catch (std::exception& ex) { ok = false; fprintf(stderr, "OmmLangevinMiddleIntegrator: capturing a step: %s\n", ex.what()); }
                 shared->dynamicsOnly = false; shared->prevSet = false; for (OmmLink* l : shared->links) { l->pending = false; l->posIn = false; }
                 const cudaError_t e = cudaStreamEndCapture(gs, &g);
                 cu.restoreDefaultQueue();
-                if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, cudaGraphInstantiateFlagUseNodePriority) != cudaSuccess) {
+                // (omm-md's loop below NATIVE_PRIORITY_MIN atoms without the streams' priorities, as md.cu's graph: with them the
+                // mesh runs beside the pairs and both slow - ApoA1 566 against 580; from there with them - Cellulose 148.6 against 145.5)
+                if (!ok || e != cudaSuccess || cudaGraphInstantiate(&graph, g, native && n < NATIVE_PRIORITY_MIN ? 0 : cudaGraphInstantiateFlagUseNodePriority) != cudaSuccess) {
                     cudaGetLastError(); if (g) cudaGraphDestroy(g); graphs.erase(key); dropGraphs(); graphable = false;
                     for (size_t i = 0; i < since.size(); i++) *shared->links[i]->sinceSort = since[i];
                     fprintf(stderr, "OmmLangevinMiddleIntegrator: a force cannot be captured into a graph; stepping one at a time\n");
@@ -1362,7 +1570,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 }
                 CK(cudaGraphDestroy(g));
             }
-            CK(cudaGraphLaunch(graph, gs));
+            CK(cudaGraphLaunch(graph, gs)); nat.used = native;
             const bool tuning = tuneOn && tune.state < 2 && len == K && !baro && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable();
             for (size_t i = 0; i < since.size(); i++) *shared->links[i]->sinceSort = sortFirst ? (len - 1) % OMM_RESORT : since[i] + len;
             if (moves) {
@@ -1400,7 +1608,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             }
             continue;
         } else {
-            baroCatchUp(context, st);
+            baroCatchUp(context, st); nativeOut(gs);
             oneStep(context, integ, st, 0, false); ommAdvance<<<1, 1, 0, st>>>(stepCount, ctxStep, 1);
             if (devBaroOk && sinceMove < baroFreq - 1) sinceMove++;   // (counted from the first step, before the force's engine is there to say it can take the moves)
             context.setTime(context.getTime() + dt); context.setStepCount(context.getStepCount() + 1); steps--; warm++;
@@ -1410,6 +1618,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         if (cu.getAtomsWereReordered()) warm = 0;   // (a step taken directly next, so the force sees the reordering)
     }
     baroCatchUp(context, st);
+    if (nat.live) { nativeOut(gs); CK(cudaStreamSynchronize(gs)); nativeSpanRead(); }
     if (big.ncomp || grid.NC) { CK(cudaStreamSynchronize(st)); CK(cudaStreamSynchronize(gs)); checkBig(); }
     if (grid.NC) {   // (a solve's pairs: two more where the tail ran in over a tenth of this call's steps)
         int tl[2]; CK(cudaMemcpy(tl, grid.tail, 8, cudaMemcpyDeviceToHost)); bool more = false;
@@ -1471,6 +1680,11 @@ void OmmLangevinMiddleIntegrator::step(int steps) {
     }
     kernel.getAs<IntegrateOmmLangevinMiddleKernel>().execute(*context, *this, steps);
 }
+bool OmmLangevinMiddleIntegrator::nativeState(std::string& why) {
+    if (context == nullptr) { why = "not bound to a context"; return false; }
+    if (openmmInteg) { why = "OpenMM's LangevinMiddleIntegrator kernel steps this context"; return false; }
+    return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().nativeInfo(why);
+}
 bool OmmLangevinMiddleIntegrator::barostatState(double* out) {
     if (openmmInteg || context == nullptr) return false;
     return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().baroState(out);
@@ -1487,13 +1701,13 @@ public:
         const OmmLangevinMiddleIntegrator& i = *static_cast<const OmmLangevinMiddleIntegrator*>(object);
         node.setIntProperty("version", 1).setDoubleProperty("stepSize", i.getStepSize()).setDoubleProperty("constraintTolerance", i.getConstraintTolerance())
             .setDoubleProperty("temperature", i.temperature).setDoubleProperty("friction", i.friction).setIntProperty("randomSeed", i.seed)
-            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("constraintKernel", i.constraintKernel).setIntProperty("deviceBarostat", i.deviceBarostat).setIntProperty("nhChain", i.nhChain).setIntProperty("nhMTS", i.nhMTS).setIntProperty("nhYS", i.nhYS).setDoubleProperty("nhFrequency", i.nhFrequency).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
+            .setIntProperty("graphSteps", i.graphSteps).setIntProperty("tuneList", i.tuneList).setIntProperty("constraintKernel", i.constraintKernel).setIntProperty("deviceBarostat", i.deviceBarostat).setIntProperty("nativeLoop", i.nativeLoop).setIntProperty("nhChain", i.nhChain).setIntProperty("nhMTS", i.nhMTS).setIntProperty("nhYS", i.nhYS).setDoubleProperty("nhFrequency", i.nhFrequency).setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
     }
     void* deserialize(const SerializationNode& node) const override {
         auto* i = new OmmLangevinMiddleIntegrator(node.getDoubleProperty("temperature"), node.getDoubleProperty("friction"),
                                                   node.getDoubleProperty("stepSize"), node.getIntProperty("graphSteps", 50), node.getIntProperty("tuneList", 1) != 0);
         i->setConstraintTolerance(node.getDoubleProperty("constraintTolerance", 1e-5)); i->seed = node.getIntProperty("randomSeed", 0);
-        i->constraintKernel = node.getIntProperty("constraintKernel", 0); i->deviceBarostat = node.getIntProperty("deviceBarostat", 1) != 0; i->nhChain = node.getIntProperty("nhChain", 0); i->nhMTS = node.getIntProperty("nhMTS", 3); i->nhYS = node.getIntProperty("nhYS", 7); i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
+        i->constraintKernel = node.getIntProperty("constraintKernel", 0); i->deviceBarostat = node.getIntProperty("deviceBarostat", 1) != 0; i->nativeLoop = node.getIntProperty("nativeLoop", 1) != 0; i->nhChain = node.getIntProperty("nhChain", 0); i->nhMTS = node.getIntProperty("nhMTS", 3); i->nhYS = node.getIntProperty("nhYS", 7); i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
         i->setIntegrationForceGroups(node.getIntProperty("integrationForceGroups", -1));
         return i;
     }

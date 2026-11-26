@@ -67,6 +67,17 @@ def barostat_state(context):
     return dict(tried=int(out[0]), accepted=int(out[1]), tight=int(out[2]), volume_scale=list(out[22:25]), last_accepted=bool(out[3]), last_tight=bool(out[34]), last_axis=int(out[4]),
                 last_scale=list(out[25:28]), last_dV=out[5], last_dA=out[6], last_e_old=out[7], last_e_new=out[8], e_volume=out[9], last_box_old=list(out[10:16]), last_box_trial=list(out[28:34]), box=list(out[16:22]))
 
+def native_loop(context):
+    """whether `context`'s omm integrator runs omm-md's loop inside its graphs (LangevinMiddleIntegrator's native_loop):
+    (True, '') once a graph of it has run, or (False, why not)"""
+    import ctypes
+    load()
+    lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
+    err = ctypes.create_string_buffer(1024)
+    r = lib.ommNativeLoop(ctypes.c_void_p(int(context.this)), err, len(err))
+    if r == 1: raise openmm.OpenMMException(err.value.decode())
+    return (r == 0, err.value.decode())
+
 def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_length=3, num_mts=3, num_yoshida_suzuki=7, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
     """OpenMM's NoseHooverIntegrator (one chain over every atom, its leapfrog-middle scheme and chain arithmetic) under
     omm's step kernel and graphs. temperature K, collision frequency 1/ps, step ps. What omm's step kernel does not take
@@ -83,14 +94,14 @@ def NoseHooverIntegrator(temperature, collision_frequency, step_size, chain_leng
            f'nhFrequency="{v(collision_frequency, 1/u.picosecond)!r}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)
 
-def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
+def VerletIntegrator(step_size, graph_steps=50, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True):
     """OpenMM's VerletIntegrator (leapfrog, no thermostat) under omm's step kernel and graphs: omm's LangevinMiddle
     integrator at zero friction, which is that scheme - the same positions as OpenMM's VerletIntegrator from the same
     state to the forces' rounding (test_integrator.py's verlet). The kinetic energy it reports is the stored half-step
     velocities' (as LangevinMiddle's), ~1% from OpenMM's VerletIntegrator's, which moves them half a step on first."""
-    return LangevinMiddleIntegrator(0, 0, step_size, graph_steps=graph_steps, constraint_tolerance=constraint_tolerance, tune_list=tune_list, constraint_kernel=constraint_kernel, barostat=barostat)
+    return LangevinMiddleIntegrator(0, 0, step_size, graph_steps=graph_steps, constraint_tolerance=constraint_tolerance, tune_list=tune_list, constraint_kernel=constraint_kernel, barostat=barostat, native_loop=native_loop)
 
-def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device'):
+def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, seed=0, constraint_tolerance=1e-5, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True):
     """omm's LangevinMiddle integrator: OpenMM's scheme, its update fused into one kernel a constraint cluster (waters,
     X-H stars: HBonds) and runs of graph_steps steps - forces included - replayed as one CUDA graph when no force in the
     system needs the host every step (another plugin's force does: then a step at a time). temperature K, friction 1/ps, step ps
@@ -103,7 +114,12 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     barostat: the moves of a System's Monte Carlo barostat (OpenMM's isotropic, anisotropic, membrane or flexible one) -
     'device': made on the GPU inside the graphs (the same move and acceptance rule, its random numbers omm's own) where
     they can be: one omm force, no CustomExternalForce; 'openmm': OpenMM's barostat's own, each on a
-    step taken directly."""
+    step taken directly.
+    native_loop: omm-md's own loop inside the graphs - its state and its bonded terms, OpenMM's arrays read at a call's
+    start and written at its end (the same scheme and noise; ~5% faster) - where the System is what omm-md runs: one omm
+    force, HarmonicBond/HarmonicAngle/PeriodicTorsion forces, a CMMotionRemover every step or none, HBonds' constraints,
+    no barostat, mixed precision; any other System is stepped on OpenMM's arrays (omm_openmm.native_loop(context) says
+    which, and why). False: on OpenMM's arrays whatever the System."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
     if constraint_kernel not in ('auto', 'block', 'grid'): raise ValueError(f"constraint_kernel={constraint_kernel!r}: 'auto', 'block' or 'grid'")
@@ -111,5 +127,5 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     load()
     xml = (f'<?xml version="1.0" ?>\n<Integrator type="OmmLangevinMiddleIntegrator" version="1" stepSize="{v(step_size, u.picosecond)!r}" '
            f'constraintTolerance="{constraint_tolerance!r}" temperature="{v(temperature, u.kelvin)!r}" friction="{v(friction, 1/u.picosecond)!r}" '
-           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" deviceBarostat="{('openmm', 'device').index(barostat)}" integrationForceGroups="-1"/>')
+           f'randomSeed="{int(seed)}" graphSteps="{int(graph_steps)}" tuneList="{int(bool(tune_list))}" constraintKernel="{('auto', 'block', 'grid').index(constraint_kernel)}" deviceBarostat="{('openmm', 'device').index(barostat)}" nativeLoop="{int(bool(native_loop))}" integrationForceGroups="-1"/>')
     return openmm.XmlSerializer.deserialize(xml)

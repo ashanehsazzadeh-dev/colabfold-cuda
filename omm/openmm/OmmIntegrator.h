@@ -3,12 +3,15 @@
 // SETTLE, X-H stars by SHAKE: the shapes HBonds gives), and whole runs of steps - OpenMM's force evaluation with them -
 // replayed as one CUDA graph when every force in the system can be captured (a MonteCarloBarostat's moves made on the
 // device inside the graphs, OmmBarostat.cuh, or - OpenMM's own - each on a step taken directly between graphs).
+// Where the System is what omm-md runs, the graphs are omm-md's own loop (nativeLoop): its state, its bonded terms, its
+// step kernel - OpenMM's arrays read at a call's start and written at its end.
 #pragma once
 #include "openmm/Integrator.h"
 #include "openmm/Kernel.h"
 #include "openmm/LangevinMiddleIntegrator.h"
 #include "openmm/OpenMMException.h"
 #include <memory>
+#include <string>
 
 namespace OmmPlugin {
 // what omm's own step kernel does not take - single precision, a context over several GPUs, a platform other than CUDA: such a system is stepped by OpenMM's own
@@ -28,16 +31,23 @@ public:
     double getVelocityTimeOffset() const override { return getStepSize() / 2; }
     double temperature, friction; int seed = 0, graphSteps = 50;
     bool tuneList = true;   // the force's list settings chosen by timing the run's first graphs (when they were left out)
+    // omm-md's own loop inside the graphs - its state (positions and velocities in double, system order), its bonded
+    // terms beside the exceptions, its step kernel; OpenMM's arrays read at a call's start and written at its end - where
+    // the System is what omm-md runs: one omm force, HarmonicBond/HarmonicAngle/PeriodicTorsion forces, a CMMotionRemover
+    // of frequency 1 or none, waters and X-H stars, no barostat, mixed precision. false: the step on OpenMM's arrays
+    bool nativeLoop = true;
+    bool nativeState(std::string& why);   // (true: the graphs run that loop; false: why not)
     bool deviceBarostat = true;   // a MonteCarloBarostat's moves made on the device inside the graphs (OmmBarostat.cuh) where they can be; false: OpenMM's barostat's own, on steps taken directly
     int constraintKernel = 0;   // constraint components past a water or a star: 0 a block each where it fits one's shared memory and kernels over the grid where not, 1 blocks, 2 the grid
     // nhChain > 0: OpenMM's NoseHooverIntegrator's scheme in place of the Langevin thermostat - the same leapfrog-middle
     // step with the chain's velocity scaling where the friction and noise are (temperature: the bath's; friction unused)
     int nhChain = 0, nhMTS = 3, nhYS = 7; double nhFrequency = 1.0;
     // what changed in the context since the last step() (set by OpenMM through stateChanged, read by the kernel)
-    mutable bool positionsChanged = false, parametersChanged = false;
+    mutable bool positionsChanged = false, parametersChanged = false, systemChanged = false;   // (systemChanged: a force's updateParametersInContext)
     void stateChanged(OpenMM::State::DataType changed) override {
         if (changed == OpenMM::State::Positions) positionsChanged = true;
         if (changed == OpenMM::State::Parameters || changed == OpenMM::State::ParameterDerivatives) parametersChanged = true;
+        if (changed == OpenMM::State::Energy) systemChanged = true;
     }
 protected:
     void initialize(OpenMM::ContextImpl& context) override;

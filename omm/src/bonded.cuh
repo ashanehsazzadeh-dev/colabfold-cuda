@@ -3,6 +3,8 @@
 // forces added atomically. Held to OpenMM's own bonded forces (omm-md --check).
 #pragma once
 #include "shortrange.cuh"   // PC (the box), wrap
+#include <functional>
+#include <vector>
 
 namespace omm {
 
@@ -191,5 +193,34 @@ __global__ void sumSlotsChunk(int nslots, const float4* slot, float4* f) {
     const int b0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * SCH;
     if (b0 < nslots) sumChunk(b0, nslots, slot, f);
 }
+
+// the bonded terms and the exceptions in two passes (termForces, then sumSlots): each term's per-atom forces in slots
+// of their own, numbered atom by atom, and every slot's atom
+struct TermSet {
+    TermBases TB{}; int nTerms = 0, nSlots = 0;
+    int* tl = nullptr; ExceptionTerm* x = nullptr; float4* slot = nullptr;
+    void build(int n, const std::vector<BondTerm>& hb, const std::vector<AngleTerm>& ha, const std::vector<TorsionTerm>& ht,
+               const std::vector<ExceptionTerm>& hx) {
+        TB = TermBases{(int)hb.size(), (int)ha.size(), (int)ht.size(), (int)hx.size()};
+        nTerms = TB.nb + TB.na + TB.nt + TB.nx;
+        // slots numbered kind by kind, atom by atom within a kind (bonded.cuh)
+        std::vector<int> tslot; nSlots = 0;
+        auto kind = [&](size_t count, int atoms, const std::function<int(size_t, int)>& atomOf) {
+            std::vector<int> start(n + 1, 0);
+            for (size_t t = 0; t < count; t++) for (int k = 0; k < atoms; k++) start[atomOf(t, k) + 1]++;
+            for (int i = 0; i < n; i++) start[i + 1] += start[i];
+            for (size_t t = 0; t < count; t++) for (int k = 0; k < atoms; k++) tslot.push_back(nSlots + start[atomOf(t, k)]++);
+            nSlots += (int)(count * atoms);
+        };
+        kind(hb.size(), 2, [&](size_t t, int k) { return k ? hb[t].j : hb[t].i; });
+        kind(ha.size(), 3, [&](size_t t, int k) { return k == 0 ? ha[t].i : (k == 1 ? ha[t].j : ha[t].k); });
+        kind(ht.size(), 4, [&](size_t t, int k) { return k == 0 ? ht[t].i : (k == 1 ? ht[t].j : (k == 2 ? ht[t].k : ht[t].l)); });
+        kind(hx.size(), 2, [&](size_t t, int k) { return k ? hx[t].j : hx[t].i; });
+        CK(cudaMalloc(&tl, std::max<size_t>(1, tslot.size()) * 4)); CK(cudaMemcpy(tl, tslot.data(), tslot.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&x, std::max<size_t>(1, hx.size()) * sizeof(ExceptionTerm))); CK(cudaMemcpy(x, hx.data(), hx.size() * sizeof(ExceptionTerm), cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&slot, std::max(1, nSlots) * sizeof(float4)));
+    }
+    void release() { for (void* p : {(void*)tl, (void*)x, (void*)slot}) if (p) cudaFree(p); tl = nullptr; x = nullptr; slot = nullptr; nTerms = nSlots = 0; }
+};
 
 }  // namespace omm

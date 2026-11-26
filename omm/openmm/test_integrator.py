@@ -39,9 +39,9 @@ def build(barostat=False, cm=True, skin=None):
     if barostat: s.addForce(BAROSTATS[barostat if isinstance(barostat, str) else 'iso']())
     return s, pos
 
-def ctx(s, friction=1.0, seed=1, prec='mixed', tune=False, barostat='device', dt=0.002):
+def ctx(s, friction=1.0, seed=1, prec='mixed', tune=False, barostat='device', dt=0.002, native=True):
     # (tune off: the cases compare runs, and settings chosen by timing differ between them; 'tune' is the case with it on)
-    integ = omm_openmm.LangevinMiddleIntegrator(300, friction, dt, seed=seed, tune_list=tune, barostat=barostat)
+    integ = omm_openmm.LangevinMiddleIntegrator(300, friction, dt, seed=seed, tune_list=tune, barostat=barostat, native_loop=native)
     return mm.Context(s, integ, CUDA, {'Precision': prec}), integ
 
 def arr(q, unit=u.nanometer): return np.array(q.value_in_unit(unit))
@@ -76,6 +76,61 @@ if want('control'):
     CTRL = max(rms(x1, x2), 1e-7)
     report('control', True, f'two identical 100-step runs differ by {CTRL:.2e} nm rms')
 else: CTRL = 1e-5
+
+if want('native'):
+    # omm-md's loop in the graphs (native_loop, the default: every case here with this System runs it) against the step
+    # on OpenMM's arrays: the same scheme and the same noise, so the same run to the forces' rounding
+    def go(native, friction, calls, bond=None):
+        c, integ = ctx(S, friction=friction, seed=5, native=native)
+        c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); c.setPeriodicBoxVectors(*ST0.getPeriodicBoxVectors())
+        for k, m in enumerate(calls):
+            if bond is not None and k == 1: bond.updateParametersInContext(c)
+            integ.step(m)
+        st = c.getState(getPositions=True, getVelocities=True, getEnergy=True)
+        return arr(st.getPositions(asNumpy=True)), arr(st.getVelocities(asNumpy=True), u.nanometer / u.picosecond), omm_openmm.native_loop(c), st.getKineticEnergy().value_in_unit(u.kilojoule_per_mole)
+    xa, va, na, ka = go(True, 0, [100]); xb, vb, nb_, kb = go(False, 0, [100]); xc, _, _, _ = go(True, 0, [100])
+    report('native', na[0] and not nb_[0] and rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7) and abs(ka - kb) < 1e-3 * kb,
+           f"omm-md's loop against the step on OpenMM's arrays, 100 steps without noise: {rms(xa, xb):.2e} nm (the loop twice {rms(xa, xc):.2e}), velocities {rms(va, vb):.2e} nm/ps; off: {nb_[1]}")
+    xa, _, _, _ = go(True, 1, [30]); xb, _, _, _ = go(False, 1, [30]); xc, _, _, _ = go(True, 1, [30])
+    report('native noise', rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7), f'30 steps with the thermostat, one seed: {rms(xa, xb):.2e} nm (the loop twice {rms(xa, xc):.2e})')
+    # calls of every length - graphs of the loop, the last steps of a call on OpenMM's arrays - against one call
+    xa, _, _, _ = go(True, 0, [100]); xb, _, _, _ = go(True, 0, [50, 7, 3, 1, 1, 2, 36])
+    report('native calls', rms(xa, xb) < 5 * max(rms(xa, xc if False else go(True, 0, [100])[0]), 5e-7), f'100 steps in calls of 50, 7, 3, 1, 1, 2, 36 against one call: {rms(xa, xb):.2e} nm')
+    # a bonded force's parameters changed between calls (updateParametersInContext): the loop's terms follow
+    for F in [mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce]:
+        f = next(f for f in S.getForces() if isinstance(f, F)); old = []
+        if F is mm.HarmonicBondForce:
+            for k in range(0, f.getNumBonds(), 3): p = f.getBondParameters(k); old.append((k, p)); f.setBondParameters(k, p[0], p[1], p[2] * 1.02, p[3] * 0.5)
+        elif F is mm.HarmonicAngleForce:
+            for k in range(0, f.getNumAngles(), 3): p = f.getAngleParameters(k); old.append((k, p)); f.setAngleParameters(k, p[0], p[1], p[2], p[3] * 1.02, p[4] * 0.5)
+        else:
+            for k in range(0, f.getNumTorsions(), 3): p = f.getTorsionParameters(k); old.append((k, p)); f.setTorsionParameters(k, p[0], p[1], p[2], p[3], p[4], p[5], p[6] * 3)
+        xa, _, _, _ = go(True, 0, [50, 50], bond=f); xb, _, _, _ = go(False, 0, [50, 50], bond=f)
+        for k, p in old: (f.setBondParameters if F is mm.HarmonicBondForce else f.setAngleParameters if F is mm.HarmonicAngleForce else f.setTorsionParameters)(k, *p)
+        x0, _, _, _ = go(True, 0, [50, 50])
+        report(f'native {F.__name__}', rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7) and rms(xa, x0) > 100 * rms(xa, xb),
+               f'changed after 50 steps of 100: {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays ({rms(xa, x0):.2e} from the run without the change)')
+
+    # without a CMMotionRemover (no removal in the loop); a System the loop does not take, said; and a bond without
+    # periodic boundary conditions across half the box - which the loop's bonded kernel would take by the nearest image:
+    # the loop is left, said, and the run is the step on OpenMM's arrays'
+    def other(sys_, native, steps=100):
+        c, integ = ctx(sys_, friction=0, seed=5, native=native)
+        c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); c.setPeriodicBoxVectors(*ST0.getPeriodicBoxVectors())
+        integ.step(steps)
+        return arr(c.getState(getPositions=True).getPositions(asNumpy=True)), omm_openmm.native_loop(c)
+    Sn, _ = build(cm=False)
+    xa, na = other(Sn, True); xb, _ = other(Sn, False); xc, _ = other(Sn, True)
+    report('native no-cm', na[0] and rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7), f'no CMMotionRemover, 100 steps: {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (the loop twice {rms(xa, xc):.2e})')
+    Sc, _ = build(); cb = mm.CustomBondForce('0.5*k*(r-r0)^2'); cb.addPerBondParameter('k'); cb.addPerBondParameter('r0'); cb.addBond(0, 1, [0.0, 0.1]); Sc.addForce(cb)
+    _, nc_ = other(Sc, True, 60)
+    report('native other-force', not nc_[0] and 'CustomBondForce' in nc_[1], f'a CustomBondForce in the System: {nc_[1]}')
+    p0 = arr(ST0.getPositions(asNumpy=True)); L = arr(ST0.getPeriodicBoxVectors(asNumpy=True)).diagonal()
+    far = int(np.argmax(np.abs(p0[:, 0] - p0[0, 0]))); span = abs(p0[far, 0] - p0[0, 0]) / L[0]
+    Sf, _ = build(); hb = next(f for f in Sf.getForces() if isinstance(f, mm.HarmonicBondForce)); hb.addBond(0, far, abs(p0[far, 0] - p0[0, 0]), 100.0)
+    xa, nf = other(Sf, True); xb, _ = other(Sf, False); xc, _ = other(Sf, False)
+    report('native wide-bond', span > 0.5 and not nf[0] and 'wide' in nf[1] and rms(xa, xb) < 5 * max(rms(xb, xc), 5e-7),
+           f'a bond {span:.2f} of the box wide: {nf[1]}; 100 steps {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (that twice {rms(xb, xc):.2e})')
 
 if want('box'):
     # the box changed between step() calls (graphs already replayed): the run must be the one a fresh context gives

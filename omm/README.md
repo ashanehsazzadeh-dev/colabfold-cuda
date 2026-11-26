@@ -72,8 +72,19 @@ own NonbondedForce kernel computes the force, saying so - stock's numbers, whate
 1e-8 in mixed precision is 1.1e16 kJ/mol from stock's kernel; classical Ewald or double precision is the way there).
 
 ```python
-integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto', barostat='device'
+integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True
 ```
+
+`native_loop`: where the System is what omm-md runs - one omm force, HarmonicBond, HarmonicAngle and PeriodicTorsion
+forces, a CMMotionRemover every step or none, HBonds' constraints, no barostat, mixed precision - the graphs are omm-md's
+own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
+OpenMM's arrays are read at a call's start and written at its end (and around a step taken directly), so everything
+between calls - states, checkpoints, setPositions, energies, a force's updateParametersInContext - is as before; the
+scheme and the noise are the same, and the positions those of the step on OpenMM's arrays to the forces' rounding
+(`test_integrator.py`'s native). `omm_openmm.native_loop(context)` says whether the graphs run it, or why not; any other
+System, or `native_loop=False`, is stepped on OpenMM's arrays. The loop's bonded kernel takes every term by the nearest
+image: a bonded term without periodic boundary conditions that comes to 0.4 of the box wide (checked at each call's
+ends) ends the loop for that context, said once.
 
 `omm_openmm.VerletIntegrator(0.002)` is the same kernel with no thermostat - OpenMM's VerletIntegrator's positions step
 for step (DHFR 1549 ns/day against 1242 with OpenMM's VerletIntegrator over omm's force, stock 698); its kinetic energy
@@ -209,33 +220,37 @@ under omm's integrator against cuPotential's force with its own:
 
 | system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|---:|---:|---:|
-| DHFR | 655 | **1123** | 1112 | **1632** | 1474 |
-| JAC | 684 | 1068 | **1086** | **1646** | 1388 |
-| ApoA1 | 242 | **446** | 390 | **559** | 528 |
-| Cellulose | 66.1 | **115.4** | 109.2 | 140.4 | **148.2** |
-| STMV | 23.1 | **47.1** | 41.8 | **58.8** | 57.9 |
+| DHFR | 655 | **1123** | 1112 | **1680** | 1478 |
+| JAC | 684 | 1068 | **1086** | **1684** | 1378 |
+| ApoA1 | 242 | **446** | 390 | **579** | 526 |
+| Cellulose | 66.1 | **115.4** | 109.2 | **148.6** | 148.3 |
+| STMV | 23.1 | **47.1** | 41.8 | **60.8** | 57.9 |
 | DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | **1462** | 1312 (its barostat) |
 | ApoA1, NPT | | | | **514** | 465 |
 | Cellulose, NPT | | | | 130.1 | **131.6** |
 | STMV, NPT | | | | **53.4** | 51.1 |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
-(JAC's last two columns: after 30,000 steps, the list's settings timed by then - 1476 at the force's own.)
+(The last two columns' NVT rows: one sitting, from velocities at 300 K as OpenMM's benchmark.py starts, timed after the
+list's settings were (25,000 steps on DHFR and JAC, 12,000 on ApoA1, 8,000 and 6,000 on Cellulose and STMV); under omm's
+integrator the graphs are omm-md's loop - `native_loop`, above - and on OpenMM's arrays (`native_loop=False`, as under a
+barostat) the five are 1630, 1635, 559, 140.4, 58.8. The other columns and the NPT rows are earlier sittings, from rest.)
 
 At 4 fs with hydrogens of 1.5 amu, the plugin under omm's integrator against cuPotential with its own:
 
 | system | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|
-| DHFR | 2819 | **2847** |
-| JAC | **2918** | 2766 |
-| ApoA1 | 997 | **1043** |
-| Cellulose | 260.7 | **296.8** |
-| STMV | 106.5 | **115.9** |
+| DHFR | **3040** | 2900 |
+| JAC | **3166** | 2777 |
+| ApoA1 | **1083** | 1043 |
+| Cellulose | 277.2 | **296.9** |
+| STMV | 111.0 | **115.8** |
 
 omm-md is 0.6% behind cuPotential on Cellulose and 5% ahead of it on STMV. On Cellulose a step with no list work takes
 less than cuPotential's mean; the list's rebuilds (every 10 steps, each most of a step's time) are what is left.
-Inside OpenMM the plugin under omm's integrator is 6% behind on Cellulose and level on STMV: there a step also pays for
-OpenMM's own bonded kernel and for the copies between its arrays and omm's. (This table is one sitting; the one
+Inside OpenMM the plugin under omm's integrator, its graphs omm-md's loop, is within 2% of omm-md on every system (DHFR
+1680 against 1707, JAC 1684 / 1742, ApoA1 579 / 587, Cellulose 148.6 / 147.7, STMV 60.8 / 60.9, one sitting); on
+OpenMM's arrays a step also pays for OpenMM's own bonded kernel and for the state's passes over its arrays (3-6%). (This table is one sitting; the one
 above it mixes two, ~1% apart.) Under a barostat the moves are made on the device inside the graphs (above): a move costs about three
 steps, most of it the list rebuilt before it and the trial's own evaluation. Density
 over 120 ps of DHFR at 1 bar: 1023.9 kg/m^3 under omm's integrator, 1024.4 stock OpenMM, 1024.3 omm's force under

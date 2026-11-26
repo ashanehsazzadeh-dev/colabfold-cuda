@@ -11,6 +11,7 @@
 #include "OmmIntegrator.h"
 #include <set>
 #include "../src/nonbonded.cuh"
+#include "../src/bonded.cuh"
 #include "openmm/OpenMMException.h"
 #include "openmm/Platform.h"
 #include "openmm/KernelImpl.h"
@@ -159,6 +160,7 @@ struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* 
                  // nextIn: this force's engine can take its next evaluation's positions from the step kernel (move: that
                  // evaluation is a barostat's, with no overflow atoms); posIn: the step before did so - no ommIn
                  std::function<bool(OmmNextIn&, bool)> nextIn; bool posIn = false;
+                 std::function<int()> excFree;   // (the exceptions the dynamics take, the engine's first: omm-md's loop in the integrator's graphs)
                  // noOut: this evaluation's forces stay in the engine's slots - the step kernel adds them itself
                  // (OmmSlotForces, where nextIn holds) - so no ommOut, and OpenMM's buffer holds the other forces alone
                  bool noOut = false;
@@ -168,6 +170,7 @@ struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* 
                  std::function<void(ContextImpl&)> listOnly;   // (the list rebuilt for the context as it is, no forces: executeIn)
                  std::function<bool()> tunable; std::function<void(double&, double&, int&)> getList; std::function<void(double, double, int)> setList; };   // (true: the force wants to be called directly before more graphed steps)
 struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0;
+                   int paramGeneration = 0;   // (moved when an omm force's parameters on the device change, or its engine is built again: the integrator's own copies - omm-md's loop's exception terms - are read again)
                    // a barostat's move and the step after it (OmmBarostat.cuh, OmmIntegrator.cuh): OpenMM's barostat asks for
                    // the energy before and after its scaling, and every kernel behind those evaluations fills the force
                    // buffer too - so the buffer after the move holds the forces of the state the move left (the trial's
@@ -387,7 +390,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         dropGraphs(); nb.reset(); excOrder.clear(); rebuildNext = true;
     }
     omm::HostSystem hs;
-    exceptionsChanged = false;
+    exceptionsChanged = false; if (shared) shared->paramGeneration++;
     hs.n = n; hs.nexc = ei0.size(); hs.cutoff = force->cutoff; hs.tol = 0;
     periodic = force->usesPeriodicBoundaryConditions();
     // CutoffNonPeriodic: a small system takes every pair within the cutoff directly (no list, no box: a launch or two),
@@ -482,6 +485,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         N.far2 = (float)(0.25 * w * w); N.cap = move ? 0 : cap;
         return true;
     };
+    link.excFree = [this] { return nexcFree; };
     link.wantsDirect = [this] { return exceptionsChanged || (internalBox && wantsGrowth()); };
     hsMass = omm::HostSystem(); hsMass.n = n; hsMass.full = true; hsMass.mass = hs.mass;
     link.listOnly = [this](ContextImpl& c) { try { executeIn(c, true, false, false, false, true); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); } };
@@ -530,6 +534,7 @@ void CalcOmmNonbondedKernel::applyParameters(ContextImpl& context, cudaStream_t 
     CK(cudaMemcpyAsync(qf, qfh.data(), n * 4, cudaMemcpyHostToDevice, st));
     if (qd) { qdh = q; CK(cudaMemcpyAsync(qd, qdh.data(), n * 8, cudaMemcpyHostToDevice, st)); }
     nb->setParameters(q, sg, ep, xq, xs, xe, st);   // (synchronises st: qfh is read by then)
+    if (shared) shared->paramGeneration++;
 }
 // NonbondedForce::updateParametersInContext's contract - the same particles and offsets' targets, new values, applied
 // now (a run of omm's integrator's graphs reads them from the device without calling the force) - and past it, which
@@ -913,6 +918,16 @@ extern "C" OPENMM_EXPORT int ommBarostatState(void* context, double* out, char* 
     try {
         auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
         return i && i->barostatState(out) ? 0 : 2;
+    } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
+}
+// whether the context's omm integrator runs omm-md's loop in its graphs (omm_openmm.native_loop): 0 yes, 2 no - why in
+// err - and 1 with an exception's message in err
+extern "C" OPENMM_EXPORT int ommNativeLoop(void* context, char* err, int errLen) {
+    try {
+        auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
+        std::string why = "not an omm integrator";
+        const bool on = i && i->nativeState(why);
+        snprintf(err, errLen, "%s", on ? "" : why.c_str()); return on ? 0 : 2;
     } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
 }
 extern "C" OPENMM_EXPORT void registerKernelFactories() {
