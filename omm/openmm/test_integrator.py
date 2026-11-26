@@ -649,6 +649,68 @@ if want('rmsd'):
         report(f'rmsd {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 3e-4) and (eff > 10 * d or kind == 'own'),   # (the System's own: a unit force over 300 atoms - its effect is under the forces' rounding; the kernels are the variable's)
                f"an RMSDForce ({'a CustomCVForce variable' if kind == 'cv' else 'the System own'}) in omm-md's loop against OpenMM's, 200 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
 
+if want('pair'):
+    # CustomNonbondedForce in omm-md's loop (a pair kernel compiled from its expression over the engine's list) against
+    # OpenMM's own (its utilities' list, a step at a time): a Lennard-Jones form with per-particle parameters, a switching
+    # function and a shorter cutoff; a table by type (NBFIX's shape); interaction groups, two of them overlapping
+    def paired(kind, barostat=False, cm=True):
+        s, _ = build(barostat=barostat, cm=cm); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
+        nbx = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf = next(f for f in nbx.getForces() if isinstance(f, mm.NonbondedForce)); n_ = s.getNumParticles()
+        if kind == 'table':
+            cn = mm.CustomNonbondedForce('acoef(t1, t2)/r^12 - bcoef(t1, t2)/r^6'); cn.addPerParticleParameter('t')
+            A = [[1e-9 * (1 + i + j) for j in range(3)] for i in range(3)]; B = [[2e-5 * (1 + 0.5 * abs(i - j)) for j in range(3)] for i in range(3)]
+            cn.addTabulatedFunction('acoef', mm.Discrete2DFunction(3, 3, [A[i][j] for j in range(3) for i in range(3)])); cn.addTabulatedFunction('bcoef', mm.Discrete2DFunction(3, 3, [B[i][j] for j in range(3) for i in range(3)]))
+            for i in range(n_): cn.addParticle([float(i % 3)])
+        else:
+            cn = mm.CustomNonbondedForce('k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)'); cn.addGlobalParameter('k', 1.0); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
+            for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
+            cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
+        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind != 'table' else 0.9); cn.setUseLongRangeCorrection(barostat is not False)
+        for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
+        if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
+        s.addForce(cn); return s
+    for kind in ('lj', 'table', 'groups'):
+        out = {}; nat = {}
+        for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
+            c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
+            out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c); del c, integ
+        d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
+        report(f'pair {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 1e-5) and eff > 10 * d,
+               f"a CustomNonbondedForce ({kind}) in omm-md's loop against OpenMM's own, 100 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
+    # beside the device's barostat: a trial's energy change (the pairs' and the long-range correction's) against the context's own
+    def scaled_(x, mols, f):
+        y = x.copy()
+        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
+        return y
+    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
+    sr = paired('lj', barostat='iso')
+    for f_ in sr.getForces():
+        if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
+    c2, _ = ctx(sr, friction=0)
+    def energy(x, b6):
+        c2.setPeriodicBoxVectors(*b6vec(b6)); c2.setPositions(x); return c2.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    c, integ = ctx(paired('lj', barostat='iso'), friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]; worst = 0.0
+    for rnd in range(8):
+        integ.step(77 if rnd == 0 else 75)
+        st = omm_openmm.barostat_state(c); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+        old = np.array(st['last_box_old']); trial = np.array(st['last_box_trial']); V, Vn = old[:3].prod(), trial[:3].prod(); f = np.array(st['last_scale'])
+        xo, xn = (scaled_(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled_(x, mols, f))
+        if not st['last_tight']: worst = max(worst, abs(st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V) - (energy(xn, trial) - energy(xo, old))))
+    nlb = omm_openmm.native_loop(c); ev_with = omm_openmm.barostat_state(c)['e_volume']; del c, integ, c2
+    # (the long-range correction's coefficient as the device has it - the move's volume term with the force, less without -
+    # against OpenMM's: the energy with the correction less without it, times the volume)
+    c, integ = ctx(build(barostat='iso')[0], friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); integ.step(77); ev_none = omm_openmm.barostat_state(c)['e_volume']; del c, integ
+    es = []
+    for lrc in (True, False):
+        sx = paired('lj', barostat='iso')
+        for f_ in sx.getForces():
+            if isinstance(f_, mm.CustomNonbondedForce): f_.setUseLongRangeCorrection(lrc)
+            if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
+        cx, _ = ctx(sx, friction=0); cx.setPositions(ST0.getPositions()); stx = cx.getState(getEnergy=True); es.append(stx.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); vol = stx.getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); del cx
+    coef_ref, coef_dev = (es[0] - es[1]) * vol, ev_with - ev_none
+    report('pair correction', abs(coef_dev - coef_ref) < 2e-3 * abs(coef_ref) + 0.5, f"the long-range correction's coefficient: {coef_dev:.2f} kJ nm^3/mol on the device, OpenMM's {coef_ref:.2f}")
+    report('pair barostat', nlb[0] and worst < 0.25, f"a CustomNonbondedForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
+
 if want('box-keep'):
     # a new box: the first forces after (forces alone - the list as the force left it after the change: rebuilt today;
     # kept, when a kept list is tried again: dev/omm.md, 'NPT: the barostat inside the graphs') against a list rebuilt
@@ -770,9 +832,9 @@ if want('vsites'):
                 if sv.isVirtualSite(k): v_ = sv.getVirtualSite(k); sv.setVirtualSite(k, mm.LocalCoordinatesSite(v_.getParticle(0), v_.getParticle(1), v_.getParticle(2), mm.Vec3(1, 0, 0), mm.Vec3(-1, 1, 0), mm.Vec3(-1, 0, 1), mm.Vec3(0.008, 0.006, 0.004)))
         i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce)); sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i)
         c, integ = ctx(sv); c.setPositions(p0); mm.LocalEnergyMinimizer.minimize(c, 10, 600); c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(3000); st = state(c); del c, integ
-        out = {}; nat = {}
+        out = {}; nat = {}; NS = 100 if name == 'symbox' else 300   # (the copies among other waters: a rougher system, its runs apart sooner)
         for arm, native in (('loop', True), ('arrays', False), ('arrays again', False)):
-            c, integ = ctx(sv, friction=0, native=native); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); integ.step(300)
+            c, integ = ctx(sv, friction=0, native=native); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); integ.step(NS)
             out[arm] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[arm] = omm_openmm.native_loop(c); del c, integ
         d, ctl = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']); x = out['loop']; worst = 0.0; BX = [sv.getDefaultPeriodicBoxVectors()[k].value_in_unit(u.nanometer)[k] for k in range(3)]
         for k in range(sv.getNumParticles()):
@@ -788,7 +850,7 @@ if want('vsites'):
             else: wx = sum(vs.getWeight(j) * x[vs.getParticle(j)] for j in range(vs.getNumParticles()))
             worst = max(worst, float(np.linalg.norm(x[k] - wx)))
         report(f'vsites loop {name}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 3e-4) and worst < 1e-5,
-               f"{name} in omm-md's loop against the step on OpenMM's arrays, 300 steps: {d:.2e} nm (control {ctl:.2e}); a site at most {worst:.1e} nm from where its water puts it" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
+               f"{name} in omm-md's loop against the step on OpenMM's arrays, {NS} steps: {d:.2e} nm (control {ctl:.2e}); a site at most {worst:.1e} nm from where its water puts it" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
 
 def hangles():
     """S with each X-H star's H-H pairs constrained too (as HAngles does to CH2 and CH3): rigid triangles and tetrahedra"""

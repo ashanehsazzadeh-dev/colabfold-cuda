@@ -1840,3 +1840,29 @@ After the custom forces, what the older step still took, each now the loop's (DH
   evaluation at a barostat's trial and the long-range correction - a project of its own, and a second pass over the
   pairs. Double precision needs the step kernel, the bonded terms and the custom kernels in double. Single precision
   and other platforms are OpenMM's integrator's by construction.
+
+## CustomNonbondedForce in omm-md's loop (2026-11-26)
+
+Measured first: a System that keeps a CustomNonbondedForce beside the omm force (zero strength, every pair, the
+exclusions the exceptions) was stepped one at a time - DHFR 635 ns/day against 1674, ApoA1 239 against 579.
+
+Built: ommPair, a pair kernel compiled from the force's expression (ExpressionUtilities, as the bonded custom kernels)
+and launched through Nonbonded::afterPairs - after the engine's pair kernel, on its stream, over its list: a group a
+warp, a lane an entry of each 32, the entry's image from its code and the box (PC's, the trial's at a barostat's
+trial), its mask the group's atoms in reach and not excluded. Forces into the engine's slots (a rejected trial's go
+back with the engine's), the energy into the engine's (the move's dE takes it).
+- **What it needs**: CutoffPeriodic with a cutoff within the omm force's (the list's reach), exclusions equal to the
+  omm force's exceptions (the list's masks), no computed values, at most 32 interaction groups (two words an atom; a
+  pair counted once a group that holds it - OpenMM's, measured with two overlapping groups).
+- **No overflow atoms** with such a force (nativeCapture's cap 0: an atom past its half skin is a relist): the kernel
+  takes the list alone. A group whose list overflowed its room (the engine takes its pairs from the columns until the
+  host grows the list) takes every later slot by the nearest image with the exclusions from exStart / exList -
+  checked by a build with every group sent that way (6.7e-8 nm from OpenMM's in 20 steps, control 2.9e-8).
+- **The long-range correction** (a barostat's move): its coefficient by Gauss-Legendre over classes of equal
+  parameters, OpenMM's formula - -261079.94 against OpenMM's -261079.90 on the test's force. OpenMM's own helper
+  (CustomNonbondedForceImpl::prepareLongRangeCorrection) returns Lepton's compiled expressions, whose layout depends on
+  LEPTON_USE_JIT and asmjit's headers, not installed: a crash. With interaction groups and a barostat: OpenMM's own.
+- **OpenMM's utilities' cutoff** made the loop refuse (its atoms are reordered after a step): under the loop
+  cu.reorderAtoms is not called - OpenMM's arrays are not the loop's - and is on the steps taken directly.
+- **Speed**: DHFR 635 -> 1155 ns/day, ApoA1 239 -> 377, NPT 1030. The kernel is a second pass over the pairs and is
+  plain (each lane loads the group's atoms; a branch a pair): room left.

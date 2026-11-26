@@ -298,6 +298,7 @@ struct Nonbonded {
     // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
     // its kernels (or their early exits) overlap the mesh instead of holding it up
     std::function<void(cudaStream_t)> beforePairs;
+    std::function<void(cudaStream_t, bool)> afterPairs;   // (a caller's own pair terms over the list as the pair kernel has it: after it, on its stream; with the energy)
     // ...or ahead of the fork, the mesh and the exceptions waiting for it (forces(), single precision): the pairs then
     // start sooner and the mesh runs beside them. Under OpenMM (OmmForce.cu), whose bonded kernel is held until the
     // relist is in: ApoA1 540 -> 557 ns/day, Cellulose and STMV +0.5% and +0.2%, DHFR and JAC -1%; omm-md, whose bonded
@@ -863,6 +864,7 @@ struct Nonbonded {
             CK(cudaEventRecord(evOvf, sOvf));
         }
         pairs(withEnergy, st);
+        if (afterPairs) afterPairs(st, withEnergy);
         if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
