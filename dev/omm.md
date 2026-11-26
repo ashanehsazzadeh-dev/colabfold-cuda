@@ -1560,3 +1560,60 @@ What the numbers say: a relist is 1.3 pair kernels of instructions and within ~2
 comes every fifth step because 1% of the atoms pass their half skins in 20 fs whatever the step; a list that lasts
 longer is a list that much bigger. cuPotential keeps no list and pays ~10% more for its pairs every step: at 2 fs
 the two come out level, at 4 fs the list is rebuilt twice as often and it does not.
+
+## The plugin's step at 2 fs, against omm-md's (2026-11-26)
+
+Cellulose under omm's integrator 138.5 ns/day (1258 us a step), omm-md 147.5 (1171), cuPotential with its integrator
+148.3. The two timelines side by side (nsys, graph nodes; a plain step 1130 us against 1057): the plugin's own passes
+over every atom - ommIn 39 us and ommOut 19, each alone on the device - and its pair kernel starting at 202 us where
+omm-md's starts at 108. All of them are bound by memory, not arithmetic: ommIn moves 92 bytes an atom, 37 MB in 39 us,
+~1 TB/s; the step kernel 70 MB in 85 us. So a pass folded into another kernel saves the bytes it no longer moves and
+its launch, not its time.
+
+Taken (OmmForce.cu's OmmNextIn, OmmSlotForces, RELIST_FIRST_MIN; Nonbonded::relistFirst), where omm's force is the
+context's one, every atom is one of the step kernel's units and nothing moves atoms or forces behind it (mixed
+precision, no virtual sites, the force whole in the integration's groups):
+- **The next step's positions from the step kernel**, from a graph's second step on: the float position at the atom's
+  system index, the half-skin and blown checks, the drift - ommIn's work, where the position is in registers. No ommIn:
+  -39 us, the step kernel +25 with the reference, the sort's reference, the half skin and the charge read (56 bytes an
+  atom), +17 with the half skin from the reference's w and the charge left where it is.
+- **The forces read by the step kernel from the engine's slots**: no ommOut (a one-thread kernel zeroes the flags in
+  its place), and OpenMM's buffer holds the other forces alone.
+- **The relist ahead of the mesh and the exceptions from 50,000 atoms**, both waiting for it: ApoA1 +3.2% under omm's
+  integrator and +1.9% under OpenMM's, Cellulose +0.5%, STMV +0.2%; DHFR and JAC lose 0.5-1.5% by it and keep the old
+  order. omm-md loses by it at every size (ApoA1 587 -> 550): its bonded terms are on the exception stream, OpenMM's
+  bonded kernel is held until the relist is in.
+
+One sitting, the commit before against this, ns/day (cuPotential with its integrator beside):
+
+| omm's force and integrator | before | now | cuPotential |
+|---|---:|---:|---:|
+| DHFR | 1594 | 1632 | |
+| JAC | 1601 | 1646 | |
+| ApoA1 | 540 | 559 | 528 |
+| Cellulose | 138.5 | 140.4 | 148.2 |
+| STMV | 57.9 | 58.8 | 57.9 |
+| DHFR, NPT | 1431 | 1462 | |
+| ApoA1, NPT | 499 | 514 | |
+| Cellulose, NPT | 128.4 | 130.1 | |
+| ApoA1, 4 fs | 1002 | 1034 | |
+| Cellulose, 4 fs | 259.7 | 262.9 | |
+
+Cellulose's plain step is 1111 us now: the gather to 28, the relist's kernels to 39, the pairs 176-985, the step
+kernel 989-1108 (119 us: 85 before, with ommIn's and ommOut's reads).
+
+Measured and not taken:
+- **The launch order alone** (the relist, the exceptions, the mesh and the pairs captured in six orders, no
+  dependencies changed): 138.5-138.6 each. The device runs what is ready; the order of capture is not a priority.
+- **The gather from the step kernel too** (the position at the atom's slot less its image, the slot's force zeroed,
+  the mesh zeroed behind its interpolation): Cellulose 140.4 -> 138.7, STMV 58.8 -> 56.9, ApoA1 557 -> 552, DHFR
+  +0.5%. Its writes are scattered from the units' order where the gather's are in slot order.
+- Not written: the drift since the sort bounded per atom by the reference's own drift (16 bytes an atom fewer in the
+  step kernel, ~0.5%).
+
+What is left of the gap on Cellulose (5%) is the same bytes: the step kernel's 119 us and the gather's 28 are passes
+over OpenMM's arrays - positions with their corrections, velocities in double, forces in 64-bit fixed point, 240
+bytes an atom - which omm-md's own layout does not move, and OpenMM's bonded kernel with its buffers' clear. Closing it
+means omm's own bonded terms and state inside the graphs, OpenMM's arrays written at a graph's end: not started.
+(test_integrator.py --system=apoa1: its 5 barostat cases' bounds are DHFR's and fail there before and after alike.)
+

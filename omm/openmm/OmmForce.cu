@@ -134,7 +134,21 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
 //     it integrates (pending: recorded and not yet waited on)
 //   generation: moved when a force joins or leaves, so the others capture their graphs again (with or without the
 //     constants' upload)
+// from this many atoms the relist's kernels go ahead of the mesh and the exceptions (Nonbonded::relistFirst): under omm's
+// integrator ApoA1 540 -> 557 ns/day, Cellulose +0.5%, STMV +0.2%, and DHFR and JAC, under it, -1%; under OpenMM's
+// integrator ApoA1 438 -> 446, DHFR 1110 -> 1098
+constexpr int RELIST_FIRST_MIN = 50000;
 constexpr int OMM_RESORT = 50;   // a force's evaluations between re-sorts (omm's integrator places them in its graphs: OmmIntegrator.cuh)
+// the next step's positions handed to the engine by the step kernel that made them (omm's integrator, inside a graph):
+// what ommIn does at an evaluation's start - the float position at the atom's system index, an atom past its half skin
+// counted (an overflow atom up to cap, the relist flag past it), the drift since the re-sort, a position that is not
+// finite or far from its reference - done where the new position is in registers
+// (the gather too - the position at the atom's slot less its image, the slot's force zeroed - was tried: its writes are
+// scattered from the units' order, Cellulose 140.4 -> 138.7 ns/day, STMV 58.8 -> 56.9, DHFR +0.5%)
+struct OmmNextIn { float4* out = nullptr; const float4* ref = nullptr; const float4* sortRef = nullptr;
+                   int* flags = nullptr; unsigned* driftBits = nullptr; int* blown = nullptr; float far2 = 3e38f; int cap = 0; };
+// ...and the forces taken by it where they are: an atom's slot (slotOf) and the slots' forces
+struct OmmSlotForces { const float4* fslot = nullptr; const int* slotOf = nullptr; };
 struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* sinceSort = nullptr; cudaEvent_t done = nullptr; bool pending = false;
                  std::function<bool()> wantsDirect;
                  // a barostat's move on the device (OmmBarostat.cuh; set by omm's integrator around the step it captures):
@@ -142,6 +156,12 @@ struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* 
                  // out. baroOk: this force's engine can take one; boxMoved: the box a graph's moves left, for the host's
                  // mirrors; volumeEnergy: the energy's part over the volume, times the volume
                  std::function<void(cudaStream_t)> beforeOut; const int* relistIf = nullptr;   // (relistIf: the step after a move - the list rebuilt if this is set, the move accepted)
+                 // nextIn: this force's engine can take its next evaluation's positions from the step kernel (move: that
+                 // evaluation is a barostat's, with no overflow atoms); posIn: the step before did so - no ommIn
+                 std::function<bool(OmmNextIn&, bool)> nextIn; bool posIn = false;
+                 // noOut: this evaluation's forces stay in the engine's slots - the step kernel adds them itself
+                 // (OmmSlotForces, where nextIn holds) - so no ommOut, and OpenMM's buffer holds the other forces alone
+                 bool noOut = false;
                  std::function<bool()> baroOk; std::function<void(const double*, const double*, cudaStream_t)> boxMoved; std::function<double()> volumeEnergy;
                  // the list's settings by timing (omm's integrator, OmmIntegrator.cuh): tunable when the skins and the
                  // overflow cap were all left out; setList takes new ones (the list rebuilt at the force's next call)
@@ -341,6 +361,8 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 // overflow count zeroed - everything reading them has run (a memset node of its own costs ~4 us of a step in latency)
 // the relist flag set when *when is (the step after a barostat's accepted move on the device: the list is the old box's)
 __global__ void ommOrFlag(int* flags, const int* when) { if (*when) flags[0] = 1; }
+// (the flags zeroed for the next evaluation as ommOut does, where the step kernel takes the forces - OmmLink's noOut)
+__global__ void ommZeroFlags(int* flags) { flags[0] = flags[1] = 0; }
 template <bool ATOMIC, class F = float4>
 __global__ void ommOut(int n, const int* atomIndex, const int* slotOf, F* fslot, int padded, long long* force, int* flags) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k == 0) flags[0] = flags[1] = 0; if (k >= n) return;
@@ -452,6 +474,14 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     };
     link.boxMoved = [this](const double* b, const double* o, cudaStream_t st) { nb->setBox(b, st, o, true); for (int k = 0; k < 3; k++) { box[k] = b[k]; boxO[k] = o[k]; } };
     link.volumeEnergy = [this] { return nb->eBg * box[0] * box[1] * box[2] + dispCoef; };
+    nb->relistFirst = n >= RELIST_FIRST_MIN;
+    link.nextIn = [this](OmmNextIn& N, bool move) {
+        if (!periodic || bbox || nb->prm.allPairs || nb->sorted || nb->prm.dbl || nb->sharedConsts || multiDevice || virtualSites || cu.getUseDoublePrecision() || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
+        const double w = std::min({nb->width(0), nb->width(1), nb->width(2)});
+        N.out = posq; N.ref = nb->ref; N.sortRef = nb->sortRef; N.flags = flags; N.driftBits = nb->driftBits; N.blown = nb->blown;
+        N.far2 = (float)(0.25 * w * w); N.cap = move ? 0 : cap;
+        return true;
+    };
     link.wantsDirect = [this] { return exceptionsChanged || (internalBox && wantsGrowth()); };
     hsMass = omm::HostSystem(); hsMass.n = n; hsMass.full = true; hsMass.mass = hs.mass;
     link.listOnly = [this](ContextImpl& c) { try { executeIn(c, true, false, false, false, true); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); } };
@@ -564,7 +594,11 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     // the step, slowed the positions' way in, the gather and the relist ahead of the pairs (gatherSlots 20 -> 117 us on
     // Cellulose) and the pairs started 130 us later for it; held, it runs beside the pairs: 132.7 -> 138.8 ns/day there)
     auto release = [&](cudaStream_t s1) { if (holdSt) { CK(cudaEventRecord(evHold, s1)); CK(cudaStreamWaitEvent(holdSt, evHold, 0)); } };
-    if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
+    // (posIn: the step kernel before this evaluation handed the positions in - OmmNextIn. A rebuild takes them again:
+    // it has no reference, so nothing is counted twice)
+    const bool handed = link.posIn && !rebuild; link.posIn = false;
+    if (handed) {}
+    else if (cu.getUseDoublePrecision()) ommIn<double4><<<G, 256, 0, st>>>(n, (const double4*)pos, nullptr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     else ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef, nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
     // (gatherAndClear: the slot forces, the mesh and the list kernels' counters zeroed in the gather, not by memset nodes)
     if (rebuild) {   // (a layout that did not fit is not taken: the old one's lists then relisted from where the atoms are)
@@ -582,6 +616,7 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     nb->beforePairs = nullptr; nb->overflow = nullptr;
     if (beforeOut) (*beforeOut)(st);
     if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
+    if (link.noOut) { link.noOut = false; ommZeroFlags<<<1, 1, 0, st>>>(flags); return; }
     if (nb->prm.dbl) {   // (double precision: the slots' forces in double)
         if (atomicOut) ommOut<true, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);
         else ommOut<false, double4><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslotD, cu.getPaddedNumAtoms(), force, flags);

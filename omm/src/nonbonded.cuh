@@ -296,6 +296,11 @@ struct Nonbonded {
     // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
     // its kernels (or their early exits) overlap the mesh instead of holding it up
     std::function<void(cudaStream_t)> beforePairs;
+    // ...or ahead of the fork, the mesh and the exceptions waiting for it (forces(), single precision): the pairs then
+    // start sooner and the mesh runs beside them. Under OpenMM (OmmForce.cu), whose bonded kernel is held until the
+    // relist is in: ApoA1 540 -> 557 ns/day, Cellulose and STMV +0.5% and +0.2%, DHFR and JAC -1%; omm-md, whose bonded
+    // terms are on the exception stream, loses by it at every size (ApoA1 587 -> 550)
+    bool relistFirst = false;
     const int* overflow = nullptr;               // a step's flags (relist, count, the overflow atoms: pairlist.cuh): set, the
                                                  // overflow atoms leave the pair kernel for overflowForces this step
     int ovCap = EXCAP;                           // ...at most this many (omm-md chooses it by timing; 0: relist at the first)
@@ -814,6 +819,8 @@ struct Nonbonded {
         const bool direct = parts & 1, mesh = (parts & 2) && meshOn();
         if (!cleared) CK(cudaMemsetAsync(fslot, 0, maxSlots * sizeof(float4), st));
         if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
+        const bool first = relistFirst && direct && beforePairs;
+        if (first) beforePairs(st);
         CK(cudaEventRecord(evFork, st));
         CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
         // the mesh
@@ -846,7 +853,7 @@ struct Nonbonded {
         // the pairs (and, without them, no relist: the next evaluation that takes them finds the same atoms past their
         // half skins, against the same references)
         if (direct) {
-        if (beforePairs) beforePairs(st);
+        if (beforePairs && !first) beforePairs(st);
         if (overflow) {
             flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj, ovWork);
             CK(cudaEventRecord(evFlip, st)); CK(cudaStreamWaitEvent(sOvf, evFlip, 0));

@@ -209,14 +209,14 @@ under omm's integrator against cuPotential's force with its own:
 
 | system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|---:|---:|---:|
-| DHFR | 655 | **1123** | 1112 | **1565** | 1474 |
-| JAC | 684 | 1068 | **1086** | **1550** | 1388 |
-| ApoA1 | 242 | **439** | 390 | **538** | 525 |
-| Cellulose | 66.1 | **115.4** | 109.2 | 138.9 | **148.4** |
-| STMV | 23.1 | **47.1** | 41.8 | **58.1** | 57.9 |
-| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | **1402** | 1312 (its barostat) |
-| ApoA1, NPT | | | | **498** | 465 |
-| Cellulose, NPT | | | | 128.8 | **131.6** |
+| DHFR | 655 | **1123** | 1112 | **1632** | 1474 |
+| JAC | 684 | 1068 | **1086** | **1646** | 1388 |
+| ApoA1 | 242 | **446** | 390 | **559** | 528 |
+| Cellulose | 66.1 | **115.4** | 109.2 | 140.4 | **148.2** |
+| STMV | 23.1 | **47.1** | 41.8 | **58.8** | 57.9 |
+| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | **1462** | 1312 (its barostat) |
+| ApoA1, NPT | | | | **514** | 465 |
+| Cellulose, NPT | | | | 130.1 | **131.6** |
 | STMV, NPT | | | | **53.4** | 51.1 |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
