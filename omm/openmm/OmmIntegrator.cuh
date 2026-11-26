@@ -61,6 +61,7 @@ __device__ __forceinline__ float ommNatOut(const omm::StepArgs& A, int at, doubl
         const float ex = pf.x - r1.x, ey = pf.y - r1.y, ez = pf.z - r1.z; drift = ex * ex + ey * ey + ez * ez;
     }
     float4* q4 = A.posq + at; q4->x = pf.x; q4->y = pf.y; q4->z = pf.z;
+    if (A.posqD) { double4* qd = A.posqD + at; if (pf.x == (float)x && pf.y == (float)y && pf.z == (float)z) { qd->x = x; qd->y = y; qd->z = z; } else { qd->x = pf.x; qd->y = pf.y; qd->z = pf.z; } }   // (the engine in double; a blown atom's: the reference)
     return drift;
 }
 // (a warp's drift and momentum out: the largest drift, the momentum into the next step's bins)
@@ -374,9 +375,10 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     for (int i = t; i < na; i += OMM_BIGT) {
         const int at = G.atom[a0 + i], li = perm[i]; const double w = W[i]; double x, y, z, vx, vy, vz;
         if (A.x) {
-            const double3 xx = A.x[at], vv = A.v[at]; const float4 fa = A.f[at], fb = A.fslot[A.slotOf[at]];
+            const double3 xx = A.x[at], vv = A.v[at]; const float4 fa = A.f[at]; double fb[3];
+            if (A.fslotD) { const double4 h = A.fslotD[A.slotOf[at]]; fb[0] = h.x; fb[1] = h.y; fb[2] = h.z; } else { const float4 h = A.fslot[A.slotOf[at]]; fb[0] = h.x; fb[1] = h.y; fb[2] = h.z; }
             x = xx.x; y = xx.y; z = xx.z; vx = vv.x; vy = vv.y; vz = vv.z;
-            if (w != 0) { vx += omm::IC.dt * ((double)fa.x + fb.x) * w - vcm.x; vy += omm::IC.dt * ((double)fa.y + fb.y) * w - vcm.y; vz += omm::IC.dt * ((double)fa.z + fb.z) * w - vcm.z; }
+            if (w != 0) { vx += omm::IC.dt * ((double)fa.x + fb[0]) * w - vcm.x; vy += omm::IC.dt * ((double)fa.y + fb[1]) * w - vcm.y; vz += omm::IC.dt * ((double)fa.z + fb[2]) * w - vcm.z; }
         } else {
         const int k = internal[at]; const P p = posq[k]; const double4 v = velm[k];
         x = p.x; y = p.y; z = p.z; if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
@@ -567,9 +569,10 @@ template <typename P>
 __global__ void ommGridIn(OmmGrid G, const int* internal, const P* posq, const float4* corr, const double4* velm, const long long* force, int padded, const double4* mom, const long long* ctxStep, int stepOffset, int cmFreq, omm::StepArgs A = omm::StepArgs{}) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= G.NA) return;
     if (A.x) {   // (omm-md's loop's arrays)
-        const int at = G.atom[i]; const double w = G.aW[i]; const double3 xx = A.x[at], vv = A.v[at]; const float4 fa = A.f[at], fb = A.fslot[A.slotOf[at]];
+        const int at = G.atom[i]; const double w = G.aW[i]; const double3 xx = A.x[at], vv = A.v[at]; const float4 fa = A.f[at]; double fb[3];
+        if (A.fslotD) { const double4 h = A.fslotD[A.slotOf[at]]; fb[0] = h.x; fb[1] = h.y; fb[2] = h.z; } else { const float4 h = A.fslot[A.slotOf[at]]; fb[0] = h.x; fb[1] = h.y; fb[2] = h.z; }
         double vx = vv.x, vy = vv.y, vz = vv.z;
-        if (w != 0) { vx += omm::IC.dt * ((double)fa.x + fb.x) * w - A.Pprev[0] * A.invM; vy += omm::IC.dt * ((double)fa.y + fb.y) * w - A.Pprev[1] * A.invM; vz += omm::IC.dt * ((double)fa.z + fb.z) * w - A.Pprev[2] * A.invM; }
+        if (w != 0) { vx += omm::IC.dt * ((double)fa.x + fb[0]) * w - A.Pprev[0] * A.invM; vy += omm::IC.dt * ((double)fa.y + fb[1]) * w - A.Pprev[1] * A.invM; vz += omm::IC.dt * ((double)fa.z + fb[2]) * w - A.Pprev[2] * A.invM; }
         G.X[3 * i] = xx.x; G.X[3 * i + 1] = xx.y; G.X[3 * i + 2] = xx.z; G.V[3 * i] = vx; G.V[3 * i + 1] = vy; G.V[3 * i + 2] = vz;
         return;
     }
@@ -713,7 +716,7 @@ __global__ void ommKinetic(int n, const double4* velm, double* ke) {
 // ---- omm-md's loop inside the graphs (the kernel's Native): its state from OpenMM's arrays at a call's start, back at its end
 // in: every atom's position (posq + its correction) and velocity into the loop's own arrays, system order; the engine's
 // float position; the momentum into the bins the first step's gather sums (the centre-of-mass removal)
-__global__ void ommNativeIn(int n, const int* internal, const float4* posq, const float4* corr, const double4* velm, double3* x, double3* v, float4* out, double* Pbins, int* blown) {
+__global__ void ommNativeIn(int n, const int* internal, const float4* posq, const float4* corr, const double4* velm, double3* x, double3* v, float4* out, double* Pbins, int* blown, double4* outD = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     double px = 0, py = 0, pz = 0;
     if (i < n) {
@@ -723,6 +726,7 @@ __global__ void ommNativeIn(int n, const int* internal, const float4* posq, cons
         float3 e = make_float3((float)r.x, (float)r.y, (float)r.z);
         if (!(fabsf(e.x) < 1e6f && fabsf(e.y) < 1e6f && fabsf(e.z) < 1e6f)) { *blown = 1; e = make_float3(0.f, 0.f, 0.f); }
         *(float3*)&out[i] = e;   // (its w, the charge, as it is)
+        if (outD) { double4* d = outD + i; d->x = e.x == (float)r.x ? r.x : 0.0; d->y = e.y == (float)r.y ? r.y : 0.0; d->z = e.z == (float)r.z ? r.z : 0.0; }
         if (u.w != 0) { const double m = 1 / u.w; px = m * u.x; py = m * u.y; pz = m * u.z; }
     }
     for (int o = 16; o; o >>= 1) { px += __shfl_xor_sync(0xffffffffu, px, o); py += __shfl_xor_sync(0xffffffffu, py, o); pz += __shfl_xor_sync(0xffffffffu, pz, o); }
@@ -741,10 +745,10 @@ __global__ void ommNativeOut(int n, const int* internal, const double3* x, const
 // its atoms (OpenMM's distribution); after it, the site is placed from their new positions, in double, and takes the
 // list's bookkeeping the step kernel gives an atom (its drift from the list's references, an overflow atom or a relist)
 struct OmmSite { int site, kind, p[3]; double w[3]; };
-__global__ void ommSiteForces(int ns, const OmmSite* __restrict__ sites, const double3* __restrict__ x, float4* f, const float4* __restrict__ fslot, const int* __restrict__ slotOf) {
+__global__ void ommSiteForces(int ns, const OmmSite* __restrict__ sites, const double3* __restrict__ x, float4* f, const float4* __restrict__ fslot, const int* __restrict__ slotOf, const double4* __restrict__ fslotD = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ns) return;
-    const OmmSite T = sites[i]; const float4 a = f[T.site], h = fslot[slotOf[T.site]];
-    const double F[3] = {(double)a.x + h.x, (double)a.y + h.y, (double)a.z + h.z};
+    const OmmSite T = sites[i]; const float4 a = f[T.site]; double F[3];
+    if (fslotD) { const double4 h = fslotD[slotOf[T.site]]; F[0] = (double)a.x + h.x; F[1] = (double)a.y + h.y; F[2] = (double)a.z + h.z; } else { const float4 h = fslot[slotOf[T.site]]; F[0] = (double)a.x + h.x; F[1] = (double)a.y + h.y; F[2] = (double)a.z + h.z; }
     auto add = [&](int atom, double fx, double fy, double fz) { float* q = &f[atom].x; atomicAdd(q, (float)fx); atomicAdd(q + 1, (float)fy); atomicAdd(q + 2, (float)fz); };
     if (T.kind == 2) { add(T.p[0], T.w[0] * F[0], T.w[0] * F[1], T.w[0] * F[2]); add(T.p[1], T.w[1] * F[0], T.w[1] * F[1], T.w[1] * F[2]); return; }
     if (T.kind == 3) { for (int k = 0; k < 3; k++) add(T.p[k], T.w[k] * F[0], T.w[k] * F[1], T.w[k] * F[2]); return; }
@@ -788,10 +792,10 @@ __device__ __forceinline__ OmmLocalFrame ommLocalFrame(const OmmLocalSite& T, co
     omm3cross(R.ez, R.ex, R.ey);
     return R;
 }
-__global__ void ommLocalForces(int ns, const OmmLocalSite* __restrict__ sites, const double3* __restrict__ x, float4* f, const float4* __restrict__ fslot, const int* __restrict__ slotOf) {
+__global__ void ommLocalForces(int ns, const OmmLocalSite* __restrict__ sites, const double3* __restrict__ x, float4* f, const float4* __restrict__ fslot, const int* __restrict__ slotOf, const double4* __restrict__ fslotD = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ns) return;
-    const OmmLocalSite T = sites[i]; const float4 a = f[T.site], h = fslot[slotOf[T.site]];
-    const double F[3] = {(double)a.x + h.x, (double)a.y + h.y, (double)a.z + h.z};
+    const OmmLocalSite T = sites[i]; const float4 a = f[T.site]; double F[3];
+    if (fslotD) { const double4 h = fslotD[slotOf[T.site]]; F[0] = (double)a.x + h.x; F[1] = (double)a.y + h.y; F[2] = (double)a.z + h.z; } else { const float4 h = fslot[slotOf[T.site]]; F[0] = (double)a.x + h.x; F[1] = (double)a.y + h.y; F[2] = (double)a.z + h.z; }
     const OmmLocalFrame R = ommLocalFrame(T, x);
     double Fz[3], xF[3], A[3], B[3], C[3], GX[3], GY[3], YC[3];
     omm3cross(F, R.ez, Fz); omm3cross(R.ex, F, xF);
@@ -820,10 +824,10 @@ __global__ void ommLocalPlace(int ns, const OmmLocalSite* __restrict__ sites, om
 // the step kernel's, IC: its diagonal and b_x, c_x, c_y). Its force to the atom by the transpose: R^T F, or with the box
 // B^-T R^T B^T F
 struct OmmSymSite { int site, p, box, pad; double R[9], t[3]; };
-__global__ void ommSymForces(int ns, const OmmSymSite* __restrict__ sites, float4* f, const float4* __restrict__ fslot, const int* __restrict__ slotOf) {
+__global__ void ommSymForces(int ns, const OmmSymSite* __restrict__ sites, float4* f, const float4* __restrict__ fslot, const int* __restrict__ slotOf, const double4* __restrict__ fslotD = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ns) return;
-    const OmmSymSite T = sites[i]; const float4 a = f[T.site], h = fslot[slotOf[T.site]];
-    double F[3] = {(double)a.x + h.x, (double)a.y + h.y, (double)a.z + h.z}, u[3], v[3], g[3];
+    const OmmSymSite T = sites[i]; const float4 a = f[T.site]; double F[3], u[3], v[3], g[3];
+    if (fslotD) { const double4 h = fslotD[slotOf[T.site]]; F[0] = (double)a.x + h.x; F[1] = (double)a.y + h.y; F[2] = (double)a.z + h.z; } else { const float4 h = fslot[slotOf[T.site]]; F[0] = (double)a.x + h.x; F[1] = (double)a.y + h.y; F[2] = (double)a.z + h.z; }
     const double ax = omm::IC.L[0], by = omm::IC.L[1], cz = omm::IC.L[2], bx = omm::IC.off[0], cx = omm::IC.off[1], cy = omm::IC.off[2];
     if (T.box) { u[0] = ax * F[0]; u[1] = bx * F[0] + by * F[1]; u[2] = cx * F[0] + cy * F[1] + cz * F[2]; } else { u[0] = F[0]; u[1] = F[1]; u[2] = F[2]; }
     for (int d = 0; d < 3; d++) v[d] = T.R[d] * u[0] + T.R[3 + d] * u[1] + T.R[6 + d] * u[2];   // R^T u
@@ -1149,7 +1153,7 @@ private:
         copy(fw, F, baroF, nullptr); copy(g1, G, baroG, nullptr); if (nb->prm.ljpme) copy(g1, G6, baroG + g1, nullptr);
         if (loop) {
             ommBaroCentresSorted<double3><<<G256, 256, 0, s1>>>(n, nat.x, baroOrder, nat.ident, baroMol, baroCentre);
-            ommBaroTrial<double3><<<G256, 256, 0, s1>>>(n, nat.x, nullptr, nat.ident, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos), nullptr, nb->halfSkin);
+            ommBaroTrial<double3><<<G256, 256, 0, s1>>>(n, nat.x, nullptr, nat.ident, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos), dbl ? const_cast<double4*>(nb->sysPosD) : nullptr, nb->halfSkin);
             for (const Native::ExtForce& E : nat.ext) if (E.arity == 1) extLaunch(E, s1, nb->sysPos, box, box + 3, nullptr, nat.extF + 3 * (nat.extN + E.base), nat.extE + 1);   // (the trial's positions and box)
             for (const Native::CVForce& C : nat.cvs) cvLaunch(C, s1, nb->sysPos, false, box, box + 3, false, nat.extE + 1);
         } else if (cu.getUseDoublePrecision()) {
@@ -1167,7 +1171,7 @@ private:
         ommBaroDecide<<<1, 1, 0, s1>>>(baroS, nb->energy, extE);
         if (extE && nat.extN) ommExtAccept<<<(nat.extN + 255) / 256, 256, 0, s1>>>(nat.extN, nat.extAtom, nat.extF, nat.extF + 3 * nat.extN, nat.f, &baroS->accept);
         if (loop && !nat.cvs.empty()) {   // (a CustomCVForce's forces where the atoms now are, in the box the choice left)
-            ommPosBack<<<G256, 256, 0, s1>>>(n, nat.x, const_cast<float4*>(nb->sysPos), &baroS->accept);
+            ommPosBack<<<G256, 256, 0, s1>>>(n, nat.x, const_cast<float4*>(nb->sysPos), &baroS->accept);   // (the engine's double positions are not the custom kernels': left the trial's)
             for (const Native::CVForce& C : nat.cvs) cvLaunch(C, s1, nb->sysPos, false, box, box + 3, true, nullptr);
         }
         nb->boxConstsFrom(box, s1);
@@ -1548,7 +1552,7 @@ private:
                                                    vars[nm + "1"] = "pi_[" + std::to_string(k) + "]"; vars[nm + "2"] = "pj_[" + std::to_string(k) + "]"; }
                   std::vector<float> hg(ng); for (int k = 0; k < ng; k++) { vars[cn->getGlobalParameterName(k)] = "globals[" + std::to_string(k) + "]"; hg[k] = (float)context.getParameter(cn->getGlobalParameterName(k)); }
                   char num[256]; const double rc = cn->getCutoffDistance(), rs = cn->getSwitchingDistance();
-                  snprintf(num, sizeof num, "#define OMM_RC2 %.9ef\n#define OMM_RS %.9ef\n#define OMM_RC %.9ef\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0);
+                  snprintf(num, sizeof num, "#define OMM_RC2 %.9ef\n#define OMM_RS %.9ef\n#define OMM_RC %.9ef\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n#define OMM_FT %s\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0, shared->links[0]->nb->prm.dbl ? "double" : "float");   // (OMM_FT: the engine's slots' forces - double where its accuracy asks)
                   const std::string src = std::string(num) + TB.defs +
                       "__device__ real ommPairF(real r2, const float* pi_, const float* pj_, const float* globals, void** tabs, real& en_) {\n    const real r = SQRT(r2);\n" +
                       cu.getExpressionUtilities().createExpressions(ex, vars, TB.tfs, TB.names, "temp") +
@@ -1556,7 +1560,7 @@ private:
                       "    en_ = ommE;\n    return -dEdR/r;\n}\n"
                       "extern \"C\" __global__ void ommPair(int ngroups, int nslots, const int* __restrict__ list, const unsigned char* __restrict__ lexcl, const int* __restrict__ llen, const int* __restrict__ lcapP,\n"
                       "        const real4* __restrict__ spos, const int* __restrict__ slotAtom, const float* __restrict__ box, const float* __restrict__ prm, const float* __restrict__ globals, void** tabs,\n"
-                      "        const unsigned long long* __restrict__ igrp, float* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList) {\n"
+                      "        const unsigned long long* __restrict__ igrp, OMM_FT* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList) {\n"
                       "    const int g = (blockIdx.x*blockDim.x+threadIdx.x) >> 5, l = threadIdx.x & 31;\n    if (g >= ngroups) return;\n"
                       "    const int lcap = *lcapP; const real ax = box[0], by = box[1], cz = box[2], bx = box[6], cx = box[7], cy = box[8];\n"
                       "    real4 ip[8]; int ia[8]; real fi[8][3]; double e = 0;\n"
@@ -1570,7 +1574,7 @@ private:
                       "            const real s1 = (real) (code/9-2), s2 = (real) (code/3%3-1), s3 = (real) (code%3-1);\n"
                       "            real4 pj = spos[sj]; pj.x += s1*ax+s2*bx+s3*cx; pj.y += s2*by+s3*cy; pj.z += s3*cz;\n            real gx = 0, gy = 0, gz = 0;\n"
                       "            for (int a = 0; a < 8; a++) { if (!((ex >> a) & 1u)) continue; const real dx = ip[a].x-pj.x, dy = ip[a].y-pj.y, dz = ip[a].z-pj.z; OMM_ONE(a, aj, dx, dy, dz) }\n"
-                      "            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (float) gx); atomicAdd(&force[4*sj+1], (float) gy); atomicAdd(&force[4*sj+2], (float) gz); }\n        }\n"
+                      "            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (OMM_FT) gx); atomicAdd(&force[4*sj+1], (OMM_FT) gy); atomicAdd(&force[4*sj+2], (OMM_FT) gz); }\n        }\n"
                       "    } else {\n        for (int sj = l; sj < nslots; sj += 32) {\n            const int aj = slotAtom[sj]; if (aj < 0 || (sj >> 3) < g) continue;\n"
                       "            const real4 pj = spos[sj]; real gx = 0, gy = 0, gz = 0;\n"
                       "            for (int a = 0; a < 8; a++) {\n                const int si = g*8+a, ai = ia[a]; if (ai < 0 || ((sj >> 3) == g && sj >= si)) continue;\n"
@@ -1578,10 +1582,10 @@ private:
                       "                real dx = ip[a].x-pj.x, dy = ip[a].y-pj.y, dz = ip[a].z-pj.z;\n"
                       "                real s = rint(dz/cz); dz -= s*cz; dy -= s*cy; dx -= s*cx; s = rint(dy/by); dy -= s*by; dx -= s*bx; dx -= ax*rint(dx/ax);\n"
                       "                OMM_ONE(a, aj, dx, dy, dz)\n            }\n"
-                      "            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (float) gx); atomicAdd(&force[4*sj+1], (float) gy); atomicAdd(&force[4*sj+2], (float) gz); }\n        }\n    }\n"
+                      "            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (OMM_FT) gx); atomicAdd(&force[4*sj+1], (OMM_FT) gy); atomicAdd(&force[4*sj+2], (OMM_FT) gz); }\n        }\n    }\n"
                       "    for (int a = 0; a < 8; a++) for (int c = 0; c < 3; c++) { real v = fi[a][c]; for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); fi[a][c] = v; }\n"
                       "    if (l < 8) { real vx = 0, vy = 0, vz = 0; for (int a = 0; a < 8; a++) if (a == l) { vx = fi[a][0]; vy = fi[a][1]; vz = fi[a][2]; }\n"
-                      "        if (ia[l] >= 0) { atomicAdd(&force[4*(g*8+l)], (float) vx); atomicAdd(&force[4*(g*8+l)+1], (float) vy); atomicAdd(&force[4*(g*8+l)+2], (float) vz); } }\n"
+                      "        if (ia[l] >= 0) { atomicAdd(&force[4*(g*8+l)], (OMM_FT) vx); atomicAdd(&force[4*(g*8+l)+1], (OMM_FT) vy); atomicAdd(&force[4*(g*8+l)+2], (OMM_FT) vz); } }\n"
                       "    if (energy) { for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o); if (l == 0) atomicAdd(energy, e); }\n}\n";
                   Native::PairForce P; P.fn = kernelOf(src, "ommPair"); P.tabs = TB.tabs;
                   std::vector<float> hp((size_t)n * std::max(nper, 1), 0.f); std::vector<double> pv;
@@ -1669,7 +1673,7 @@ private:
         OmmNextIn N; shared->links[0]->nextIn(N, false);
         CK(cudaMemsetAsync(nat.P, 0, (3 + 4 * omm::PBINS) * 8, gs));
         ommNativeIn<<<(n + 255) / 256, 256, 0, gs>>>(n, internal, (const float4*)cu.getPosq().getDevicePointer(), (const float4*)cu.getPosqCorrection().getDevicePointer(),
-                                                   (const double4*)cu.getVelm().getDevicePointer(), nat.x, nat.v, N.out, nat.P + 3, N.blown);
+                                                   (const double4*)cu.getVelm().getDevicePointer(), nat.x, nat.v, N.out, nat.P + 3, N.blown, N.outD);
         nat.live = true;
     }
     void nativeSpan(cudaStream_t gs) { if (nat.npairs) ommNativeSpan<<<(nat.npairs + 255) / 256, 256, 0, gs>>>(nat.npairs, nat.pairs, nat.x, nat.span); }
@@ -1702,7 +1706,7 @@ private:
                 for (const Native::PairForce& P : nat.pairF) {
                     int ng = nb.maxGroups, ns = nb.maxSlots; const int *list = nb.list, *llen = nb.llen, *slotAtom = nb.slotAtom, *govf = nb.govf, *exStart = da.exStart, *exList = da.exList, *lc = lcapP;
                     const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const float4* spos = nb.spos; const float *box = pcBox, *prm = P.prm, *glob = P.glob; void** tabs = P.tabs; const unsigned long long* grp = P.grp;
-                    float4* force = nb.fslot; double* en = withEnergy ? nb.energy : nullptr;
+                    void* force = nb.prm.dbl ? (void*)nb.fslotD : (void*)nb.fslot; double* en = withEnergy ? nb.energy : nullptr;
                     void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slotAtom, &box, &prm, &glob, &tabs, &grp, &force, &en, &govf, &exStart, &exList};
                     if (cuLaunchKernel(P.fn, (ng * 32 + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s1, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomNonbondedForce's kernel could not be launched");
                 }
@@ -1755,16 +1759,18 @@ private:
             }
             omm::StepArgs sa{nat.nU, nat.dU, nat.dShape, nat.x, nat.v, nat.f, nb.fslot, nb.inv, posq, nb.ref, 0.f, mine, nat.P, nat.P + 3, nat.invM, stepCount, nb.sortRef, nb.driftBits, cap};
             sa.blown = nb.blown; sa.far2 = (float)(0.25 * w * w);
-            if (nat.nSites) ommSiteForces<<<(nat.nSites + 127) / 128, 128, 0, gs>>>(nat.nSites, nat.dSites, nat.x, nat.f, nb.fslot, nb.inv);
-            if (nat.nLocal) ommLocalForces<<<(nat.nLocal + 127) / 128, 128, 0, gs>>>(nat.nLocal, nat.dLocal, nat.x, nat.f, nb.fslot, nb.inv);
-            if (nat.nSym) ommSymForces<<<(nat.nSym + 127) / 128, 128, 0, gs>>>(nat.nSym, nat.dSym, nat.f, nb.fslot, nb.inv);
+            const bool dblE = nb.prm.dbl; if (dblE) { sa.fslotD = nb.fslotD; sa.posqD = N.outD; }   // (the engine in double - an accuracy float cannot reach: its forces and the positions it takes)
+            if (nat.nSites) ommSiteForces<<<(nat.nSites + 127) / 128, 128, 0, gs>>>(nat.nSites, nat.dSites, nat.x, nat.f, nb.fslot, nb.inv, sa.fslotD);
+            if (nat.nLocal) ommLocalForces<<<(nat.nLocal + 127) / 128, 128, 0, gs>>>(nat.nLocal, nat.dLocal, nat.x, nat.f, nb.fslot, nb.inv, sa.fslotD);
+            if (nat.nSym) ommSymForces<<<(nat.nSym + 127) / 128, 128, 0, gs>>>(nat.nSym, nat.dSym, nat.f, nb.fslot, nb.inv, sa.fslotD);
             // (Nose-Hoover: the kick, the chain from its kinetic energy, the rest of the step - phases 1 and 2. The
             // constraint components past a water or a star: their kernels beside the units', on the loop's arrays)
             static_assert(OMM_PBINS == omm::PBINS, "the kinetic energy's bins");
             sa.nhScale = nhState ? nhState + 16 : nullptr; sa.keBins = keBins;
             for (int ph = nh ? 1 : 0; ph <= (nh ? 2 : 0); ph++) {
                 if (nat.nU) {
-                    if (ph == 0) omm::stepUnits<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
+                    if (dblE) { if (ph == 0) omm::stepUnitsD<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa); else if (ph == 1) omm::stepUnitsKickD<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa); else omm::stepUnitsRestD<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa); }
+                    else if (ph == 0) omm::stepUnits<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
                     else if (ph == 1) omm::stepUnitsKick<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
                     else omm::stepUnitsRest<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
                 }
@@ -2239,7 +2245,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     // the engine from the step kernel - no ommIn (OmmForce.cu: OmmSlotForces, OmmNextIn). Both kernels were passes over
     // every atom alone on the device, 39 and 19 us of Cellulose's step
     OmmNextIn N; OmmSlotForces F;
-    const bool own = captured && !cu.getUseDoublePrecision() && !big.ncomp && !grid.NC && !vsites && shared->links.size() == 1 && shared->links[0]->nextIn && shared->links[0]->nextIn(N, next == 2);
+    const bool own = captured && !cu.getUseDoublePrecision() && !(shared->links.size() == 1 && shared->links[0]->nb->prm.dbl) && !big.ncomp && !grid.NC && !vsites && shared->links.size() == 1 && shared->links[0]->nextIn && shared->links[0]->nextIn(N, next == 2);
     if (!own || !next) N = OmmNextIn{};
     if (own) { F.fslot = shared->links[0]->nb->fslot; F.slotOf = shared->links[0]->nb->inv; }
     if (!captured && baroOn()) { bool invalid = false; for (ForceImpl* fi : context.getForceImpls()) if (fi != baro) fi->updateContextState(context, invalid); shared->baroMoved = false; }

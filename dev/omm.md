@@ -1869,3 +1869,15 @@ back with the engine's), the energy into the engine's (the move's dE takes it).
 - **Computed values** (each a per-particle expression of the particle's parameters and the globals: evaluated on the
   host once a class of parameters, one more parameter a particle - in the correction's integrals too) and **64
   interaction groups** (two 64-bit words an atom).
+
+## The engine in double under the loop (2026-11-26)
+
+An Ewald tolerance under 1e-4 puts the omm force's engine in double (prm.dbl) inside a mixed-precision context; the
+loop refused it (nextIn). Now: stepUnitsD / KickD / RestD (the body's DBL: the slots' forces from fslotD, the positions
+out to the engine's double array too), ommNatOut and ommNativeIn the same, the sites' and the big components' kernels
+reading fslotD, a CustomNonbondedForce's kernel adding into fslotD (OMM_FT), afterPairs in forcesD. The bonded terms
+and the custom kernels stay single precision, as OpenMM's are in a mixed context. DHFR at 2e-5: 407 ns/day against 404
+on OpenMM's arrays, NPT 370 against 367 - the gain is the loop's few microseconds of a step four times as long.
+- **A double-precision context is not taken**, by that measurement: there every force is double in OpenMM - the bonded
+  terms, the custom kernels and their parameters, the sites' and the constraints' force sums would each need a double
+  twin - for a percent.

@@ -936,6 +936,7 @@ struct Nonbonded {
                 if (withEnergy) groupForcesT<true, false, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
                 else groupForcesT<false, false, false, double><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, sposD, slj, slotAtom, fslotD, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
             }
+            if (afterPairs) afterPairs(st, withEnergy);
             if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));

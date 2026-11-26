@@ -110,7 +110,10 @@ a pair kernel of the loop's, compiled from its expression and run over the engin
 per-particle and global parameters, computed values, tabulated functions, the switching function, up to 64
 interaction groups, the long-range correction in a barostat's move - where it is periodic with a cutoff within the omm force's and its exclusions are the
 omm force's exceptions: DHFR with one over every pair 1155 ns/day (635 stepped by OpenMM's own; 1674 without it),
-ApoA1 377 (239), NPT 1030. What stays on OpenMM's arrays: double precision, more than one omm force,
+ApoA1 377 (239), NPT 1030. An Ewald tolerance under 1e-4 (the omm force's engine in
+double inside a mixed-precision context) is the loop's too: it takes the engine's forces and gives it its positions in
+double (DHFR at 2e-5: 407 ns/day against 404 - the engine's pairs in double are the step). What stays on OpenMM's
+arrays: a double-precision context, more than one omm force,
 a SymmetrySite beside a barostat (OpenMM's moves) - and what OpenMM evaluates with the host in every step (a CustomCVForce over other kinds of force,
 OpenMM's NonbondedForce, CustomGBForce, CustomHbondForce or CustomManyParticleForce, a CustomNonbondedForce without a
 periodic cutoff, another plugin's force) is stepped one

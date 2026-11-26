@@ -146,7 +146,8 @@ constexpr int OMM_RESORT = 50;   // a force's evaluations between re-sorts (omm'
 // finite or far from its reference - done where the new position is in registers
 // (the gather too - the position at the atom's slot less its image, the slot's force zeroed - was tried: its writes are
 // scattered from the units' order, Cellulose 140.4 -> 138.7 ns/day, STMV 58.8 -> 56.9, DHFR +0.5%)
-struct OmmNextIn { float4* out = nullptr; const float4* ref = nullptr; const float4* sortRef = nullptr;
+struct OmmNextIn { double4* outD = nullptr;   // (the engine in double: its double positions too)
+                   float4* out = nullptr; const float4* ref = nullptr; const float4* sortRef = nullptr;
                    int* flags = nullptr; unsigned* driftBits = nullptr; int* blown = nullptr; float far2 = 3e38f; int cap = 0; };
 // ...and the forces taken by it where they are: an atom's slot (slotOf) and the slots' forces
 struct OmmSlotForces { const float4* fslot = nullptr; const int* slotOf = nullptr; };
@@ -479,9 +480,9 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     link.volumeEnergy = [this] { return nb->eBg * box[0] * box[1] * box[2] + dispCoef; };
     nb->relistFirst = n >= RELIST_FIRST_MIN;
     link.nextIn = [this](OmmNextIn& N, bool move) {
-        if (!periodic || bbox || nb->prm.allPairs || nb->sorted || nb->prm.dbl || nb->sharedConsts || multiDevice || cu.getUseDoublePrecision() || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
+        if (!periodic || bbox || nb->prm.allPairs || nb->sorted || nb->sharedConsts || multiDevice || cu.getUseDoublePrecision() || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
         const double w = std::min({nb->width(0), nb->width(1), nb->width(2)});
-        N.out = posq; N.ref = nb->ref; N.sortRef = nb->sortRef; N.flags = flags; N.driftBits = nb->driftBits; N.blown = nb->blown;
+        N.out = posq; N.outD = nb->prm.dbl ? posqD : nullptr; N.ref = nb->ref; N.sortRef = nb->sortRef; N.flags = flags; N.driftBits = nb->driftBits; N.blown = nb->blown;
         N.far2 = (float)(0.25 * w * w); N.cap = move ? 0 : cap;
         return true;
     };

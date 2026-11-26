@@ -272,6 +272,7 @@ struct StepArgs {
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
     int ovCap;                                      // overflow atoms a step at most (past it: a relist)
+    const double4* fslotD = nullptr; double4* posqD = nullptr;   // the engine in double (stepUnitsD..): its slots' forces, and the positions it takes, in double
     const double* nhScale = nullptr; double* keBins = nullptr;   // Nose-Hoover's two passes (stepUnitsKick, stepUnitsRest): the velocities' scale, the kinetic energy's bins
     int* blown = nullptr; float far2 = 3e38f;       // a position not finite, or past sqrt(far2) from the list's reference: *blown set
                                                     // and the engine given the reference in its place (Nonbonded::checkFlags fails)
@@ -347,7 +348,7 @@ __device__ __forceinline__ void shakeStar(const Cluster& C, const double3* x0, c
 // PH 0: the whole Langevin step. Nose-Hoover's two passes, the chain between them (the plugin's ommChain): 1 - the kick
 // and the velocities' constraints alone, the velocities stored and their kinetic energy summed into keBins (PBINS of
 // them); 2 - the rest of the step from those velocities, scaled by *nhScale where the Langevin step has its friction and noise
-template <int PH>
+template <int PH, bool DBL = false>
 __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
     int u = blockIdx.x * blockDim.x + threadIdx.x;
     double px = 0, py = 0, pz = 0, ke = 0; bool mv = false; float drift = 0.f;
@@ -373,14 +374,18 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
 #pragma unroll
         for (int k = 0; k < 3; k++) C.d2[k] = S.d2[k];
 #pragma unroll
-        for (int a = 0; a < 4; a++) { if (PH == 2) continue; const float4 h = A.fslot[so[a]]; fg[a].x += h.x; fg[a].y += h.y; fg[a].z += h.z; }
+        for (int a = 0; a < 4; a++) { if (PH == 2 || DBL) continue; const float4 h = A.fslot[so[a]]; fg[a].x += h.x; fg[a].y += h.y; fg[a].z += h.z; }
+        double fd[4][3];
+#pragma unroll
+        for (int a = 0; a < 4; a++) { if (PH == 2 || !DBL) continue; const double4 h = A.fslotD[so[a]]; fd[a][0] = (double)fg[a].x + h.x; fd[a][1] = (double)fg[a].y + h.y; fd[a][2] = (double)fg[a].z + h.z; }
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             if (a >= C.na) { w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0); continue; }
             if (PH == 2) continue;
             double3 vv = v0[a];
             vv.x -= cx; vv.y -= cy; vv.z -= cz;
-            vv.x += IC.dt * fg[a].x * w[a]; vv.y += IC.dt * fg[a].y * w[a]; vv.z += IC.dt * fg[a].z * w[a];   // (w 0: no force)
+            if (DBL) { vv.x += IC.dt * fd[a][0] * w[a]; vv.y += IC.dt * fd[a][1] * w[a]; vv.z += IC.dt * fd[a][2] * w[a]; }
+            else { vv.x += IC.dt * fg[a].x * w[a]; vv.y += IC.dt * fg[a].y * w[a]; vv.z += IC.dt * fg[a].z * w[a]; }   // (w 0: no force)
             v0[a] = vv;
         }
         if (PH != 2) {
@@ -429,6 +434,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
             A.x[i] = xp[a]; A.v[i] = vv;
             pf[a] = make_float3((float)xp[a].x, (float)xp[a].y, (float)xp[a].z);
             float4* q4 = A.posq + i; q4->x = pf[a].x; q4->y = pf[a].y; q4->z = pf[a].z;
+            if (DBL) { double4* qd = A.posqD + i; qd->x = xp[a].x; qd->y = xp[a].y; qd->z = xp[a].z; }
             const double m = w[a] != 0 ? 1 / w[a] : 0; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
         }
         if (A.ref) {   // (a pair list's bookkeeping; none in the sorted layout)
@@ -442,6 +448,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
                 if (!(dx * dx + dy * dy + dz * dz < A.far2)) {   // (a blown run: a NaN or a far position indexed past the engine's arrays)
                     if (A.blown) *A.blown = 1;
                     pf[a] = make_float3(r0[a].x, r0[a].y, r0[a].z); float4* q4 = A.posq + ia[a]; q4->x = pf[a].x; q4->y = pf[a].y; q4->z = pf[a].z; dx = dy = dz = 0.f;
+                    if (DBL) { double4* qd = A.posqD + ia[a]; qd->x = pf[a].x; qd->y = pf[a].y; qd->z = pf[a].z; }
                 }
                 if (dx * dx + dy * dy + dz * dz > hsk[a] * hsk[a]) {   // past its half skin: an overflow atom next step (moved[1] the
                     const int k = atomicAdd(A.moved + 1, 1);           // count, from moved[2]), or a relist past EXCAP
@@ -468,6 +475,9 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
 __global__ void stepUnits(StepArgs A) { stepUnitsBody<0>(A); }
 __global__ void stepUnitsKick(StepArgs A) { stepUnitsBody<1>(A); }
 __global__ void stepUnitsRest(StepArgs A) { stepUnitsBody<2>(A); }
+__global__ void stepUnitsD(StepArgs A) { stepUnitsBody<0, true>(A); }
+__global__ void stepUnitsKickD(StepArgs A) { stepUnitsBody<1, true>(A); }
+__global__ void stepUnitsRestD(StepArgs A) { stepUnitsBody<2, true>(A); }
 
 // the largest relative constraint violation, |r^2 - d^2| / d^2, into *err (float bits, atomicMax on non-negatives)
 __global__ void constraintError(int nc, const Cluster* cl, const double3* x, unsigned* err) {

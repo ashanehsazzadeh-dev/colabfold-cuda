@@ -714,6 +714,51 @@ if want('pair'):
     report('pair correction', abs(coef_dev - coef_ref) < 2e-3 * abs(coef_ref) + 0.5, f"the long-range correction's coefficient: {coef_dev:.2f} kJ nm^3/mol on the device, OpenMM's {coef_ref:.2f}")
     report('pair barostat', nlb[0] and worst < 0.25, f"a CustomNonbondedForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
 
+if want('tight'):
+    # an Ewald tolerance float cannot reach (2e-5): the omm force's engine in double inside a mixed-precision context - the
+    # loop takes its forces and gives it its positions in double. Against the step on OpenMM's arrays; the device's
+    # barostat's trial energies; a CustomNonbondedForce's kernel into the engine's double forces
+    def tight(barostat=False, pair=False):
+        s = systems.make(a.system, 0.9, 2e-5, None, None)[0]
+        i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
+        if pair:
+            cn = mm.CustomNonbondedForce('4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)'); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
+            for k in range(s.getNumParticles()): cn.addParticle([0.14 + 0.01 * (k % 4), 1.0 + 0.5 * (k % 3)])
+            cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8)
+            for k in range(nb.getNumExceptions()): p1, p2 = nb.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
+            s.addForce(cn)
+        s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
+        if barostat: s.addForce(BAROSTATS['iso']())
+        return s
+    for kind in ('plain', 'pair'):
+        out = {}; nat = {}
+        for name, native in (('loop', True), ('arrays', False), ('arrays again', False)):
+            c, integ = ctx(tight(pair=kind == 'pair'), friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
+            out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c); del c, integ
+        d, ctl = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again'])
+        report(f'tight {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 2e-6,   # (the bonded terms are single precision in both, each its own kernels: their rounding, as the native case's)
+               f"the engine in double{' with a CustomNonbondedForce' if kind == 'pair' else ''}: omm-md's loop against the step on OpenMM's arrays, 100 steps: {d:.2e} nm (control {ctl:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
+    def scaled_(x, mols, f):
+        y = x.copy()
+        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
+        return y
+    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
+    sr = tight(barostat=True)
+    for f_ in sr.getForces():
+        if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
+    c2, _ = ctx(sr, friction=0)
+    def energy(x, b6):
+        c2.setPeriodicBoxVectors(*b6vec(b6)); c2.setPositions(x); return c2.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    c, integ = ctx(tight(barostat=True), friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]; worst = 0.0
+    for rnd in range(6):
+        integ.step(77 if rnd == 0 else 75)
+        st = omm_openmm.barostat_state(c); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+        old = np.array(st['last_box_old']); trial = np.array(st['last_box_trial']); V, Vn = old[:3].prod(), trial[:3].prod(); f = np.array(st['last_scale'])
+        xo, xn = (scaled_(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled_(x, mols, f))
+        if not st['last_tight']: worst = max(worst, abs(st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V) - (energy(xn, trial) - energy(xo, old))))
+    nlb = omm_openmm.native_loop(c); del c, integ, c2
+    report('tight barostat', nlb[0] and worst < 0.05, f"the engine in double beside the device's barostat: a trial's energy change against the context's own, worst {worst:.4f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
+
 if want('box-keep'):
     # a new box: the first forces after (forces alone - the list as the force left it after the change: rebuilt today;
     # kept, when a kept list is tried again: dev/omm.md, 'NPT: the barostat inside the graphs') against a list rebuilt
