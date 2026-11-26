@@ -1866,3 +1866,6 @@ back with the engine's), the energy into the engine's (the move's dE takes it).
   cu.reorderAtoms is not called - OpenMM's arrays are not the loop's - and is on the steps taken directly.
 - **Speed**: DHFR 635 -> 1155 ns/day, ApoA1 239 -> 377, NPT 1030. The kernel is a second pass over the pairs and is
   plain (each lane loads the group's atoms; a branch a pair): room left.
+- **Computed values** (each a per-particle expression of the particle's parameters and the globals: evaluated on the
+  host once a class of parameters, one more parameter a particle - in the correction's integrals too) and **64
+  interaction groups** (two 64-bit words an atom).

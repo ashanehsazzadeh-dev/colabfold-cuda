@@ -662,14 +662,17 @@ if want('pair'):
             cn.addTabulatedFunction('acoef', mm.Discrete2DFunction(3, 3, [A[i][j] for j in range(3) for i in range(3)])); cn.addTabulatedFunction('bcoef', mm.Discrete2DFunction(3, 3, [B[i][j] for j in range(3) for i in range(3)]))
             for i in range(n_): cn.addParticle([float(i % 3)])
         else:
-            cn = mm.CustomNonbondedForce('k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)'); cn.addGlobalParameter('k', 1.0); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
+            cn = mm.CustomNonbondedForce('k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)' if kind != 'computed' else 'k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=w1*w2'); cn.addGlobalParameter('k', 1.0); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
+            if kind == 'computed': cn.addComputedValue('w', 'sqrt(e)*(1+0.2*k)')
             for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
             cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
         cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind != 'table' else 0.9); cn.setUseLongRangeCorrection(barostat is not False)
         for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
         if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
+        if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
+            for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    for kind in ('lj', 'table', 'groups'):
+    for kind in ('lj', 'table', 'groups', 'computed'):
         out = {}; nat = {}
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
             c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)

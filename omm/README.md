@@ -107,13 +107,13 @@ are the loop's too - a site's force moved to its atoms, the site placed from the
 components past a water or an X-H star run their kernels on the loop's arrays. A force outside the integration's force
 groups is no part of the loop's step. A CustomNonbondedForce beside the omm force (CHARMM's NBFIX, a soft-core alchemical term) is
 a pair kernel of the loop's, compiled from its expression and run over the engine's own list after the engine's pairs -
-per-particle and global parameters, tabulated functions, the switching function, interaction groups, the long-range
-correction in a barostat's move - where it is periodic with a cutoff within the omm force's and its exclusions are the
+per-particle and global parameters, computed values, tabulated functions, the switching function, up to 64
+interaction groups, the long-range correction in a barostat's move - where it is periodic with a cutoff within the omm force's and its exclusions are the
 omm force's exceptions: DHFR with one over every pair 1155 ns/day (635 stepped by OpenMM's own; 1674 without it),
 ApoA1 377 (239), NPT 1030. What stays on OpenMM's arrays: double precision, more than one omm force,
 a SymmetrySite beside a barostat (OpenMM's moves) - and what OpenMM evaluates with the host in every step (a CustomCVForce over other kinds of force,
-OpenMM's NonbondedForce, CustomGBForce, CustomHbondForce or CustomManyParticleForce, a CustomNonbondedForce with
-computed values, another plugin's force) is stepped one
+OpenMM's NonbondedForce, CustomGBForce, CustomHbondForce or CustomManyParticleForce, a CustomNonbondedForce without a
+periodic cutoff, another plugin's force) is stepped one
 step at a time.
 
 `omm_openmm.VerletIntegrator(0.002)` is the same kernel with no thermostat - OpenMM's VerletIntegrator's positions step

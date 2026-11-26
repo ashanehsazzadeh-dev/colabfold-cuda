@@ -987,17 +987,30 @@ private:
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
     int intGroups = -1;   // (the integration's force groups: a force outside them is no part of the step)
     // a CustomNonbondedForce omm-md's loop can take: periodic with a cutoff within the omm force's, its exclusions the omm
-    // force's exceptions (the engine's list leaves those pairs out), no computed values, 32 interaction groups at most
+    // force's exceptions (the engine's list leaves those pairs out), 64 interaction groups at most
     static bool pairNative(const Force& f, const System& system) {
         auto* cn = dynamic_cast<const CustomNonbondedForce*>(&f); if (!cn) return false;
         const OmmNonbondedForce* of = nullptr; int nomm = 0;
         for (int i = 0; i < system.getNumForces(); i++) if (auto* q = dynamic_cast<const OmmNonbondedForce*>(&system.getForce(i))) { of = q; nomm++; }
-        if (nomm != 1 || cn->getNonbondedMethod() != CustomNonbondedForce::CutoffPeriodic || cn->getCutoffDistance() > of->cutoff * (1 + 1e-6) || cn->getNumComputedValues() || cn->getNumInteractionGroups() > 32) return false;
+        if (nomm != 1 || cn->getNonbondedMethod() != CustomNonbondedForce::CutoffPeriodic || cn->getCutoffDistance() > of->cutoff * (1 + 1e-6) || cn->getNumInteractionGroups() > 64) return false;
         if (!of->usesPeriodicBoundaryConditions() || cn->getNumExclusions() != (int)of->ei.size()) return false;
         if (cn->getUseLongRangeCorrection() && cn->getNumInteractionGroups()) for (int i = 0; i < system.getNumForces(); i++) if (dynamic_cast<const MonteCarloBarostat*>(&system.getForce(i)) || dynamic_cast<const MonteCarloAnisotropicBarostat*>(&system.getForce(i)) || dynamic_cast<const MonteCarloMembraneBarostat*>(&system.getForce(i)) || dynamic_cast<const MonteCarloFlexibleBarostat*>(&system.getForce(i))) return false;   // (the correction's pair counts are then the groups': OpenMM's own beside a barostat)
         std::set<std::pair<int, int>> ex; for (size_t k = 0; k < of->ei.size(); k++) ex.insert({std::min(of->ei[k], of->ej[k]), std::max(of->ei[k], of->ej[k])});
         for (int k = 0; k < cn->getNumExclusions(); k++) { int a, b; cn->getExclusionParticles(k, a, b); if (!ex.count({std::min(a, b), std::max(a, b)})) return false; }
         return true;
+    }
+    // a CustomNonbondedForce's computed values for a particle's parameters (each an expression of them and the global
+    // parameters - the same for every particle of those parameters: evaluated once a class, on the host)
+    static std::vector<double> pairComputed(const CustomNonbondedForce& cn, ContextImpl& context, const std::vector<double>& pv, std::map<std::vector<double>, std::vector<double>>& seen) {
+        auto it = seen.find(pv); if (it != seen.end()) return it->second;
+        std::map<std::string, Lepton::CustomFunction*> fns;
+        for (int q = 0; q < cn.getNumTabulatedFunctions(); q++) fns[cn.getTabulatedFunctionName(q)] = createReferenceTabulatedFunction(cn.getTabulatedFunction(q));
+        std::map<std::string, double> vars; std::vector<double> out;
+        for (int k = 0; k < cn.getNumGlobalParameters(); k++) vars[cn.getGlobalParameterName(k)] = context.getParameter(cn.getGlobalParameterName(k));
+        for (int k = 0; k < cn.getNumPerParticleParameters(); k++) vars[cn.getPerParticleParameterName(k)] = pv[k];
+        for (int k = 0; k < cn.getNumComputedValues(); k++) { std::string nm, ex; cn.getComputedValueParameters(k, nm, ex); out.push_back(Lepton::Parser::parse(ex, fns).evaluate(vars)); }
+        for (auto& fq : fns) delete fq.second;
+        seen[pv] = out; return out;
     }
     // a CustomNonbondedForce's long-range correction as OpenMM defines it, the energy times the volume: the particles in
     // classes of equal parameters, a pair of classes its count times the integral of E(r) r^2 past the cutoff (and of
@@ -1005,7 +1018,7 @@ private:
     // u = rc / r (OpenMM's own helper hands back Lepton's compiled expressions, whose layout its build alone knows)
     static double pairLongRange(const CustomNonbondedForce& cn, ContextImpl& context) {
         const int np = cn.getNumParticles(), nper = cn.getNumPerParticleParameters();
-        std::map<std::vector<double>, long long> cls; std::vector<double> pv;
+        std::map<std::vector<double>, long long> cls; std::vector<double> pv; std::map<std::vector<double>, std::vector<double>> seenCV;
         for (int a = 0; a < np; a++) { cn.getParticleParameters(a, pv); cls[pv]++; }
         std::map<std::string, Lepton::CustomFunction*> fns;
         for (int q = 0; q < cn.getNumTabulatedFunctions(); q++) fns[cn.getTabulatedFunctionName(q)] = createReferenceTabulatedFunction(cn.getTabulatedFunction(q));
@@ -1022,6 +1035,8 @@ private:
         double sum = 0;
         for (auto i = cls.begin(); i != cls.end(); ++i) for (auto j = i; j != cls.end(); ++j) {
             for (int k = 0; k < nper; k++) { vars[cn.getPerParticleParameterName(k) + "1"] = i->first[k]; vars[cn.getPerParticleParameterName(k) + "2"] = j->first[k]; }
+            const std::vector<double> ci = pairComputed(cn, context, i->first, seenCV), cj = pairComputed(cn, context, j->first, seenCV);
+            for (int k = 0; k < cn.getNumComputedValues(); k++) { std::string nm, ex_; cn.getComputedValueParameters(k, nm, ex_); vars[nm + "1"] = ci[k]; vars[nm + "2"] = cj[k]; }
             double I = rc * rc * rc * gauss(0, 1, [&](double u_) { return E(rc / u_) / (u_ * u_ * u_ * u_); });
             if (sw) I += gauss(rs, rc, [&](double r) { const double t = (r - rs) / (rc - rs), S = 1 + t * t * t * (-10 + t * (15 - t * 6)); return (1 - S) * E(r) * r * r; });
             sum += (i == j ? i->second * (i->second + 1) / 2 : i->second * j->second) * I;
@@ -1244,7 +1259,7 @@ private:
         struct CVForce { CUfunction fn = nullptr; int n = 0, first = 0; float *glob = nullptr, *g = nullptr; double* e = nullptr; void** tabs = nullptr; };
         std::vector<CVForce> cvs;
         // a CustomNonbondedForce: a pair kernel compiled from its expression over the engine's list, after the engine's own
-        struct PairForce { CUfunction fn = nullptr; float *prm = nullptr, *glob = nullptr; unsigned* grp = nullptr; void** tabs = nullptr; };
+        struct PairForce { CUfunction fn = nullptr; float *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; };
         std::vector<PairForce> pairF; double pairVol = 0;   // (pairVol: their long-range corrections' coefficient - the energy times the volume)
         // (the custom forces' device arrays, in the order a build asks for them: a build that asks the same sizes again
         // writes into them - the graphs' pointers hold, and a changed parameter or table costs no capture)
@@ -1524,12 +1539,13 @@ private:
                   // OpenMM's switching function, its interaction groups (a pair once a group that holds it) - forces into
                   // the engine's slots, the energy into the engine's. A group whose list overflowed its room (the engine
                   // takes its pairs from the columns until the host grows the list): every later slot, by the nearest image
-                  const int nper = cn->getNumPerParticleParameters(), ng = cn->getNumGlobalParameters();
+                  const int nper0 = cn->getNumPerParticleParameters(), ncv = cn->getNumComputedValues(), nper = nper0 + ncv, ng = cn->getNumGlobalParameters();   // (a computed value: one more parameter a particle)
                   Tables TB; tables(cn->getNumTabulatedFunctions(), [&](int q) -> const TabulatedFunction& { return cn->getTabulatedFunction(q); }, [&](int q) { return cn->getTabulatedFunctionName(q); }, TB);
                   const Lepton::ParsedExpression en = Lepton::Parser::parse(cn->getEnergyFunction(), TB.fns).optimize();
                   std::map<std::string, Lepton::ParsedExpression> ex; std::map<std::string, std::string> vars;
                   ex["real ommE = "] = en; ex["real dEdR = "] = en.differentiate("r").optimize(); vars["r"] = "r";
-                  for (int k = 0; k < nper; k++) { vars[cn->getPerParticleParameterName(k) + "1"] = "pi_[" + std::to_string(k) + "]"; vars[cn->getPerParticleParameterName(k) + "2"] = "pj_[" + std::to_string(k) + "]"; }
+                  for (int k = 0; k < nper; k++) { std::string nm, ex_; if (k < nper0) nm = cn->getPerParticleParameterName(k); else cn->getComputedValueParameters(k - nper0, nm, ex_);
+                                                   vars[nm + "1"] = "pi_[" + std::to_string(k) + "]"; vars[nm + "2"] = "pj_[" + std::to_string(k) + "]"; }
                   std::vector<float> hg(ng); for (int k = 0; k < ng; k++) { vars[cn->getGlobalParameterName(k)] = "globals[" + std::to_string(k) + "]"; hg[k] = (float)context.getParameter(cn->getGlobalParameterName(k)); }
                   char num[256]; const double rc = cn->getCutoffDistance(), rs = cn->getSwitchingDistance();
                   snprintf(num, sizeof num, "#define OMM_RC2 %.9ef\n#define OMM_RS %.9ef\n#define OMM_RC %.9ef\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0);
@@ -1540,13 +1556,13 @@ private:
                       "    en_ = ommE;\n    return -dEdR/r;\n}\n"
                       "extern \"C\" __global__ void ommPair(int ngroups, int nslots, const int* __restrict__ list, const unsigned char* __restrict__ lexcl, const int* __restrict__ llen, const int* __restrict__ lcapP,\n"
                       "        const real4* __restrict__ spos, const int* __restrict__ slotAtom, const float* __restrict__ box, const float* __restrict__ prm, const float* __restrict__ globals, void** tabs,\n"
-                      "        const unsigned int* __restrict__ igrp, float* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList) {\n"
+                      "        const unsigned long long* __restrict__ igrp, float* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList) {\n"
                       "    const int g = (blockIdx.x*blockDim.x+threadIdx.x) >> 5, l = threadIdx.x & 31;\n    if (g >= ngroups) return;\n"
                       "    const int lcap = *lcapP; const real ax = box[0], by = box[1], cz = box[2], bx = box[6], cx = box[7], cy = box[8];\n"
                       "    real4 ip[8]; int ia[8]; real fi[8][3]; double e = 0;\n"
                       "    for (int a = 0; a < 8; a++) { ip[a] = spos[g*8+a]; ia[a] = slotAtom[g*8+a]; fi[a][0] = fi[a][1] = fi[a][2] = 0; }\n"
                       "#define OMM_ONE(a, aj, dx, dy, dz) { const real r2 = dx*dx+dy*dy+dz*dz; int m_ = 1;\\\n"
-                      "        if (OMM_GROUPS) { const unsigned int i1 = igrp[2*ia[a]], i2 = igrp[2*ia[a]+1], j1 = igrp[2*aj], j2 = igrp[2*aj+1]; m_ = __popc((i1 & j2) | (i2 & j1)); }\\\n"
+                      "        if (OMM_GROUPS) { const unsigned long long i1 = igrp[2*ia[a]], i2 = igrp[2*ia[a]+1], j1 = igrp[2*aj], j2 = igrp[2*aj+1]; m_ = __popcll((i1 & j2) | (i2 & j1)); }\\\n"
                       "        if (r2 < OMM_RC2 && m_ > 0) { real en_; const real fr = m_*ommPairF(r2, prm+OMM_NPER*ia[a], prm+OMM_NPER*aj, globals, tabs, en_);\\\n"
                       "            e += m_*en_; fi[a][0] += fr*dx; fi[a][1] += fr*dy; fi[a][2] += fr*dz; gx -= fr*dx; gy -= fr*dy; gz -= fr*dz; } }\n"
                       "    if (!govf[g]) {\n        const int len = llen[g];\n        for (int k = l; k < len; k += 32) {\n"
@@ -1569,12 +1585,14 @@ private:
                       "    if (energy) { for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o); if (l == 0) atomicAdd(energy, e); }\n}\n";
                   Native::PairForce P; P.fn = kernelOf(src, "ommPair"); P.tabs = TB.tabs;
                   std::vector<float> hp((size_t)n * std::max(nper, 1), 0.f); std::vector<double> pv;
-                  for (int a = 0; a < n; a++) { cn->getParticleParameters(a, pv); for (int k = 0; k < nper; k++) hp[(size_t)a * nper + k] = (float)pv[k]; }
+                  std::map<std::vector<double>, std::vector<double>> seenCV;
+                  for (int a = 0; a < n; a++) { cn->getParticleParameters(a, pv); for (int k = 0; k < nper0; k++) hp[(size_t)a * nper + k] = (float)pv[k];
+                                                if (ncv) { const std::vector<double> cvv = pairComputed(*cn, context, pv, seenCV); for (int k = 0; k < ncv; k++) hp[(size_t)a * nper + nper0 + k] = (float)cvv[k]; } }
                   P.prm = (float*)upR(hp.data(), hp.size() * 4); P.glob = (float*)upR(hg.data(), hg.size() * 4);
                   if (cn->getNumInteractionGroups()) {
-                      std::vector<unsigned> bits(2 * (size_t)n, 0u); std::set<int> s1, s2;
-                      for (int q = 0; q < cn->getNumInteractionGroups(); q++) { cn->getInteractionGroupParameters(q, s1, s2); for (int a : s1) bits[2 * a] |= 1u << q; for (int a : s2) bits[2 * a + 1] |= 1u << q; }
-                      P.grp = (unsigned*)upR(bits.data(), bits.size() * 4);
+                      std::vector<unsigned long long> bits(2 * (size_t)n, 0ull); std::set<int> s1, s2;
+                      for (int q = 0; q < cn->getNumInteractionGroups(); q++) { cn->getInteractionGroupParameters(q, s1, s2); for (int a : s1) bits[2 * a] |= 1ull << q; for (int a : s2) bits[2 * a + 1] |= 1ull << q; }
+                      P.grp = (unsigned long long*)upR(bits.data(), bits.size() * 8);
                   }
                   if (cn->getUseLongRangeCorrection()) nat.pairVol += pairLongRange(*cn, context);
                   nat.pairF.push_back(P); continue;
@@ -1683,7 +1701,7 @@ private:
             nb.afterPairs = [this, &nb, pcBox, lcapP, da](cudaStream_t s1, bool withEnergy) {
                 for (const Native::PairForce& P : nat.pairF) {
                     int ng = nb.maxGroups, ns = nb.maxSlots; const int *list = nb.list, *llen = nb.llen, *slotAtom = nb.slotAtom, *govf = nb.govf, *exStart = da.exStart, *exList = da.exList, *lc = lcapP;
-                    const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const float4* spos = nb.spos; const float *box = pcBox, *prm = P.prm, *glob = P.glob; void** tabs = P.tabs; const unsigned* grp = P.grp;
+                    const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const float4* spos = nb.spos; const float *box = pcBox, *prm = P.prm, *glob = P.glob; void** tabs = P.tabs; const unsigned long long* grp = P.grp;
                     float4* force = nb.fslot; double* en = withEnergy ? nb.energy : nullptr;
                     void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slotAtom, &box, &prm, &glob, &tabs, &grp, &force, &en, &govf, &exStart, &exList};
                     if (cuLaunchKernel(P.fn, (ng * 32 + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s1, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomNonbondedForce's kernel could not be launched");
