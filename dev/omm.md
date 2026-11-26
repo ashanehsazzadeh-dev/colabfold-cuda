@@ -1804,3 +1804,29 @@ After the custom forces, what the older step still took, each now the loop's (DH
 - **Not the loop's**: double precision (the loop's forces and bonded terms are float), a SymmetrySite, tabulated
   functions in compound and centroid bonds, forces outside the integration's groups, several omm forces or devices;
   and what OpenMM evaluates with the host in every step (CustomCVForce, its own NonbondedForce or cutoff forces).
+
+## CustomCVForce, tabulated functions, and updates without a capture (2026-11-26)
+
+- **Tabulated functions** in compound and centroid bonds and in a CustomCVForce: OpenMM's placeholders for the parser,
+  its coefficients (computeFunctionCoefficients) on the device, a table a pointer in the kernel's `tabs` and a macro by
+  its width for the name the generated code reads. The generated blocks declare their own `index`: a term's parameters
+  are read through `ommI`.
+- **CustomCVForce** whose variables are custom forces of the loop's kinds: a pass of each variable's kernel with forces
+  off (its energy the variable's value), ommCVOuter - one thread, the expression's derivative by each variable, OpenMM's
+  on the host - then each variable's kernel again with its forces scaled (the kernel's `scale`). Beside the device's
+  barostat: the energy at the step and at the trial into the move's (extE), and the forces after the choice from where
+  the atoms then are (ommPosBack puts a rejected trial's positions back first). DHFR 984 -> 1591 ns/day, ApoA1
+  416 -> 560; NPT 814 -> 1419.
+- **A force's update keeps the graphs**: nativeBuild returns whether what a graph holds changed. The custom forces'
+  arrays are asked for in the same order each build and written in place where the sizes are those (extBuf); the bonded
+  terms are built again only where a hash of what the forces hold differs. A bias table updated every 500 steps:
+  1335 -> 1477 ns/day (every 100: 841 -> 1166).
+- **list_tuned again**: true too where a force only the loop can graph meets a context outside the loop (no graph, no
+  timing).
+- **A force outside the integration's force groups** is left out of the loop's step (beside a barostat a
+  CustomExternalForce or CustomCVForce so placed keeps the loop off: a move takes every force's energy).
+- **RMSDForce** (the System's own or a CustomCVForce's variable): ommRmsdSums (positions, positions x the centred
+  reference, |x|^2 - one pass), ommRmsdSolve (one thread: Horn's 4x4 matrix, its largest eigenpair by Jacobi rotations in
+  double, the rotation, the RMSD) and ommRmsdForces. OpenMM's kernel takes the sums to the host for the eigenproblem.
+  The System's own beside a barostat: OpenMM's moves (its energy changes with a move; as a variable it is taken at the
+  trial with the CustomCVForce).

@@ -122,9 +122,9 @@ if want('native'):
     Sn, _ = build(cm=False)
     xa, na = other(Sn, True); xb, _ = other(Sn, False); xc, _ = other(Sn, True)
     report('native no-cm', na[0] and rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7), f'no CMMotionRemover, 100 steps: {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (the loop twice {rms(xa, xc):.2e})')
-    Sc, _ = build(); cb = mm.CustomCentroidBondForce(2, '0.5*k*(distance(g1,g2)-r0)^2'); cb.addPerBondParameter('k'); cb.addPerBondParameter('r0'); cb.addGroup([0, 1]); cb.addGroup([5, 6]); cb.addBond([0, 1], [0.0, 0.1]); Sc.addForce(cb)
+    Sc, _ = build(); Sc.addForce(mm.CustomHbondForce('0*distance(d1,a1)'))
     _, nc_ = other(Sc, True, 60)
-    report('native other-force', not nc_[0] and 'CustomCentroidBondForce' in nc_[1], f'a CustomCentroidBondForce in the System: {nc_[1]}')
+    report('native other-force', not nc_[0] and 'CustomHbondForce' in nc_[1], f'a CustomHbondForce in the System: {nc_[1]}')
     # a CMAPTorsionForce (two maps, 400 terms on the System's own torsions' atoms, energies of ~10 kJ/mol): the loop's
     # kernel against OpenMM's
     Sm, _ = build(); cmap = mm.CMAPTorsionForce(); rng = np.random.default_rng(3)
@@ -512,9 +512,10 @@ if want('custom'):
         for k in range(0, 900, 3): p1, p2, p3, t0, kk = ha.getAngleParameters(k); an.addAngle(p1, p2, p3, [t0.value_in_unit(u.radian) + 0.05])
         t = mm.CustomTorsionForce('kt*(1+cos(2*theta-ph))+kq*min(dt, 2*3.141592653589793-dt)^2; dt=abs(theta-q0)'); t.addGlobalParameter('kt', 8.0); t.addPerTorsionParameter('ph'); t.addPerTorsionParameter('kq'); t.addPerTorsionParameter('q0')
         for k in range(0, 1600, 4): p1, p2, p3, p4 = pt.getTorsionParameters(k)[:4]; t.addTorsion(p1, p2, p3, p4, [0.3 * (k % 7), 20.0, 0.5 * (k % 5) - 1.0])
-        cc = mm.CustomCompoundBondForce(4, 'kd*(distance(p1,p4)-d0)^2 + 40*(angle(p1,p2,p3)-a0)^2 + 6*(1+cos(dihedral(p1,p2,p3,p4)-ph)) + 300*(z1-z3)^2 + 200*(pointdistance(x2,y2,z2,x4,y4,z4)-0.25)^2')
-        cc.addGlobalParameter('kd', 800.0); cc.addPerBondParameter('d0'); cc.addPerBondParameter('a0'); cc.addPerBondParameter('ph')
-        for k in range(2, 1600, 8): p1, p2, p3, p4 = pt.getTorsionParameters(k)[:4]; cc.addBond([p1, p2, p3, p4], [0.3, 1.9, 0.4 * (k % 5)])
+        cc = mm.CustomCompoundBondForce(4, 'kd*(distance(p1,p4)-d0)^2 + 40*(angle(p1,p2,p3)-a0)^2 + 6*(1+cos(dihedral(p1,p2,p3,p4)-ph)) + 300*(z1-z3)^2 + 200*(pointdistance(x2,y2,z2,x4,y4,z4)-0.25)^2 + well(distance(p2,p3)) + 30*pick(sel)*distance(p1,p2)')
+        cc.addTabulatedFunction('well', mm.Continuous1DFunction([400.0 * (0.05 * k - 0.16) ** 2 for k in range(9)], 0.0, 0.4)); cc.addTabulatedFunction('pick', mm.Discrete1DFunction([1.0, -2.0, 0.5]))
+        cc.addGlobalParameter('kd', 800.0); cc.addPerBondParameter('d0'); cc.addPerBondParameter('a0'); cc.addPerBondParameter('ph'); cc.addPerBondParameter('sel')
+        for k in range(2, 1600, 8): p1, p2, p3, p4 = pt.getTorsionParameters(k)[:4]; cc.addBond([p1, p2, p3, p4], [0.3, 1.9, 0.4 * (k % 5), (k // 8) % 3])
         for f in (b, an, t, cc): s.addForce(f)
         return s
     sc = customised(); out = {}; nat = {}
@@ -523,7 +524,7 @@ if want('custom'):
         out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c)[0]; del c, integ
     d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
     report('custom', nat['loop'] and not nat['arrays'] and d < 3 * max(ctl, 3e-4) and eff > 10 * d,
-           f"custom bonds, angles, torsions and compound bonds in omm-md's loop against OpenMM's kernels for them, 300 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
+           f"custom bonds, angles, torsions and compound bonds (tabulated functions in them) in omm-md's loop against OpenMM's kernels for them, 300 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
 
 if want('centroid'):
     # CustomCentroidBondForce in omm-md's loop (the groups' centres, the bonds over them, the forces back by weight)
@@ -549,6 +550,102 @@ if want('centroid'):
     c, integ = ctx(sm); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(300); nl = omm_openmm.native_loop(c)
     v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); integ.step(700); v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
     report('barostat span', not nl[0] and omm_openmm.barostat_state(c) is None and v0 != v1, f"a compound bond across two molecules beside a barostat: {nl[1]}; the box moved by OpenMM's barostat"); del c, integ
+
+if want('cv'):
+    # a CustomCVForce in omm-md's loop: three collective variables (a distance, a distance between two groups' centres, a
+    # torsion), an expression with a tabulated bias over two of them and a global parameter - against OpenMM's own (its
+    # expression on the host, a step at a time); the bias changed after 100 steps of 200 (metadynamics' way); a parameter set
+    HV = [i for i in range(S.getNumParticles()) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
+    pt_ = next(f for f in S.getForces() if isinstance(f, mm.PeriodicTorsionForce))
+    def with_cv():
+        s, _ = build()
+        d = mm.CustomBondForce('r'); d.addBond(HV[10], HV[400], [])
+        cg = mm.CustomCentroidBondForce(2, 'distance(g1,g2)'); cg.addGroup(HV[0:200]); cg.addGroup(HV[600:900]); cg.addBond([0, 1], [])
+        ph = mm.CustomTorsionForce('theta'); ph.addTorsion(*pt_.getTorsionParameters(40)[:4], [])
+        cv = mm.CustomCVForce('k1*(d-1.0)^2 + 800*(c-1.2)^2 + 25*cos(phi) + bias(d, c)'); cv.addGlobalParameter('k1', 600.0)
+        cv.addCollectiveVariable('d', d); cv.addCollectiveVariable('c', cg); cv.addCollectiveVariable('phi', ph)
+        cv.addTabulatedFunction('bias', mm.Continuous2DFunction(8, 6, [3.0 * np.sin(0.9 * i) * np.cos(0.7 * j) for j in range(6) for i in range(8)], 0.0, 5.0, 0.0, 4.0))
+        s.addForce(cv); return s, cv
+    def run(native, change):
+        s, cv = with_cv(); c, integ = ctx(s, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
+        if change == 'bias':
+            cv.getTabulatedFunction(0).setFunctionParameters(8, 6, [900.0 * np.cos(1.3 * i) * np.sin(1.1 * j + 0.4) for j in range(6) for i in range(8)], 0.0, 5.0, 0.0, 4.0); cv.updateParametersInContext(c)
+        if change == 'k1': c.setParameter('k1', 3000.0)
+        integ.step(100); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nl = omm_openmm.native_loop(c); del c, integ; return x, nl
+    xa, na = run(True, None); xb, nb_ = run(False, None); xc, _ = run(False, None)
+    c, integ = ctx(S, friction=0); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(200); xf = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); del c, integ
+    d, ctl, eff = rms(xa, xb), rms(xb, xc), rms(xa, xf)
+    report('cv', na[0] and not nb_[0] and d < 3 * max(ctl, 3e-4) and eff > 10 * d, f"a CustomCVForce in omm-md's loop against OpenMM's own, 200 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e})" + ('' if na[0] else f' - not the loop: {na[1]}'))
+    for ch in ('bias', 'k1'):
+        ya, _ = run(True, ch); yb, _ = run(False, ch)
+        report(f'cv {ch}', rms(ya, yb) < 3 * max(ctl, 3e-4) and rms(ya, xa) > 10 * rms(ya, yb), f"{'the tabulated bias' if ch == 'bias' else 'a global parameter'} changed after 100 steps of 200: {rms(ya, yb):.2e} nm from OpenMM's own ({rms(ya, xa):.2e} from the run without the change)")
+
+if want('cv'):
+    # ...and beside the device's barostat: a trial's energy change against the context's own (the variables at the
+    # trial's positions), and an accepted move's forces - the atoms outside constraints, from rest over 27 tiny steps
+    def with_cv_b(freq=None, cm=True):
+        s, cv = with_cv()
+        s.addForce(BAROSTATS['iso']())
+        for i in reversed(range(s.getNumForces())):
+            f_ = s.getForce(i)
+            if isinstance(f_, mm.CMMotionRemover) and not cm: s.removeForce(i)
+            elif isinstance(f_, mm.MonteCarloBarostat) and freq is not None: f_.setFrequency(freq)
+        return s
+    def scaled_(x, mols, f):
+        y = x.copy()
+        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
+        return y
+    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
+    c2, _ = ctx(with_cv_b(0), friction=0)
+    def energy(x, b6):
+        c2.setPeriodicBoxVectors(*b6vec(b6)); c2.setPositions(x); return c2.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+    c, integ = ctx(with_cv_b(), friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]; worst = 0.0
+    for rnd in range(8):
+        integ.step(77 if rnd == 0 else 75)
+        st = omm_openmm.barostat_state(c); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+        old = np.array(st['last_box_old']); trial = np.array(st['last_box_trial']); V, Vn = old[:3].prod(), trial[:3].prod(); f = np.array(st['last_scale'])
+        xo, xn = (scaled_(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled_(x, mols, f))
+        if not st['last_tight']: worst = max(worst, abs(st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V) - (energy(xn, trial) - energy(xo, old))))
+    ok = omm_openmm.native_loop(c)[0] and worst < 0.25; nlb = omm_openmm.native_loop(c); del c, integ, c2
+    report('cv barostat', ok, f"a CustomCVForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
+    sr = with_cv_b(0, cm=False); c2, _ = ctx(sr, friction=0)
+    def forces(x, b6):
+        c2.setPeriodicBoxVectors(*b6vec(b6)); c2.setPositions(x); return np.array(c2.getState(getForces=True).getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer))
+    cons = set()
+    for k in range(sr.getNumConstraints()): cons.update(sr.getConstraintParameters(k)[:2])
+    free = np.array([i for i in range(sr.getNumParticles()) if i not in cons]); mass = np.array([sr.getParticleMass(i).value_in_unit(u.dalton) for i in range(sr.getNumParticles())])
+    cvat = np.array([i for i in HV[0:200] + HV[600:900] + [HV[10], HV[400]] if i not in cons]); best = None
+    for seed in range(1, 40):
+        sb = with_cv_b(cm=False)
+        for f_ in sb.getForces():
+            if isinstance(f_, mm.MonteCarloBarostat): f_.setRandomNumberSeed(seed)
+        c, integ = ctx(sb, friction=0, dt=1e-7); c.setPositions(ST0.getPositions()); integ.step(27); st = omm_openmm.barostat_state(c)
+        if st['last_accepted'] and st['tried'] == 1:
+            sta = c.getState(getPositions=True, getVelocities=True); x = arr(sta.getPositions(asNumpy=True)); got = arr(sta.getVelocities(asNumpy=True), u.nanometer / u.picosecond) * mass[:, None] / 1e-7
+            Fo, Fn = forces(scaled_(x, mols, 1 / np.array(st['last_scale'])), st['last_box_old']), forces(x, st['last_box_trial'])
+            a_ = min(range(20, 28), key=lambda q: np.abs(got[free] - (q * Fo[free] + (27 - q) * Fn[free])).max()); wantF = a_ * Fo + (27 - a_) * Fn
+            best = (np.abs(got[cvat] - wantF[cvat]).max(), np.abs(got[free] - wantF[free]).max()); del c, integ; break
+        del c, integ
+    report('cv move', best is not None and best[0] <= 1.5 * best[1] + 1.0, "an accepted move: the variables' atoms outside constraints integrate from the forces at the trial - " + (f'summed forces off by {best[0]:.1f} (every such atom: {best[1]:.1f})' if best else 'no accepted first move in 39 seeds'))
+    del c2
+
+if want('rmsd'):
+    # RMSDForce in omm-md's loop (the superposition solved on the device; OpenMM's on the host): as a CustomCVForce's
+    # variable in a stiff restraint to the starting structure, and as a force of the System's own
+    HV = [i for i in range(S.getNumParticles()) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
+    def rmsd_sys(kind):
+        s, _ = build(); r = mm.RMSDForce(POS, HV[0:900:3])
+        if kind == 'cv': cv = mm.CustomCVForce('1e6*rmsd^2'); cv.addCollectiveVariable('rmsd', r); s.addForce(cv)
+        else: s.addForce(r)
+        return s
+    for kind in ('cv', 'own'):
+        out = {}; nat = {}
+        for name, sys_, native in (('loop', rmsd_sys(kind), True), ('arrays', rmsd_sys(kind), False), ('arrays again', rmsd_sys(kind), False), ('free', S, True)):
+            c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(200)
+            out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c); del c, integ
+        d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
+        report(f'rmsd {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 3e-4) and (eff > 10 * d or kind == 'own'),   # (the System's own: a unit force over 300 atoms - its effect is under the forces' rounding; the kernels are the variable's)
+               f"an RMSDForce ({'a CustomCVForce variable' if kind == 'cv' else 'the System own'}) in omm-md's loop against OpenMM's, 200 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
 
 if want('box-keep'):
     # a new box: the first forces after (forces alone - the list as the force left it after the change: rebuilt today;

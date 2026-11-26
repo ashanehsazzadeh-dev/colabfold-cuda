@@ -19,6 +19,8 @@
 namespace OpenMM { class CudaKernelSources { public: static const std::string vectorOps; }; class CommonKernelSources { public: static const std::string pointFunctions; }; }
 #include "openmm/internal/CustomCompoundBondForceImpl.h"
 #include "openmm/CustomCentroidBondForce.h"
+#include "openmm/CustomCVForce.h"
+#include "openmm/RMSDForce.h"
 #include "openmm/internal/CustomCentroidBondForceImpl.h"
 #include "openmm/CustomExternalForce.h"
 #include "openmm/cuda/CudaExpressionUtilities.h"
@@ -816,10 +818,11 @@ __global__ void ommLocalPlace(int ns, const OmmLocalSite* __restrict__ sites, om
 // group, a warp's runs of one group summed in the warp - ommBaroCentresSorted's way), the bonds' expression over the
 // centres as a CustomCompoundBondForce's over atoms (the same kernel, the centres its positions), and each group's
 // force back to its atoms by their weights
-__global__ void ommGroupCentres(int nE, const double3* __restrict__ x, const int* __restrict__ eAtom, const int* __restrict__ eGroup, const double* __restrict__ eW, double* sum) {
+template <typename P>
+__global__ void ommGroupCentres(int nE, const P* __restrict__ x, const int* __restrict__ eAtom, const int* __restrict__ eGroup, const double* __restrict__ eW, double* sum) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x & 31;
     int m = -1; double px = 0, py = 0, pz = 0;
-    if (i < nE) { m = eGroup[i]; const double3 p = x[eAtom[i]]; const double w = eW[i]; px = w * p.x; py = w * p.y; pz = w * p.z; }
+    if (i < nE) { m = eGroup[i]; const P p = x[eAtom[i]]; const double w = eW[i]; px = w * p.x; py = w * p.y; pz = w * p.z; }
     for (int o = 1; o < 32; o <<= 1) {
         const double tx = __shfl_up_sync(0xffffffffu, px, o), ty = __shfl_up_sync(0xffffffffu, py, o), tz = __shfl_up_sync(0xffffffffu, pz, o);
         if (lane >= o) { px += tx; py += ty; pz += tz; }
@@ -839,6 +842,70 @@ __global__ void ommGroupSpread(int nE, const int* __restrict__ eAtom, const int*
     const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nE) return;
     const float4 F = gF[eGroup[i]]; const double w = eW[i]; float* q = &f[eAtom[i]].x;
     atomicAdd(q, (float)(w * F.x)); atomicAdd(q + 1, (float)(w * F.y)); atomicAdd(q + 2, (float)(w * F.z));
+}
+// RMSDForce in omm-md's loop (OpenMM's own solves its rotation on the host): the listed atoms' sums - their positions,
+// positions x reference (the reference centred), |x|^2 - a warp's summed in the warp; then one thread: the centre, Horn's
+// 4x4 matrix from the correlation, its largest eigenvalue and vector by Jacobi rotations (in double), the rotation U of
+// the reference onto the atoms, RMSD = sqrt((sum |x - c|^2 + sum |r|^2 - 2 lambda) / N); then each atom's force
+// -(x - c - U r) / (N RMSD), scaled where it is a CustomCVForce's variable. out: U (9), c (3), 1 / (N RMSD), RMSD
+__global__ void ommRmsdSums(int np, const int* __restrict__ atom, const float* __restrict__ ref, const float4* __restrict__ pos, double* sums) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; double v[13];
+#pragma unroll
+    for (int k = 0; k < 13; k++) v[k] = 0;
+    if (i < np) {
+        const float4 p = pos[atom[i]]; const double x[3] = {p.x, p.y, p.z}, r[3] = {ref[3 * i], ref[3 * i + 1], ref[3 * i + 2]};
+#pragma unroll
+        for (int a = 0; a < 3; a++) { v[a] = x[a]; for (int b = 0; b < 3; b++) v[3 + 3 * a + b] = x[a] * r[b]; }
+        v[12] = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+    }
+#pragma unroll
+    for (int k = 0; k < 13; k++) { for (int o = 16; o; o >>= 1) v[k] += __shfl_xor_sync(0xffffffffu, v[k], o); if ((threadIdx.x & 31) == 0 && v[k] != 0) atomicAdd(sums + k, v[k]); }
+}
+__global__ void ommRmsdSolve(int np, double refNorm, double* sums, double* out, double* eOut) {
+    double c[3], X[3][3]; const double invN = 1.0 / np;
+    for (int a = 0; a < 3; a++) { c[a] = sums[a] * invN; for (int b = 0; b < 3; b++) X[a][b] = sums[3 + 3 * a + b]; }   // (X_ab = sum x_a r_b; the reference centred: the centre's part is zero)
+    const double G = sums[12] - np * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) + refNorm;
+    for (int k = 0; k < 13; k++) sums[k] = 0;
+    // Horn's matrix for the rotation of r onto x: S_ab = sum r_a x_b = X_ba
+    const double Sxx = X[0][0], Sxy = X[1][0], Sxz = X[2][0], Syx = X[0][1], Syy = X[1][1], Syz = X[2][1], Szx = X[0][2], Szy = X[1][2], Szz = X[2][2];
+    double A[4][4] = {{Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx}, {Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz},
+                      {Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy}, {Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz}};
+    double V[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+    for (int sweep = 0; sweep < 60; sweep++) {
+        double off = 0; for (int p = 0; p < 4; p++) for (int q = p + 1; q < 4; q++) off += A[p][q] * A[p][q];
+        double dia = 0; for (int p = 0; p < 4; p++) dia += A[p][p] * A[p][p];
+        if (off <= 1e-30 * dia || off == 0) break;
+        for (int p = 0; p < 4; p++) for (int q = p + 1; q < 4; q++) {
+            if (A[p][q] == 0) continue;
+            const double th = (A[q][q] - A[p][p]) / (2 * A[p][q]), t = (th >= 0 ? 1.0 : -1.0) / (fabs(th) + sqrt(th * th + 1)), cs = 1 / sqrt(t * t + 1), sn = t * cs;
+            for (int k = 0; k < 4; k++) { const double akp = A[k][p], akq = A[k][q]; A[k][p] = cs * akp - sn * akq; A[k][q] = sn * akp + cs * akq; }
+            for (int k = 0; k < 4; k++) { const double apk = A[p][k], aqk = A[q][k]; A[p][k] = cs * apk - sn * aqk; A[q][k] = sn * apk + cs * aqk; }
+            for (int k = 0; k < 4; k++) { const double vkp = V[k][p], vkq = V[k][q]; V[k][p] = cs * vkp - sn * vkq; V[k][q] = sn * vkp + cs * vkq; }
+        }
+    }
+    int m = 0; for (int k = 1; k < 4; k++) if (A[k][k] > A[m][m]) m = k;
+    const double lam = A[m][m], q0 = V[0][m], qx = V[1][m], qy = V[2][m], qz = V[3][m];
+    const double U[9] = {q0 * q0 + qx * qx - qy * qy - qz * qz, 2 * (qx * qy - q0 * qz), 2 * (qx * qz + q0 * qy),
+                         2 * (qy * qx + q0 * qz), q0 * q0 - qx * qx + qy * qy - qz * qz, 2 * (qy * qz - q0 * qx),
+                         2 * (qz * qx - q0 * qy), 2 * (qz * qy + q0 * qx), q0 * q0 - qx * qx - qy * qy + qz * qz};
+    const double msd = (G - 2 * lam) * invN, rmsd = msd > 0 ? sqrt(msd) : 0;
+    for (int k = 0; k < 9; k++) out[k] = U[k];
+    for (int k = 0; k < 3; k++) out[9 + k] = c[k];
+    out[12] = msd < 1e-20 ? 0 : invN / rmsd; out[13] = rmsd;   // (OpenMM: no force where the structures are the same)
+    if (eOut) *eOut += rmsd;
+}
+__global__ void ommRmsdForces(int np, const int* __restrict__ atom, const float* __restrict__ ref, const float4* __restrict__ pos, const double* __restrict__ out, float4* f, const float* scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= np) return;
+    const int a = atom[i]; const float4 p = pos[a]; const double r[3] = {ref[3 * i], ref[3 * i + 1], ref[3 * i + 2]}, x[3] = {p.x, p.y, p.z};
+    const double k = -out[12] * (scale ? (double)*scale : 1.0); float* q = &f[a].x;
+#pragma unroll
+    for (int d = 0; d < 3; d++) atomicAdd(q + d, (float)(k * (x[d] - out[9 + d] - (out[3 * d] * r[0] + out[3 * d + 1] * r[1] + out[3 * d + 2] * r[2]))));
+}
+// a rejected move: the engine's positions (the trial's) from the loop's again - for a CustomCVForce's forces, evaluated after the choice
+__global__ void ommPosBack(int n, const double3* __restrict__ x, float4* posq, const int* accept) {
+    if (*accept) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= n) return;
+    const double3 p = x[i]; float4* q = posq + i; q->x = (float)p.x; q->y = (float)p.y; q->z = (float)p.z;
 }
 // an accepted move: the CustomExternalForces' forces at the trial in place of those before it (f0, f1: a particle's three)
 __global__ void ommExtAccept(int np, const int* __restrict__ atom, const float* __restrict__ f0, const float* __restrict__ f1, float4* f, const int* accept) {
@@ -872,7 +939,7 @@ public:
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
     void retune() { tune = Tune{}; }
-    bool tunePending() const { return graphable && tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
+    bool tunePending() const { return graphable && !(needLoop && !nativeOn()) && tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
     bool nativeInfo(std::string& why) { if (nat.used) return true; if (nativeOn(&why)) why = "no graph run yet"; return false; }
     // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..34]
     bool baroState(double* out) {
@@ -889,6 +956,17 @@ private:
     void oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured, bool move = false, int next = 0);
     void relabel(cudaStream_t st) { ommInternal<<<(n + 255) / 256, 256, 0, st>>>(n, (const int*)cu.getAtomIndexArray().getDevicePointer(), internal); }
     CudaContext& cu; OmmShared* shared = &ommSharedOf(cu); int seenGeneration = -1;   // (the omm forces in this context: OmmForce.cu)
+    int intGroups = -1;   // (the integration's force groups: a force outside them is no part of the step)
+    // a CustomCVForce omm-md's loop can take: every collective variable a custom force the loop compiles
+    static bool cvNative(const Force& f) {
+        auto* cv = dynamic_cast<const CustomCVForce*>(&f); if (!cv) return false;
+        for (int k = 0; k < cv->getNumCollectiveVariables(); k++) {
+            const Force& v = cv->getCollectiveVariable(k);
+            if (!dynamic_cast<const CustomExternalForce*>(&v) && !dynamic_cast<const CustomBondForce*>(&v) && !dynamic_cast<const CustomAngleForce*>(&v) && !dynamic_cast<const CustomTorsionForce*>(&v) &&
+                !dynamic_cast<const CustomCompoundBondForce*>(&v) && !dynamic_cast<const CustomCentroidBondForce*>(&v) && !dynamic_cast<const RMSDForce*>(&v)) return false;
+        }
+        return true;
+    }
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false, nh = false;
     OmmBig big{}; size_t bigShared = 0; std::vector<void*> bigMem; std::function<void(const std::vector<Vec3>&)> bigBuild; OmmGrid grid{}; int gridTail[2] = {0, 0}, gridSteps = 0;   // (the constraint components past a water or a star: ommBigStep)
     void checkBig() { int f = 0, g = 0; if (big.ncomp) CK(cudaMemcpy(&f, big.flag, 4, cudaMemcpyDeviceToHost)); if (grid.NC) CK(cudaMemcpy(&g, grid.flag, 4, cudaMemcpyDeviceToHost)); if (f || g) { int z = 0; if (f) CK(cudaMemcpy(big.flag, &z, 4, cudaMemcpyHostToDevice)); if (g) CK(cudaMemcpy(grid.flag, &z, 4, cudaMemcpyHostToDevice)); throw OpenMMException("OmmLangevinMiddleIntegrator: the constraints did not converge (to the constraint tolerance, in its passes): the time step, or a structure far from its constraints"); } }
@@ -977,7 +1055,7 @@ private:
         auto copy = [&](size_t w, const unsigned* from, unsigned* to, const int* unless) { if (w) ommCopyWords<<<(unsigned)((w + 255) / 256), 256, 0, s1>>>(w, from, to, unless); };
         const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer(); const int G256 = (n + 255) / 256;
         const double* box = (const double*)baroS;
-        const double* extE = loop && nat.extN ? nat.extE : nullptr;
+        const double* extE = loop && (nat.extN || !nat.cvs.empty()) ? nat.extE : nullptr;
         ommBaroPropose<<<1, 1, 0, s1>>>(baroS, nb->energy, extE);
         CK(cudaMemsetAsync(baroCentre, 0, 3 * (size_t)baroNM * 8, s1));
         copy(fw, F, baroF, nullptr); copy(g1, G, baroG, nullptr); if (nb->prm.ljpme) copy(g1, G6, baroG + g1, nullptr);
@@ -985,6 +1063,7 @@ private:
             ommBaroCentresSorted<double3><<<G256, 256, 0, s1>>>(n, nat.x, baroOrder, nat.ident, baroMol, baroCentre);
             ommBaroTrial<double3><<<G256, 256, 0, s1>>>(n, nat.x, nullptr, nat.ident, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos), nullptr, nb->halfSkin);
             for (const Native::ExtForce& E : nat.ext) if (E.arity == 1) extLaunch(E, s1, nb->sysPos, box, box + 3, nullptr, nat.extF + 3 * (nat.extN + E.base), nat.extE + 1);   // (the trial's positions and box)
+            for (const Native::CVForce& C : nat.cvs) cvLaunch(C, s1, nb->sysPos, false, box, box + 3, false, nat.extE + 1);
         } else if (cu.getUseDoublePrecision()) {
             const double4* p = (const double4*)cu.getPosq().getDevicePointer();
             ommBaroCentresSorted<double4><<<G256, 256, 0, s1>>>(n, p, baroOrder, internal, baroMol, baroCentre);
@@ -998,7 +1077,11 @@ private:
         nb->gatherAndClear(nb->sysPos, nullptr, 0, s1);
         nb->forces(true, s1, true, 3);
         ommBaroDecide<<<1, 1, 0, s1>>>(baroS, nb->energy, extE);
-        if (extE) ommExtAccept<<<(nat.extN + 255) / 256, 256, 0, s1>>>(nat.extN, nat.extAtom, nat.extF, nat.extF + 3 * nat.extN, nat.f, &baroS->accept);
+        if (extE && nat.extN) ommExtAccept<<<(nat.extN + 255) / 256, 256, 0, s1>>>(nat.extN, nat.extAtom, nat.extF, nat.extF + 3 * nat.extN, nat.f, &baroS->accept);
+        if (loop && !nat.cvs.empty()) {   // (a CustomCVForce's forces where the atoms now are, in the box the choice left)
+            ommPosBack<<<G256, 256, 0, s1>>>(n, nat.x, const_cast<float4*>(nb->sysPos), &baroS->accept);
+            for (const Native::CVForce& C : nat.cvs) cvLaunch(C, s1, nb->sysPos, false, box, box + 3, true, nullptr);
+        }
         nb->boxConstsFrom(box, s1);
         copy(fw, baroF, const_cast<unsigned*>(F), &baroS->accept); copy(g1, baroG, const_cast<unsigned*>(G), &baroS->accept); if (nb->prm.ljpme) copy(g1, baroG + g1, const_cast<unsigned*>(G6), &baroS->accept);
         CK(cudaGetLastError());
@@ -1083,10 +1166,20 @@ private:
         // box, keeps each particle's force and the energy: before (extF, extE[0]) and at the trial (extF + 3 extN, extE[1])
         // (the same for a CustomBondForce, CustomAngleForce and CustomTorsionForce - arity 2 to 4: forces alone, inside a molecule)
         struct ExtForce { CUfunction fn = nullptr; int np = 0, base = 0, arity = 1; int* atom = nullptr; float *prm = nullptr, *glob = nullptr;
-                          int nE = 0, ng = 0; int *eAtom = nullptr, *eGroup = nullptr; double *eW = nullptr, *gSum = nullptr; float4 *gPos = nullptr, *gF = nullptr; };   // (nE..: a CustomCentroidBondForce's groups)
+                          int nE = 0, ng = 0; int *eAtom = nullptr, *eGroup = nullptr; double *eW = nullptr, *gSum = nullptr; float4 *gPos = nullptr, *gF = nullptr;   // (nE..: a CustomCentroidBondForce's groups)
+                          void** tabs = nullptr; int cv = -1; bool rmsd = false; double refNorm = 0; };   // (rmsd: an RMSDForce - prm its centred reference, gSum its sums, eW its solve's output)   // (tabs: its tabulated functions' coefficients; cv: a collective variable of that CustomCVForce)
+        struct CVForce { CUfunction fn = nullptr; int n = 0, first = 0; float *glob = nullptr, *g = nullptr; double* e = nullptr; void** tabs = nullptr; };
+        std::vector<CVForce> cvs;
+        // (the custom forces' device arrays, in the order a build asks for them: a build that asks the same sizes again
+        // writes into them - the graphs' pointers hold, and a changed parameter or table costs no capture)
+        std::vector<std::pair<void*, size_t>> extBuf; unsigned long long termHash = 0; bool termsBuilt = false;
+        static bool same(const ExtForce& a, const ExtForce& b) { return a.fn == b.fn && a.np == b.np && a.base == b.base && a.arity == b.arity && a.atom == b.atom && a.prm == b.prm && a.glob == b.glob && a.nE == b.nE && a.ng == b.ng &&
+                                                                 a.eAtom == b.eAtom && a.eGroup == b.eGroup && a.eW == b.eW && a.gSum == b.gSum && a.gPos == b.gPos && a.gF == b.gF && a.tabs == b.tabs && a.cv == b.cv && a.rmsd == b.rmsd && a.refNorm == b.refNorm; }
+        static bool same(const CVForce& a, const CVForce& b) { return a.fn == b.fn && a.n == b.n && a.first == b.first && a.glob == b.glob && a.g == b.g && a.e == b.e && a.tabs == b.tabs; }
         std::vector<ExtForce> ext; std::map<std::string, CUfunction> extKernels; int extN = 0; int* extAtom = nullptr; float* extF = nullptr; double* extE = nullptr;
-        void releaseExt() { for (ExtForce& E : ext) for (void* q : {(void*)E.atom, (void*)E.prm, (void*)E.glob, (void*)E.eAtom, (void*)E.eGroup, (void*)E.eW, (void*)E.gSum, (void*)E.gPos, (void*)E.gF}) if (q) cudaFree(q); ext.clear(); for (void* p : {(void*)extAtom, (void*)extF, (void*)extE}) if (p) cudaFree(p); extAtom = nullptr; extF = nullptr; extE = nullptr; extN = 0; }
-        void releaseTerms() { releaseExt(); for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs, (void*)dCmap, (void*)dCmapMap, (void*)dCmapCoeff, (void*)dRB}) if (p) cudaFree(p); dRB = nullptr; nRB = 0; dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; dCmap = nullptr; dCmapMap = nullptr; dCmapCoeff = nullptr; nCmap = 0; ts.release(); }
+        void releaseExt() { ext.clear(); cvs.clear(); for (auto& b : extBuf) cudaFree(b.first); extBuf.clear(); extAtom = nullptr; extF = nullptr; extE = nullptr; extN = 0; }
+        void releaseBuiltin() { for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs, (void*)dCmap, (void*)dCmapMap, (void*)dCmapCoeff, (void*)dRB}) if (p) cudaFree(p); dRB = nullptr; nRB = 0; dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; dCmap = nullptr; dCmapMap = nullptr; dCmapCoeff = nullptr; nCmap = 0; ts.release(); termsBuilt = false; }
+        void releaseTerms() { releaseExt(); releaseBuiltin(); }
         void release() { releaseTerms(); for (void* p : {(void*)dSites, (void*)dLocal, (void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
     } nat;
     int seenParam = -1;
@@ -1109,19 +1202,50 @@ private:
         if (barostat && !baroOn()) { if (why) *why = "a barostat whose moves are OpenMM's own"; return false; }
         return true;
     }
-    void extLaunch(const Native::ExtForce& E, cudaStream_t s, const float4* pos, const double* boxD, const double* boxO, float4* f, float* keep, double* e) {
+    // a CustomCVForce on stream s: the variables' values (each one's energy, forces off; a centroid's centres from the
+    // loop's x or from pos), the expression's derivative by each (and its energy into eOut), then - forces - each
+    // variable's forces again, scaled by it, into the loop's
+    void cvLaunch(const Native::CVForce& C, cudaStream_t s, const float4* pos, bool centresFromX, const double* boxD, const double* boxO, bool forces, double* eOut) {
+        CK(cudaMemsetAsync(C.e, 0, C.n * 8, s));
+        for (int k = 0; k < C.n; k++) {
+            const Native::ExtForce& E = nat.ext[C.first + k]; if (!E.fn && !E.rmsd) continue;
+            if (E.nE) {
+                if (centresFromX) ommGroupCentres<double3><<<(E.nE + 255) / 256, 256, 0, s>>>(E.nE, nat.x, E.eAtom, E.eGroup, E.eW, E.gSum);
+                else ommGroupCentres<float4><<<(E.nE + 255) / 256, 256, 0, s>>>(E.nE, pos, E.eAtom, E.eGroup, E.eW, E.gSum);
+                ommGroupPos<<<(E.ng + 127) / 128, 128, 0, s>>>(E.ng, E.gSum, E.gPos, E.gF);
+            }
+            if (E.rmsd) { rmsdValue(E, s, pos, C.e + k); continue; }
+            extLaunch(E, s, E.nE ? E.gPos : pos, boxD, boxO, nullptr, nullptr, C.e + k);
+        }
+        { const double* e = C.e; const float* gl = C.glob; float* g = C.g; void** tabs = C.tabs; void* args[] = {&e, &gl, &g, &tabs, &eOut};
+          if (cuLaunchKernel(C.fn, 1, 1, 1, 1, 1, 1, 0, (CUstream)s, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomCVForce's kernel could not be launched"); }
+        if (!forces) return;
+        for (int k = 0; k < C.n; k++) {
+            const Native::ExtForce& E = nat.ext[C.first + k]; if (!E.fn && !E.rmsd) continue;
+            if (E.rmsd) { ommRmsdForces<<<(E.np + 127) / 128, 128, 0, s>>>(E.np, E.atom, E.prm, pos, E.eW, nat.f, C.g + k); continue; }
+            if (E.nE) { extLaunch(E, s, E.gPos, boxD, boxO, E.gF, nullptr, nullptr, C.g + k); ommGroupSpread<<<(E.nE + 255) / 256, 256, 0, s>>>(E.nE, E.eAtom, E.eGroup, E.eW, E.gF, nat.f); }
+            else extLaunch(E, s, pos, boxD, boxO, nat.f, nullptr, nullptr, C.g + k);
+        }
+    }
+    void rmsdValue(const Native::ExtForce& E, cudaStream_t s, const float4* pos, double* eOut) {
+        ommRmsdSums<<<(E.np + 127) / 128, 128, 0, s>>>(E.np, E.atom, E.prm, pos, E.gSum);
+        ommRmsdSolve<<<1, 1, 0, s>>>(E.np, E.refNorm, E.gSum, E.eW, eOut);
+    }
+    void extLaunch(const Native::ExtForce& E, cudaStream_t s, const float4* pos, const double* boxD, const double* boxO, float4* f, float* keep, double* e, const float* scale = nullptr) {
         int np = E.np; const int* atom = E.atom; const float *prm = E.prm, *glob = E.glob;
-        void* args[] = {&np, &atom, &prm, &glob, &pos, &boxD, &boxO, &f, &keep, &e};
+        void** tabs = E.tabs; void* args[] = {&np, &atom, &prm, &glob, &pos, &boxD, &boxO, &f, &keep, &e, &scale, &tabs};
         if (cuLaunchKernel(E.fn, (np + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomExternalForce's kernel could not be launched");
     }
     // the System's bonded forces as omm's terms (their parameters as the forces hold them now)
-    void nativeBuild(ContextImpl& context, cudaStream_t gs) {
+    // (true: the device's arrays or kernels are not those a captured graph holds)
+    bool nativeBuild(ContextImpl& context, cudaStream_t gs) {
         const System& system = context.getSystem();
-        CK(cudaStreamSynchronize(gs)); nat.releaseTerms();
+        CK(cudaStreamSynchronize(gs)); bool changed = false;
         std::vector<omm::BondTerm> hb; std::vector<omm::AngleTerm> ha; std::vector<omm::TorsionTerm> ht; std::vector<omm::ExceptionTerm> hx; std::vector<int2> pr;
         std::vector<omm::CmapTerm> hc; std::vector<omm::CmapMap> hm; std::vector<float> hcf; std::vector<omm::RBTerm> hr;
         for (int i = 0; i < system.getNumForces(); i++) {
             const Force& f = system.getForce(i); const bool plain = !f.usesPeriodicBoundaryConditions();
+            if (!((intGroups >> f.getForceGroup()) & 1)) continue;
             if (auto* b = dynamic_cast<const HarmonicBondForce*>(&f))
                 for (int k = 0; k < b->getNumBonds(); k++) { int p, q; double r0, kk; b->getBondParameters(k, p, q, r0, kk); hb.push_back({p, q, (float)r0, (float)kk}); if (plain) pr.push_back(make_int2(p, q)); }
             else if (auto* a = dynamic_cast<const HarmonicAngleForce*>(&f))
@@ -1147,16 +1271,48 @@ private:
             }
         }
         auto up = [](const void* h, size_t bytes) { void* d; CK(cudaMalloc(&d, std::max<size_t>(bytes, 8))); if (bytes) CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); return d; };
-        nat.dB = (omm::BondTerm*)up(hb.data(), hb.size() * sizeof(omm::BondTerm)); nat.dA = (omm::AngleTerm*)up(ha.data(), ha.size() * sizeof(omm::AngleTerm));
-        nat.dT = (omm::TorsionTerm*)up(ht.data(), ht.size() * sizeof(omm::TorsionTerm));
-        nat.dCmap = (omm::CmapTerm*)up(hc.data(), hc.size() * sizeof(omm::CmapTerm)); nat.dCmapMap = (omm::CmapMap*)up(hm.data(), hm.size() * sizeof(omm::CmapMap)); nat.dCmapCoeff = (float*)up(hcf.data(), hcf.size() * 4); nat.nCmap = (int)hc.size();
-        nat.dRB = (omm::RBTerm*)up(hr.data(), hr.size() * sizeof(omm::RBTerm)); nat.nRB = (int)hr.size();
         // the custom forces: a kernel an expression (with its parameters' names, the kind, whether periodic), the terms'
         // atoms and parameters as the forces hold them now. A bond's, an angle's and a torsion's geometry and forces
         // are OpenMM's own kernels' (bondForce.cc, angleForce.cc, torsionForce.cc), periodic or not as the force says.
-        { std::vector<int> extAtoms;
-          for (int i = 0; i < system.getNumForces(); i++) {
-              const Force& f = system.getForce(i);
+        { std::vector<int> extAtoms; const std::vector<Native::ExtForce> oldExt = nat.ext; const std::vector<Native::CVForce> oldCvs = nat.cvs; nat.ext.clear(); nat.cvs.clear(); size_t slot = 0;
+          auto upR = [&](const void* h, size_t bytes) -> void* {
+              const size_t b = std::max<size_t>(bytes, 8); void* d;
+              if (slot < nat.extBuf.size() && nat.extBuf[slot].second == b) d = nat.extBuf[slot].first;
+              else { changed = true; CK(cudaMalloc(&d, b)); if (slot < nat.extBuf.size()) { cudaFree(nat.extBuf[slot].first); nat.extBuf[slot] = {d, b}; } else nat.extBuf.push_back({d, b}); }
+              slot++; if (bytes && h) CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); return d;
+          };
+          // a compiled source's kernel (by the source itself: a tabulated function's shape is in it, its values are not)
+          auto kernelOf = [&](const std::string& src, const char* name) {
+              auto it = nat.extKernels.find(src);
+              if (it == nat.extKernels.end()) { CUmodule mod = cu.createModule(src); it = nat.extKernels.emplace(src, cu.getKernel(mod, name)).first; }
+              return it->second;
+          };
+          // tabulated functions: OpenMM's placeholders for the parser, its coefficients on the device (a table a
+          // pointer in tabs), and the names its generated code reads them by - macros over tabs, typed by the width
+          struct Tables { std::map<std::string, Lepton::CustomFunction*> fns; std::vector<const TabulatedFunction*> tfs; std::vector<std::pair<std::string, std::string>> names; std::string defs; void** tabs = nullptr; };
+          auto tables = [&](int count, const std::function<const TabulatedFunction&(int)>& get, const std::function<std::string(int)>& name, Tables& T) {
+              std::vector<void*> ptrs;
+              for (int q = 0; q < count; q++) {
+                  const TabulatedFunction& tf = get(q); int width; const std::vector<float> cf = cu.getExpressionUtilities().computeFunctionCoefficients(tf, width);
+                  if (width != 1 && width != 2 && width != 4) throw OpenMMException("OmmLangevinMiddleIntegrator: a tabulated function of a width not 1, 2 or 4");
+                  T.fns[name(q)] = cu.getExpressionUtilities().getFunctionPlaceholder(tf); T.tfs.push_back(&tf); T.names.push_back({name(q), "ommTab" + std::to_string(q)});
+                  T.defs += "#define ommTab" + std::to_string(q) + " ((const float" + (width == 1 ? std::string("") : std::to_string(width)) + "*) tabs[" + std::to_string(q) + "])\n";
+                  ptrs.push_back(upR(cf.data(), cf.size() * 4));
+              }
+              if (count) T.tabs = (void**)upR(ptrs.data(), ptrs.size() * sizeof(void*));
+          };
+          // one force's kernel and arrays (inner: a CustomCVForce's collective variable - no part in a barostat's move)
+          auto make = [&](const Force& f, Native::ExtForce& E, bool inner) -> bool {
+              if (auto* rf = dynamic_cast<const RMSDForce*>(&f)) {   // (the listed atoms - every one where none is listed; the reference centred on them, OpenMM's way)
+                  std::vector<int> at = rf->getParticles(); if (at.empty()) for (int a = 0; a < n; a++) at.push_back(a);
+                  const std::vector<Vec3>& rp = rf->getReferencePositions(); Vec3 mean; for (int a : at) mean += rp[a]; mean /= (double)at.size();
+                  std::vector<float> hr3(3 * at.size()); double norm = 0;
+                  for (size_t k = 0; k < at.size(); k++) { const Vec3 q = rp[at[k]] - mean; for (int d = 0; d < 3; d++) { hr3[3 * k + d] = (float)q[d]; norm += (double)hr3[3 * k + d] * hr3[3 * k + d]; } }
+                  E = Native::ExtForce{}; E.rmsd = true; E.np = (int)at.size(); E.arity = 2; E.refNorm = norm;
+                  E.atom = (int*)upR(at.data(), at.size() * 4); E.prm = (float*)upR(hr3.data(), hr3.size() * 4);
+                  E.gSum = (double*)upR(nullptr, 13 * 8); CK(cudaMemset(E.gSum, 0, 13 * 8)); E.eW = (double*)upR(nullptr, 16 * 8);
+                  return true;
+              }
               int arity = 0, kind = 0, np = 0, nper = 0, ng = 0; const CustomCompoundBondForce* compound = nullptr; const CustomCentroidBondForce* centroid = nullptr; std::string expr; std::vector<std::string> pn, gn; std::vector<int> atoms; std::vector<float> hp; std::vector<double> pv;
               auto take = [&](std::initializer_list<int> at) { for (int a : at) atoms.push_back(a); for (int j = 0; j < nper; j++) hp.push_back((float)pv[j]); };
               if (auto* ce = dynamic_cast<const CustomExternalForce*>(&f)) {
@@ -1188,13 +1344,13 @@ private:
                   std::vector<int> gs_; for (int k = 0; k < np; k++) { cg->getBondParameters(k, gs_, pv); for (int a : gs_) atoms.push_back(a); for (int j = 0; j < nper; j++) hp.push_back((float)pv[j]); }
               }
               if (!kind) kind = arity;
-              if (!arity || !np) continue;
+              if (!arity || !np) return false;
               const bool periodic = kind > 1 && f.usesPeriodicBoundaryConditions();
-              std::string key = std::to_string(kind) + (centroid ? "g" : ".") + std::to_string(arity) + (periodic ? "p|" : "|") + expr;
-              for (const std::string& q : pn) key += "|" + q; key += "|"; for (const std::string& q : gn) key += "|" + q;
-              auto it = nat.extKernels.find(key);
-              if (it == nat.extKernels.end()) {
-                  std::map<std::string, Lepton::CustomFunction*> fns; if (kind == 1) fns["periodicdistance"] = cu.getExpressionUtilities().getPeriodicDistancePlaceholder();
+              CUfunction fn = nullptr; Tables TB;
+              if (compound) tables(compound->getNumTabulatedFunctions(), [&](int q) -> const TabulatedFunction& { return compound->getTabulatedFunction(q); }, [&](int q) { return compound->getTabulatedFunctionName(q); }, TB);
+              if (centroid) tables(centroid->getNumTabulatedFunctions(), [&](int q) -> const TabulatedFunction& { return centroid->getTabulatedFunction(q); }, [&](int q) { return centroid->getTabulatedFunctionName(q); }, TB);
+              {
+                  std::map<std::string, Lepton::CustomFunction*> fns = TB.fns; if (kind == 1) fns["periodicdistance"] = cu.getExpressionUtilities().getPeriodicDistancePlaceholder();
                   const Lepton::ParsedExpression en = centroid ? CustomCentroidBondForceImpl::prepareExpression(*centroid, fns).optimize() : compound ? CustomCompoundBondForceImpl::prepareExpression(*compound, fns).optimize() : Lepton::Parser::parse(expr, fns).optimize();
                   std::string geo, app;
                   std::map<std::string, Lepton::ParsedExpression> ex; std::map<std::string, std::string> vars;
@@ -1208,7 +1364,7 @@ private:
                   else if (kind == 1) { ex["real dEdX = "] = en.differentiate("x").optimize(); ex["real dEdY = "] = en.differentiate("y").optimize(); ex["real dEdZ = "] = en.differentiate("z").optimize(); vars["x"] = "pos1.x"; vars["y"] = "pos1.y"; vars["z"] = "pos1.z"; }
                   else if (kind == 2) { ex["real dEdR = "] = en.differentiate("r").optimize(); vars["r"] = "r"; }
                   else { ex["real dEdAngle = "] = en.differentiate("theta").optimize(); vars["theta"] = "theta"; }
-                  for (int k = 0; k < nper; k++) vars[pn[k]] = "prm[" + std::to_string(nper) + "*index+" + std::to_string(k) + "]";
+                  for (int k = 0; k < nper; k++) vars[pn[k]] = "prm[" + std::to_string(nper) + "*ommI+" + std::to_string(k) + "]";
                   for (int k = 0; k < ng; k++) vars[gn[k]] = "globals[" + std::to_string(k) + "]";
                   const std::string pbc = periodic ? "APPLY_PERIODIC_TO_DELTA" : "OMM_NO_PBC";
                   static const char* geometry[5] = {"", "    const int a1 = atom[index];\n    const real4 pos1 = posq[a1];\n",
@@ -1230,50 +1386,84 @@ private:
                       "    if (cosangle > 0.99f || cosangle < -0.99f) {\n        real3 cross_prod = oX(cp0, cp1);\n        real scale = oD(cp0, cp0)*oD(cp1, cp1);\n"
                       "        theta = ASIN(SQRT(oD(cross_prod, cross_prod)/scale));\n        if (cosangle < 0)\n            theta = (real) 3.14159265358979323846-theta;\n    }\n    else\n        theta = ACOS(cosangle);\n"
                       "    theta = (oD(v0, cp1) >= 0 ? theta : -theta);\n"};
-                  static const char* apply[5] = {"", "    real3 force1 = make_real3(-dEdX, -dEdY, -dEdZ);\n    if (keep) { keep[3*index] = force1.x; keep[3*index+1] = force1.y; keep[3*index+2] = force1.z; }\n    if (f) OMM_ADD(a1, force1)\n",
+                  static const char* apply[5] = {"", "    real3 force1 = make_real3(-dEdX, -dEdY, -dEdZ);\n    if (keep) { keep[3*index] = force1.x; keep[3*index+1] = force1.y; keep[3*index+2] = force1.z; }\n    OMM_ADD(a1, force1)\n",
                       "    dEdR = (r > 0) ? (dEdR / r) : 0;\n    real3 force1 = oS(delta, dEdR);\n    OMM_ADD(a1, force1)\n    OMM_SUB(a2, force1)\n",
                       "    real3 force1 = oS(oX(v0, cp), dEdAngle/(r21*rp));\n    real3 force3 = oS(oX(cp, v1), dEdAngle/(r23*rp));\n    OMM_ADD(a1, force1)\n    OMM_SUB(a2, oA(force1, force3))\n    OMM_ADD(a3, force3)\n",
                       "    real normCross1 = oD(cp0, cp0);\n    real normSqrBC = oD(v1, v1);\n    real normBC = SQRT(normSqrBC);\n    real normCross2 = oD(cp1, cp1);\n    real dp = RECIP(normSqrBC);\n"
                       "    real4 ff = make_real4((-dEdAngle*normBC)/normCross1, oD(v0, v1)*dp, oD(v2, v1)*dp, (dEdAngle*normBC)/normCross2);\n"
                       "    real3 force1 = oS(cp0, ff.x);\n    real3 force4 = oS(cp1, ff.w);\n    real3 sv = oA(oS(force1, ff.y), oS(force4, -ff.z));\n"
                       "    OMM_ADD(a1, force1)\n    OMM_ADD(a2, oA(sv, oS(force1, -1)))\n    OMM_SUB(a3, oA(sv, force4))\n    OMM_ADD(a4, force4)\n"};
-                  const std::string src = "#ifndef M_PI\n#define M_PI 3.14159265358979323846\n#endif\n" + CudaKernelSources::vectorOps + CommonKernelSources::pointFunctions + std::string(
+                  const std::string src = "#ifndef M_PI\n#define M_PI 3.14159265358979323846\n#endif\n" + CudaKernelSources::vectorOps + CommonKernelSources::pointFunctions + TB.defs + std::string(
                       "#define OMM_NO_PBC(d)\n#define OMM_PBC(d) ") + pbc + "(d)\n"
-                      "#define OMM_ADD(a_, v_) { const real3 w_ = v_; atomicAdd(&f[4*(a_)], (float) w_.x); atomicAdd(&f[4*(a_)+1], (float) w_.y); atomicAdd(&f[4*(a_)+2], (float) w_.z); }\n"
-                      "#define OMM_SUB(a_, v_) { const real3 w_ = v_; atomicAdd(&f[4*(a_)], (float) -w_.x); atomicAdd(&f[4*(a_)+1], (float) -w_.y); atomicAdd(&f[4*(a_)+2], (float) -w_.z); }\n"
+                      "#define OMM_ADD(a_, v_) if (f) { const real3 w_ = v_; atomicAdd(&f[4*(a_)], (float) (sc_*w_.x)); atomicAdd(&f[4*(a_)+1], (float) (sc_*w_.y)); atomicAdd(&f[4*(a_)+2], (float) (sc_*w_.z)); }\n"
+                      "#define OMM_SUB(a_, v_) if (f) { const real3 w_ = v_; atomicAdd(&f[4*(a_)], (float) (-sc_*w_.x)); atomicAdd(&f[4*(a_)+1], (float) (-sc_*w_.y)); atomicAdd(&f[4*(a_)+2], (float) (-sc_*w_.z)); }\n"
                       "__device__ real3 oX(real3 a, real3 b) { return make_real3(a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x); }\n"
                       "__device__ real oD(real3 a, real3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }\n"
                       "__device__ real3 oS(real3 a, real b) { return make_real3(a.x*b, a.y*b, a.z*b); }\n"
                       "__device__ real3 oA(real3 a, real3 b) { return make_real3(a.x+b.x, a.y+b.y, a.z+b.z); }\n"
                       "extern \"C\" __global__ void ommCustom(int np, const int* __restrict__ atom, const float* __restrict__ prm, const float* __restrict__ globals,\n"
-                      "        const real4* __restrict__ posq, const double* __restrict__ boxD, const double* __restrict__ boxO, float* f, float* __restrict__ keep, double* eOut) {\n"
-                      "    const int index = blockIdx.x*blockDim.x+threadIdx.x;\n    if (index >= np) return;\n"
+                      "        const real4* __restrict__ posq, const double* __restrict__ boxD, const double* __restrict__ boxO, float* f, float* __restrict__ keep, double* eOut, const float* scale, void** tabs) {\n"
+                      "    const int index = blockIdx.x*blockDim.x+threadIdx.x;\n    if (index >= np) return;\n    const int ommI = index;\n    const real sc_ = scale ? *scale : 1;\n"
                       "    const real4 periodicBoxSize = make_real4((real) boxD[0], (real) boxD[1], (real) boxD[2], 0);\n"
                       "    const real4 invPeriodicBoxSize = make_real4((real) (1/boxD[0]), (real) (1/boxD[1]), (real) (1/boxD[2]), 0);\n"
                       "    const real4 periodicBoxVecX = make_real4(periodicBoxSize.x, 0, 0, 0);\n"
                       "    const real4 periodicBoxVecY = make_real4((real) boxO[0], periodicBoxSize.y, 0, 0);\n"
                       "    const real4 periodicBoxVecZ = make_real4((real) boxO[1], (real) boxO[2], periodicBoxSize.z, 0);\n" + (kind == 5 ? geo : std::string(geometry[kind])) + "    mixed energy = 0;\n" +
-                      cu.getExpressionUtilities().createExpressions(ex, vars, std::vector<const TabulatedFunction*>(), std::vector<std::pair<std::string, std::string>>(), "temp", "real", periodic) +
+                      cu.getExpressionUtilities().createExpressions(ex, vars, TB.tfs, TB.names, "temp", "real", periodic) +
                       (kind == 5 ? app : std::string(apply[kind])) + "    if (eOut) atomicAdd(eOut, (double) energy);\n}\n";
-                  CUmodule mod = cu.createModule(src);
-                  it = nat.extKernels.emplace(key, cu.getKernel(mod, "ommCustom")).first;
+                  fn = kernelOf(src, "ommCustom");
               }
-              Native::ExtForce E; E.fn = it->second; E.np = np; E.arity = kind == 1 ? 1 : 2; E.base = (int)extAtoms.size();   // (arity: 1 a CustomExternalForce - the barostat's; else a bonded one)
+              E = Native::ExtForce{}; E.fn = fn; E.tabs = TB.tabs; E.np = np; E.arity = kind == 1 && !inner ? 1 : 2; E.base = (int)extAtoms.size();   // (arity: 1 a CustomExternalForce - the barostat's; else a bonded one)
               std::vector<float> hg(ng); for (int k = 0; k < ng; k++) hg[k] = (float)context.getParameter(gn[k]);
-              E.atom = (int*)up(atoms.data(), atoms.size() * 4); E.prm = (float*)up(hp.data(), hp.size() * 4); E.glob = (float*)up(hg.data(), hg.size() * 4);
-              if (kind == 1) extAtoms.insert(extAtoms.end(), atoms.begin(), atoms.end());
+              E.atom = (int*)upR(atoms.data(), atoms.size() * 4); E.prm = (float*)upR(hp.data(), hp.size() * 4); E.glob = (float*)upR(hg.data(), hg.size() * 4);
+              if (kind == 1 && !inner) extAtoms.insert(extAtoms.end(), atoms.begin(), atoms.end());
               if (centroid) {   // (the groups: each atom's normalised weight, OpenMM's)
                   std::vector<std::vector<double>> wts; CustomCentroidBondForceImpl::computeNormalizedWeights(*centroid, system, wts);
                   std::vector<int> ea, eg; std::vector<double> ew; std::vector<int> ps; std::vector<double> ws;
                   for (int g = 0; g < centroid->getNumGroups(); g++) { centroid->getGroupParameters(g, ps, ws); for (size_t k = 0; k < ps.size(); k++) { ea.push_back(ps[k]); eg.push_back(g); ew.push_back(wts[g][k]); } }
                   E.nE = (int)ea.size(); E.ng = centroid->getNumGroups();
-                  E.eAtom = (int*)up(ea.data(), ea.size() * 4); E.eGroup = (int*)up(eg.data(), eg.size() * 4); E.eW = (double*)up(ew.data(), ew.size() * 8);
-                  CK(cudaMalloc(&E.gSum, 3 * (size_t)E.ng * 8)); CK(cudaMemset(E.gSum, 0, 3 * (size_t)E.ng * 8)); CK(cudaMalloc(&E.gPos, E.ng * sizeof(float4))); CK(cudaMalloc(&E.gF, E.ng * sizeof(float4)));
+                  E.eAtom = (int*)upR(ea.data(), ea.size() * 4); E.eGroup = (int*)upR(eg.data(), eg.size() * 4); E.eW = (double*)upR(ew.data(), ew.size() * 8);
+                  E.gSum = (double*)upR(nullptr, 3 * (size_t)E.ng * 8); CK(cudaMemset(E.gSum, 0, 3 * (size_t)E.ng * 8)); E.gPos = (float4*)upR(nullptr, E.ng * sizeof(float4)); E.gF = (float4*)upR(nullptr, E.ng * sizeof(float4));
               }
-              nat.ext.push_back(E);
+              return true;
+          };
+          for (int i = 0; i < system.getNumForces(); i++) {
+              const Force& f = system.getForce(i);
+              if (!((intGroups >> f.getForceGroup()) & 1)) continue;
+              if (auto* cv = dynamic_cast<const CustomCVForce*>(&f)) {
+                  // a CustomCVForce: each collective variable a force of the kinds above - its energy the variable's
+                  // value (a first pass, forces off), then the expression's derivative by each variable (one thread;
+                  // OpenMM evaluates it on the host), then the variable's forces again, scaled by it, into the loop's
+                  Native::CVForce C; C.n = cv->getNumCollectiveVariables();
+                  for (int k = 0; k < C.n; k++) { Native::ExtForce E; if (!make(cv->getCollectiveVariable(k), E, true)) E = Native::ExtForce{}; nat.ext.push_back(E); nat.ext.back().cv = (int)nat.cvs.size(); if (k == 0) C.first = (int)nat.ext.size() - 1; }
+                  Tables TB; tables(cv->getNumTabulatedFunctions(), [&](int q) -> const TabulatedFunction& { return cv->getTabulatedFunction(q); }, [&](int q) { return cv->getTabulatedFunctionName(q); }, TB);
+                  const Lepton::ParsedExpression en = Lepton::Parser::parse(cv->getEnergyFunction(), TB.fns).optimize();
+                  std::map<std::string, Lepton::ParsedExpression> ex; std::map<std::string, std::string> vars; std::string store, load;
+                  ex["energy += "] = en;
+                  for (int k = 0; k < C.n; k++) {
+                      const std::string k_ = std::to_string(k), nm = cv->getCollectiveVariableName(k);
+                      ex["real ommD" + k_ + " = "] = en.differentiate(nm).optimize(); vars[nm] = "ommV" + k_;
+                      load += "    const real ommV" + k_ + " = (real) e[" + k_ + "];\n"; store += "    g[" + k_ + "] = ommD" + k_ + ";\n";
+                  }
+                  std::vector<float> hg(cv->getNumGlobalParameters());
+                  for (int k = 0; k < cv->getNumGlobalParameters(); k++) { vars[cv->getGlobalParameterName(k)] = "globals[" + std::to_string(k) + "]"; hg[k] = (float)context.getParameter(cv->getGlobalParameterName(k)); }
+                  const std::string src = TB.defs + "extern \"C\" __global__ void ommCVOuter(const double* __restrict__ e, const float* __restrict__ globals, float* __restrict__ g, void** tabs, double* eOut) {\n" + load + "    mixed energy = 0;\n" +
+                      cu.getExpressionUtilities().createExpressions(ex, vars, TB.tfs, TB.names, "temp") + store + "    if (eOut) *eOut += (double) energy;\n}\n";
+                  C.fn = kernelOf(src, "ommCVOuter"); C.tabs = TB.tabs;
+                  C.glob = (float*)upR(hg.data(), hg.size() * 4);
+                  C.e = (double*)upR(nullptr, C.n * 8); C.g = (float*)upR(nullptr, C.n * 4);
+                  nat.cvs.push_back(C); continue;
+              }
+              Native::ExtForce E; if (make(f, E, false)) nat.ext.push_back(E);
           }
           nat.extN = (int)extAtoms.size();
-          if (nat.extN) { nat.extAtom = (int*)up(extAtoms.data(), extAtoms.size() * 4); CK(cudaMalloc(&nat.extF, 6 * (size_t)nat.extN * 4)); CK(cudaMalloc(&nat.extE, 16)); } }
+          nat.extAtom = nullptr; nat.extF = nullptr; nat.extE = nullptr;
+          if (nat.extN) { nat.extAtom = (int*)upR(extAtoms.data(), extAtoms.size() * 4); nat.extF = (float*)upR(nullptr, 6 * (size_t)nat.extN * 4); }
+          if (nat.extN || !nat.cvs.empty()) nat.extE = (double*)upR(nullptr, 16);
+          if (slot < nat.extBuf.size()) { for (size_t k = slot; k < nat.extBuf.size(); k++) cudaFree(nat.extBuf[k].first); nat.extBuf.resize(slot); changed = true; }
+          if (oldExt.size() != nat.ext.size() || oldCvs.size() != nat.cvs.size()) changed = true;
+          for (size_t k = 0; k < nat.ext.size() && !changed; k++) changed = !Native::same(oldExt[k], nat.ext[k]);
+          for (size_t k = 0; k < nat.cvs.size() && !changed; k++) changed = !Native::same(oldCvs[k], nat.cvs[k]); }
         // the exceptions the constraints leave, with the bonded terms (omm-md's way: no atomics, one kernel) - the engine's
         // own values, as its kernel would take them; with LJPME or without a mesh they stay the engine's kernel's
         OmmLink& L = *shared->links[0]; omm::Nonbonded& nb = *L.nb; const int nx = L.excFree();
@@ -1287,9 +1477,25 @@ private:
                             for (int e = 0; e < nx && nat.excTerms; e++) nat.excTerms = mo[ei[e]] == mo[ej[e]]; }
             for (int e = 0; e < nx && nat.excTerms; e++) { hx.push_back({ei[e], ej[e], ep[e].x, ep[e].y, ep[e].z}); if (!nb.prm.excPBC) pr.push_back(make_int2(ei[e], ej[e])); }
         }
-        nat.pairs = (int2*)up(pr.data(), pr.size() * sizeof(int2)); nat.npairs = (int)pr.size();
-        nat.ts.build(n, hb, ha, ht, hx);
+        // the bonded terms: built again only where what the forces hold is not what was built (a custom force's update
+        // reads the System's every force - the terms' arrays, and the graphs over them, kept)
+        unsigned long long h = 1469598103934665603ull;
+        auto mix = [&](const void* q, size_t bytes) { const unsigned char* c = (const unsigned char*)q; h ^= bytes; h *= 1099511628211ull; for (size_t k = 0; k < bytes; k++) { h ^= c[k]; h *= 1099511628211ull; } };
+        mix(hb.data(), hb.size() * sizeof(omm::BondTerm)); mix(ha.data(), ha.size() * sizeof(omm::AngleTerm)); mix(ht.data(), ht.size() * sizeof(omm::TorsionTerm)); mix(hx.data(), hx.size() * sizeof(omm::ExceptionTerm));
+        mix(hc.data(), hc.size() * sizeof(omm::CmapTerm)); mix(hm.data(), hm.size() * sizeof(omm::CmapMap)); mix(hcf.data(), hcf.size() * 4); mix(hr.data(), hr.size() * sizeof(omm::RBTerm)); mix(pr.data(), pr.size() * sizeof(int2));
+        { const int e_ = nat.excTerms; mix(&e_, 4); }
+        if (!nat.termsBuilt || h != nat.termHash) {
+            nat.releaseBuiltin(); changed = true;
+            nat.dB = (omm::BondTerm*)up(hb.data(), hb.size() * sizeof(omm::BondTerm)); nat.dA = (omm::AngleTerm*)up(ha.data(), ha.size() * sizeof(omm::AngleTerm));
+            nat.dT = (omm::TorsionTerm*)up(ht.data(), ht.size() * sizeof(omm::TorsionTerm));
+            nat.dCmap = (omm::CmapTerm*)up(hc.data(), hc.size() * sizeof(omm::CmapTerm)); nat.dCmapMap = (omm::CmapMap*)up(hm.data(), hm.size() * sizeof(omm::CmapMap)); nat.dCmapCoeff = (float*)up(hcf.data(), hcf.size() * 4); nat.nCmap = (int)hc.size();
+            nat.dRB = (omm::RBTerm*)up(hr.data(), hr.size() * sizeof(omm::RBTerm)); nat.nRB = (int)hr.size();
+            nat.pairs = (int2*)up(pr.data(), pr.size() * sizeof(int2)); nat.npairs = (int)pr.size();
+            nat.ts.build(n, hb, ha, ht, hx);
+            nat.termHash = h; nat.termsBuilt = true;
+        }
         nat.dirty = false; nat.checked = false;
+        return changed;
     }
     void nativeIn(cudaStream_t gs) {
         OmmNextIn N; shared->links[0]->nextIn(N, false);
@@ -1336,10 +1542,14 @@ private:
             if (s > 0) nb.beforePairs = [&nb, posq, seen, mv](cudaStream_t s1) { nb.relist(posq, s1, mv ? nullptr : seen, nullptr); };   // (before a move the list is rebuilt whatever the drift: its trial reuses it)
             else nb.beforePairs = [&nb, posq](cudaStream_t s1) { nb.relistIfNotTaken(posq, s1); };   // (a layout that did not fit is not taken: the old one's lists from where the atoms are)
             nb.extra = [&](cudaStream_t s2) {
-                if (mv && nat.extN) CK(cudaMemsetAsync(nat.extE, 0, 16, s2));
+                if (mv && nat.extE) CK(cudaMemsetAsync(nat.extE, 0, 16, s2));
+                // (a CustomCVForce: on a step that moves the box its energy alone here - its forces after the choice, where the atoms then are: baroHook)
+                for (const Native::CVForce& C : nat.cvs) cvLaunch(C, s2, posq, true, icL, icOff, !mv, mv ? nat.extE : nullptr);
                 for (const Native::ExtForce& E : nat.ext) {
+                    if (E.cv < 0 && E.rmsd) { rmsdValue(E, s2, posq, nullptr); ommRmsdForces<<<(E.np + 127) / 128, 128, 0, s2>>>(E.np, E.atom, E.prm, posq, E.eW, nat.f, nullptr); continue; }
+                    if (E.cv >= 0 || !E.fn) continue;
                     if (E.nE) {   // (a CustomCentroidBondForce: the centres, the bonds over them, the groups' forces to their atoms)
-                        ommGroupCentres<<<(E.nE + 255) / 256, 256, 0, s2>>>(E.nE, nat.x, E.eAtom, E.eGroup, E.eW, E.gSum);
+                        ommGroupCentres<double3><<<(E.nE + 255) / 256, 256, 0, s2>>>(E.nE, nat.x, E.eAtom, E.eGroup, E.eW, E.gSum);
                         ommGroupPos<<<(E.ng + 127) / 128, 128, 0, s2>>>(E.ng, E.gSum, E.gPos, E.gF);
                         extLaunch(E, s2, E.gPos, icL, icOff, E.gF, nullptr, nullptr);
                         ommGroupSpread<<<(E.nE + 255) / 256, 256, 0, s2>>>(E.nE, E.eAtom, E.eGroup, E.eW, E.gF, nat.f);
@@ -1412,7 +1622,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     cu.pushAsCurrent();
     if (cu.getUseDoublePrecision() == false && cu.getUseMixedPrecision() == false)
         throw OmmNotNative("single precision (omm's step keeps positions and velocities in double: mixed or double precision)");
-    n = system.getNumParticles(); K = integ.getGraphSteps();
+    n = system.getNumParticles(); K = integ.getGraphSteps(); intGroups = integ.getIntegrationForceGroups();
     for (int i = 0; i < n && !vsites; i++) vsites = system.isVirtualSite(i);
     nh = integ.nhChain > 0;
     if (K < 1) throw OpenMMException("OmmLangevinMiddleIntegrator: graphSteps must be at least 1");
@@ -1728,7 +1938,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         // with a periodic one the steps are taken one at a time: executeIn)
         if (dynamic_cast<const CustomExternalForce*>(&f)) { externalForce = true; if (f.usesPeriodicBoundaryConditions()) periodicExt = true; }
         // (a CustomCentroidBondForce: a kernel of omm-md's loop's; OpenMM's own is not known to run in a graph - outside the loop the steps are taken one at a time)
-        else if (dynamic_cast<const CustomCentroidBondForce*>(&f)) { needLoop = true; continue; }
+        else if (dynamic_cast<const CustomCentroidBondForce*>(&f) || dynamic_cast<const RMSDForce*>(&f) || cvNative(f)) { needLoop = true; continue; }   // (a CustomCVForce of the loop's kinds: OpenMM evaluates its expression on the host)
         else if (!dynamic_cast<const OmmNonbondedForce*>(&f) && f.usesPeriodicBoundaryConditions()) boxInGraphs = false;
         if (dynamic_cast<const HarmonicBondForce*>(&f) || dynamic_cast<const HarmonicAngleForce*>(&f) || dynamic_cast<const PeriodicTorsionForce*>(&f) ||
             dynamic_cast<const RBTorsionForce*>(&f) || dynamic_cast<const CMAPTorsionForce*>(&f) || dynamic_cast<const CustomBondForce*>(&f) ||
@@ -1773,9 +1983,11 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           if (dynamic_cast<const OmmNonbondedForce*>(&f)) ommForces++;
           else if (!dynamic_cast<const HarmonicBondForce*>(&f) && !dynamic_cast<const HarmonicAngleForce*>(&f) && !dynamic_cast<const PeriodicTorsionForce*>(&f) && !dynamic_cast<const CMAPTorsionForce*>(&f) && !dynamic_cast<const RBTorsionForce*>(&f) && !dynamic_cast<const CustomExternalForce*>(&f) &&
                    !dynamic_cast<const CustomBondForce*>(&f) && !dynamic_cast<const CustomAngleForce*>(&f) && !dynamic_cast<const CustomTorsionForce*>(&f) &&
-                   !(dynamic_cast<const CustomCompoundBondForce*>(&f) && !dynamic_cast<const CustomCompoundBondForce*>(&f)->getNumTabulatedFunctions()) &&
-                   !(dynamic_cast<const CustomCentroidBondForce*>(&f) && !dynamic_cast<const CustomCentroidBondForce*>(&f)->getNumTabulatedFunctions())) no("the System's " + f.getName());
-          if (!((groups >> f.getForceGroup()) & 1)) no("a force outside the integration's force groups");
+                   !dynamic_cast<const CustomCompoundBondForce*>(&f) &&
+                   !dynamic_cast<const CustomCentroidBondForce*>(&f) && !dynamic_cast<const RMSDForce*>(&f) && !cvNative(f)) no("the System's " + f.getName());
+          // (a force outside the integration's groups is no part of the step - but a barostat's move takes every force's
+          // energy: one whose energy a move changes keeps the loop off beside a barostat)
+          if (!((groups >> f.getForceGroup()) & 1) && (dynamic_cast<const OmmNonbondedForce*>(&f) || (baroForce && (dynamic_cast<const CustomExternalForce*>(&f) || dynamic_cast<const CustomCVForce*>(&f) || dynamic_cast<const RMSDForce*>(&f))))) no("a force outside the integration's force groups");
       }
       if (ommForces != 1) no("not one omm force in the System");
       if (nat.why.empty()) {
@@ -1935,7 +2147,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         // compound bond must then be inside one molecule (bonds and centroid bonds make OpenMM's molecules)
         const System& sys_ = context.getSystem(); const auto& mols = context.getMolecules(); std::vector<int> mo(n);
         for (size_t m = 0; m < mols.size(); m++) for (int a_ : mols[m]) mo[a_] = (int)m;
-        spanMol = 0; auto chk = [&](std::initializer_list<int> at) { for (int a_ : at) if (mo[a_] != mo[*at.begin()]) spanMol = 1; };
+        spanMol = 0; for (int i = 0; i < sys_.getNumForces(); i++) if (dynamic_cast<const RMSDForce*>(&sys_.getForce(i))) spanMol = 1;   // (an RMSDForce of the System's own: its energy changes with a move - as a CustomCVForce's variable it is taken at the trial)
+        auto chk = [&](std::initializer_list<int> at) { for (int a_ : at) if (mo[a_] != mo[*at.begin()]) spanMol = 1; };
         for (int i = 0; i < sys_.getNumForces() && !spanMol; i++) {
             const Force& f = sys_.getForce(i); int p[8], q; double d[6]; std::vector<double> pv; std::vector<int> ps;
             if (auto* ha = dynamic_cast<const HarmonicAngleForce*>(&f)) for (int k = 0; k < ha->getNumAngles(); k++) { ha->getAngleParameters(k, p[0], p[1], p[2], d[0], d[1]); chk({p[0], p[1], p[2]}); }
@@ -1956,7 +2169,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     if (integ.positionsChanged) warm = 0;
     if (integ.parametersChanged) { dropGraphs(); warm = 0; }   // (direct steps first: a force takes new values on a step it is called on)
     // (a force's updateParametersInContext, or a parameter: omm-md's loop's bonded terms read again before its next graph)
-    if (integ.systemChanged || integ.parametersChanged) { if (nat.why.empty()) dropGraphs(); nat.dirty = true; }
+    if (integ.systemChanged || integ.parametersChanged) nat.dirty = true;   // (the graphs dropped by the build, where its arrays changed)
     integ.positionsChanged = integ.parametersChanged = integ.systemChanged = false;
     tuneOn = integ.tuneList; if (tune.state == 1) tune.phase = 1;   // (a timing does not span two calls: the host's time between them)
     // (the noise's counter is the context's step count too: a checkpoint restores that, so a run loaded from one replays
@@ -1984,13 +2197,13 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         if (shared->paramGeneration != seenParam) { seenParam = shared->paramGeneration; if (nat.why.empty()) { nat.dirty = true; if (nat.used) { dropGraphs(); warm = 0; } } }
         // (a periodic CustomExternalForce beside a barostat outside omm-md's loop: OpenMM's kernel takes the box as a launch argument, a graph's frozen)
         const bool hostBox = ((barostat && periodicExt) || needLoop) && warm >= 2 && !nativeOn();
-        if (hostBox && !hostBoxSaid) { hostBoxSaid = true; std::string why; nativeOn(&why); fprintf(stderr, "OmmLangevinMiddleIntegrator: %s, outside omm-md's loop (%s): stepping one at a time\n", needLoop ? "a CustomCentroidBondForce" : "a periodic CustomExternalForce beside the barostat", why.c_str()); }
+        if (hostBox && !hostBoxSaid) { hostBoxSaid = true; std::string why; nativeOn(&why); fprintf(stderr, "OmmLangevinMiddleIntegrator: %s, outside omm-md's loop (%s): stepping one at a time\n", needLoop ? "a CustomCentroidBondForce, RMSDForce or CustomCVForce" : "a periodic CustomExternalForce beside the barostat", why.c_str()); }
         if (graphable && !hostBox && warm >= 2 && len > 0 && steps >= len) {
             const bool native = nativeOn();   // (omm-md's loop: a graph of it re-sorts at its start)
             bool sortFirst = native; for (OmmLink* l : shared->links) sortFirst |= *l->sinceSort + len / 2 >= OMM_RESORT;
             const long long key = 2LL * len + sortFirst + (dev ? (long long)(phase + 1) << 32 : 0) + (native ? 1LL << 62 : 0);
             if (native) {
-                if (nat.dirty) nativeBuild(context, gs);
+                if (nat.dirty && nativeBuild(context, gs)) dropGraphs();
                 if (!nat.live) nativeIn(gs);
                 if (!nat.checked) { nativeSpan(gs); CK(cudaStreamSynchronize(gs)); nativeSpanRead(); nat.checked = true; if (nat.off) { nat.live = false; continue; } }   // (the positions as they came: nothing to write back)
             } else nativeOut(gs);
