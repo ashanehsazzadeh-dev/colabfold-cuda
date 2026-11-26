@@ -272,7 +272,7 @@ struct StepArgs {
     float4* posq; const float4* ref; float limit2; int* moved; const double* Pprev; double* Pnext; double invM; const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
     int ovCap;                                      // overflow atoms a step at most (past it: a relist)
-    const double4* fslotD = nullptr; double4* posqD = nullptr;   // the engine in double (stepUnitsD..): its slots' forces, and the positions it takes, in double
+    const double4* fslotD = nullptr; double4* posqD = nullptr; const double4* fD = nullptr;   // (fD: a double context's force sums, in f's place)   // the engine in double (stepUnitsD..): its slots' forces, and the positions it takes, in double
     const double* nhScale = nullptr; double* keBins = nullptr;   // Nose-Hoover's two passes (stepUnitsKick, stepUnitsRest): the velocities' scale, the kinetic energy's bins
     int* blown = nullptr; float far2 = 3e38f;       // a position not finite, or past sqrt(far2) from the list's reference: *blown set
                                                     // and the engine given the reference in its place (Nonbonded::checkFlags fails)
@@ -377,7 +377,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
         for (int a = 0; a < 4; a++) { if (PH == 2 || DBL) continue; const float4 h = A.fslot[so[a]]; fg[a].x += h.x; fg[a].y += h.y; fg[a].z += h.z; }
         double fd[4][3];
 #pragma unroll
-        for (int a = 0; a < 4; a++) { if (PH == 2 || !DBL) continue; const double4 h = A.fslotD[so[a]]; fd[a][0] = (double)fg[a].x + h.x; fd[a][1] = (double)fg[a].y + h.y; fd[a][2] = (double)fg[a].z + h.z; }
+        for (int a = 0; a < 4; a++) { if (PH == 2 || !DBL) continue; const double4 h = A.fslotD[so[a]]; double4 b = make_double4(fg[a].x, fg[a].y, fg[a].z, 0); if (A.fD) b = A.fD[ia[a]]; fd[a][0] = b.x + h.x; fd[a][1] = b.y + h.y; fd[a][2] = b.z + h.z; }
 #pragma unroll
         for (int a = 0; a < 4; a++) {
             if (a >= C.na) { w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0); continue; }

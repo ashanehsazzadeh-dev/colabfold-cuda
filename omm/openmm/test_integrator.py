@@ -823,6 +823,89 @@ if want('double'):
     pe = st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
     report('double', np.isfinite(pe) and 270 < T < 330, f'double precision 500 steps: potential {pe:.0f} kJ/mol, temperature {T:.1f} K')
 
+if want('double'):
+    # a double-precision context in omm-md's loop: the force sums, the bonded terms (compiled kernels in double; OpenMM's
+    # own keep their parameters in single precision, and so do these), the custom kernels and the sites in double. The loop
+    # against the step on OpenMM's arrays, 12 steps, each kind: to rounding where the arithmetic is the same (1e-12 nm),
+    # to 1e-10 where OpenMM's kernel orders its sums its own way (centroid, CV, pair) and 1e-9 with the big constraint
+    # components (their corrections are single precision by design); and the device's barostat's trial energies
+    import openmm.app as app
+    PX = arr(POS); n_ = S.getNumParticles(); HV = [i for i in range(n_) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
+    nbx_ = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf_ = next(f for f in nbx_.getForces() if isinstance(f, mm.NonbondedForce))   # (the System kept: the force is its)
+    hb_ = next(f for f in S.getForces() if isinstance(f, mm.HarmonicBondForce)); ha_ = next(f for f in S.getForces() if isinstance(f, mm.HarmonicAngleForce)); pt_ = next(f for f in S.getForces() if isinstance(f, mm.PeriodicTorsionForce))
+    def dsys(kind, barostat=False):
+        s, _ = build(barostat=barostat)
+        if kind == 'external':
+            f = mm.CustomExternalForce('k*periodicdistance(x,y,z,x0,y0,z0)^2'); f.addGlobalParameter('k', 2000.0)
+            for nm in ('x0', 'y0', 'z0'): f.addPerParticleParameter(nm)
+            for j in HV[:800]: f.addParticle(j, list(PX[j] + 0.03))
+            s.addForce(f)
+        if kind == 'custom':
+            b = mm.CustomBondForce('0.5*kb*(r-r0)^2+c*r'); b.addPerBondParameter('kb'); b.addPerBondParameter('r0'); b.addGlobalParameter('c', 30.0)
+            for k in range(0, 600, 2): p1, p2, r0, kk = hb_.getBondParameters(k); b.addBond(p1, p2, [5e4, r0.value_in_unit(u.nanometer) + 0.004])
+            an = mm.CustomAngleForce('ka*(theta-t0)^2'); an.addGlobalParameter('ka', 150.0); an.addPerAngleParameter('t0')
+            for k in range(0, 900, 3): p1, p2, p3, t0, kk = ha_.getAngleParameters(k); an.addAngle(p1, p2, p3, [t0.value_in_unit(u.radian) + 0.05])
+            t = mm.CustomTorsionForce('kt*(1+cos(2*theta-ph))'); t.addGlobalParameter('kt', 8.0); t.addPerTorsionParameter('ph')
+            for k in range(0, 1600, 4): t.addTorsion(*pt_.getTorsionParameters(k)[:4], [0.3 * (k % 7)])
+            cc = mm.CustomCompoundBondForce(4, 'kd*(distance(p1,p4)-d0)^2 + 40*(angle(p1,p2,p3)-1.9)^2 + 6*(1+cos(dihedral(p1,p2,p3,p4)-0.4)) + well(distance(p2,p3))'); cc.addGlobalParameter('kd', 800.0); cc.addPerBondParameter('d0')
+            cc.addTabulatedFunction('well', mm.Continuous1DFunction([400.0 * (0.05 * k - 0.16) ** 2 for k in range(9)], 0.0, 0.4))
+            for k in range(2, 1600, 8): cc.addBond(list(pt_.getTorsionParameters(k)[:4]), [0.3])
+            for f in (b, an, t, cc): s.addForce(f)
+        if kind in ('cv', 'centroid'):
+            cg = mm.CustomCentroidBondForce(2, 'distance(g1,g2)' if kind == 'cv' else '4000*(distance(g1,g2)-1.0)^2'); cg.addGroup(HV[0:200]); cg.addGroup(HV[600:900]); cg.addBond([0, 1], [])
+            if kind == 'centroid': s.addForce(cg)
+            else:
+                d = mm.CustomBondForce('r'); d.addBond(HV[10], HV[400], []); r = mm.RMSDForce(POS, HV[0:900:3])
+                cv = mm.CustomCVForce('600*(d-1.0)^2 + 800*(c-1.2)^2 + 3e4*rm^2 + bias(d, c)'); cv.addCollectiveVariable('d', d); cv.addCollectiveVariable('c', cg); cv.addCollectiveVariable('rm', r)
+                cv.addTabulatedFunction('bias', mm.Continuous2DFunction(8, 6, [3.0 * np.sin(0.9 * i) * np.cos(0.7 * j) for j in range(6) for i in range(8)], 0.0, 5.0, 0.0, 4.0)); s.addForce(cv)
+        if kind == 'pair':
+            cn = mm.CustomNonbondedForce('4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)'); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
+            for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
+            cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8); cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
+            for k in range(nbf_.getNumExceptions()): p1, p2 = nbf_.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
+            s.addForce(cn)
+        return s
+    def drun(sys_, native, nh=False, steps=12, state=None):
+        integ = omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False, native_loop=native) if nh else omm_openmm.LangevinMiddleIntegrator(300, 0.0, 0.002, seed=1, tune_list=False, native_loop=native)
+        c = mm.Context(sys_, integ, CUDA, {'Precision': 'double'}); stt = state or ST0; c.setPositions(stt.getPositions()); c.setVelocities(stt.getVelocities()); integ.step(steps)
+        x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nl = omm_openmm.native_loop(c); del c, integ; return x, nl
+    for kind, bar in (('plain', 1e-12), ('nh', 1e-12), ('external', 1e-12), ('custom', 1e-12), ('centroid', 1e-10), ('cv', 1e-10), ('pair', 1e-10), ('allbonds', 1e-9), ('tip4pew', 1e-12)):
+        state = None
+        if kind == 'allbonds':
+            def mkf():
+                s = systems.make(a.system, 0.9, 5e-4, None, None, app.AllBonds)[0]; i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)); s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i); return s
+            c = mm.Context(mkf(), mm.LangevinMiddleIntegrator(300, 1, 0.002), CUDA, {'Precision': 'mixed'}); c.setPositions(POS); c.applyConstraints(1e-7); c.setVelocitiesToTemperature(300, 3); c.applyVelocityConstraints(1e-7); c.getIntegrator().step(200); state = state_ = c.getState(getPositions=True, getVelocities=True); del c
+        elif kind == 'tip4pew':
+            ff = app.ForceField('tip4pew.xml'); mod = app.Modeller(app.Topology(), []); mod.addSolvent(ff, model='tip4pew', boxSize=mm.Vec3(3.2, 3.2, 3.2) * u.nanometer)
+            def mkf():
+                sv = ff.createSystem(mod.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds, rigidWater=True, ewaldErrorTolerance=5e-4)
+                i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce)); sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i); return sv
+            c, ig = ctx(mkf()); c.setPositions(mod.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 600); c.setVelocitiesToTemperature(300 * u.kelvin, 1); ig.step(2000); state = c.getState(getPositions=True, getVelocities=True); del c, ig
+        else: mkf = (lambda k: (lambda: dsys(k)))(kind)
+        xa, na = drun(mkf(), True, nh=kind == 'nh', state=state); xb, nb2 = drun(mkf(), False, nh=kind == 'nh', state=state); xc, _ = drun(mkf(), False, nh=kind == 'nh', state=state)
+        report(f'double {kind}', na[0] and not nb2[0] and rms(xa, xb) < bar, f"double precision, {kind}: omm-md's loop against the step on OpenMM's arrays, 12 steps: {rms(xa, xb):.2e} nm (control {rms(xb, xc):.2e})" + ('' if na[0] else f' - not the loop: {na[1]}'))
+    def scaled_(x, mols, f):
+        y = x.copy()
+        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
+        return y
+    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
+    for kind in ('plain', 'external', 'cv', 'pair'):
+        sr = dsys(kind, barostat='iso')
+        for f_ in sr.getForces():
+            if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
+        c2 = mm.Context(sr, omm_openmm.LangevinMiddleIntegrator(300, 0.0, 0.002, seed=1, tune_list=False), CUDA, {'Precision': 'double'})
+        def energy(x, b6):
+            c2.setPeriodicBoxVectors(*b6vec(b6)); c2.setPositions(x); return c2.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0.0, 1e-9, seed=1, tune_list=False); c = mm.Context(dsys(kind, barostat='iso'), integ, CUDA, {'Precision': 'double'}); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]; worst = 0.0
+        for rnd in range(5):
+            integ.step(77 if rnd == 0 else 75)
+            st = omm_openmm.barostat_state(c); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+            old = np.array(st['last_box_old']); trial = np.array(st['last_box_trial']); V, Vn = old[:3].prod(), trial[:3].prod(); f = np.array(st['last_scale'])
+            xo, xn = (scaled_(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled_(x, mols, f))
+            if not st['last_tight']: worst = max(worst, abs(st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V) - (energy(xn, trial) - energy(xo, old))))
+        nlb = omm_openmm.native_loop(c); del c, integ, c2
+        report(f'double barostat {kind}', nlb[0] and worst < 1e-4, f"double precision, {kind}, beside the device's barostat: a trial's energy change against the context's own, worst {worst:.2e} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
+
 if want('nograph'):
     # graph_steps longer than the run: every step taken directly - the same dynamics as the graph
     xs = []

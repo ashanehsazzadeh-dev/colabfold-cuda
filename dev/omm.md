@@ -1881,3 +1881,26 @@ on OpenMM's arrays, NPT 370 against 367 - the gain is the loop's few microsecond
 - **A double-precision context is not taken**, by that measurement: there every force is double in OpenMM - the bonded
   terms, the custom kernels and their parameters, the sites' and the constraints' force sums would each need a double
   twin - for a percent.
+
+## A double-precision context in omm-md's loop (2026-11-26)
+
+Built after all (the goal was every case): in a double context every force sum is double.
+- **The sums**: nat.fD (double4, zeroed a step) in nat.f's place - StepArgs.fD for stepUnitsD and the big components'
+  loads; the sites' kernels, ommExtAccept, ommGroupPos / Spread and ommRmsd* are templates on the sums' and positions'
+  types; the compiled kernels write OMM_F and read the engine's double positions (N.outD / sysPosD; a trial's the same,
+  ommPosBack putting both back). Parameters, scales and kept forces are double arrays in every context (a kernel casts
+  them to its precision).
+- **The bonded terms**: omm's term kernels are single precision. In a double context HarmonicBond, HarmonicAngle,
+  PeriodicTorsion and RBTorsion forces go through the compiled kernels (as a CustomCVForce's variables do), in double
+  from the double positions, each term as OpenMM's own - no nearest image, no span check; CMAP by ommCmapD.
+- **OpenMM's own precision, matched** (found by the loop against the step on OpenMM's arrays, which came to 8e-9 nm in
+  12 steps with every kernel in double): its harmonic and torsion kernels hold their parameters in single precision in
+  any context (-> 4e-11), and the periodic torsion's multiplies k by the periodicity in single precision (-> 2e-14);
+  the custom bond / angle / torsion / external kernels' per-term parameters and every custom force's globals are
+  single precision too, the compound and centroid bonds' per-bond ones double. The pair kernel's cutoff and switch
+  constants in full precision, its image shifts from PCD.
+- **The big components' kernel**: its shared memory's size is an attribute of the instantiation the context set up
+  (ommBigStep<double4> in a double context): the loop launches that one.
+- **Measured**: the loop against the step on OpenMM's arrays, 12 steps - plain, Nose-Hoover, external, custom, TIP4P-Ew
+  1.8e-14 nm (control 2.5e-15); centroid, CV, pair 1-5e-12; AllBonds 4e-11 (control 2e-12: the solver's float
+  corrections). A barostat's trial energy against the context's own: 1e-8 kJ/mol.

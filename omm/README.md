@@ -78,7 +78,7 @@ integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps;
 `native_loop`: where the System is what omm-md runs - one omm force, HarmonicBond, HarmonicAngle, PeriodicTorsion,
 RBTorsion and CMAPTorsion forces, CustomBond, CustomAngle, CustomTorsion, CustomCompoundBond, CustomCentroidBond,
 CustomExternal, CustomCV and CustomNonbonded forces (below), a CMMotionRemover or none, any constraints (HBonds, AllBonds, HAngles), virtual sites, a
-Langevin, Verlet or Nose-Hoover step, no barostat or one whose moves are made on the device (below), mixed precision - the graphs are omm-md's own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
+Langevin, Verlet or Nose-Hoover step, no barostat or one whose moves are made on the device (below), mixed or double precision - the graphs are omm-md's own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
 OpenMM's arrays are read at a call's start and written at its end (and around a step taken directly), so everything
 between calls - states, checkpoints, setPositions, energies, a force's updateParametersInContext - is as before; the
 scheme and the noise are the same, and the positions those of the step on OpenMM's arrays to the forces' rounding
@@ -112,8 +112,11 @@ interaction groups, the long-range correction in a barostat's move - where it is
 omm force's exceptions: DHFR with one over every pair 1155 ns/day (635 stepped by OpenMM's own; 1674 without it),
 ApoA1 377 (239), NPT 1030. An Ewald tolerance under 1e-4 (the omm force's engine in
 double inside a mixed-precision context) is the loop's too: it takes the engine's forces and gives it its positions in
-double (DHFR at 2e-5: 407 ns/day against 404 - the engine's pairs in double are the step). What stays on OpenMM's
-arrays: a double-precision context, more than one omm force,
+double (DHFR at 2e-5: 407 ns/day against 404 - the engine's pairs in double are the step). A double-precision context is the loop's too -
+every force sum, the bonded terms and the custom kernels in double (the bonded and custom forces' parameters the
+single-precision values OpenMM's own kernels hold in any context): its step is the step on OpenMM's arrays to
+rounding (1e-14 nm in 12 steps; 1e-12 with centroid, CV and pair forces - `test_integrator.py`'s double). What stays on
+OpenMM's arrays: more than one omm force,
 a SymmetrySite beside a barostat (OpenMM's moves) - and what OpenMM evaluates with the host in every step (a CustomCVForce over other kinds of force,
 OpenMM's NonbondedForce, CustomGBForce, CustomHbondForce or CustomManyParticleForce, a CustomNonbondedForce without a
 periodic cutoff, another plugin's force) is stepped one

@@ -145,7 +145,7 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     start and written at its end (the same scheme and noise; ~5% faster) - where the System is what omm-md runs: one omm
     force, HarmonicBond/HarmonicAngle/PeriodicTorsion/RBTorsion/CMAPTorsion forces, CustomBond/CustomAngle/CustomTorsion/CustomExternal
     forces, CustomCompoundBond/CustomCentroidBond forces, a CustomCVForce over these and a CustomNonbondedForce (each
-    expression a kernel of the loop's), a CMMotionRemover or none, any constraints, virtual sites, no barostat or one whose moves are on the device, mixed precision; any other System is stepped on OpenMM's arrays (omm_openmm.native_loop(context) says
+    expression a kernel of the loop's), a CMMotionRemover or none, any constraints, virtual sites, no barostat or one whose moves are on the device, mixed or double precision; any other System is stepped on OpenMM's arrays (omm_openmm.native_loop(context) says
     which, and why). False: on OpenMM's arrays whatever the System."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
