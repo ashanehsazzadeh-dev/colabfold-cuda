@@ -562,8 +562,10 @@ if want('cv'):
         d = mm.CustomBondForce('r'); d.addBond(HV[10], HV[400], [])
         cg = mm.CustomCentroidBondForce(2, 'distance(g1,g2)'); cg.addGroup(HV[0:200]); cg.addGroup(HV[600:900]); cg.addBond([0, 1], [])
         ph = mm.CustomTorsionForce('theta'); ph.addTorsion(*pt_.getTorsionParameters(40)[:4], [])
-        cv = mm.CustomCVForce('k1*(d-1.0)^2 + 800*(c-1.2)^2 + 25*cos(phi) + bias(d, c)'); cv.addGlobalParameter('k1', 600.0)
+        cv = mm.CustomCVForce('k1*(d-1.0)^2 + 800*(c-1.2)^2 + 25*cos(phi) + bias(d, c) + 3*eb + 0.5*ea^2 + 6*et'); cv.addGlobalParameter('k1', 600.0)
         cv.addCollectiveVariable('d', d); cv.addCollectiveVariable('c', cg); cv.addCollectiveVariable('phi', ph)
+        hb_ = mm.HarmonicBondForce(); hb_.addBond(HV[20], HV[300], 1.0, 50.0); ha_ = mm.HarmonicAngleForce(); ha_.addAngle(HV[5], HV[150], HV[420], 1.5, 30.0); pt2 = mm.PeriodicTorsionForce(); pt2.addTorsion(*pt_.getTorsionParameters(80)[:4], 2, 0.7, 4.0)
+        cv.addCollectiveVariable('eb', hb_); cv.addCollectiveVariable('ea', ha_); cv.addCollectiveVariable('et', pt2)
         cv.addTabulatedFunction('bias', mm.Continuous2DFunction(8, 6, [3.0 * np.sin(0.9 * i) * np.cos(0.7 * j) for j in range(6) for i in range(8)], 0.0, 5.0, 0.0, 4.0))
         s.addForce(cv); return s, cv
     def run(native, change):
@@ -753,23 +755,33 @@ if want('vsites'):
         ff = app.ForceField(xml); mod = app.Modeller(app.Topology(), []); mod.addSolvent(ff, model=model, boxSize=mm.Vec3(3.2, 3.2, 3.2) * u.nanometer)
         sv = ff.createSystem(mod.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds, rigidWater=True, ewaldErrorTolerance=5e-4)
         return sv, mod.positions
-    for name, (model, xml) in (('tip4pew', ('tip4pew', 'tip4pew.xml')), ('tip5p', ('tip5p', 'tip5p.xml')), ('local', ('tip4pew', 'tip4pew.xml'))):
+    for name, (model, xml) in (('tip4pew', ('tip4pew', 'tip4pew.xml')), ('tip5p', ('tip5p', 'tip5p.xml')), ('local', ('tip4pew', 'tip4pew.xml')), ('sym', ('tip4pew', 'tip4pew.xml')), ('symbox', ('tip4pew', 'tip4pew.xml'))):
         sv, p0 = water_box(model, xml)
+        if name.startswith('sym'):   # (each M site a SymmetrySite of its oxygen: a shift; or the box's twofold axis - in fractional coordinates; the site a small charge with a Lennard-Jones core: it lands among other waters)
+            nbf_ = next(f for f in sv.getForces() if isinstance(f, mm.NonbondedForce))
+            if name == 'symbox': nbf_.setExceptionsUsePeriodicBoundaryConditions(True)   # (a site's exclusions with its water reach across the box: by the nearest image in both)
+            for k in range(sv.getNumParticles()):
+                if not sv.isVirtualSite(k): continue
+                o_ = sv.getVirtualSite(k).getParticle(0)
+                if name == 'sym': sv.setVirtualSite(k, mm.SymmetrySite(o_, mm.Vec3(1, 0, 0), mm.Vec3(0, 1, 0), mm.Vec3(0, 0, 1), mm.Vec3(0.01, 0.005, 0), False))
+                else: sv.setVirtualSite(k, mm.SymmetrySite(o_, mm.Vec3(-1, 0, 0), mm.Vec3(0, -1, 0), mm.Vec3(0, 0, 1), mm.Vec3(1, 1, 0), True)); nbf_.setParticleParameters(k, 0.03 * (1 if k % 8 < 4 else -1), 0.3, 0.4)
         if name == 'local':   # (each M site a LocalCoordinatesSite off the water's plane: the frame's every axis in its place)
             for k in range(sv.getNumParticles()):
                 if sv.isVirtualSite(k): v_ = sv.getVirtualSite(k); sv.setVirtualSite(k, mm.LocalCoordinatesSite(v_.getParticle(0), v_.getParticle(1), v_.getParticle(2), mm.Vec3(1, 0, 0), mm.Vec3(-1, 1, 0), mm.Vec3(-1, 0, 1), mm.Vec3(0.008, 0.006, 0.004)))
         i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce)); sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i)
-        c, integ = ctx(sv); c.setPositions(p0); mm.LocalEnergyMinimizer.minimize(c, 10, 200); c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(3000); st = state(c); del c, integ
+        c, integ = ctx(sv); c.setPositions(p0); mm.LocalEnergyMinimizer.minimize(c, 10, 600); c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(3000); st = state(c); del c, integ
         out = {}; nat = {}
         for arm, native in (('loop', True), ('arrays', False), ('arrays again', False)):
             c, integ = ctx(sv, friction=0, native=native); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); integ.step(300)
             out[arm] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[arm] = omm_openmm.native_loop(c); del c, integ
-        d, ctl = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']); x = out['loop']; worst = 0.0
+        d, ctl = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']); x = out['loop']; worst = 0.0; BX = [sv.getDefaultPeriodicBoxVectors()[k].value_in_unit(u.nanometer)[k] for k in range(3)]
         for k in range(sv.getNumParticles()):
             if not sv.isVirtualSite(k): continue
             vs = sv.getVirtualSite(k)
             if isinstance(vs, mm.OutOfPlaneSite):
                 p1, p2, p3 = (x[vs.getParticle(j)] for j in range(3)); wx = p1 + vs.getWeight12() * (p2 - p1) + vs.getWeight13() * (p3 - p1) + vs.getWeightCross() * np.cross(p2 - p1, p3 - p1)
+            elif name.startswith('sym'):   # (the wrapper hands a SymmetrySite back as a plain VirtualSite)
+                po = x[vs.getParticle(0)]; wx = po + np.array([0.01, 0.005, 0]) if name == 'sym' else np.array([BX[0] - po[0], BX[1] - po[1], po[2]])
             elif isinstance(vs, mm.LocalCoordinatesSite):
                 p1, p2, p3 = (x[vs.getParticle(j)] for j in range(3)); ex = (p2 - p1) / np.linalg.norm(p2 - p1); ez = np.cross(p2 - p1, p3 - p1); ez /= np.linalg.norm(ez); ey = np.cross(ez, ex)
                 wx = p1 + 0.008 * ex + 0.006 * ey + 0.004 * ez

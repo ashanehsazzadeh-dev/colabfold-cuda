@@ -1830,3 +1830,13 @@ After the custom forces, what the older step still took, each now the loop's (DH
   double, the rotation, the RMSD) and ommRmsdForces. OpenMM's kernel takes the sums to the host for the eigenproblem.
   The System's own beside a barostat: OpenMM's moves (its energy changes with a move; as a variable it is taken at the
   trial with the CustomCVForce).
+- **SymmetrySite** (ommSymForces, ommSymPlace: R p + t, in the box's fractional coordinates where it says so, the box
+  the step kernel's) and **harmonic bonds, angles and periodic torsions as a CustomCVForce's variables** (OpenMM's forms
+  as expressions through the custom forces' kernels). A site that is a copy across the box has exclusions with its
+  molecule that wide: the loop only where the exceptions use periodic boundary conditions.
+- **What is left, and why**: a force OpenMM evaluates through its own nonbonded utilities (CustomNonbondedForce - NBFIX,
+  soft-core alchemy - CustomGBForce, CustomHbondForce, its NonbondedForce) needs the pairs omm's engine lists: a pair
+  kernel compiled from the expression over the engine's list, with its overflow atoms, its overflowed groups, a second
+  evaluation at a barostat's trial and the long-range correction - a project of its own, and a second pass over the
+  pairs. Double precision needs the step kernel, the bonded terms and the custom kernels in double. Single precision
+  and other platforms are OpenMM's integrator's by construction.

@@ -94,17 +94,19 @@ the graphs, and the device's barostat takes a CustomExternalForce's energy at ea
 external and custom). Outside the loop OpenMM's kernels evaluate them, a CustomExternalForce's barostat moves are
 OpenMM's own, and a periodic one beside a barostat, or a CustomCentroidBondForce, RMSDForce or CustomCVForce, is stepped one step at
 a time. An RMSDForce is the loop's too (its superposition solved on the device), and a CustomCVForce whose collective
-variables are these custom forces or RMSDForces (metadynamics, umbrella sampling) as well: each variable's value from its force's kernel, the expression's derivatives - its tabulated bias in
+variables are these custom forces, RMSDForces or harmonic bonds, angles and periodic torsions (metadynamics, umbrella
+sampling) as well: each variable's value from its force's kernel, the expression's derivatives - its tabulated bias in
 them - in one thread on the device (OpenMM evaluates it on the host), the variables' forces scaled by them; beside the
 device's barostat its energy is taken at the trial and its forces after the choice. A force's
 updateParametersInContext (a bias table changed every few hundred steps) writes into the arrays the graphs hold - no
 capture again: DHFR with a two-variable bias updated every 500 steps 1477 ns/day (1581 with none; 797 on OpenMM's
 arrays), 1333 under NPT. Virtual
-sites (an average of two or three atoms, out of their plane, local coordinates of up to four atoms: TIP4P, OPC, TIP5P)
+sites (an average of two or three atoms, out of their plane, local coordinates of up to four atoms, a symmetry copy:
+TIP4P, OPC, TIP5P)
 are the loop's too - a site's force moved to its atoms, the site placed from them after the step - and the constraint
 components past a water or an X-H star run their kernels on the loop's arrays. A force outside the integration's force
-groups is no part of the loop's step. What stays on OpenMM's arrays: double precision, a SymmetrySite, more than one
-omm force - and what OpenMM evaluates with the host in every step (a CustomCVForce over other kinds of force,
+groups is no part of the loop's step. What stays on OpenMM's arrays: double precision, more than one omm force,
+a SymmetrySite beside a barostat (OpenMM's moves) - and what OpenMM evaluates with the host in every step (a CustomCVForce over other kinds of force,
 OpenMM's NonbondedForce or a force with a cutoff of OpenMM's own, another plugin's force) is stepped one
 step at a time.
 
