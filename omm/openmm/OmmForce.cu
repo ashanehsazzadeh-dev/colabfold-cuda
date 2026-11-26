@@ -479,7 +479,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     link.volumeEnergy = [this] { return nb->eBg * box[0] * box[1] * box[2] + dispCoef; };
     nb->relistFirst = n >= RELIST_FIRST_MIN;
     link.nextIn = [this](OmmNextIn& N, bool move) {
-        if (!periodic || bbox || nb->prm.allPairs || nb->sorted || nb->prm.dbl || nb->sharedConsts || multiDevice || virtualSites || cu.getUseDoublePrecision() || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
+        if (!periodic || bbox || nb->prm.allPairs || nb->sorted || nb->prm.dbl || nb->sharedConsts || multiDevice || cu.getUseDoublePrecision() || !force->includeDirectSpace || force->reciprocalGroup >= 0) return false;
         const double w = std::min({nb->width(0), nb->width(1), nb->width(2)});
         N.out = posq; N.ref = nb->ref; N.sortRef = nb->sortRef; N.flags = flags; N.driftBits = nb->driftBits; N.blown = nb->blown;
         N.far2 = (float)(0.25 * w * w); N.cap = move ? 0 : cap;

@@ -76,8 +76,9 @@ integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps;
 ```
 
 `native_loop`: where the System is what omm-md runs - one omm force, HarmonicBond, HarmonicAngle, PeriodicTorsion,
-RBTorsion and CMAPTorsion forces, CustomBond, CustomAngle, CustomTorsion and CustomExternal forces (below), a CMMotionRemover every step or none, HBonds' constraints, no barostat or one whose
-moves are made on the device (below), mixed precision - the graphs are omm-md's own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
+RBTorsion and CMAPTorsion forces, CustomBond, CustomAngle, CustomTorsion, CustomCompoundBond, CustomCentroidBond and
+CustomExternal forces (below), a CMMotionRemover or none, any constraints (HBonds, AllBonds, HAngles), virtual sites, a
+Langevin, Verlet or Nose-Hoover step, no barostat or one whose moves are made on the device (below), mixed precision - the graphs are omm-md's own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
 OpenMM's arrays are read at a call's start and written at its end (and around a step taken directly), so everything
 between calls - states, checkpoints, setPositions, energies, a force's updateParametersInContext - is as before; the
 scheme and the noise are the same, and the positions those of the step on OpenMM's arrays to the forces' rounding
@@ -85,13 +86,19 @@ scheme and the noise are the same, and the positions those of the step on OpenMM
 System, or `native_loop=False`, is stepped on OpenMM's arrays. The loop's bonded kernel takes every term by the nearest
 image: a bonded term without periodic boundary conditions that comes to 0.4 of the box wide (checked at each call's
 ends) ends the loop for that context, said once. A custom force - CustomBondForce, CustomAngleForce, CustomTorsionForce
-(CHARMM's impropers, a distance restraint), CustomExternalForce (a restraint to a place) - is a kernel of the loop's own,
+(CHARMM's impropers, a distance restraint), CustomCompoundBondForce, CustomCentroidBondForce (a restraint between
+centres of mass; these two without tabulated functions), CustomExternalForce (a restraint to a place) - is a kernel of the loop's own,
 its expression compiled as OpenMM compiles it (OpenMM's geometry and arithmetic; periodic or not as the force says;
 per-term and global parameters), reading the box from the device: so a periodic restraint beside a barostat stays in
 the graphs, and the device's barostat takes a CustomExternalForce's energy at each trial (`test_integrator.py`'s
 external and custom). Outside the loop OpenMM's kernels evaluate them, a CustomExternalForce's barostat moves are
-OpenMM's own, and a periodic one beside a barostat is stepped one step at a time (its kernel takes the box as a launch
-argument).
+OpenMM's own, and a periodic one beside a barostat, or a CustomCentroidBondForce, is stepped one step at a time. Virtual
+sites (an average of two or three atoms, out of their plane, local coordinates of up to four atoms: TIP4P, OPC, TIP5P)
+are the loop's too - a site's force moved to its atoms, the site placed from them after the step - and the constraint
+components past a water or an X-H star run their kernels on the loop's arrays. What stays on OpenMM's arrays: double
+precision, a SymmetrySite, a tabulated function in a compound or centroid bond, a force outside the integration's
+force groups, more than one omm force - and what needs the host every step (CustomCVForce, OpenMM's NonbondedForce or
+a force with a cutoff of OpenMM's own, another plugin's force) is stepped one step at a time.
 
 `omm_openmm.VerletIntegrator(0.002)` is the same kernel with no thermostat - OpenMM's VerletIntegrator's positions step
 for step (DHFR 1549 ns/day against 1242 with OpenMM's VerletIntegrator over omm's force, stock 698); its kinetic energy
@@ -128,7 +135,9 @@ are inside molecules, which do not change. An accepted move's step integrates fr
 one's from the forces it had. The System's barostat object is read for its pressure, temperature (the context's
 parameters, as they are at each `step()` call), frequency and seed, and its own moves are never called;
 `omm_openmm.barostat_state(context)` gives the moves tried and accepted and the last move. Taken when the System
-has one omm force (whole in the integration's force groups) and a CustomExternalForce only in omm-md's loop - virtual sites move with their
+has one omm force (whole in the integration's force groups), a CustomExternalForce only in omm-md's loop, and every angle,
+torsion and compound bond inside one of OpenMM's molecules (a move keeps a molecule rigid and evaluates no bonded term
+again) - virtual sites move with their
 molecules (a TIP4P-Ew box: 1179 ns/day against 966, NVT 1270) - otherwise the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
 cuPotential with its own barostat 1312); ApoA1 498 against 435 (465), Cellulose 128.8 against 117.1 (131.6), STMV
 53.4 against 48.3 (51.1); DHFR under the anisotropic, membrane and flexible barostats 1397, 1398 and 1427 against

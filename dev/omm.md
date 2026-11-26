@@ -1776,3 +1776,31 @@ without OpenMM's vector operators (createModule does not bring them); periodic o
   recover only its own few percent), a CMMotionRemover of another frequency, CustomCompoundBondForce, virtual sites,
   constraints past waters and X-H stars, double precision; and what needs the host every step (CustomCVForce, OpenMM's
   NonbondedForce, another plugin's force).
+
+## Everything else into omm-md's loop (2026-11-26)
+
+After the custom forces, what the older step still took, each now the loop's (DHFR / ApoA1 ns/day unless said):
+- **A CMMotionRemover of any frequency**: gatherSlots' StepStart.cmFreq zeroes the momentum total on the steps whose
+  count the frequency does not divide (1646 / 559.6 -> 1678 / 579).
+- **Nose-Hoover**: stepUnits as a body of three phases (stepUnits, stepUnitsKick, stepUnitsRest), the plugin's ommChain
+  between the two passes: 1393 / 513 -> 1462 / 536. The second pass over the atoms is the scheme's.
+- **Virtual sites** (two- and three-atom averages, out of plane, local coordinates of up to four atoms): no unit of the
+  step kernel's; ommSiteForces / ommLocalForces move a site's force (the loop's and its engine slot's) to its atoms before
+  the step, ommSitePlace / ommLocalPlace place it after, in double, with the list's bookkeeping (ommNatOut). The local
+  site's force is its virtual work, derived here (the kernel's header). A 6.2 nm TIP4P-Ew box 1182 -> 1288 NVT,
+  1080 -> 1150 NPT; TIP5P 850 -> 911.
+- **Constraint components past a water or a star** (AllBonds, HAngles): ommBigStep, ommGridIn and ommGridOut take a
+  StepArgs - its x set, the loop's arrays in place of OpenMM's, the same bookkeeping. DHFR AllBonds 660 -> 669, HAngles
+  605 -> 599 (the solve is the step).
+- **CustomCompoundBondForce and CustomCentroidBondForce** (no tabulated functions): OpenMM's prepareExpression rewrites
+  the functions of particles (groups) as functions of points, and the forces are the expression's derivatives by each
+  point's coordinates; the generated code needs OpenMM's vectorOps and pointFunctions sources (exported, in no header:
+  declared in OmmIntegrator.cuh). A centroid bond: the groups' centres (ommGroupCentres), the compound kernel over
+  them, the groups' forces back by weight (ommGroupSpread). OpenMM's own centroid kernel is not known to run in a graph:
+  outside the loop its steps are one at a time.
+- **A hole closed**: the device barostat evaluates no bonded term at a trial - right only where each is inside one of
+  OpenMM's molecules, which bonds and centroid bonds make and angles, torsions and compound bonds do not. spanMol: one
+  across two molecules, and the moves are OpenMM's own (test_integrator.py's barostat span).
+- **Not the loop's**: double precision (the loop's forces and bonded terms are float), a SymmetrySite, tabulated
+  functions in compound and centroid bonds, forces outside the integration's groups, several omm forces or devices;
+  and what OpenMM evaluates with the host in every step (CustomCVForce, its own NonbondedForce or cutoff forces).

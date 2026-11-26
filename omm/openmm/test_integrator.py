@@ -122,9 +122,9 @@ if want('native'):
     Sn, _ = build(cm=False)
     xa, na = other(Sn, True); xb, _ = other(Sn, False); xc, _ = other(Sn, True)
     report('native no-cm', na[0] and rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7), f'no CMMotionRemover, 100 steps: {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (the loop twice {rms(xa, xc):.2e})')
-    Sc, _ = build(); cb = mm.CustomCompoundBondForce(2, '0.5*k*(distance(p1,p2)-r0)^2'); cb.addPerBondParameter('k'); cb.addPerBondParameter('r0'); cb.addBond([0, 1], [0.0, 0.1]); Sc.addForce(cb)
+    Sc, _ = build(); cb = mm.CustomCentroidBondForce(2, '0.5*k*(distance(g1,g2)-r0)^2'); cb.addPerBondParameter('k'); cb.addPerBondParameter('r0'); cb.addGroup([0, 1]); cb.addGroup([5, 6]); cb.addBond([0, 1], [0.0, 0.1]); Sc.addForce(cb)
     _, nc_ = other(Sc, True, 60)
-    report('native other-force', not nc_[0] and 'CustomCompoundBondForce' in nc_[1], f'a CustomCompoundBondForce in the System: {nc_[1]}')
+    report('native other-force', not nc_[0] and 'CustomCentroidBondForce' in nc_[1], f'a CustomCentroidBondForce in the System: {nc_[1]}')
     # a CMAPTorsionForce (two maps, 400 terms on the System's own torsions' atoms, energies of ~10 kJ/mol): the loop's
     # kernel against OpenMM's
     Sm, _ = build(); cmap = mm.CMAPTorsionForce(); rng = np.random.default_rng(3)
@@ -500,7 +500,7 @@ if want('external'):
     del c2
 
 if want('custom'):
-    # CustomBondForce, CustomAngleForce and CustomTorsionForce in omm-md's loop (each expression a kernel of the loop's
+    # CustomBondForce, CustomAngleForce, CustomTorsionForce and CustomCompoundBondForce in omm-md's loop (each expression a kernel of the loop's
     # own, OpenMM's geometry): on the System's own bonds, angles and torsions with strengths that matter, global and
     # per-term parameters, one force periodic - the loop against the step on OpenMM's arrays, zero friction
     def customised():
@@ -512,7 +512,10 @@ if want('custom'):
         for k in range(0, 900, 3): p1, p2, p3, t0, kk = ha.getAngleParameters(k); an.addAngle(p1, p2, p3, [t0.value_in_unit(u.radian) + 0.05])
         t = mm.CustomTorsionForce('kt*(1+cos(2*theta-ph))+kq*min(dt, 2*3.141592653589793-dt)^2; dt=abs(theta-q0)'); t.addGlobalParameter('kt', 8.0); t.addPerTorsionParameter('ph'); t.addPerTorsionParameter('kq'); t.addPerTorsionParameter('q0')
         for k in range(0, 1600, 4): p1, p2, p3, p4 = pt.getTorsionParameters(k)[:4]; t.addTorsion(p1, p2, p3, p4, [0.3 * (k % 7), 20.0, 0.5 * (k % 5) - 1.0])
-        for f in (b, an, t): s.addForce(f)
+        cc = mm.CustomCompoundBondForce(4, 'kd*(distance(p1,p4)-d0)^2 + 40*(angle(p1,p2,p3)-a0)^2 + 6*(1+cos(dihedral(p1,p2,p3,p4)-ph)) + 300*(z1-z3)^2 + 200*(pointdistance(x2,y2,z2,x4,y4,z4)-0.25)^2')
+        cc.addGlobalParameter('kd', 800.0); cc.addPerBondParameter('d0'); cc.addPerBondParameter('a0'); cc.addPerBondParameter('ph')
+        for k in range(2, 1600, 8): p1, p2, p3, p4 = pt.getTorsionParameters(k)[:4]; cc.addBond([p1, p2, p3, p4], [0.3, 1.9, 0.4 * (k % 5)])
+        for f in (b, an, t, cc): s.addForce(f)
         return s
     sc = customised(); out = {}; nat = {}
     for name, sys_, native in (('loop', sc, True), ('arrays', sc, False), ('arrays again', sc, False), ('free', S, True)):
@@ -520,7 +523,32 @@ if want('custom'):
         out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c)[0]; del c, integ
     d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
     report('custom', nat['loop'] and not nat['arrays'] and d < 3 * max(ctl, 3e-4) and eff > 10 * d,
-           f"custom bonds, angles and torsions in omm-md's loop against OpenMM's kernels for them, 300 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
+           f"custom bonds, angles, torsions and compound bonds in omm-md's loop against OpenMM's kernels for them, 300 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
+
+if want('centroid'):
+    # CustomCentroidBondForce in omm-md's loop (the groups' centres, the bonds over them, the forces back by weight)
+    # against OpenMM's own kernel (the steps one at a time there), zero friction; a periodic one beside the device's barostat
+    HV = [i for i in range(S.getNumParticles()) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
+    def centroided(barostat=False):
+        s, _ = build(barostat=barostat)
+        f = mm.CustomCentroidBondForce(3, 'kd*(distance(g1,g2)-d0)^2 + 60*(angle(g1,g2,g3)-1.2)^2 + 150*(z1-z3)^2'); f.addGlobalParameter('kd', 4000.0); f.addPerBondParameter('d0'); f.setUsesPeriodicBoundaryConditions(True)
+        for g in range(6): f.addGroup(HV[150 * g:150 * g + 150] if g % 2 else HV[150 * g:150 * g + 90], [] if g % 2 else [1.0 + 0.01 * k for k in range(90)])
+        f.addBond([0, 1, 2], [0.5]); f.addBond([3, 4, 5], [0.8]); f.addBond([0, 3, 5], [1.5]); s.addForce(f); return s
+    sc = centroided(); out = {}; nat = {}
+    for name, sys_, native in (('loop', sc, True), ('arrays', sc, False), ('arrays again', sc, False), ('free', S, True)):
+        c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(200)
+        out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c)[0]; del c, integ
+    d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
+    report('centroid', nat['loop'] and not nat['arrays'] and d < 3 * max(ctl, 3e-4) and eff > 10 * d,
+           f"centroid bonds in omm-md's loop against OpenMM's kernel, 200 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
+    c, integ = ctx(centroided(barostat='iso')); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(600); st = omm_openmm.barostat_state(c)
+    report('centroid barostat', omm_openmm.native_loop(c)[0] and st is not None and st['tried'] > 10, f"beside a barostat: omm-md's loop, the device's moves ({st['tried'] if st else 0} tried in 600 steps)"); del c, integ
+    # a compound bond between two molecules: its energy changes with a move the device would not see - OpenMM's barostat's
+    sm, _ = build(barostat='iso'); water_o = next(i for i in reversed(HV))
+    cb = mm.CustomCompoundBondForce(2, '50*(distance(p1,p2)-1.0)^2'); cb.addBond([HV[0], water_o], []); sm.addForce(cb)
+    c, integ = ctx(sm); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(300); nl = omm_openmm.native_loop(c)
+    v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); integ.step(700); v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
+    report('barostat span', not nl[0] and omm_openmm.barostat_state(c) is None and v0 != v1, f"a compound bond across two molecules beside a barostat: {nl[1]}; the box moved by OpenMM's barostat"); del c, integ
 
 if want('box-keep'):
     # a new box: the first forces after (forces alone - the list as the force left it after the change: rebuilt today;
@@ -619,6 +647,40 @@ if want('vsites'):
     T = 2 * np.mean(ke) / ((3 * (sv.getNumParticles() - nv) - sv.getNumConstraints() - 3) * 0.00831446261815324)
     report('vsites', nv > 0 and worst < 1e-5 and 285 < T < 315, f'{nv} TIP4P-Ew M sites after 6000 steps: furthest {worst:.1e} nm from where their water puts them, temperature {T:.1f} K')
 
+if want('vsites'):
+    # the sites in omm-md's loop (their forces moved to their atoms, the sites placed from them: ommSiteForces,
+    # ommSitePlace) against the step on OpenMM's arrays (OpenMM's own), zero friction: TIP4P-Ew's average of three atoms,
+    # TIP5P's two sites out of the water's plane, a LocalCoordinatesSite
+    import openmm.app as app
+    def water_box(model, xml):
+        ff = app.ForceField(xml); mod = app.Modeller(app.Topology(), []); mod.addSolvent(ff, model=model, boxSize=mm.Vec3(3.2, 3.2, 3.2) * u.nanometer)
+        sv = ff.createSystem(mod.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds, rigidWater=True, ewaldErrorTolerance=5e-4)
+        return sv, mod.positions
+    for name, (model, xml) in (('tip4pew', ('tip4pew', 'tip4pew.xml')), ('tip5p', ('tip5p', 'tip5p.xml')), ('local', ('tip4pew', 'tip4pew.xml'))):
+        sv, p0 = water_box(model, xml)
+        if name == 'local':   # (each M site a LocalCoordinatesSite off the water's plane: the frame's every axis in its place)
+            for k in range(sv.getNumParticles()):
+                if sv.isVirtualSite(k): v_ = sv.getVirtualSite(k); sv.setVirtualSite(k, mm.LocalCoordinatesSite(v_.getParticle(0), v_.getParticle(1), v_.getParticle(2), mm.Vec3(1, 0, 0), mm.Vec3(-1, 1, 0), mm.Vec3(-1, 0, 1), mm.Vec3(0.008, 0.006, 0.004)))
+        i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce)); sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i)
+        c, integ = ctx(sv); c.setPositions(p0); mm.LocalEnergyMinimizer.minimize(c, 10, 200); c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(3000); st = state(c); del c, integ
+        out = {}; nat = {}
+        for arm, native in (('loop', True), ('arrays', False), ('arrays again', False)):
+            c, integ = ctx(sv, friction=0, native=native); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); integ.step(300)
+            out[arm] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[arm] = omm_openmm.native_loop(c); del c, integ
+        d, ctl = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']); x = out['loop']; worst = 0.0
+        for k in range(sv.getNumParticles()):
+            if not sv.isVirtualSite(k): continue
+            vs = sv.getVirtualSite(k)
+            if isinstance(vs, mm.OutOfPlaneSite):
+                p1, p2, p3 = (x[vs.getParticle(j)] for j in range(3)); wx = p1 + vs.getWeight12() * (p2 - p1) + vs.getWeight13() * (p3 - p1) + vs.getWeightCross() * np.cross(p2 - p1, p3 - p1)
+            elif isinstance(vs, mm.LocalCoordinatesSite):
+                p1, p2, p3 = (x[vs.getParticle(j)] for j in range(3)); ex = (p2 - p1) / np.linalg.norm(p2 - p1); ez = np.cross(p2 - p1, p3 - p1); ez /= np.linalg.norm(ez); ey = np.cross(ez, ex)
+                wx = p1 + 0.008 * ex + 0.006 * ey + 0.004 * ez
+            else: wx = sum(vs.getWeight(j) * x[vs.getParticle(j)] for j in range(vs.getNumParticles()))
+            worst = max(worst, float(np.linalg.norm(x[k] - wx)))
+        report(f'vsites loop {name}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 3e-4) and worst < 1e-5,
+               f"{name} in omm-md's loop against the step on OpenMM's arrays, 300 steps: {d:.2e} nm (control {ctl:.2e}); a site at most {worst:.1e} nm from where its water puts it" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
+
 def hangles():
     """S with each X-H star's H-H pairs constrained too (as HAngles does to CH2 and CH3): rigid triangles and tetrahedra"""
     s2 = mm.XmlSerializer.clone(S); x = arr(POS); star = {}; have = set()
@@ -672,7 +734,10 @@ if want('constraints'):
         c.getIntegrator().step(300); st = state(c); del c
         def go(ig, steps, tol=1e-5):
             ig.setConstraintTolerance(tol); c = mm.Context(sy, ig, CUDA, {'Precision': 'mixed'}); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); ig.step(steps)
-            e = c.getState(getPositions=True, getEnergy=True); x = arr(e.getPositions(asNumpy=True)); ke = e.getKineticEnergy().value_in_unit(u.kilojoule_per_mole); del c, ig; return x, ke
+            e = c.getState(getPositions=True, getEnergy=True); x = arr(e.getPositions(asNumpy=True)); ke = e.getKineticEnergy().value_in_unit(u.kilojoule_per_mole)
+            if not isinstance(ig, (mm.VerletIntegrator, mm.NoseHooverIntegrator, mm.LangevinMiddleIntegrator)): NATC.append(omm_openmm.native_loop(c))
+            del c, ig; return x, ke
+        NATC = []
         xo, _ = go(omm_openmm.VerletIntegrator(0.002, tune_list=False, constraint_kernel=kern), 100); x1, _ = go(mm.VerletIntegrator(0.002), 100); x2, _ = go(mm.VerletIntegrator(0.002), 100)
         xl, ke = go(omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=5, tune_list=False, constraint_kernel=kern), 3000)
         T = 2 * ke / ((3 * sy.getNumParticles() - sy.getNumConstraints() - 3) * 0.00831446261815324)
@@ -680,9 +745,9 @@ if want('constraints'):
         # (and Nose-Hoover's two phases around the chain: against OpenMM's NoseHooverIntegrator from the same state)
         xn, _ = go(omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False, constraint_kernel=kern), 100); n1, _ = go(mm.NoseHooverIntegrator(300, 10, 0.002), 100); n2, _ = go(mm.NoseHooverIntegrator(300, 10, 0.002), 100)
         dn, ctln = rms(xn, n1), rms(n1, n2)
-        report(f'constraints {name if "grid" in name else name.split()[0]} NH', dn < 5 * max(ctln, 1e-7) and worst(xn) < 2e-5, f"{name}: NoseHoover 100 steps against OpenMM's {dn:.2e} nm (control {ctln:.2e}), worst constraint {worst(xn):.1e}")
-        report(f'constraints {name if "grid" in name else name.split()[0]}', d < 5 * max(ctl, 1e-7) and worst(xo) < 2e-5 and worst(xl) < 2e-5 and 285 < T < 315,
-               f'{name}: Verlet 100 steps against OpenMM {d:.2e} nm (control {ctl:.2e}), worst constraint {worst(xo):.1e} (OpenMM {worst(x1):.1e}); Langevin 3000 steps {T:.1f} K, worst constraint {worst(xl):.1e}')
+        report(f'constraints {name if "grid" in name else name.split()[0]} NH', dn < 5 * max(ctln, 1e-7) and worst(xn) < 2e-5 and NATC[-1][0], f"{name}: NoseHoover 100 steps against OpenMM's {dn:.2e} nm (control {ctln:.2e}), worst constraint {worst(xn):.1e}")
+        report(f'constraints {name if "grid" in name else name.split()[0]}', d < 5 * max(ctl, 1e-7) and worst(xo) < 2e-5 and worst(xl) < 2e-5 and 285 < T < 315 and all(q[0] for q in NATC),
+               f'{name}: Verlet 100 steps against OpenMM {d:.2e} nm (control {ctl:.2e}), worst constraint {worst(xo):.1e} (OpenMM {worst(x1):.1e}); Langevin 3000 steps {T:.1f} K, worst constraint {worst(xl):.1e}' + ('' if all(q[0] for q in NATC) else f' - not omm-md\'s loop: {[q[1] for q in NATC if not q[0]][0]}'))
         if name.startswith('AllBonds'):
             tolX = 1e-17 if kern == 'grid' else 1e-13   # (the grid's corrections are in double: it converges to 1e-13)
             try: go(omm_openmm.VerletIntegrator(0.002, tune_list=False, constraint_kernel=kern), 50, tol=tolX); msg = 'no exception'
