@@ -697,7 +697,7 @@ public:
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
     void retune() { tune = Tune{}; }
-    bool tunePending() const { return tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
+    bool tunePending() const { return graphable && tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
     bool nativeInfo(std::string& why) { if (nat.used) return true; if (nativeOn(&why)) why = "no graph run yet"; return false; }
     // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..34]
     bool baroState(double* out) {
