@@ -33,7 +33,8 @@ __global__ void ommBaroScale(int n, P* posq, const int* __restrict__ atomIndex, 
 // handed to omm's engine alone, its pairs and mesh again for the trial's energy and forces, then (ommBaroDecide) the
 // choice; rejected, the engine's forces, influence function and box go back (ommCopyWords); accepted, OpenMM's
 // positions are scaled (ommBaroApply) before the step integrates. The bonded terms are not evaluated again: every one is
-// inside a molecule, which moves rigidly, so neither their energy nor their forces change.
+// inside a molecule, which moves rigidly, so neither their energy nor their forces change (a CustomExternalForce's do:
+// omm-md's loop evaluates it at the trial too - OmmIntegrator.cuh's ExtForce).
 // The trial reuses the list as it stands: a pair's distance changes by |s - 1| (r + rho_i + rho_j) at most (s: the
 // axes' scale furthest from 1; rho: an
 // atom's distance from its molecule's centre), and a pair is listed out to the cutoff plus both atoms' half skins - so
@@ -82,8 +83,9 @@ __global__ void ommBaroCentresSorted(int n, const P* __restrict__ posq, const in
     if (first == 0) bx = by = bz = 0;
     if (m >= 0 && (lane == 31 || after != m)) { atomicAdd(&centre[3 * m], x - bx); atomicAdd(&centre[3 * m + 1], y - by); atomicAdd(&centre[3 * m + 2], z - bz); }
 }
-__global__ void ommBaroPropose(OmmBaroState* S, const double* energy) {
-    S->eOld = *energy; S->tight = 0; S->shear = 0; S->over = 0;
+// (ext: the energies beside the engine's that a move changes - before, at the trial: omm-md's loop's CustomExternalForces)
+__global__ void ommBaroPropose(OmmBaroState* S, const double* energy, const double* ext) {
+    S->eOld = *energy + (ext ? ext[0] : 0); S->tight = 0; S->shear = 0; S->over = 0;
     for (int k = 0; k < 6; k++) S->old[k] = S->box[k];
     const double V = S->box[0] * S->box[1] * S->box[2];
     if (S->kind == 3) {   // (MonteCarloFlexibleBarostatImpl: its six draws in its order - a_x, b_x, b_y, c_x, c_y, c_z)
@@ -140,8 +142,8 @@ __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __r
     float4 o = out[a]; o.x = (float)x; o.y = (float)y; o.z = (float)z; out[a] = o;
     if (outD) { double4 d = outD[a]; d.x = x; d.y = y; d.z = z; outD[a] = d; }
 }
-__global__ void ommBaroDecide(OmmBaroState* S, const double* energy) {
-    S->eNew = *energy;
+__global__ void ommBaroDecide(OmmBaroState* S, const double* energy, const double* ext) {
+    S->eNew = *energy + (ext ? ext[1] : 0);
     const double V = S->old[0] * S->old[1] * S->old[2], newV = V + S->dV; const int ax = S->axis;
     bool acc = false;
     if (S->tight) {

@@ -143,7 +143,8 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     step taken directly.
     native_loop: omm-md's own loop inside the graphs - its state and its bonded terms, OpenMM's arrays read at a call's
     start and written at its end (the same scheme and noise; ~5% faster) - where the System is what omm-md runs: one omm
-    force, HarmonicBond/HarmonicAngle/PeriodicTorsion/RBTorsion/CMAPTorsion forces, a CMMotionRemover every step or none,
+    force, HarmonicBond/HarmonicAngle/PeriodicTorsion/RBTorsion/CMAPTorsion forces, CustomBond/CustomAngle/CustomTorsion/CustomExternal
+    forces (each expression a kernel of the loop's), a CMMotionRemover every step or none,
     HBonds' constraints, no barostat or one whose moves are on the device, mixed precision; any other System is stepped on OpenMM's arrays (omm_openmm.native_loop(context) says
     which, and why). False: on OpenMM's arrays whatever the System."""
     import openmm.unit as u

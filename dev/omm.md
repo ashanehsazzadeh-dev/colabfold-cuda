@@ -1744,3 +1744,35 @@ OpenMM's benchmark.py (the first candidate 291-295).
 - **Large systems at 4 fs, looked at again**: omm-md --sorted (no list) on Cellulose at 4 fs is 212.8 ns/day against
   the list's 274.0. Nothing new to build; cuPotential 296.
 
+
+## Custom forces in omm-md's loop (2026-11-26)
+
+What still ran on the older step (the step on OpenMM's arrays), measured on DHFR / ApoA1 against the loop (1679 / 579.5
+NVT, 1528 / 539.5 NPT): the loop off 1638 / 559.5; a CustomTorsionForce, CustomBondForce or CustomExternalForce
+1635-1641 / 558-560; a CMMotionRemover every 10 steps 1646 / 559.6; Nose-Hoover 1393 / 513; NPT with a
+CustomTorsionForce 1464 / 518; NPT with a periodic CustomExternalForce 946 / 385 (one step at a time: OpenMM's kernel
+takes the box as a launch argument, and its energy changes with a move); a CustomCVForce 984 / 416 (the host every step).
+
+Built: OmmIntegrator.cuh's ExtForce. Each CustomBondForce, CustomAngleForce, CustomTorsionForce and CustomExternalForce
+is a kernel of the loop's own: the expression parsed and differentiated by Lepton and written out by OpenMM's
+ExpressionUtilities (as CommonCalcCustom*ForceKernel does), inside a kernel compiled through CudaContext::createModule
+that takes the loop's positions (the engine's system-order float4), the box from the device (the step kernel's IC; a
+trial's from the barostat's state) and per-term and global parameters as arrays, and adds into the loop's forces on the
+exception stream beside the bonded terms. The geometry is bondForce.cc's, angleForce.cc's and torsionForce.cc's, written
+without OpenMM's vector operators (createModule does not bring them); periodic or not as the force says - no span check.
+- **The device barostat with a CustomExternalForce**: the step that moves keeps each restrained particle's force and the
+  energy; the trial evaluates the force again at the trial's positions and box; ommBaroPropose / ommBaroDecide add the two
+  energies to the engine's, and an accepted move swaps the forces (ommExtAccept). Bonded custom forces are inside
+  molecules and are not evaluated again.
+- **Outside the loop** (baroOn asks nativeCore): a CustomExternalForce's moves are OpenMM's, and a periodic one beside a
+  barostat steps one at a time, as before - said once with why the loop is not on.
+- **Measured** (DHFR / ApoA1, ns/day): CustomTorsionForce 1699 / 576, CustomBondForce 1701 / 579, CustomExternalForce
+  1710 / 581; NPT with a CustomTorsionForce 1533 / 542, with a periodic CustomExternalForce 1541 / 541 (from 946 / 385).
+- **Gates**: test_integrator.py's external (the loop against OpenMM's kernels; a trial's energy change against the
+  context's own, 0.018 kJ/mol of changes to 6049; an accepted move's forces) and custom.
+- **A bug found on the way**: omm_openmm.list_tuned never came true where the steps cannot be graphed (a CustomCVForce):
+  bench_openmm.py's wait on it never ended.
+- **Left on the older step**: Nose-Hoover (two passes over the atoms a step with the chain between - the loop would
+  recover only its own few percent), a CMMotionRemover of another frequency, CustomCompoundBondForce, virtual sites,
+  constraints past waters and X-H stars, double precision; and what needs the host every step (CustomCVForce, OpenMM's
+  NonbondedForce, another plugin's force).
