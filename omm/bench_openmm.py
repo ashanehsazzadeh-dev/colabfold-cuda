@@ -17,6 +17,7 @@ ap.add_argument('--dt', type=float, default=2.0, help='fs'); ap.add_argument('--
 ap.add_argument('--amber-suite', default=None)
 ap.add_argument('--tolerance', type=float, default=5e-4, help="the NonbondedForce's Ewald error tolerance (stock's PME and omm's both take it)")
 ap.add_argument('--barostat', default='device', help="omm+int with --npt: the barostat's moves on the device ('device') or OpenMM's own ('openmm')")
+ap.add_argument('--equil', type=int, default=10000, help="omm+int: steps before the warm ones, after which the list's settings are timed again (a start still settling times another pace's)")
 ap.add_argument('--no-tune-list', action='store_true', help="omm+int: the force's own list settings, not those timed in the run's first graphs")
 ap.add_argument('--no-native-loop', action='store_true', help="omm+int: the step on OpenMM's arrays, not omm-md's loop in the graphs")
 ap.add_argument('--omm-list', default=None, help="the omm arms' list settings skin,skin_h,overflow (default: chosen from the system's size)")
@@ -81,7 +82,12 @@ if a.check:
     print(f'  energy {e:.2f} vs ref {er:.2f} kJ/mol (diff {e-er:+.2f}); force rel RMS error {rel:.2e}')
 if a.steps:
     c.setVelocitiesToTemperature(300 * u.kelvin, 1)   # (as OpenMM's benchmark.py: from rest the first picoseconds relist less, and omm's integrator's first list timings - the force's own choice - read fast)
-    integ.step(a.warm)   # warm (graph capture, tuning)
+    if name == 'omm+int':   # (the list's settings timed once the start has settled, and the timed steps after they are chosen)
+        import omm_openmm
+        if not a.no_tune_list and a.equil: integ.step(a.equil); omm_openmm.tune_list(c)
+        integ.step(1000)
+        while not omm_openmm.list_tuned(c): integ.step(1000)
+    integ.step(a.warm)   # warm (graph capture)
     c.getState(getEnergy=True)
     if a.profile:   # nsys --capture-range=cudaProfilerApi: the timed steps only, not setup or autotuning
         import ctypes; rt = ctypes.CDLL('libcudart.so.13'); rt.cudaProfilerStart()

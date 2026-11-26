@@ -17,6 +17,7 @@
 #include "openmm/PeriodicTorsionForce.h"
 #include "openmm/RBTorsionForce.h"
 #include "openmm/CMAPTorsionForce.h"
+#include "openmm/internal/CMAPTorsionForceImpl.h"
 #include "openmm/CustomBondForce.h"
 #include "openmm/CustomAngleForce.h"
 #include "openmm/CustomTorsionForce.h"
@@ -695,6 +696,8 @@ public:
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
+    void retune() { tune = Tune{}; }
+    bool tunePending() const { return tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
     bool nativeInfo(std::string& why) { if (nat.used) return true; if (nativeOn(&why)) why = "no graph run yet"; return false; }
     // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..34]
     bool baroState(double* out) {
@@ -787,7 +790,7 @@ private:
         for (int k = 0; k < 6; k++) baroUp[k] = h.box[k];
     }
     // the move, between the engine's forces and their way out (OmmForce.cu's evaluate, on its stream)
-    void baroHook(cudaStream_t s1) {
+    void baroHook(cudaStream_t s1, bool loop = false) {   // (loop: omm-md's loop's positions - nat.x, system order - not OpenMM's)
         omm::Nonbonded* nb = shared->links[0]->nb; const bool dbl = nb->prm.dbl, mesh = nb->meshOn();
         const size_t fw = (size_t)nb->maxSlots * (dbl ? 8 : 4), g1 = mesh ? (size_t)nb->nspec * (dbl ? 2 : 1) : 0, gw = g1 * (nb->prm.ljpme ? 2 : 1);
         if (fw != baroFW || gw != baroGW) {   // (a new engine's sizes: the graphs holding the old were dropped with it)
@@ -802,7 +805,10 @@ private:
         ommBaroPropose<<<1, 1, 0, s1>>>(baroS, nb->energy);
         CK(cudaMemsetAsync(baroCentre, 0, 3 * (size_t)baroNM * 8, s1));
         copy(fw, F, baroF, nullptr); copy(g1, G, baroG, nullptr); if (nb->prm.ljpme) copy(g1, G6, baroG + g1, nullptr);
-        if (cu.getUseDoublePrecision()) {
+        if (loop) {
+            ommBaroCentresSorted<double3><<<G256, 256, 0, s1>>>(n, nat.x, baroOrder, nat.ident, baroMol, baroCentre);
+            ommBaroTrial<double3><<<G256, 256, 0, s1>>>(n, nat.x, nullptr, nat.ident, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos), nullptr, nb->halfSkin);
+        } else if (cu.getUseDoublePrecision()) {
             const double4* p = (const double4*)cu.getPosq().getDevicePointer();
             ommBaroCentresSorted<double4><<<G256, 256, 0, s1>>>(n, p, baroOrder, internal, baroMol, baroCentre);
             ommBaroTrial<double4><<<G256, 256, 0, s1>>>(n, p, nullptr, atomIndex, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos), const_cast<double4*>(nb->sysPosD), nb->halfSkin);
@@ -840,13 +846,15 @@ private:
     // steps (the force rebuilds), a graph captured and one run untimed, then graphs for 0.05 s (two at least).
     struct Tune {
         int state = 0 /* 0 not begun, 1 timing, 2 done */, phase = 1 /* 1: the next graph untimed, 2: timed */, stage = 0, count = 0; size_t i = 0;
-        std::vector<std::array<double, 3>> cand; std::array<double, 3> base{}, bestC{}; double best = 1e30, t = 0;
+        std::vector<std::array<double, 3>> cand; std::array<double, 3> base{}, bestC{}, centre{}; double best = 1e30, t = 0; int rings = 0;
         std::chrono::steady_clock::time_point t0;
     } tune;
     void tuneRing(const std::array<double, 3>& c, bool withCentre) {
-        tune.cand.clear(); tune.i = 0;
-        if (withCentre) tune.cand.push_back(c);
+        tune.cand.clear(); tune.i = 0; tune.centre = c;
         for (double fa : {0.8, 1.0, 1.25}) for (double fb : {0.8, 1.0, 1.25}) if (fa != 1.0 || fb != 1.0) tune.cand.push_back({c[0] * fa, c[1] * fb, c[2]});
+        // (the centre last: timed first, in a run begun from rest, it had the first picoseconds' few relists - ApoA1's
+        // read 283 us a step for the 298 it runs at, ahead of every other by that alone)
+        if (withCentre) tune.cand.push_back(c);
     }
     void tuneApply(const std::array<double, 3>& c) { shared->links[0]->setList(c[0], c[1], (int)c[2]); warm = 0; tune.count = 0; tune.t = 0; tune.phase = 1; }
     void tuneAfterGraph(bool capturedNow, int len) {
@@ -854,13 +862,19 @@ private:
         const auto now = std::chrono::steady_clock::now();
         if (capturedNow || tune.phase == 1) { tune.phase = 2; tune.t0 = now; return; }
         tune.t += std::chrono::duration<double>(now - tune.t0).count(); tune.t0 = now; tune.count++;
-        if (tune.count < 2 || tune.t < 0.05) return;
+        if (tune.count < 4 || tune.t < 0.12) return;
         const double per = tune.t / (tune.count * (double)len);
         if (per < tune.best) { tune.best = per; tune.bestC = tune.cand[tune.i]; }
         if (++tune.i == tune.cand.size()) {
-            const bool moved = tune.bestC[0] != tune.base[0] || tune.bestC[1] != tune.base[1];
-            if (tune.stage == 0) { tune.stage = 1; tune.cand.clear(); tune.i = 0; for (int c : {0, 128, 1024, (int)omm::EXCAP}) if (c != (int)tune.bestC[2]) tune.cand.push_back({tune.bestC[0], tune.bestC[1], (double)c}); }
-            else if (tune.stage == 1 && moved) { tune.stage = 2; tuneRing(tune.bestC, false); }
+            // (each stage times its own centre again and is judged among its own candidates: a best carried from an
+            // earlier stage was the least of that stage's timings, and of an earlier moment - JAC kept 128 overflow atoms
+            // against none, 1.3% slower, by that)
+            const bool moved = tune.bestC[0] != tune.centre[0] || tune.bestC[1] != tune.centre[1];
+            const auto caps = [&] { tune.cand.clear(); tune.i = 0; for (int c : {0, 128, 1024, (int)omm::EXCAP}) tune.cand.push_back({tune.bestC[0], tune.bestC[1], (double)c}); };
+            if (tune.stage == 0) { tune.stage = 1; caps(); tune.best = 1e30; }
+            // (then rings around a best that moved, two at most: JAC's 0.136 / 0.136 is two rings from the force's 0.094 / 0.109)
+            else if (tune.stage == 1 && (tune.bestC[0] != tune.base[0] || tune.bestC[1] != tune.base[1])) { tune.stage = 2; tune.rings = 1; tuneRing(tune.bestC, true); tune.best = 1e30; }
+            else if (tune.stage == 2 && tune.rings < 2 && moved) { tune.rings++; tuneRing(tune.bestC, true); tune.best = 1e30; }
             else {
                 tune.state = 2; tuneApply(tune.bestC);
                 fprintf(stderr, "OmmLangevinMiddleIntegrator: list by timing: skins %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step\n", tune.bestC[0], tune.bestC[1], (int)tune.bestC[2], tune.best * 1e6);
@@ -877,12 +891,14 @@ private:
     struct Native {
         std::string why;             // why not, from the System (empty: it can)
         bool off = false, dirty = true, live = false, used = false, checked = false, excTerms = false;   // (excTerms: the exceptions among the terms, not the engine's kernel)
-        int nU = 0, nSM = 0, npairs = 0; double invM = 0;
+        int nU = 0, nSM = 0, npairs = 0; double invM = 0; int* ident = nullptr;   // (ident: every atom its own index - the barostat's kernels on the loop's arrays)
         omm::Unit* dU = nullptr; omm::UnitShape* dShape = nullptr;
         omm::BondTerm* dB = nullptr; omm::AngleTerm* dA = nullptr; omm::TorsionTerm* dT = nullptr; omm::TermSet ts;
+        omm::CmapTerm* dCmap = nullptr; omm::CmapMap* dCmapMap = nullptr; float* dCmapCoeff = nullptr; int nCmap = 0;   // (CMAPTorsionForce's terms, their maps and coefficients)
+        omm::RBTerm* dRB = nullptr; int nRB = 0;   // (RBTorsionForce's)
         double3 *x = nullptr, *v = nullptr; float4* f = nullptr; double* P = nullptr; int *flags = nullptr, *bwork = nullptr; int2* pairs = nullptr; unsigned* span = nullptr;
-        void releaseTerms() { for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs}) if (p) cudaFree(p); dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; ts.release(); }
-        void release() { releaseTerms(); for (void* p : {(void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span}) if (p) cudaFree(p); dU = nullptr; }
+        void releaseTerms() { for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs, (void*)dCmap, (void*)dCmapMap, (void*)dCmapCoeff, (void*)dRB}) if (p) cudaFree(p); dRB = nullptr; nRB = 0; dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; dCmap = nullptr; dCmapMap = nullptr; dCmapCoeff = nullptr; nCmap = 0; ts.release(); }
+        void release() { releaseTerms(); for (void* p : {(void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
     } nat;
     int seenParam = -1;
     static constexpr int NFL = 2 + omm::EXCAP;   // (a step's flags: relist, the overflow count, the overflow atoms)
@@ -897,12 +913,15 @@ private:
         OmmNextIn N; if (!shared->links[0]->nextIn(N, false)) return no("the omm force's engine (not periodic, all pairs, another device's share, or its parts in separate force groups)");
         if (cu.getNonbondedUtilities().getUseCutoff()) return no("a force with a cutoff of OpenMM's own (it reorders the atoms)");
         if (!cu.getUseMixedPrecision()) return no("not mixed precision");
+        if (barostat && !baroOn()) return no("a barostat whose moves are OpenMM's own");
         return true;
     }
     // the System's bonded forces as omm's terms (their parameters as the forces hold them now)
-    void nativeBuild(const System& system, cudaStream_t gs) {
+    void nativeBuild(ContextImpl& context, cudaStream_t gs) {
+        const System& system = context.getSystem();
         CK(cudaStreamSynchronize(gs)); nat.releaseTerms();
         std::vector<omm::BondTerm> hb; std::vector<omm::AngleTerm> ha; std::vector<omm::TorsionTerm> ht; std::vector<omm::ExceptionTerm> hx; std::vector<int2> pr;
+        std::vector<omm::CmapTerm> hc; std::vector<omm::CmapMap> hm; std::vector<float> hcf; std::vector<omm::RBTerm> hr;
         for (int i = 0; i < system.getNumForces(); i++) {
             const Force& f = system.getForce(i); const bool plain = !f.usesPeriodicBoundaryConditions();
             if (auto* b = dynamic_cast<const HarmonicBondForce*>(&f))
@@ -912,10 +931,28 @@ private:
             else if (auto* t = dynamic_cast<const PeriodicTorsionForce*>(&f))
                 for (int k = 0; k < t->getNumTorsions(); k++) { int p, q, r, u, per; double ph, kk; t->getTorsionParameters(k, p, q, r, u, per, ph, kk); ht.push_back({p, q, r, u, per, (float)ph, (float)kk});
                                                                 if (plain) { pr.push_back(make_int2(p, q)); pr.push_back(make_int2(q, r)); pr.push_back(make_int2(r, u)); } }
+            else if (auto* rb = dynamic_cast<const RBTorsionForce*>(&f))
+                for (int k = 0; k < rb->getNumTorsions(); k++) { omm::RBTerm T; double c[6]; rb->getTorsionParameters(k, T.a[0], T.a[1], T.a[2], T.a[3], c[0], c[1], c[2], c[3], c[4], c[5]); for (int j = 0; j < 6; j++) T.c[j] = (float)c[j]; hr.push_back(T);
+                                                              if (plain) for (int j = 0; j < 3; j++) pr.push_back(make_int2(T.a[j], T.a[j + 1])); }
+            else if (auto* cm = dynamic_cast<const CMAPTorsionForce*>(&f)) {
+                const int base = (int)hm.size();
+                for (int m = 0; m < cm->getNumMaps(); m++) {
+                    int size; std::vector<double> en; cm->getMapParameters(m, size, en);
+                    std::vector<std::vector<double>> c; CMAPTorsionForceImpl::calcMapDerivatives(size, en, c);
+                    hm.push_back({(int)hcf.size(), size});
+                    for (int g = 0; g < size * size; g++) for (int k = 0; k < 16; k++) hcf.push_back((float)c[g][k]);
+                }
+                for (int k = 0; k < cm->getNumTorsions(); k++) {
+                    omm::CmapTerm T; int m; cm->getTorsionParameters(k, m, T.a[0], T.a[1], T.a[2], T.a[3], T.a[4], T.a[5], T.a[6], T.a[7]); T.map = base + m; hc.push_back(T);
+                    if (plain) for (int j : {0, 1, 2, 4, 5, 6}) pr.push_back(make_int2(T.a[j], T.a[j + 1]));
+                }
+            }
         }
         auto up = [](const void* h, size_t bytes) { void* d; CK(cudaMalloc(&d, std::max<size_t>(bytes, 8))); if (bytes) CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); return d; };
         nat.dB = (omm::BondTerm*)up(hb.data(), hb.size() * sizeof(omm::BondTerm)); nat.dA = (omm::AngleTerm*)up(ha.data(), ha.size() * sizeof(omm::AngleTerm));
         nat.dT = (omm::TorsionTerm*)up(ht.data(), ht.size() * sizeof(omm::TorsionTerm));
+        nat.dCmap = (omm::CmapTerm*)up(hc.data(), hc.size() * sizeof(omm::CmapTerm)); nat.dCmapMap = (omm::CmapMap*)up(hm.data(), hm.size() * sizeof(omm::CmapMap)); nat.dCmapCoeff = (float*)up(hcf.data(), hcf.size() * 4); nat.nCmap = (int)hc.size();
+        nat.dRB = (omm::RBTerm*)up(hr.data(), hr.size() * sizeof(omm::RBTerm)); nat.nRB = (int)hr.size();
         // the exceptions the constraints leave, with the bonded terms (omm-md's way: no atomics, one kernel) - the engine's
         // own values, as its kernel would take them; with LJPME or without a mesh they stay the engine's kernel's
         OmmLink& L = *shared->links[0]; omm::Nonbonded& nb = *L.nb; const int nx = L.excFree();
@@ -923,7 +960,11 @@ private:
         if (nat.excTerms && nx > 0) {
             std::vector<int> ei(nx), ej(nx); std::vector<float4> ep(nx);
             CK(cudaMemcpy(ei.data(), nb.ei, nx * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(ej.data(), nb.ej, nx * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(ep.data(), nb.eprm, nx * sizeof(float4), cudaMemcpyDeviceToHost));
-            for (int e = 0; e < nx; e++) { hx.push_back({ei[e], ej[e], ep[e].x, ep[e].y, ep[e].z}); if (!nb.prm.excPBC) pr.push_back(make_int2(ei[e], ej[e])); }
+            // (under a barostat only where every one is inside a molecule: a move's energies are the engine's, and a rigid
+            // molecule's own exceptions do not change with it)
+            if (barostat) { const auto& mols = context.getMolecules(); std::vector<int> mo(n); for (size_t m = 0; m < mols.size(); m++) for (int a : mols[m]) mo[a] = (int)m;
+                            for (int e = 0; e < nx && nat.excTerms; e++) nat.excTerms = mo[ei[e]] == mo[ej[e]]; }
+            for (int e = 0; e < nx && nat.excTerms; e++) { hx.push_back({ei[e], ej[e], ep[e].x, ep[e].y, ep[e].z}); if (!nb.prm.excPBC) pr.push_back(make_int2(ei[e], ej[e])); }
         }
         nat.pairs = (int2*)up(pr.data(), pr.size() * sizeof(int2)); nat.npairs = (int)pr.size();
         nat.ts.build(n, hb, ha, ht, hx);
@@ -952,7 +993,7 @@ private:
         nat.live = false;
     }
     // len steps of omm-md's loop into the capture on gs (md.cu's graph)
-    void nativeCapture(int len, cudaStream_t gs) {
+    void nativeCapture(int len, cudaStream_t gs, bool dev, int phase) {   // (dev: the barostat's moves on the device, the graph's first step `phase` steps after the last)
         OmmLink& L = *shared->links[0]; omm::Nonbonded& nb = *L.nb; OmmNextIn N; L.nextIn(N, false);
         float4* posq = N.out; const int cap = std::min(N.cap, nb.ovCap);
         const bool rf = nb.relistFirst, eh = nb.exceptionsHere; const int nx = nb.nexcNow;
@@ -965,17 +1006,27 @@ private:
         for (int s = 0; s < len; s++) {
             int* seen = nat.flags + (s + 1) % 2 * NFL;   // set by the step before
             int* mine = nat.flags + s % 2 * NFL;         // this step's integration sets it; cleared by its gather first
+            const bool mv = dev && (phase + s) % baroFreq == baroFreq - 1;   // (this step moves the box: OmmBarostat.cuh)
+            // (the step after a move: the list, the old box's, rebuilt if the move was accepted)
+            if (dev && s > 0 && (phase + s - 1) % baroFreq == baroFreq - 1) ommOrFlag<<<1, 1, 0, gs>>>(seen, &baroS->accept);
             nb.gatherAndClear(posq, nat.f, n, gs, omm::StepStart{mine, stepCount, nat.P, nullptr, nat.P + 3, nat.bwork});
-            if (s > 0) nb.beforePairs = [&nb, posq, seen](cudaStream_t s1) { nb.relist(posq, s1, seen, nullptr); };
+            if (s > 0) nb.beforePairs = [&nb, posq, seen, mv](cudaStream_t s1) { nb.relist(posq, s1, mv ? nullptr : seen, nullptr); };   // (before a move the list is rebuilt whatever the drift: its trial reuses it)
             else nb.beforePairs = [&nb, posq](cudaStream_t s1) { nb.relistIfNotTaken(posq, s1); };   // (a layout that did not fit is not taken: the old one's lists from where the atoms are)
             nb.extra = [&](cudaStream_t s2) {
+                if (nat.nCmap) omm::cmapForces<<<(nat.nCmap + 127) / 128, 128, 0, s2>>>(nat.nCmap, nat.dCmap, nat.dCmapMap, nat.dCmapCoeff, posq, nat.f);
+                if (nat.nRB) omm::rbForces<<<(nat.nRB + 127) / 128, 128, 0, s2>>>(nat.nRB, nat.dRB, posq, nat.f);
                 if (!T.nTerms) return;
                 omm::termForces<false><<<persistent ? nat.nSM : plain, 256, 0, s2>>>(T.TB, nat.dB, nat.dA, nat.dT, T.x, T.tl, posq, T.slot, nullptr, persistent ? nat.bwork : nullptr);
                 omm::sumSlotsChunk<<<((T.nSlots + omm::SCH - 1) / omm::SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.slot, nat.f);
             };
-            nb.overflow = s > 0 && cap > 0 ? seen : nullptr;   // (a graph starts with a re-sort: nothing overflows)
-            nb.forces(false, gs, true);
+            nb.overflow = s > 0 && cap > 0 && !mv ? seen : nullptr;   // (a graph starts with a re-sort: nothing overflows)
+            nb.forces(mv, gs, true);   // (a move's: with the energy)
             nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
+            if (mv) {   // (the trial and the choice on the engine; an accepted move's scaling on the loop's positions, and the step kernel's box)
+                baroHook(gs, true);
+                ommBaroApply<double3><<<(n + 255) / 256, 256, 0, gs>>>(n, nat.x, nat.ident, baroMol, baroCentre, baroInv, baroS);
+                void* ic; CK(cudaGetSymbolAddress(&ic, omm::IC)); ommBaroIC<<<1, 1, 0, gs>>>(baroS, (omm::IntegratorConsts*)ic);
+            }
             omm::StepArgs sa{nat.nU, nat.dU, nat.dShape, nat.x, nat.v, nat.f, nb.fslot, nb.inv, posq, nb.ref, 0.f, mine, nat.P, nat.P + 3, nat.invM, stepCount, nb.sortRef, nb.driftBits, cap};
             sa.blown = nb.blown; sa.far2 = (float)(0.25 * w * w);
             omm::stepUnits<<<(nat.nU + 31) / 32, 32, 0, gs>>>(sa);
@@ -1330,13 +1381,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
       if (cu.getUseDoublePrecision()) no("double precision");
       if (vsites) no("virtual sites");
       if (std::find(bigRoot.begin(), bigRoot.end(), 1) != bigRoot.end()) no("constraints past waters and X-H stars");
-      if (barostat) no("a barostat");
       const int groups = integ.getIntegrationForceGroups(); int ommForces = 0;
       for (int i = 0; i < system.getNumForces(); i++) {
           const Force& f = system.getForce(i);
           if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) { if (cm->getFrequency() != 1) no("a CMMotionRemover of a frequency other than 1"); continue; }
+          if (&f == baroForce) continue;   // (the barostat, its moves on the device: nativeOn)
           if (dynamic_cast<const OmmNonbondedForce*>(&f)) ommForces++;
-          else if (!dynamic_cast<const HarmonicBondForce*>(&f) && !dynamic_cast<const HarmonicAngleForce*>(&f) && !dynamic_cast<const PeriodicTorsionForce*>(&f)) no("the System's " + f.getName());
+          else if (!dynamic_cast<const HarmonicBondForce*>(&f) && !dynamic_cast<const HarmonicAngleForce*>(&f) && !dynamic_cast<const PeriodicTorsionForce*>(&f) && !dynamic_cast<const CMAPTorsionForce*>(&f) && !dynamic_cast<const RBTorsionForce*>(&f)) no("the System's " + f.getName());
           if (!((groups >> f.getForceGroup()) & 1)) no("a force outside the integration's force groups");
       }
       if (ommForces != 1) no("not one omm force in the System");
@@ -1359,6 +1410,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           CK(cudaMalloc(&nat.P, (3 + 4 * omm::PBINS) * 8)); CK(cudaMemset(nat.P, 0, (3 + 4 * omm::PBINS) * 8));
           CK(cudaMalloc(&nat.flags, 2 * NFL * 4)); CK(cudaMemset(nat.flags, 0, 2 * NFL * 4));
           CK(cudaMalloc(&nat.bwork, 16)); CK(cudaMemset(nat.bwork, 0, 16)); CK(cudaMalloc(&nat.span, 4)); CK(cudaMemset(nat.span, 0, 4));
+          { std::vector<int> id(n); for (int i = 0; i < n; i++) id[i] = i; CK(cudaMalloc(&nat.ident, n * 4)); CK(cudaMemcpy(nat.ident, id.data(), n * 4, cudaMemcpyHostToDevice)); }
           CK(cudaDeviceGetAttribute(&nat.nSM, cudaDevAttrMultiProcessorCount, cu.getDeviceIndex()));
       } }
     if (nh) {
@@ -1526,7 +1578,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             bool sortFirst = native; for (OmmLink* l : shared->links) sortFirst |= *l->sinceSort + len / 2 >= OMM_RESORT;
             const long long key = 2LL * len + sortFirst + (dev ? (long long)(phase + 1) << 32 : 0) + (native ? 1LL << 62 : 0);
             if (native) {
-                if (nat.dirty) nativeBuild(context.getSystem(), gs);
+                if (nat.dirty) nativeBuild(context, gs);
                 if (!nat.live) nativeIn(gs);
                 if (!nat.checked) { nativeSpan(gs); CK(cudaStreamSynchronize(gs)); nativeSpanRead(); nat.checked = true; if (nat.off) { nat.live = false; continue; } }   // (the positions as they came: nothing to write back)
             } else nativeOut(gs);
@@ -1544,7 +1596,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed));
                 shared->dynamicsOnly = true; shared->prevSet = false;   // (omm's forces leave out what the constraints take: OmmForce.cu)
                 try {
-                    if (native) nativeCapture(len, gs);
+                    if (native) nativeCapture(len, gs, dev, phase);
                     else {
                     for (int s = 0; s < len; s++) {
                         const bool mv = dev && (phase + s) % baroFreq == baroFreq - 1;
@@ -1602,9 +1654,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             if (tuning) {
                 if (tune.state == 0) {
                     int c; shared->links[0]->getList(tune.base[0], tune.base[1], c); tune.base[2] = c;
-                    tune.state = 1; tune.phase = 1; tune.bestC = tune.base; tuneRing(tune.base, true);
-                }
-                tuneAfterGraph(capturedNow, len);
+                    tune.state = 1; tune.bestC = tune.base; tuneRing(tune.base, true); tuneApply(tune.cand[0]);
+                } else tuneAfterGraph(capturedNow, len);
             }
             continue;
         } else {
@@ -1679,6 +1730,14 @@ void OmmLangevinMiddleIntegrator::step(int steps) {
         return;
     }
     kernel.getAs<IntegrateOmmLangevinMiddleKernel>().execute(*context, *this, steps);
+}
+bool OmmLangevinMiddleIntegrator::listTuned() {
+    if (context == nullptr) throw OpenMMException("OmmLangevinMiddleIntegrator: not bound to a context");
+    return openmmInteg || !kernel.getAs<IntegrateOmmLangevinMiddleKernel>().tunePending();
+}
+void OmmLangevinMiddleIntegrator::retuneList() {
+    if (context == nullptr) throw OpenMMException("OmmLangevinMiddleIntegrator: not bound to a context");
+    if (!openmmInteg) kernel.getAs<IntegrateOmmLangevinMiddleKernel>().retune();
 }
 bool OmmLangevinMiddleIntegrator::nativeState(std::string& why) {
     if (context == nullptr) { why = "not bound to a context"; return false; }

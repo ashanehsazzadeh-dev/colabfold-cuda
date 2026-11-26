@@ -75,9 +75,9 @@ own NonbondedForce kernel computes the force, saying so - stock's numbers, whate
 integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True
 ```
 
-`native_loop`: where the System is what omm-md runs - one omm force, HarmonicBond, HarmonicAngle and PeriodicTorsion
-forces, a CMMotionRemover every step or none, HBonds' constraints, no barostat, mixed precision - the graphs are omm-md's
-own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
+`native_loop`: where the System is what omm-md runs - one omm force, HarmonicBond, HarmonicAngle, PeriodicTorsion,
+RBTorsion and CMAPTorsion forces, a CMMotionRemover every step or none, HBonds' constraints, no barostat or one whose
+moves are made on the device (below), mixed precision - the graphs are omm-md's own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
 OpenMM's arrays are read at a call's start and written at its end (and around a step taken directly), so everything
 between calls - states, checkpoints, setPositions, energies, a force's updateParametersInContext - is as before; the
 scheme and the noise are the same, and the positions those of the step on OpenMM's arrays to the forces' rounding
@@ -96,8 +96,10 @@ arithmetic - in the same kernel: the positions OpenMM's gives from the same stat
 against 671 with OpenMM's own over omm's force (stock 472). The chain's state is not kept in a checkpoint.
 
 `tune_list`: when the force's skin, skin_h and overflow were all left out (and there is no barostat), the run's first
-graphs are timed under a dozen or so list settings around the force's own choice and the fastest kept - a second or
-two of the run's own steps (a setting changes the list, not the forces), said once on stderr. The settings, and with
+graphs are timed under list settings around the force's own choice - its skins scaled by 0.8 and 1.25, the overflow
+caps, then again around a best that moved - and the fastest kept: a few seconds of the run's own steps (a setting
+changes the list, not the forces), said once on stderr. A system still settling moves its atoms at another pace:
+`omm_openmm.tune_list(context)` after an equilibration times them again. The settings, and with
 them the forces' last digits, can then differ from run to run: `tune_list=False`, or settings given to the force, for
 runs that must repeat.
 
@@ -220,36 +222,37 @@ under omm's integrator against cuPotential's force with its own:
 
 | system | stock OpenMM | omm plugin | cuPotential force | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|---:|---:|---:|
-| DHFR | 655 | **1123** | 1112 | **1680** | 1478 |
-| JAC | 684 | 1068 | **1086** | **1684** | 1378 |
-| ApoA1 | 242 | **446** | 390 | **579** | 526 |
-| Cellulose | 66.1 | **115.4** | 109.2 | **148.6** | 148.3 |
-| STMV | 23.1 | **47.1** | 41.8 | **60.8** | 57.9 |
-| DHFR, NPT (MonteCarloBarostat) | 540 | 822 | | **1462** | 1312 (its barostat) |
-| ApoA1, NPT | | | | **514** | 465 |
-| Cellulose, NPT | | | | 130.1 | **131.6** |
-| STMV, NPT | | | | **53.4** | 51.1 |
+| DHFR | 657 | **1116** | 1104 | **1671** | 1436 |
+| JAC | 684 | 1062 | **1090** | **1705** | 1403 |
+| ApoA1 | 241 | **446** | 392 | **580** | 522 |
+| Cellulose | 65.9 | **114.6** | 109.0 | **148.6** | 148.1 |
+| STMV | 23.2 | **47.1** | 41.8 | **60.5** | 57.9 |
+| DHFR, NPT (MonteCarloBarostat) | 542 | 817 | | **1527** | 1316 (its barostat) |
+| JAC, NPT | | | | **1462** | 1236 |
+| ApoA1, NPT | | | | **538** | 466 |
+| Cellulose, NPT | | | | **138.1** | 131.8 |
+| STMV, NPT | | | | **56.3** | 50.9 |
 
 (Every system carries a CMMotionRemover at frequency 1; all five arms remove the momentum each step.)
-(The last two columns' NVT rows: one sitting, from velocities at 300 K as OpenMM's benchmark.py starts, timed after the
-list's settings were (25,000 steps on DHFR and JAC, 12,000 on ApoA1, 8,000 and 6,000 on Cellulose and STMV); under omm's
-integrator the graphs are omm-md's loop - `native_loop`, above - and on OpenMM's arrays (`native_loop=False`, as under a
-barostat) the five are 1630, 1635, 559, 140.4, 58.8. The other columns and the NPT rows are earlier sittings, from rest.)
+(One sitting, every arm from velocities at 300 K as OpenMM's benchmark.py starts. Under omm's integrator the list's
+settings are timed again after 10,000 steps and the timed steps begin once they are chosen (`bench_openmm.py`); its
+graphs are omm-md's loop - `native_loop`, above - and on OpenMM's arrays (`native_loop=False`) the NVT five are 1634,
+1668, 559, 140.5, 58.7 and the NPT five 1470, 1402, 517, 130.2, 54.2.)
 
 At 4 fs with hydrogens of 1.5 amu, the plugin under omm's integrator against cuPotential with its own:
 
 | system | omm plugin + omm's integrator | cuPotential + its integrator |
 |---|---:|---:|
-| DHFR | **3040** | 2900 |
-| JAC | **3166** | 2777 |
-| ApoA1 | **1083** | 1043 |
-| Cellulose | 277.2 | **296.9** |
-| STMV | 111.0 | **115.8** |
+| DHFR | **3030** | 2880 |
+| JAC | **3153** | 2825 |
+| ApoA1 | **1086** | 1047 |
+| Cellulose | 277.1 | **296.2** |
+| STMV | 110.4 | **115.7** |
 
 omm-md is 0.6% behind cuPotential on Cellulose and 5% ahead of it on STMV. On Cellulose a step with no list work takes
 less than cuPotential's mean; the list's rebuilds (every 10 steps, each most of a step's time) are what is left.
 Inside OpenMM the plugin under omm's integrator, its graphs omm-md's loop, is within 2% of omm-md on every system (DHFR
-1680 against 1707, JAC 1684 / 1742, ApoA1 579 / 587, Cellulose 148.6 / 147.7, STMV 60.8 / 60.9, one sitting); on
+1671 against 1707, JAC 1705 / 1742, ApoA1 580 / 587, Cellulose 148.6 / 147.7, STMV 60.5 / 60.9); on
 OpenMM's arrays a step also pays for OpenMM's own bonded kernel and for the state's passes over its arrays (3-6%). (This table is one sitting; the one
 above it mixes two, ~1% apart.) Under a barostat the moves are made on the device inside the graphs (above): a move costs about three
 steps, most of it the list rebuilt before it and the trial's own evaluation. Density

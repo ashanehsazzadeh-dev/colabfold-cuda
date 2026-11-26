@@ -33,10 +33,13 @@ public:
     bool tuneList = true;   // the force's list settings chosen by timing the run's first graphs (when they were left out)
     // omm-md's own loop inside the graphs - its state (positions and velocities in double, system order), its bonded
     // terms beside the exceptions, its step kernel; OpenMM's arrays read at a call's start and written at its end - where
-    // the System is what omm-md runs: one omm force, HarmonicBond/HarmonicAngle/PeriodicTorsion forces, a CMMotionRemover
-    // of frequency 1 or none, waters and X-H stars, no barostat, mixed precision. false: the step on OpenMM's arrays
+    // the System is what omm-md runs: one omm force, HarmonicBond/HarmonicAngle/PeriodicTorsion/RBTorsion/CMAPTorsion
+    // forces, a CMMotionRemover of frequency 1 or none, waters and X-H stars, no barostat or one whose moves are on the
+    // device, mixed precision. false: the step on OpenMM's arrays
     bool nativeLoop = true;
-    bool nativeState(std::string& why);   // (true: the graphs run that loop; false: why not)
+    bool nativeState(std::string& why);
+    bool listTuned();    // (false while the list's settings are still being timed)
+    void retuneList();   // (the list's settings timed again in the next graphs: tuneList, after an equilibration)   // (true: the graphs run that loop; false: why not)
     bool deviceBarostat = true;   // a MonteCarloBarostat's moves made on the device inside the graphs (OmmBarostat.cuh) where they can be; false: OpenMM's barostat's own, on steps taken directly
     int constraintKernel = 0;   // constraint components past a water or a star: 0 a block each where it fits one's shared memory and kernels over the grid where not, 1 blocks, 2 the grid
     // nhChain > 0: OpenMM's NoseHooverIntegrator's scheme in place of the Langevin thermostat - the same leapfrog-middle

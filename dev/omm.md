@@ -1715,3 +1715,32 @@ ApoA1: the timed steps held captures and steps taken directly (ApoA1's call of 8
 choice - read 283 us a step on ApoA1 for the 298 it runs at, 5% ahead of every other. Now from velocities at 300 K, as
 OpenMM's benchmark.py (the first candidate 291-295).
 
+
+## The loop under a barostat, CMAP and RB torsions; the list's timing (2026-11-26)
+
+- **The device barostat's moves in omm-md's loop** (nativeCapture's mv): the move's step evaluates with the energy
+  after an unconditional relist, baroHook(loop) takes the molecules' centres and the trial from the loop's positions
+  (OmmBarostat.cuh's kernels on double3 with an identity index), an accepted move scales nat.x, and the step after ors
+  the choice into its relist flag. The exceptions stay among the terms only where every one is inside a molecule (a
+  move's energies are the engine's; a rigid molecule's own do not change). NPT, ns/day, the loop against OpenMM's
+  arrays: DHFR 1527 / 1470, JAC 1462 / 1402, ApoA1 538 / 517, Cellulose 138.1 / 130.2, STMV 56.3 / 54.2 (cuPotential
+  1316, 1236, 466, 131.8, 50.9). test_integrator.py's barostat, barostat-move and npt-forces cases run it.
+- **CMAPTorsionForce and RBTorsionForce in the loop** (bonded.cuh's cmapForces, rbForces: a thread a term, atomics,
+  on the exception stream; the map's coefficients OpenMM's own, CMAPTorsionForceImpl::calcMapDerivatives). 400 terms
+  of each on DHFR, 100 steps: 7.1e-7 and 1.1e-6 nm from OpenMM's kernels (the loop twice 6.6e-7). Still on OpenMM's
+  arrays: Custom forces (CHARMM's impropers are a CustomTorsionForce), virtual sites, the Nose-Hoover chain.
+- **The list's timing** (tuneAfterGraph), four things:
+  - a candidate at least 4 graphs and 0.12 s (2 and 0.05): the cap 128 against 0 on JAC is 1.3% and was within a
+    trial's scatter;
+  - each stage times its own centre again and is judged among its own candidates - a best carried from an earlier
+    stage was the least of nine timings and of an earlier moment (JAC kept 128 overflow atoms by it: 1687 for 1710);
+  - the first ring's centre last, and rings again around a best that moved (two at most): JAC 0.094 / 0.109 ->
+    0.117 / 0.109, 1684 -> 1705;
+  - omm_openmm.tune_list(context) times it again, list_tuned(context) says when it is chosen. A start still settling
+    favours small skins: ApoA1 from its benchmark structure chose 0.04 / 0.096 in the first 10 ps (573 ns/day) and
+    0.05 / 0.12 once settled (580) - steady state 572 against 579.5 for the two given by hand.
+  It takes 5-10 s on DHFR and ApoA1 now, ~30 s on STMV. bench_openmm.py times the list again after --equil steps and
+  waits for it: a table of five arms run with --warm alone had the timing inside half its omm rows (DHFR 1579 for 1675).
+- **Large systems at 4 fs, looked at again**: omm-md --sorted (no list) on Cellulose at 4 fs is 212.8 ns/day against
+  the list's 274.0. Nothing new to build; cuPotential 296.
+

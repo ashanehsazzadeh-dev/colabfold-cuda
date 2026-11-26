@@ -194,6 +194,68 @@ __global__ void sumSlotsChunk(int nslots, const float4* slot, float4* f) {
     if (b0 < nslots) sumChunk(b0, nslots, slot, f);
 }
 
+// OpenMM's CMAPTorsionForce: a term two torsions (atoms a[0..3], a[4..7]) and a map - the energy a bicubic patch in the
+// two angles, each in [0, 2 pi), its sixteen coefficients a grid cell (OpenMM's own: CMAPTorsionForceImpl's
+// calcMapDerivatives), as OpenMM's kernel evaluates it. A thread a term, forces added atomically (a term a residue: few).
+struct CmapTerm { int map; int a[8]; };
+struct CmapMap { int offset, size; };   // (offset: the map's first coefficient)
+__device__ __forceinline__ float cmapAngle(float3 v0, float3 v1, float3 v2, float3& cp0, float3& cp1) {
+    cp0 = cross3(v0, v1); cp1 = cross3(v1, v2);
+    const float n0 = dot3(cp0, cp0), n1 = dot3(cp1, cp1), cosang = dot3(cp0, cp1) * rsqrtf(n0 * n1);
+    float ang;
+    if (cosang > 0.99f || cosang < -0.99f) {   // (near the singularity: by the cross product)
+        const float3 cr = cross3(cp0, cp1);
+        ang = asinf(fminf(1.f, sqrtf(dot3(cr, cr) / (n0 * n1))));
+        if (cosang < 0) ang = 3.14159265358979f - ang;
+    } else ang = acosf(cosang);
+    ang = dot3(v0, cp1) >= 0 ? ang : -ang;
+    return fmodf(ang + 6.28318530717959f, 6.28318530717959f);
+}
+__device__ __forceinline__ void cmapApply(float dE, float3 v0, float3 v1, float3 v2, float3 cp0, float3 cp1, const int* a, float4* f) {
+    const float nc1 = dot3(cp0, cp0), nbc2 = dot3(v1, v1), nbc = sqrtf(nbc2), nc2 = dot3(cp1, cp1), dp = 1.f / nbc2;
+    const float fx = -dE * nbc / nc1, fy = dot3(v0, v1) * dp, fz = dot3(v2, v1) * dp, fw = dE * nbc / nc2;
+    const float3 f1 = make_float3(fx * cp0.x, fx * cp0.y, fx * cp0.z), f4 = make_float3(fw * cp1.x, fw * cp1.y, fw * cp1.z);
+    const float3 d = make_float3(fy * f1.x - fz * f4.x, fy * f1.y - fz * f4.y, fy * f1.z - fz * f4.z);
+    addf(f, a[0], f1.x, f1.y, f1.z); addf(f, a[1], d.x - f1.x, d.y - f1.y, d.z - f1.z);
+    addf(f, a[2], -d.x - f4.x, -d.y - f4.y, -d.z - f4.z); addf(f, a[3], f4.x, f4.y, f4.z);
+}
+__global__ void cmapForces(int nterms, const CmapTerm* terms, const CmapMap* maps, const float* coeff, const float4* x, float4* f) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x; if (t >= nterms) return;
+    const CmapTerm T = terms[t]; const CmapMap M = maps[T.map];
+    const float3 v0a = dvec(x, T.a[0], T.a[1]), v1a = dvec(x, T.a[2], T.a[1]), v2a = dvec(x, T.a[2], T.a[3]);
+    const float3 v0b = dvec(x, T.a[4], T.a[5]), v1b = dvec(x, T.a[6], T.a[5]), v2b = dvec(x, T.a[6], T.a[7]);
+    float3 c0a, c1a, c0b, c1b;
+    const float A = cmapAngle(v0a, v1a, v2a, c0a, c1a), B = cmapAngle(v0b, v1b, v2b, c0b, c1b);
+    const float delta = 6.28318530717959f / M.size;
+    const int si = min((int)(A / delta), M.size - 1), ti = min((int)(B / delta), M.size - 1);
+    const float* c = coeff + M.offset + 16 * (si + M.size * ti);
+    const float da = A / delta - si, db = B / delta - ti;
+    float dEdA = 0, dEdB = 0;   // E = sum_ij c[4i + j] da^i db^j
+#pragma unroll
+    for (int i = 3; i >= 0; i--) {
+        const float c0 = c[4 * i], c1 = c[4 * i + 1], c2 = c[4 * i + 2], c3 = c[4 * i + 3];
+        const float row = ((c3 * db + c2) * db + c1) * db + c0, drow = (3.f * c3 * db + 2.f * c2) * db + c1;
+        dEdB = da * dEdB + drow;
+        if (i > 0) dEdA = da * dEdA + i * row;
+    }
+    cmapApply(dEdA / delta, v0a, v1a, v2a, c0a, c1a, T.a, f);
+    cmapApply(dEdB / delta, v0b, v1b, v2b, c0b, c1b, T.a + 4, f);
+}
+
+// OpenMM's RBTorsionForce: E = sum_n c_n cos^n(psi), psi the torsion less 180 degrees. A thread a term, atomics.
+struct RBTerm { int a[4]; float c[6]; };
+__global__ void rbForces(int nterms, const RBTerm* terms, const float4* x, float4* f) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x; if (t >= nterms) return;
+    const RBTerm T = terms[t];
+    const float3 v0 = dvec(x, T.a[0], T.a[1]), v1 = dvec(x, T.a[2], T.a[1]), v2 = dvec(x, T.a[2], T.a[3]);
+    float3 c0, c1; const float th = cmapAngle(v0, v1, v2, c0, c1);
+    float sp, cp; sincosf(th, &sp, &cp); sp = -sp; cp = -cp;   // psi = theta - pi
+    float d = 0, pw = 1;   // dE/dcos = sum n c_n cos^(n-1)
+#pragma unroll
+    for (int n = 1; n < 6; n++) { d += n * T.c[n] * pw; pw *= cp; }
+    cmapApply(-d * sp, v0, v1, v2, c0, c1, T.a, f);
+}
+
 // the bonded terms and the exceptions in two passes (termForces, then sumSlots): each term's per-atom forces in slots
 // of their own, numbered atom by atom, and every slot's atom
 struct TermSet {

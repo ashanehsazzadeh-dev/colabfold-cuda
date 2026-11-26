@@ -125,6 +125,25 @@ if want('native'):
     Sc, _ = build(); cb = mm.CustomBondForce('0.5*k*(r-r0)^2'); cb.addPerBondParameter('k'); cb.addPerBondParameter('r0'); cb.addBond(0, 1, [0.0, 0.1]); Sc.addForce(cb)
     _, nc_ = other(Sc, True, 60)
     report('native other-force', not nc_[0] and 'CustomBondForce' in nc_[1], f'a CustomBondForce in the System: {nc_[1]}')
+    # a CMAPTorsionForce (two maps, 400 terms on the System's own torsions' atoms, energies of ~10 kJ/mol): the loop's
+    # kernel against OpenMM's
+    Sm, _ = build(); cmap = mm.CMAPTorsionForce(); rng = np.random.default_rng(3)
+    for size in (24, 12):
+        g = np.arange(size) * 2 * np.pi / size
+        e = sum(rng.normal(0, 4) * np.cos(k * g[:, None] + l * g[None, :] + rng.uniform(0, 6.28)) for k in range(3) for l in range(3))
+        cmap.addMap(size, e.T.flatten().tolist())
+    tf = next(f for f in Sm.getForces() if isinstance(f, mm.PeriodicTorsionForce)); quads = [tf.getTorsionParameters(k)[:4] for k in range(0, tf.getNumTorsions(), max(1, tf.getNumTorsions() // 401))]
+    for k in range(min(400, len(quads) - 1)): cmap.addTorsion(k % 2, *quads[k], *quads[k + 1])
+    Sm.addForce(cmap)
+    xa, nm = other(Sm, True); xb, _ = other(Sm, False); xc, _ = other(Sm, True); x0, _ = other(S, True)
+    report('native cmap', nm[0] and rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7) and rms(xa, x0) > 100 * rms(xa, xb),
+           f'{cmap.getNumTorsions()} CMAP terms, 100 steps: {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (the loop twice {rms(xa, xc):.2e}; {rms(xa, x0):.2e} from the run without them)')
+    Sr, _ = build(); rbf = mm.RBTorsionForce()
+    for k in range(min(400, len(quads))): rbf.addTorsion(*quads[k], *[float(v) for v in rng.normal(0, 4, 6)])
+    Sr.addForce(rbf)
+    xa, nr = other(Sr, True); xb, _ = other(Sr, False); xc, _ = other(Sr, True)
+    report('native rb', nr[0] and rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7) and rms(xa, x0) > 100 * rms(xa, xb),
+           f'{rbf.getNumTorsions()} RB torsions, 100 steps: {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (the loop twice {rms(xa, xc):.2e}; {rms(xa, x0):.2e} from the run without them)')
     p0 = arr(ST0.getPositions(asNumpy=True)); L = arr(ST0.getPeriodicBoxVectors(asNumpy=True)).diagonal()
     far = int(np.argmax(np.abs(p0[:, 0] - p0[0, 0]))); span = abs(p0[far, 0] - p0[0, 0]) / L[0]
     Sf, _ = build(); hb = next(f for f in Sf.getForces() if isinstance(f, mm.HarmonicBondForce)); hb.addBond(0, far, abs(p0[far, 0] - p0[0, 0]), 100.0)

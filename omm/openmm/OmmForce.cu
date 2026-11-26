@@ -922,6 +922,24 @@ extern "C" OPENMM_EXPORT int ommBarostatState(void* context, double* out, char* 
 }
 // whether the context's omm integrator runs omm-md's loop in its graphs (omm_openmm.native_loop): 0 yes, 2 no - why in
 // err - and 1 with an exception's message in err
+// the list's settings timed again in the context's omm integrator's next graphs (omm_openmm.tune_list): 0, 2 when the
+// integrator is not omm's, 1 with an exception's message in err
+// 0 when the context's omm integrator has its list's settings (timed, or not to be), 3 while it is still timing them, 2
+// when the integrator is not omm's, 1 with an exception's message in err (omm_openmm.list_tuned)
+extern "C" OPENMM_EXPORT int ommListTuned(void* context, char* err, int errLen) {
+    try {
+        auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
+        if (!i) return 2;
+        return i->listTuned() ? 0 : 3;
+    } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
+}
+extern "C" OPENMM_EXPORT int ommTuneList(void* context, char* err, int errLen) {
+    try {
+        auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());
+        if (!i) return 2;
+        i->retuneList(); return 0;
+    } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
+}
 extern "C" OPENMM_EXPORT int ommNativeLoop(void* context, char* err, int errLen) {
     try {
         auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(&static_cast<Context*>(context)->getIntegrator());

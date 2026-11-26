@@ -67,6 +67,31 @@ def barostat_state(context):
     return dict(tried=int(out[0]), accepted=int(out[1]), tight=int(out[2]), volume_scale=list(out[22:25]), last_accepted=bool(out[3]), last_tight=bool(out[34]), last_axis=int(out[4]),
                 last_scale=list(out[25:28]), last_dV=out[5], last_dA=out[6], last_e_old=out[7], last_e_new=out[8], e_volume=out[9], last_box_old=list(out[10:16]), last_box_trial=list(out[28:34]), box=list(out[16:22]))
 
+def tune_list(context):
+    """time the pair list's settings again in `context`'s omm integrator's next graphs (its tune_list, which times them in
+    a run's first graphs): after an equilibration - a system still warming or cooling moves its atoms at another pace,
+    and the settings timed then are that pace's (ApoA1 begun from its benchmark structure: 1.2% slower than the settings
+    timed once it had settled)"""
+    import ctypes
+    load()
+    lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
+    err = ctypes.create_string_buffer(1024)
+    r = lib.ommTuneList(ctypes.c_void_p(int(context.this)), err, len(err))
+    if r == 1: raise openmm.OpenMMException(err.value.decode())
+    if r: raise openmm.OpenMMException("tune_list: the context's integrator is not omm's")
+
+def list_tuned(context):
+    """False while `context`'s omm integrator is still timing its list's settings (tune_list) in the run's graphs - a
+    benchmark waits for it; True once they are chosen, or where they are not timed"""
+    import ctypes
+    load()
+    lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
+    err = ctypes.create_string_buffer(1024)
+    r = lib.ommListTuned(ctypes.c_void_p(int(context.this)), err, len(err))
+    if r == 1: raise openmm.OpenMMException(err.value.decode())
+    if r == 2: raise openmm.OpenMMException("list_tuned: the context's integrator is not omm's")
+    return r == 0
+
 def native_loop(context):
     """whether `context`'s omm integrator runs omm-md's loop inside its graphs (LangevinMiddleIntegrator's native_loop):
     (True, '') once a graph of it has run, or (False, why not)"""
@@ -106,7 +131,8 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     X-H stars: HBonds) and runs of graph_steps steps - forces included - replayed as one CUDA graph when no force in the
     system needs the host every step (another plugin's force does: then a step at a time). temperature K, friction 1/ps, step ps
     (plain floats or openmm.unit quantities). tune_list: the force's pair-list settings (skin, skin_h, overflow), when
-    all three were left out, chosen by timing the run's first graphs - the steps are the run's own; the settings, and
+    all three were left out, chosen by timing the run's first graphs (again on omm_openmm.tune_list(context), after an
+    equilibration) - the steps are the run's own; the settings, and
     with them the forces' last digits, can differ from run to run (False: the force's table by size and step).
     constraint_kernel: how constraint components past a water or an X-H star (AllBonds, HAngles) are solved - 'auto': a
     component in one block where it fits its shared memory (faster), in kernels over the whole GPU where it does not (a
@@ -117,8 +143,8 @@ def LangevinMiddleIntegrator(temperature, friction, step_size, graph_steps=50, s
     step taken directly.
     native_loop: omm-md's own loop inside the graphs - its state and its bonded terms, OpenMM's arrays read at a call's
     start and written at its end (the same scheme and noise; ~5% faster) - where the System is what omm-md runs: one omm
-    force, HarmonicBond/HarmonicAngle/PeriodicTorsion forces, a CMMotionRemover every step or none, HBonds' constraints,
-    no barostat, mixed precision; any other System is stepped on OpenMM's arrays (omm_openmm.native_loop(context) says
+    force, HarmonicBond/HarmonicAngle/PeriodicTorsion/RBTorsion/CMAPTorsion forces, a CMMotionRemover every step or none,
+    HBonds' constraints, no barostat or one whose moves are on the device, mixed precision; any other System is stepped on OpenMM's arrays (omm_openmm.native_loop(context) says
     which, and why). False: on OpenMM's arrays whatever the System."""
     import openmm.unit as u
     v = lambda q, unit: q.value_in_unit(unit) if hasattr(q, 'value_in_unit') else float(q)
