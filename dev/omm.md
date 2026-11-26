@@ -1878,9 +1878,7 @@ out to the engine's double array too), ommNatOut and ommNativeIn the same, the s
 reading fslotD, a CustomNonbondedForce's kernel adding into fslotD (OMM_FT), afterPairs in forcesD. The bonded terms
 and the custom kernels stay single precision, as OpenMM's are in a mixed context. DHFR at 2e-5: 407 ns/day against 404
 on OpenMM's arrays, NPT 370 against 367 - the gain is the loop's few microseconds of a step four times as long.
-- **A double-precision context is not taken**, by that measurement: there every force is double in OpenMM - the bonded
-  terms, the custom kernels and their parameters, the sites' and the constraints' force sums would each need a double
-  twin - for a percent.
+- (A double-precision context: the next section. A percent was this case's gain; a double context's is 4-5%.)
 
 ## A double-precision context in omm-md's loop (2026-11-26)
 
@@ -1904,3 +1902,4 @@ Built after all (the goal was every case): in a double context every force sum i
 - **Measured**: the loop against the step on OpenMM's arrays, 12 steps - plain, Nose-Hoover, external, custom, TIP4P-Ew
   1.8e-14 nm (control 2.5e-15); centroid, CV, pair 1-5e-12; AllBonds 4e-11 (control 2e-12: the solver's float
   corrections). A barostat's trial energy against the context's own: 1e-8 kJ/mol.
+- **Speed** (DHFR, double precision): 724 ns/day against 686 on OpenMM's arrays, NPT 633 against 606.
