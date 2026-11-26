@@ -1617,3 +1617,17 @@ bytes an atom - which omm-md's own layout does not move, and OpenMM's bonded ker
 means omm's own bonded terms and state inside the graphs, OpenMM's arrays written at a graph's end: not started.
 (test_integrator.py --system=apoa1: its 5 barostat cases' bounds are DHFR's and fail there before and after alike.)
 
+
+## A barostat's moves past the list's skins, on a large molecule (2026-11-26)
+
+test_integrator.py --system=apoa1 failed five barostat cases, before the step kernel's changes and after alike. Not the
+dynamics: stock OpenMM's own force and barostat take ApoA1's benchmark structure the same way (1287 -> 1077 nm^3 in
+30,000 steps; omm with its moves on the device 1281 -> 1097), and the device's moves hold the density OpenMM's do.
+What failed was the start: OpenMM's first changes are 1% of the volume, a one-axis move puts all of it in one length,
+and for ApoA1's molecules that is past what the half skins cover - a trial not taken, the largest change cut by a
+tenth, a dozen times over (12 of the first 30 one-axis moves; 28 of 1,200 in a run).
+- **The cut is to what fits** (OmmBarostat.cuh: ommBaroTrial keeps the worst atom's need over its half skin,
+  ommBaroDecide cuts the largest change to the drawn one over that, less 2%): 3 of the first 30 not taken, 3 of 1,197.
+- barostat_state's `last_tight`; the test holds a move's energy to the reference only when it was taken (a trial past
+  the list has no energy to hold to: the flexible barostat's 0.74 kJ/mol was that), and counts those it checked.
+ApoA1: 0 failed of the barostat cases; DHFR 50 of 50.

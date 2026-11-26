@@ -655,7 +655,7 @@ public:
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
-    // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..33]
+    // the device barostat's state, for a caller to read (omm_openmm.barostat_state): out[0..34]
     bool baroState(double* out) {
         if (!baroS) return false;
         cu.pushAsCurrent(); CK(cudaStreamSynchronize(gs)); OmmBaroState h; CK(cudaMemcpy(&h, baroS, sizeof h, cudaMemcpyDeviceToHost)); cu.popAsCurrent();
@@ -663,6 +663,7 @@ public:
         for (int k = 0; k < 6; k++) { out[10 + k] = h.old[k]; out[16 + k] = h.box[k]; }
         for (int k = 0; k < 3; k++) { out[22 + k] = h.volScale[k]; out[25 + k] = h.scale[k]; }
         for (int k = 0; k < 6; k++) out[28 + k] = h.trial[k];
+        out[34] = h.tight;
         return true;
     }
 private:
@@ -736,7 +737,7 @@ private:
         if (!baroStale) return;
         baroStale = false;
         CK(cudaStreamSynchronize(gs)); OmmBaroState h; CK(cudaMemcpy(&h, baroS, sizeof h, cudaMemcpyDeviceToHost));
-        if (h.nTight != baroTight) { if (!baroTight) fprintf(stderr, "OmmLangevinMiddleIntegrator: a barostat move's volume change was past what the pair list's skins cover for the system's largest molecule: not taken, and the largest change tried cut by a tenth (said once)\n"); baroTight = h.nTight; }
+        if (h.nTight != baroTight) { if (!baroTight) fprintf(stderr, "OmmLangevinMiddleIntegrator: a barostat move's volume change was past what the pair list's skins cover for the system's largest molecule: not taken, and the largest change tried cut to what they cover (said once)\n"); baroTight = h.nTight; }
         bool same = true; for (int k = 0; k < 6; k++) same &= h.box[k] == baroUp[k];
         if (same) return;
         const Vec3 v[3] = {Vec3(h.box[0], 0, 0), Vec3(h.box[3], h.box[1], 0), Vec3(h.box[4], h.box[5], h.box[2])};

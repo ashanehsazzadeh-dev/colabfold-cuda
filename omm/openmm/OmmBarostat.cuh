@@ -38,7 +38,7 @@ __global__ void ommBaroScale(int n, P* posq, const int* __restrict__ atomIndex, 
 // axes' scale furthest from 1; rho: an
 // atom's distance from its molecule's centre), and a pair is listed out to the cutoff plus both atoms' half skins - so
 // each atom needs |s - 1| (reach / 2 + rho) within its half skin; a trial past that (tight) is not taken, and the
-// largest volume change tried cut by a tenth.
+// largest volume change tried cut to what fits (ommBaroDecide).
 // kind: OpenMM's MonteCarloBarostat (0: the three axes together), MonteCarloAnisotropicBarostat (1: one axis a move,
 // chosen among those it scales), MonteCarloMembraneBarostat (2: x and y together or apart, z free, fixed or keeping
 // the volume, a surface tension) or MonteCarloFlexibleBarostat (3: every element of the box moved by up to a length,
@@ -54,6 +54,8 @@ struct OmmBaroState {
     double pressure[3], tension, kT, eVol;   // kJ/mol/nm^3 (an axis: the anisotropic barostat's), kJ/mol/nm^2, kJ/mol; the energy's part over the volume (the background's and the dispersion correction's: eVol / V)
     long long count, nTried, nAccepted, nTight;   // the draws' counter; totals
     int nMol, tried[3], accepted[3], accept, tight, axis; unsigned seed;
+    double drawn;                 // the change this trial drew, in volScale's units (a kept volume's dV is reported as zero)
+    unsigned over;                // a tight trial: how far past its half skin the worst atom's need was (a float's bits, a ratio over 1)
     int kind, flags;              // flags - anisotropic: bit k set, axis k is scaled; membrane: bit 0 x and y together, bits 1-2 its z mode (0 free, 1 fixed, 2 the volume kept)
 };
 __device__ __forceinline__ double ommBaroUniform(unsigned seed, long long count, unsigned which) {
@@ -81,11 +83,11 @@ __global__ void ommBaroCentresSorted(int n, const P* __restrict__ posq, const in
     if (m >= 0 && (lane == 31 || after != m)) { atomicAdd(&centre[3 * m], x - bx); atomicAdd(&centre[3 * m + 1], y - by); atomicAdd(&centre[3 * m + 2], z - bz); }
 }
 __global__ void ommBaroPropose(OmmBaroState* S, const double* energy) {
-    S->eOld = *energy; S->tight = 0; S->shear = 0;
+    S->eOld = *energy; S->tight = 0; S->shear = 0; S->over = 0;
     for (int k = 0; k < 6; k++) S->old[k] = S->box[k];
     const double V = S->box[0] * S->box[1] * S->box[2];
     if (S->kind == 3) {   // (MonteCarloFlexibleBarostatImpl: its six draws in its order - a_x, b_x, b_y, c_x, c_y, c_z)
-        const double ls = S->volScale[0]; const double* o = S->old;
+        const double ls = S->volScale[0]; const double* o = S->old; S->drawn = ls;
         auto u = [&](unsigned k) { return ls * 2 * (ommBaroUniform(S->seed, S->count, 16u + k) - 0.5); };
         double ax = o[0] + u(0), bx = o[3] + u(1), by = o[1] + u(2), cx = o[4] + u(3), cy = o[5] + u(4), cz = o[2] + u(5);
         const bool reduced = ax > 0 && by > 0 && cz > 0 && rint(cy / by) == 0 && rint(cx / ax) == 0 && rint(bx / ax) == 0;
@@ -107,7 +109,7 @@ __global__ void ommBaroPropose(OmmBaroState* S, const double* energy) {
         else if (a == 1) { axis = xyTogether ? 0 : 1; break; }
         else if (zMode == 0) { axis = 2; break; }
     }
-    double dV = S->volScale[axis] * 2 * (ommBaroUniform(S->seed, S->count, 0u) - 0.5); const double r = (V + dV) / V;
+    double dV = S->volScale[axis] * 2 * (ommBaroUniform(S->seed, S->count, 0u) - 0.5); const double r = (V + dV) / V; S->drawn = fabs(dV);
     double s[3] = {1, 1, 1};
     if (S->kind == 0) s[0] = s[1] = s[2] = cbrt(r);
     else if (S->kind == 1) s[axis] = r;
@@ -131,7 +133,8 @@ __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __r
     const P p = pos[k]; double x = p.x, y = p.y, z = p.z;
     const double cx = centre[3 * m] * w, cy = centre[3 * m + 1] * w, cz = centre[3 * m + 2] * w;
     const double rho = sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz));
-    if (s1 * (0.5 * omm::PC.reach + rho) + 0.5 * S->shear > 0.9 * halfSkin[a]) S->tight = 1;
+    const float need = (float)((s1 * (0.5 * omm::PC.reach + rho) + 0.5 * S->shear) / (0.9 * halfSkin[a]));
+    if (need > 1.f) { S->tight = 1; atomicMax(&S->over, __float_as_uint(need)); }
     if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
     x += cx * sx; y += cy * sy; z += cz * sz;
     float4 o = out[a]; o.x = (float)x; o.y = (float)y; o.z = (float)z; out[a] = o;
@@ -141,7 +144,14 @@ __global__ void ommBaroDecide(OmmBaroState* S, const double* energy) {
     S->eNew = *energy;
     const double V = S->old[0] * S->old[1] * S->old[2], newV = V + S->dV; const int ax = S->axis;
     bool acc = false;
-    if (S->tight) { S->volScale[ax] /= 1.1; S->nTight++; }
+    if (S->tight) {
+        // (not taken: the largest change cut to what the worst atom's half skin covers - its need is in proportion to
+        // the change - less 2%, a tenth at least; a tenth a move took a system with a large molecule a dozen moves:
+        // ApoA1's one-axis moves, 12 of the first 30 not taken, now 1 or 2)
+        const double over = __uint_as_float(S->over);
+        S->volScale[ax] = over > 1 ? fmin(S->volScale[ax] / 1.1, S->drawn / (1.02 * over)) : S->volScale[ax] / 1.1;
+        S->nTight++;
+    }
     else {
         double w = (S->eNew - S->eOld) + S->eVol * (1 / newV - 1 / V) + S->pressure[S->kind == 1 ? ax : 0] * S->dV - S->tension * S->dA - S->nMol * S->kT * log(newV / V);
         if (S->kind == 3)   // (the flexible barostat's: N - 2 molecules' worth, and the box's own measure)

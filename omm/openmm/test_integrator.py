@@ -232,7 +232,7 @@ if want('barostat-move'):
             for f_ in sr.getForces():
                 if isinstance(f_, mm.MonteCarloFlexibleBarostat): f_.setFrequency(0)
             c2, _ = ctx(sr, friction=0)
-        worst, boxok, wok, axes, rounds = 0.0, True, True, set(), 10
+        worst, boxok, wok, axes, rounds, checked = 0.0, True, True, set(), 10, 0
         for rnd in range(rounds):
             integ.step(77 if rnd == 0 else 75)
             st = omm_openmm.barostat_state(c); sta = c.getState(getPositions=True)
@@ -242,11 +242,12 @@ if want('barostat-move'):
             xo, xn = (scaled(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled(x, mols, f))
             trial = np.array(st['last_box_trial']); Vn = trial[0] * trial[1] * trial[2]
             dev = st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V)
-            worst = max(worst, abs(dev - (energy(xn, trial) - energy(xo, old))))
+            # (a move not taken has no energy to hold to: its trial was past what the list covers)
+            if not st['last_tight']: worst = max(worst, abs(dev - (energy(xn, trial) - energy(xo, old)))); checked += 1
             if kind == 'flexible':   # (the box's elements each moved, the centres by the diagonal's ratios; its own w)
                 wok &= np.abs(f - trial[:3] / old[:3]).max() < 1e-12 and abs(st['last_dV'] - (Vn - V)) < 1e-9
                 w = dev + BAR * (Vn - V) - (len(mols) - 2) * KT * np.log(Vn / V) - KT * np.log(trial[0] ** 2 * trial[1] / (old[0] ** 2 * old[1]))
-                wok &= not (w <= -0.2 and not st['last_accepted']) and not (w > 30 * KT and st['last_accepted'])
+                wok &= (st['last_tight'] or not (w <= -0.2 and not st['last_accepted'])) and not (w > 30 * KT and st['last_accepted'])
                 continue
             wok &= np.abs(trial - box6(old, f)).max() < 1e-12
             # (the scales the barostat's own rule gives for this axis and volume change, and its w)
@@ -261,11 +262,11 @@ if want('barostat-move'):
             T = {'membrane-tension': 200, 'membrane-zfixed': -100}.get(kind, 0) * BAR
             dA = old[0] * old[1] * (f[0] * f[1] - 1); wok &= abs(dA - st['last_dA']) < 1e-9
             w = dev + P * st['last_dV'] - T * dA - len(mols) * KT * np.log((V + st['last_dV']) / V)
-            wok &= not (w <= -0.2 and not st['last_accepted']) and not (w > 30 * KT and st['last_accepted'])
+            wok &= (st['last_tight'] or not (w <= -0.2 and not st['last_accepted'])) and not (w > 30 * KT and st['last_accepted'])
         # (a one-axis move's first tries - 1% of the volume in one length - can be past the list's skins for the protein: not
         # taken, the largest cut; an isotropic move's never here)
-        report(f'barostat-move {kind}', worst < 0.25 and boxok and wok and st['tried'] + st['tight'] == 3 * rounds and (st['tight'] == 0 or kind != 'iso') and st['tried'] >= (1 if kind == 'flexible' else 2) * rounds,
-               f"{type(B).__name__}: the last move's dE of {rounds} runs against a second context's energies at the two states: within {worst:.4f} kJ/mol; "
+        report(f'barostat-move {kind}', worst < 0.25 and checked >= rounds // 2 and boxok and wok and st['tried'] + st['tight'] == 3 * rounds and (st['tight'] == 0 or kind != 'iso') and st['tried'] >= (1 if kind == 'flexible' else 2) * rounds,
+               f"{type(B).__name__}: the last move's dE of {checked} of {rounds} runs against a second context's energies at the two states: within {worst:.4f} kJ/mol; "
                f"the scales, dA and the choice as OpenMM's rule has them: {'yes' if wok else 'NO'} (axes moved {sorted(axes)}, {st['accepted']} of {st['tried']} accepted, {st['tight']} not taken)")
         del c, integ
     # ...and with virtual sites (a TIP4P-Ew box: each M site moves with its water)
