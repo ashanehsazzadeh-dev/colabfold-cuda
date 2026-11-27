@@ -310,6 +310,32 @@ Held to the CPU reference's stages at 1.09e-03 (`--fast`), the exact arm unchang
 against the third round's and not gated (the session was stopped at the timings); the A100's gate is green on a
 re-recorded baseline.
 
+### Fused triangle output (`rfd4p/src/triout.cuh`)
+
+`af3/src/fused256.cuh`'s `triangleOutK` adapted to RFD4-Proteina's rectangular `cH = 256 -> cZ = 384` output width
+(Ampere on, `--fast`). Replaces `planeStatsK` + `linear_z` `cublasGemmEx` + `foldGateAddThenLnK`, eliminating the
+50 MB `y0` round-trip per triangle (at 256 tokens) and covering both `nextStats` (`triin.cuh` raw form) and
+`nextNorm` (`half` and `__nv_fp8_e4m3`). Uses `sigmH` (`tanh.approx`) for the gate and norms `nextNorm` from the
+f16-rounded `z`.
+
+Interleaved warm 60-step generation (`--fast`, FP8 transition on / `--no-fp8`):
+
+| card | 128 tokens | 256 | 512 |
+|---|---:|---:|---:|
+| RTX A6000 (`sm_86`, Ampere) | 1.84 → **1.73 s** (-6%) | 5.91 → **5.44 s** (-8%) | 22.97 → **21.14 s** (-8%) |
+| L40S (`sm_89`, Ada, FP8 on) | 0.92 → **0.88 s** (-5%) | 3.75 → **3.52 s** (-6%) | 16.20 → **14.64 s** (-10%) |
+| L40S (`sm_89`, Ada, `--no-fp8`) | 1.01 → **0.96 s** (-5%) | 4.22 → **3.96 s** (-6%) | 17.41 → **15.96 s** (-8%) |
+| RTX 5090 (`sm_120`, FP8 on) | 1.28 → **1.24 s** (-3%) | 4.13 → **3.74 s** (-10%) | 15.93 → **14.29 s** (-10%) |
+| RTX 5090 (`sm_120`, `--no-fp8`) | 1.40 → **1.38 s** (-1%) | 4.56 → **4.38 s** (-4%) | 17.72 → **15.94 s** (-10%) |
+| GB10 (`sm_121`, FP8 on) | 2.93 → **2.78 s** (-5%) | 11.84 → **10.67 s** (-10%) | 47.94 → **43.39 s** (-9%) |
+| GB10 (`sm_121`, `--no-fp8`) | 3.29 → **3.08 s** (-6%) | 13.08 → **11.63 s** (-11%) | 51.43 → **45.84 s** (-11%) |
+
+T4 (`sm_75`) is gated off via `ccOf() < 80` (matching `triInAvailable`). Full `rfd4p/gate.py` structural checks pass on
+GB10 and RTX 5090 (signatures shift vs. the A100 non-FP8 baseline as expected on a chaotic sampler; A100's baseline
+will need `--write` upstream), and `rfd4p/gate.py --only=gate-fold,gate-oracle-motif,checks,refusals` passes on A6000
+and L40S. Designability at 128 tokens on GB10 (16 designs, `ef2-fast-600m` refolds): 13/16 (`< 2 Å`, median 0.43 Å,
+mean pLDDT 90.0) with FP8 on, 12/16 (median 0.35 Å, mean pLDDT 89.2) with `--no-fp8`. `--exact` is untouched.
+
 ### Measured and NOT taken
 
 🔴 Each of these looked obviously right and is slower. They are here so nobody spends the afternoon
