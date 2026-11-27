@@ -109,9 +109,12 @@ groups is no part of the loop's step. A CustomNonbondedForce beside the omm forc
 a pair kernel of the loop's, compiled from its expression and run over the engine's own list after the engine's pairs -
 per-particle and global parameters, computed values, tabulated functions, the switching function, up to 64
 interaction groups, the long-range correction in a barostat's move - where it is periodic with a cutoff within the omm force's and its exclusions are the
-omm force's exceptions: DHFR with a Lennard-Jones term over every pair 1102 ns/day (312 stepped by OpenMM's own;
-1665 without it), with a table by type 1016 (259), ApoA1 342 (173), NPT 989; a few atoms against the rest (an
-interaction group) 1350, ApoA1 445 (433). An Ewald tolerance under 1e-4 (the omm force's engine in
+omm force's exceptions. One whose every pair energy is A / r^12 - B / r^6 (CHARMM's NBFIX: a table by type), with the
+omm force's cutoff and switch and no interaction groups, is not a second kernel at all: its table goes into omm's own
+pair kernel with the omm force's Lennard-Jones term (up to 200 classes of atoms) - DHFR with every Lennard-Jones term
+in such a table 1676 ns/day (544 stepped by OpenMM's own; 1665 the plain system), ApoA1 560 (202; 580), NPT 1501.
+Any other: DHFR with a switched Lennard-Jones term over every pair 1063 (312 by OpenMM's own), ApoA1 347 (173); a few
+atoms against the rest (an interaction group) 1381, ApoA1 458 (433). An Ewald tolerance under 1e-4 (the omm force's engine in
 double inside a mixed-precision context) is the loop's too: it takes the engine's forces and gives it its positions in
 double (DHFR at 2e-5: 407 ns/day against 404 - the engine's pairs in double are the step). A double-precision context is the loop's too -
 every force sum, the bonded terms and the custom kernels in double (the bonded and custom forces' parameters the

@@ -944,8 +944,13 @@ __global__ void ommRmsdForces(int np, const int* __restrict__ atom, const double
     for (int d = 0; d < 3; d++) atomicAdd(q + d, (T)(k * (x[d] - out[9 + d] - (out[3 * d] * r[0] + out[3 * d + 1] * r[1] + out[3 * d + 2] * r[2]))));
 }
 // a CustomNonbondedForce's per-particle parameters (and its interaction groups' bits) into the engine's slot order, at
-// the kernel's precision - a pass a step, after the engine's relist: the pair kernel then loads an entry's parameters
+// the kernel's precision - a pass a graph, after its re-sort: the pair kernel then loads an entry's parameters
 // beside its position, one load deep (through the slot's atom they were two, each pair waiting on both)
+// (each slot's Lennard-Jones class, for the engine's table: groupForcesT's TAB)
+__global__ void ommSlotClass(int nslots, const int* __restrict__ slotAtom, const int* __restrict__ cls, int* __restrict__ scls) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
+    const int a = slotAtom[s]; scls[s] = a < 0 ? 0 : cls[a];
+}
 template <class PT>
 __global__ void ommSlotParams(int nslots, const int* __restrict__ slotAtom, int nper, const double* __restrict__ prm, PT* __restrict__ sprm, const unsigned long long* __restrict__ grp, unsigned long long* __restrict__ sgrp) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
@@ -1075,6 +1080,54 @@ private:
         for (int k = 0; k < cn.getNumComputedValues(); k++) { std::string nm, ex; cn.getComputedValueParameters(k, nm, ex); out.push_back(Lepton::Parser::parse(ex, fns).evaluate(vars)); }
         for (auto& fq : fns) delete fq.second;
         seen[pv] = out; return out;
+    }
+    // A CustomNonbondedForce whose pair energy is A / r^12 - B / r^6 for every pair of its particles' parameters (CHARMM's
+    // NBFIX: a table by type), with the omm force's cutoff and switching and no interaction groups, goes into the
+    // engine's own pair kernel (groupForcesT's TAB) - one pass over the list, not a second. Found by the expression's
+    // values, not its text: A and B from two distances, a third to hold them. The classes are the atoms of equal omm
+    // sigma and epsilon and equal custom parameters; the table the Lorentz-Berthelot term's A and B plus the custom
+    // force's; class 0 the atoms with neither. cls: each atom's class; tab: A, B a pair of classes (nc a side)
+    static bool pairLJTable(const CustomNonbondedForce& cn, ContextImpl& context, const OmmNonbondedForce& of, std::vector<int>& cls, std::vector<float2>& tab, int& nc) {
+        const int np = cn.getNumParticles(), nper = cn.getNumPerParticleParameters();
+        if (cn.getNumInteractionGroups() || std::fabs(cn.getCutoffDistance() - of.cutoff) > 1e-9 || cn.getUseSwitchingFunction() != of.useSwitching ||
+            (of.useSwitching && std::fabs(cn.getSwitchingDistance() - of.switchingDistance) > 1e-9) || !of.particleOffsets.empty() || (int)of.sig.size() != np) return false;
+        std::map<std::vector<double>, int> ids; std::vector<std::vector<double>> keys; std::vector<double> pv; cls.assign(np, 0);
+        for (int a = 0; a < np; a++) {
+            cn.getParticleParameters(a, pv); for (double& q : pv) q = (double)(float)q;
+            pv.push_back(of.sig[a]); pv.push_back(of.eps[a]);
+            auto it = ids.find(pv); if (it == ids.end()) { it = ids.emplace(pv, (int)keys.size()).first; keys.push_back(pv); if (keys.size() > 200) return false; }   // (a table a few hundred KB at most: past it the separate kernel)
+            cls[a] = it->second;
+        }
+        const int m = (int)keys.size();
+        std::map<std::string, Lepton::CustomFunction*> fns;
+        for (int q = 0; q < cn.getNumTabulatedFunctions(); q++) fns[cn.getTabulatedFunctionName(q)] = createReferenceTabulatedFunction(cn.getTabulatedFunction(q));
+        const Lepton::ParsedExpression en = Lepton::Parser::parse(cn.getEnergyFunction(), fns).optimize();
+        std::map<std::string, double> vars; std::map<std::vector<double>, std::vector<double>> seenCV;
+        for (int k = 0; k < cn.getNumGlobalParameters(); k++) vars[cn.getGlobalParameterName(k)] = (double)(float)context.getParameter(cn.getGlobalParameterName(k));
+        std::vector<double> A((size_t)m * m), B((size_t)m * m); bool ok = true;
+        const double r1 = 0.25, r2 = 0.4, r3 = 0.7, x1 = std::pow(r1, -6), x2 = std::pow(r2, -6), x3 = std::pow(r3, -6);
+        for (int i = 0; i < m && ok; i++) for (int j = 0; j < m && ok; j++) {
+            const std::vector<double> pi(keys[i].begin(), keys[i].begin() + nper), pj(keys[j].begin(), keys[j].begin() + nper);
+            for (int k = 0; k < nper; k++) { vars[cn.getPerParticleParameterName(k) + "1"] = pi[k]; vars[cn.getPerParticleParameterName(k) + "2"] = pj[k]; }
+            const std::vector<double> ci = pairComputed(cn, context, pi, seenCV), cj = pairComputed(cn, context, pj, seenCV);
+            for (int k = 0; k < cn.getNumComputedValues(); k++) { std::string nm, ex_; cn.getComputedValueParameters(k, nm, ex_); vars[nm + "1"] = ci[k]; vars[nm + "2"] = cj[k]; }
+            auto E = [&](double r) { vars["r"] = r; return en.evaluate(vars); };
+            const double e1 = E(r1), e2 = E(r2), e3 = E(r3), a_ = (e1 / x1 - e2 / x2) / (x1 - x2), b_ = a_ * x1 - e1 / x1;
+            if (!(std::fabs(e3 - (a_ * x3 * x3 - b_ * x3)) <= 1e-9 * (std::fabs(a_) * x3 * x3 + std::fabs(b_) * x3) + 1e-13)) ok = false;
+            // (with the omm force's own: 4 eps ((sigma / r)^12 - (sigma / r)^6), sigma the mean, eps the geometric mean)
+            const double sg = 0.5 * (keys[i][nper] + keys[j][nper]), ep = std::sqrt(keys[i][nper + 1] * keys[j][nper + 1]), s6 = std::pow(sg, 6);
+            A[(size_t)i * m + j] = a_ + 4 * ep * s6 * s6; B[(size_t)i * m + j] = b_ + 4 * ep * s6;
+        }
+        for (auto& fq : fns) delete fq.second;
+        for (int i = 0; i < m && ok; i++) for (int j = 0; j < i; j++) if (std::fabs(A[(size_t)i * m + j] - A[(size_t)j * m + i]) > 1e-9 * std::fabs(A[(size_t)i * m + j]) + 1e-30) ok = false;   // (a pair is one energy either way round)
+        if (!ok) return false;
+        // class 0: the atoms whose every A and B is zero (a water's hydrogens: the kernel passes a group's such atom over)
+        std::vector<int> remap(m); nc = 1;
+        for (int i = 0; i < m; i++) { bool none = true; for (int j = 0; j < m && none; j++) none = A[(size_t)i * m + j] == 0 && B[(size_t)i * m + j] == 0; remap[i] = none ? 0 : nc++; }
+        tab.assign((size_t)nc * nc, make_float2(0.f, 0.f));
+        for (int i = 0; i < m; i++) for (int j = 0; j < m; j++) if (remap[i] && remap[j]) tab[(size_t)remap[i] * nc + remap[j]] = make_float2((float)A[(size_t)i * m + j], (float)B[(size_t)i * m + j]);
+        for (int a = 0; a < np; a++) cls[a] = remap[cls[a]];
+        return true;
     }
     // a CustomNonbondedForce's long-range correction as OpenMM defines it, the energy times the volume: the particles in
     // classes of equal parameters, a pair of classes its count times the integral of E(r) r^2 past the cutoff (and of
@@ -1325,7 +1378,8 @@ private:
         struct CVForce { CUfunction fn = nullptr; int n = 0, first = 0; double *glob = nullptr, *g = nullptr; double* e = nullptr; void** tabs = nullptr; };
         std::vector<CVForce> cvs;
         // a CustomNonbondedForce: a pair kernel compiled from its expression over the engine's list, after the engine's own
-        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; };
+        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; bool fold = false; };   // (fold: in the engine's own pair kernel - this one for a group whose list overflowed alone)
+        float2* ljTab = nullptr; int* ljClsAtom = nullptr; int ljNc = 0; int* ljScls = nullptr; int ljSlots = 0; bool ljSaid = false;   // (the engine's table: pairLJTable; ljScls: the slots' classes)
         struct PairSlots { void* sprm = nullptr; unsigned long long* sgrp = nullptr; size_t bytes = 0; int slots = 0; };   // (a pair force's parameters in slot order: ommSlotParams)
         std::vector<PairSlots> pairS;
         std::vector<PairForce> pairF; double pairVol = 0;   // (pairVol: their long-range corrections' coefficient - the energy times the volume)
@@ -1336,10 +1390,10 @@ private:
                                                                  a.eAtom == b.eAtom && a.eGroup == b.eGroup && a.eW == b.eW && a.gSum == b.gSum && a.gPos == b.gPos && a.gF == b.gF && a.tabs == b.tabs && a.cv == b.cv && a.rmsd == b.rmsd && a.refNorm == b.refNorm; }
         static bool same(const CVForce& a, const CVForce& b) { return a.fn == b.fn && a.n == b.n && a.first == b.first && a.glob == b.glob && a.g == b.g && a.e == b.e && a.tabs == b.tabs; }
         std::vector<ExtForce> ext; std::map<std::string, CUfunction> extKernels; int extN = 0; int* extAtom = nullptr; double* extF = nullptr; double* extE = nullptr;
-        void releaseExt() { ext.clear(); cvs.clear(); pairF.clear(); pairVol = 0; for (auto& b : extBuf) cudaFree(b.first); extBuf.clear(); extAtom = nullptr; extF = nullptr; extE = nullptr; extN = 0; }
+        void releaseExt() { ext.clear(); cvs.clear(); pairF.clear(); pairVol = 0; ljTab = nullptr; ljClsAtom = nullptr; ljNc = 0; for (auto& b : extBuf) cudaFree(b.first); extBuf.clear(); extAtom = nullptr; extF = nullptr; extE = nullptr; extN = 0; }
         void releaseBuiltin() { for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs, (void*)dCmap, (void*)dCmapMap, (void*)dCmapCoeff, (void*)dCmapCoeffD, (void*)dRB}) if (p) cudaFree(p); dCmapCoeffD = nullptr; dRB = nullptr; nRB = 0; dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; dCmap = nullptr; dCmapMap = nullptr; dCmapCoeff = nullptr; nCmap = 0; ts.release(); termsBuilt = false; }
         void releaseTerms() { releaseExt(); releaseBuiltin(); }
-        void release() { for (PairSlots& q : pairS) { if (q.sprm) cudaFree(q.sprm); if (q.sgrp) cudaFree(q.sgrp); } pairS.clear(); releaseTerms(); for (void* p : {(void*)fD, (void*)dSites, (void*)dLocal, (void*)dSym, (void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
+        void release() { if (ljScls) cudaFree(ljScls); ljScls = nullptr; for (PairSlots& q : pairS) { if (q.sprm) cudaFree(q.sprm); if (q.sgrp) cudaFree(q.sgrp); } pairS.clear(); releaseTerms(); for (void* p : {(void*)fD, (void*)dSites, (void*)dLocal, (void*)dSym, (void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
     } nat;
     int seenParam = -1;
     static constexpr int NFL = 2 + omm::EXCAP;   // (a step's flags: relist, the overflow count, the overflow atoms)
@@ -1452,7 +1506,7 @@ private:
         // the custom forces: a kernel an expression (with its parameters' names, the kind, whether periodic), the terms'
         // atoms and parameters as the forces hold them now. A bond's, an angle's and a torsion's geometry and forces
         // are OpenMM's own kernels' (bondForce.cc, angleForce.cc, torsionForce.cc), periodic or not as the force says.
-        { std::vector<int> extAtoms; const std::vector<Native::ExtForce> oldExt = nat.ext; const std::vector<Native::CVForce> oldCvs = nat.cvs; const std::vector<Native::PairForce> oldPair = nat.pairF; nat.ext.clear(); nat.cvs.clear(); nat.pairF.clear(); nat.pairVol = 0; size_t slot = 0;
+        { std::vector<int> extAtoms; const std::vector<Native::ExtForce> oldExt = nat.ext; const std::vector<Native::CVForce> oldCvs = nat.cvs; const std::vector<Native::PairForce> oldPair = nat.pairF; const float2* oldLj = nat.ljTab; const int oldLjNc = nat.ljNc; const int* oldLjCls = nat.ljClsAtom; nat.ext.clear(); nat.cvs.clear(); nat.pairF.clear(); nat.pairVol = 0; nat.ljTab = nullptr; nat.ljClsAtom = nullptr; nat.ljNc = 0; size_t slot = 0;
           auto upR = [&](const void* h, size_t bytes) -> void* {
               const size_t b = std::max<size_t>(bytes, 8); void* d;
               if (slot < nat.extBuf.size() && nat.extBuf[slot].second == b) d = nat.extBuf[slot].first;
@@ -1642,11 +1696,22 @@ private:
                   for (int k = 0; k < nper; k++) { std::string nm, ex_; if (k < nper0) nm = cn->getPerParticleParameterName(k); else cn->getComputedValueParameters(k - nper0, nm, ex_);
                                                    vars[nm + "1"] = "((real) pi_[" + std::to_string(k) + "])"; vars[nm + "2"] = "((real) pj_[" + std::to_string(k) + "])"; }
                   std::vector<double> hg(ng); for (int k = 0; k < ng; k++) { vars[cn->getGlobalParameterName(k)] = "gl[" + std::to_string(k) + "]"; hg[k] = (double)(float)context.getParameter(cn->getGlobalParameterName(k)); }
+                  // (of Lennard-Jones form with the omm force's cutoff and switch: into the engine's pair kernel - one such force, a single-precision engine)
+                  bool fold = false; std::vector<int> hcls; std::vector<float2> htab; int nc = 0;
+                  { const OmmNonbondedForce* of = nullptr; for (int q = 0; q < system.getNumForces(); q++) if (auto* o = dynamic_cast<const OmmNonbondedForce*>(&system.getForce(q))) of = o;
+                    const omm::Nonbonded& enb = *shared->links[0]->nb;
+                    if (of && !nat.ljTab && !dc() && !enb.prm.dbl && !enb.prm.ljpme) fold = pairLJTable(*cn, context, *of, hcls, htab, nc); }
+                  if (fold) {   // (the engine's every pair path takes the table - its list, its overflow atoms, a group past its room: no kernel of this force's own)
+                      nat.ljTab = (float2*)upR(htab.data(), htab.size() * sizeof(float2)); nat.ljClsAtom = (int*)upR(hcls.data(), hcls.size() * 4); nat.ljNc = nc;
+                      if (!nat.ljSaid) { nat.ljSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the System's CustomNonbondedForce is a Lennard-Jones table of %d classes: in omm's own pair kernel\n", nc); }
+                      if (cn->getUseLongRangeCorrection()) nat.pairVol += pairLongRange(*cn, context);
+                      continue;
+                  }
                   // (sparse: every interaction group has a set of under a twentieth of the atoms - an alchemical term's few against the rest)
                   bool sparse = cn->getNumInteractionGroups() > 0;
                   for (int q = 0; q < cn->getNumInteractionGroups(); q++) { std::set<int> s1, s2; cn->getInteractionGroupParameters(q, s1, s2); if (20 * std::min(s1.size(), s2.size()) >= (size_t)n) sparse = false; }
                   char num[768]; const double rc = cn->getCutoffDistance(), rs = cn->getSwitchingDistance();
-                  snprintf(num, sizeof num, "#define OMM_RC2 ((real) %.17g)\n#define OMM_RS ((real) %.17g)\n#define OMM_RC ((real) %.17g)\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n#define OMM_FT %s\n#define OMM_BOX %s\n#define OMM_PT %s\n#define OMM_NG %d\n#define OMM_ISW ((real) %.17g)\n#define OMM_SPARSE %d\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0, shared->links[0]->nb->prm.dbl ? "double" : "float", dc() ? "double" : "float", dc() ? "double" : "float", std::max(ng, 1), cn->getUseSwitchingFunction() ? 1 / (rc - rs) : 0.0, sparse ? 1 : 0);   // (OMM_PT: the parameters' precision, the context's)   // (OMM_BOX: the box the images are shifted by - the engine's double constants in a double context)   // (OMM_FT: the engine's slots' forces - double where its accuracy asks)
+                  snprintf(num, sizeof num, "#define OMM_RC2 ((real) %.17g)\n#define OMM_RS ((real) %.17g)\n#define OMM_RC ((real) %.17g)\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n#define OMM_FT %s\n#define OMM_BOX %s\n#define OMM_PT %s\n#define OMM_NG %d\n#define OMM_ISW ((real) %.17g)\n#define OMM_SPARSE %d\n#define OMM_GOVONLY %d\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0, shared->links[0]->nb->prm.dbl ? "double" : "float", dc() ? "double" : "float", dc() ? "double" : "float", std::max(ng, 1), cn->getUseSwitchingFunction() ? 1 / (rc - rs) : 0.0, sparse ? 1 : 0, 0);   // (OMM_PT: the parameters' precision, the context's)   // (OMM_BOX: the box the images are shifted by - the engine's double constants in a double context)   // (OMM_FT: the engine's slots' forces - double where its accuracy asks)
                   // The kernel, as the engine's own pair kernel: the group's atoms and parameters in shared memory (a
                   // broadcast), a lane an entry of each 32 - the next entry's position and parameters loaded a pass ahead -
                   // and every one of the group's eight atoms computed, an excluded or out-of-range pair a zero by select
@@ -1667,6 +1732,9 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
 #if OMM_GROUPS
     __shared__ unsigned long long ig[4][16];
 #endif
+#if OMM_GOVONLY
+    if (govf[ngroups] == 0) return;   // (the engine's own kernel takes this force: here only a group whose list overflowed its room - none now)
+#endif
     const int g = (blockIdx.x*blockDim.x+threadIdx.x) >> 5, l = threadIdx.x & 31, wl = threadIdx.x >> 5;
     const bool live = g < ngroups;
     if (live && l < 8) {
@@ -1678,6 +1746,9 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
     }
     __syncthreads();
     if (!live) return;
+#if OMM_GOVONLY
+    if (!govf[g]) return;
+#endif
     real gl[OMM_NG]; for (int q = 0; q < OMM_NG; q++) gl[q] = (real) globals[q];
     const int lcap = *lcapP; const real ax = box[0], by = box[1], cz = box[2], bx = box[6], cx = box[7], cy = box[8];
     real fi[8][3]; real e = 0;
@@ -1775,7 +1846,7 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
     if (energy) { double ed = e; for (int o = 16; o; o >>= 1) ed += __shfl_xor_sync(0xffffffffu, ed, o); if (l == 0) atomicAdd(energy, ed); }
 }
 )OMM";
-                  Native::PairForce P; P.fn = kernelOf(src, "ommPair"); P.tabs = TB.tabs; P.nper = std::max(nper, 1);
+                  Native::PairForce P; P.fn = kernelOf(src, "ommPair"); P.tabs = TB.tabs; P.nper = std::max(nper, 1); P.fold = fold;
                   std::vector<double> hp((size_t)n * std::max(nper, 1), 0.0); std::vector<double> pv;
                   std::map<std::vector<double>, std::vector<double>> seenCV;
                   for (int a = 0; a < n; a++) { cn->getParticleParameters(a, pv); for (double& q_ : pv) q_ = (double)(float)q_; for (int k = 0; k < nper0; k++) hp[(size_t)a * nper + k] = pv[k];
@@ -1821,6 +1892,7 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
           if (nat.extN || !nat.cvs.empty()) nat.extE = (double*)upR(nullptr, 16);
           if (slot < nat.extBuf.size()) { for (size_t k = slot; k < nat.extBuf.size(); k++) cudaFree(nat.extBuf[k].first); nat.extBuf.resize(slot); changed = true; }
           if (oldExt.size() != nat.ext.size() || oldCvs.size() != nat.cvs.size() || oldPair.size() != nat.pairF.size()) changed = true;
+          if (oldLj != nat.ljTab || oldLjNc != nat.ljNc || oldLjCls != nat.ljClsAtom) changed = true;
           for (size_t k = 0; k < nat.pairF.size() && !changed; k++) changed = oldPair[k].fn != nat.pairF[k].fn || oldPair[k].prm != nat.pairF[k].prm || oldPair[k].glob != nat.pairF[k].glob || oldPair[k].grp != nat.pairF[k].grp || oldPair[k].tabs != nat.pairF[k].tabs;
           for (size_t k = 0; k < nat.ext.size() && !changed; k++) changed = !Native::same(oldExt[k], nat.ext[k]);
           for (size_t k = 0; k < nat.cvs.size() && !changed; k++) changed = !Native::same(oldCvs[k], nat.cvs[k]); }
@@ -1887,7 +1959,11 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
         float4* posq = N.out; const int cap = nat.pairF.empty() ? std::min(N.cap, nb.ovCap) : 0;   // (a CustomNonbondedForce's kernel takes the list alone: no overflow atoms - an atom past its half skin is a relist)
         const bool rf = nb.relistFirst, eh = nb.exceptionsHere; const int nx = nb.nexcNow;
         nb.relistFirst = false; nb.nexcNow = L.excFree(); nb.exceptionsHere = !nat.excTerms;   // (the relist beside the mesh: ahead of it loses with the bonded terms on the exception stream; the exceptions the constraints leave - the engine's kernel's only where they are not among the terms)
-        struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; } } restore{nb, rf, eh, nx};
+        struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; nb.ljTab = nullptr; nb.ljCls = nullptr; nb.ljNc = 0; } } restore{nb, rf, eh, nx};
+        if (nat.ljTab) {   // (the engine's table for these graphs' evaluations - not a step taken directly's: OpenMM's own kernel takes the force there)
+            if (nat.ljSlots != nb.maxSlots) { if (nat.ljScls) cudaFree(nat.ljScls); CK(cudaMalloc(&nat.ljScls, (size_t)nb.maxSlots * 4)); nat.ljSlots = nb.maxSlots; }
+            nb.ljTab = nat.ljTab; nb.ljCls = nat.ljScls; nb.ljNc = nat.ljNc;
+        }
         if (!nat.pairF.empty()) {
             void* pcp; CK(cudaGetSymbolAddress(&pcp, omm::PC)); const void* pcBox = (const char*)pcp + offsetof(omm::PairConsts, L);
             if (dc()) { void* pd; CK(cudaGetSymbolAddress(&pd, omm::PCD)); pcBox = (const char*)pd + offsetof(omm::PairConstsD, L); static_assert(offsetof(omm::PairConstsD, bx) == offsetof(omm::PairConstsD, L) + 6 * sizeof(double) && offsetof(omm::PairConstsD, cy) == offsetof(omm::PairConstsD, L) + 8 * sizeof(double), "L, invL, bx, cx, cy"); } const int* lcapP = (const int*)((const char*)pcp + offsetof(omm::PairConsts, lcap));
@@ -1906,8 +1982,6 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
                 for (size_t pi_ = 0; pi_ < nat.pairF.size(); pi_++) {
                     const Native::PairForce& P = nat.pairF[pi_]; const Native::PairSlots& Q = nat.pairS[pi_];
                     int ng = nb.maxGroups, ns = nb.maxSlots; const int *list = nb.list, *llen = nb.llen, *slotAtom = nb.slotAtom, *govf = nb.govf, *exStart = da.exStart, *exList = da.exList, *lc = lcapP;
-                    if (dc()) ommSlotParams<double><<<(ns + 255) / 256, 256, 0, s1>>>(ns, slotAtom, P.nper, P.prm, (double*)Q.sprm, P.grp, Q.sgrp);
-                    else ommSlotParams<float><<<(ns + 255) / 256, 256, 0, s1>>>(ns, slotAtom, P.nper, P.prm, (float*)Q.sprm, P.grp, Q.sgrp);
                     const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const void* spos = dc() ? (const void*)nb.sposD : (const void*)nb.spos; const void* box = pcBox; const void* sprm = Q.sprm; const double* glob = P.glob; void** tabs = P.tabs; const unsigned long long* sgrp = Q.sgrp;   // (the slots' positions at the context's precision)
                     void* force = nb.prm.dbl ? (void*)nb.fslotD : (void*)nb.fslot; double* en = withEnergy ? nb.energy : nullptr;
                     void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slotAtom, &box, &sprm, &glob, &tabs, &sgrp, &force, &en, &govf, &exStart, &exList};
@@ -1922,6 +1996,14 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
         const int plain = (T.nTerms + 255) / 256; const bool persistent = plain > 16 * nat.nSM;   // (bonded.cuh: where the plain grid is many times what the device holds)
         const double w = std::min({nb.width(0), nb.width(1), nb.width(2)});
         nb.rebuild(posq, gs);
+        // (the re-sort lays the slots out - a relist rebuilds lists, not slots: the pair forces' parameters, and the
+        // engine's table's classes, into slot order here, once a graph)
+        if (nat.ljTab) ommSlotClass<<<(nb.maxSlots + 255) / 256, 256, 0, gs>>>(nb.maxSlots, nb.slotAtom, nat.ljClsAtom, nat.ljScls);
+        for (size_t q = 0; q < nat.pairF.size(); q++) {
+            const Native::PairForce& P = nat.pairF[q]; const Native::PairSlots& Q = nat.pairS[q];
+            if (dc()) ommSlotParams<double><<<(nb.maxSlots + 255) / 256, 256, 0, gs>>>(nb.maxSlots, nb.slotAtom, P.nper, P.prm, (double*)Q.sprm, P.grp, Q.sgrp);
+            else ommSlotParams<float><<<(nb.maxSlots + 255) / 256, 256, 0, gs>>>(nb.maxSlots, nb.slotAtom, P.nper, P.prm, (float*)Q.sprm, P.grp, Q.sgrp);
+        }
         for (int s = 0; s < len; s++) {
             int* seen = nat.flags + (s + 1) % 2 * NFL;   // set by the step before
             int* mine = nat.flags + s % 2 * NFL;         // this step's integration sets it; cleared by its gather first
@@ -1931,7 +2013,8 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
             nb.gatherAndClear(posq, nat.f, n, gs, omm::StepStart{mine, stepCount, nat.P, nullptr, nat.P + 3, nat.bwork, std::max(1, cmFreq)});
             if (dc()) CK(cudaMemsetAsync(nat.fD, 0, n * sizeof(double4), gs));   // (a double context's force sums)
             if (s > 0) nb.beforePairs = [&nb, posq, seen, mv](cudaStream_t s1) { nb.relist(posq, s1, mv ? nullptr : seen, nullptr); };   // (before a move the list is rebuilt whatever the drift: its trial reuses it)
-            else nb.beforePairs = [&nb, posq](cudaStream_t s1) { nb.relistIfNotTaken(posq, s1); };   // (a layout that did not fit is not taken: the old one's lists from where the atoms are)
+            else nb.beforePairs = [&nb, posq](cudaStream_t s1) { nb.relistIfNotTaken(posq, s1); };
+              // (a layout that did not fit is not taken: the old one's lists from where the atoms are)
             nb.extra = [&](cudaStream_t s2) {
                 if (mv && nat.extE) CK(cudaMemsetAsync(nat.extE, 0, 16, s2));
                 // (a CustomCVForce: on a step that moves the box its energy alone here - its forces after the choice, where the atoms then are: baroHook)

@@ -1926,3 +1926,26 @@ by OpenMM's own, and 1665 / 580 with no such force.
 - **A test's fault found**: the double group's `state` shadowed the helper the virtual sites' group calls - the suite
   stopped there (in the commit pushed as bd48bcb); and the custom and external comparisons at 300 steps were at their
   systems' chaos (100 now).
+
+## A Lennard-Jones table in the engine's own pair kernel (2026-11-27)
+
+The pair kernel above is a second pass over the pairs. NBFIX - the case that matters - is a Lennard-Jones term by a
+table of types, which the engine's own kernel can take in its own pass.
+- **Found by value**: pairLJTable evaluates the force's expression (Lepton, on the host) for every pair of classes at
+  two distances for A and B and a third to hold them; the classes are atoms of equal custom parameters and equal omm
+  sigma and epsilon (the table: the custom A, B plus the Lorentz-Berthelot term's), up to 200; class 0 the atoms whose
+  row is all zero (a water's hydrogens: the kernel's uniform skip, as its own for an atom without LJ). It needs the omm
+  force's cutoff and switch, no interaction groups, no parameter offsets, a single-precision engine without LJPME.
+- **The engine**: groupForcesT's TAB (a template flag last, default off: the plain kernel's code is what it was) -
+  the group's classes in shared memory, an entry's class loaded a pass ahead, A and B one load from tab[ci * n + cj];
+  directPairs takes the table too (overflow atoms and a group past its room), so the engine's every pair path does and
+  the force needs no kernel of its own. Nonbonded::ljTab / ljCls / ljNc are set for the loop's graphs alone: on a
+  step taken directly OpenMM's own kernel evaluates the force.
+- **The slots' arrays once a graph**: the re-sort lays the slots out and a relist rebuilds lists, not slots - the
+  classes (ommSlotClass) and the separate kernel's parameters (ommSlotParams) are gathered after nb.rebuild, not every
+  step (the separate kernel: 1102 -> 1351 with it and the fold's other changes; a table of 600 classes, not folded, 1032).
+- **Steps** (DHFR / ApoA1, every LJ term in a 15 / 21-type table; plain 1665 / 580; OpenMM's own 544 / 202): the first
+  fold 1579 / 484; overflow atoms kept (the table in directPairs: no forced cap 0) 1612 / 501; the plain kernel's
+  launch bound on the TAB variant too (64 registers, 8 blocks an SM: it fits) 1676 / 560. NPT 1501.
+- **Test faults of mine found on the way**: a comment put mid-line commented out the long-range correction's setting
+  (the correction's test then compared nothing); the fold's state was not cleared at a rebuild.

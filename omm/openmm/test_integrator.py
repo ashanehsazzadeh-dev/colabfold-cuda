@@ -666,15 +666,15 @@ if want('pair'):
             cn = mm.CustomNonbondedForce('k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)' if kind != 'computed' else 'k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=w1*w2'); cn.addGlobalParameter('k', 1.0); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
             if kind == 'computed': cn.addComputedValue('w', 'sqrt(e)*(1+0.2*k)')
             for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
-            cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
-        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind != 'table' else 0.9); cn.setUseLongRangeCorrection(barostat is not False)
+            if kind != 'fold': cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
+        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind not in ('table', 'fold') else 0.9); cn.setUseLongRangeCorrection(barostat is not False)   # ('table' and 'fold': of Lennard-Jones form with the omm force's cutoff and no switch - the engine's own pair kernel's, where the classes are few)
         for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
         if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
         if kind == 'sparse': cn.addInteractionGroup(range(100, 400), range(0, n_))   # (a few atoms against every atom - themselves too: the kernel's scan that loads an entry only where a group holds it)
         if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
             for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    for kind in ('lj', 'table', 'groups', 'sparse', 'computed'):
+    for kind in ('lj', 'table', 'fold', 'groups', 'sparse', 'computed'):
         out = {}; nat = {}
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
             c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
@@ -688,33 +688,34 @@ if want('pair'):
         for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
         return y
     def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
-    sr = paired('lj', barostat='iso')
-    for f_ in sr.getForces():
-        if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
-    c2, _ = ctx(sr, friction=0)
-    def energy(x, b6):
-        c2.setPeriodicBoxVectors(*b6vec(b6)); c2.setPositions(x); return c2.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-    c, integ = ctx(paired('lj', barostat='iso'), friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]; worst = 0.0
-    for rnd in range(8):
-        integ.step(77 if rnd == 0 else 75)
-        st = omm_openmm.barostat_state(c); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True))
-        old = np.array(st['last_box_old']); trial = np.array(st['last_box_trial']); V, Vn = old[:3].prod(), trial[:3].prod(); f = np.array(st['last_scale'])
-        xo, xn = (scaled_(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled_(x, mols, f))
-        if not st['last_tight']: worst = max(worst, abs(st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V) - (energy(xn, trial) - energy(xo, old))))
-    nlb = omm_openmm.native_loop(c); ev_with = omm_openmm.barostat_state(c)['e_volume']; del c, integ, c2
-    # (the long-range correction's coefficient as the device has it - the move's volume term with the force, less without -
-    # against OpenMM's: the energy with the correction less without it, times the volume)
-    c, integ = ctx(build(barostat='iso')[0], friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); integ.step(77); ev_none = omm_openmm.barostat_state(c)['e_volume']; del c, integ
-    es = []
-    for lrc in (True, False):
-        sx = paired('lj', barostat='iso')
-        for f_ in sx.getForces():
-            if isinstance(f_, mm.CustomNonbondedForce): f_.setUseLongRangeCorrection(lrc)
+    for bk in ('lj', 'fold'):
+        sr = paired(bk, barostat='iso')
+        for f_ in sr.getForces():
             if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
-        cx, _ = ctx(sx, friction=0); cx.setPositions(ST0.getPositions()); stx = cx.getState(getEnergy=True); es.append(stx.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); vol = stx.getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); del cx
-    coef_ref, coef_dev = (es[0] - es[1]) * vol, ev_with - ev_none
-    report('pair correction', abs(coef_dev - coef_ref) < 2e-3 * abs(coef_ref) + 0.5, f"the long-range correction's coefficient: {coef_dev:.2f} kJ nm^3/mol on the device, OpenMM's {coef_ref:.2f}")
-    report('pair barostat', nlb[0] and worst < 0.25, f"a CustomNonbondedForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
+        c2, _ = ctx(sr, friction=0)
+        def energy(x, b6):
+            c2.setPeriodicBoxVectors(*b6vec(b6)); c2.setPositions(x); return c2.getState(getEnergy=True).getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
+        c, integ = ctx(paired(bk, barostat='iso'), friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]; worst = 0.0
+        for rnd in range(8):
+            integ.step(77 if rnd == 0 else 75)
+            st = omm_openmm.barostat_state(c); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+            old = np.array(st['last_box_old']); trial = np.array(st['last_box_trial']); V, Vn = old[:3].prod(), trial[:3].prod(); f = np.array(st['last_scale'])
+            xo, xn = (scaled_(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled_(x, mols, f))
+            if not st['last_tight']: worst = max(worst, abs(st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V) - (energy(xn, trial) - energy(xo, old))))
+        nlb = omm_openmm.native_loop(c); ev_with = omm_openmm.barostat_state(c)['e_volume']; del c, integ, c2
+        # (the long-range correction's coefficient as the device has it - the move's volume term with the force, less without -
+        # against OpenMM's: the energy with the correction less without it, times the volume)
+        c, integ = ctx(build(barostat='iso')[0], friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); integ.step(77); ev_none = omm_openmm.barostat_state(c)['e_volume']; del c, integ
+        es = []
+        for lrc in (True, False):
+            sx = paired(bk, barostat='iso')
+            for f_ in sx.getForces():
+                if isinstance(f_, mm.CustomNonbondedForce): f_.setUseLongRangeCorrection(lrc)
+                if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
+            cx, _ = ctx(sx, friction=0); cx.setPositions(ST0.getPositions()); stx = cx.getState(getEnergy=True); es.append(stx.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); vol = stx.getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); del cx
+        coef_ref, coef_dev = (es[0] - es[1]) * vol, ev_with - ev_none
+        report(f'pair correction {bk}', abs(coef_dev - coef_ref) < 2e-3 * abs(coef_ref) + 0.5, f"the long-range correction's coefficient: {coef_dev:.2f} kJ nm^3/mol on the device, OpenMM's {coef_ref:.2f}")
+        report(f'pair barostat {bk}', nlb[0] and worst < 0.25, f"a CustomNonbondedForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
 
 if want('tight'):
     # an Ewald tolerance float cannot reach (2e-5): the omm force's engine in double inside a mixed-precision context - the
