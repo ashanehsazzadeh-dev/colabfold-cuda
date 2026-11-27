@@ -667,14 +667,15 @@ if want('pair'):
             if kind == 'computed': cn.addComputedValue('w', 'sqrt(e)*(1+0.2*k)')
             for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
             if kind != 'fold': cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
-        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind not in ('table', 'fold') else 0.9); cn.setUseLongRangeCorrection(barostat is not False)   # ('table' and 'fold': of Lennard-Jones form with the omm force's cutoff and no switch - the engine's own pair kernel's, where the classes are few)
+        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind not in ('table', 'fold') else 0.9); cn.setUseLongRangeCorrection(barostat is not False and kind != 'direct')   # (the correction over interaction groups is the host's under a barostat: 'direct' beside one without it) ('table' and 'fold': of Lennard-Jones form with the omm force's cutoff and no switch - the engine's own pair kernel's, where the classes are few)
         for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
         if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
         if kind == 'sparse': cn.addInteractionGroup(range(100, 400), range(0, n_))   # (a few atoms against every atom - themselves too: the kernel's scan that loads an entry only where a group holds it)
+        if kind == 'direct': cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # (fewer still, two groups overlapping: each of them against every slot, no list - pairs of two of them, a pair two groups hold, the exclusions)
         if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
             for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    for kind in ('lj', 'table', 'fold', 'groups', 'sparse', 'computed'):
+    for kind in ('lj', 'table', 'fold', 'groups', 'sparse', 'direct', 'computed'):
         out = {}; nat = {}
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
             c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
@@ -688,7 +689,7 @@ if want('pair'):
         for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
         return y
     def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
-    for bk in ('lj', 'fold'):
+    for bk in ('lj', 'fold', 'direct'):
         sr = paired(bk, barostat='iso')
         for f_ in sr.getForces():
             if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
@@ -703,6 +704,8 @@ if want('pair'):
             xo, xn = (scaled_(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled_(x, mols, f))
             if not st['last_tight']: worst = max(worst, abs(st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V) - (energy(xn, trial) - energy(xo, old))))
         nlb = omm_openmm.native_loop(c); ev_with = omm_openmm.barostat_state(c)['e_volume']; del c, integ, c2
+        report(f'pair barostat {bk}', nlb[0] and worst < 0.25, f"a CustomNonbondedForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
+        if bk == 'direct': continue
         # (the long-range correction's coefficient as the device has it - the move's volume term with the force, less without -
         # against OpenMM's: the energy with the correction less without it, times the volume)
         c, integ = ctx(build(barostat='iso')[0], friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); integ.step(77); ev_none = omm_openmm.barostat_state(c)['e_volume']; del c, integ
@@ -715,7 +718,6 @@ if want('pair'):
             cx, _ = ctx(sx, friction=0); cx.setPositions(ST0.getPositions()); stx = cx.getState(getEnergy=True); es.append(stx.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)); vol = stx.getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); del cx
         coef_ref, coef_dev = (es[0] - es[1]) * vol, ev_with - ev_none
         report(f'pair correction {bk}', abs(coef_dev - coef_ref) < 2e-3 * abs(coef_ref) + 0.5, f"the long-range correction's coefficient: {coef_dev:.2f} kJ nm^3/mol on the device, OpenMM's {coef_ref:.2f}")
-        report(f'pair barostat {bk}', nlb[0] and worst < 0.25, f"a CustomNonbondedForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
 
 if want('tight'):
     # an Ewald tolerance float cannot reach (2e-5): the omm force's engine in double inside a mixed-precision context - the
@@ -861,18 +863,19 @@ if want('double'):
                 d = mm.CustomBondForce('r'); d.addBond(HV[10], HV[400], []); r = mm.RMSDForce(POS, HV[0:900:3])
                 cv = mm.CustomCVForce('600*(d-1.0)^2 + 800*(c-1.2)^2 + 3e4*rm^2 + bias(d, c)'); cv.addCollectiveVariable('d', d); cv.addCollectiveVariable('c', cg); cv.addCollectiveVariable('rm', r)
                 cv.addTabulatedFunction('bias', mm.Continuous2DFunction(8, 6, [3.0 * np.sin(0.9 * i) * np.cos(0.7 * j) for j in range(6) for i in range(8)], 0.0, 5.0, 0.0, 4.0)); s.addForce(cv)
-        if kind == 'pair':
+        if kind in ('pair', 'pairdirect'):
             cn = mm.CustomNonbondedForce('4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)'); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
             for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
             cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8); cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
             for k in range(nbf_.getNumExceptions()): p1, p2 = nbf_.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
+            if kind == 'pairdirect': cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # (a sparse group's direct pass, in double)
             s.addForce(cn)
         return s
     def drun(sys_, native, nh=False, steps=12, state0=None):
         integ = omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False, native_loop=native) if nh else omm_openmm.LangevinMiddleIntegrator(300, 0.0, 0.002, seed=1, tune_list=False, native_loop=native)
         c = mm.Context(sys_, integ, CUDA, {'Precision': 'double'}); stt = state0 or ST0; c.setPositions(stt.getPositions()); c.setVelocities(stt.getVelocities()); integ.step(steps)
         x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nl = omm_openmm.native_loop(c); del c, integ; return x, nl
-    for kind, bar in (('plain', 1e-12), ('nh', 1e-12), ('external', 1e-12), ('custom', 1e-12), ('centroid', 1e-10), ('cv', 1e-10), ('pair', 1e-10), ('allbonds', 1e-9), ('tip4pew', 1e-12)):
+    for kind, bar in (('plain', 1e-12), ('nh', 1e-12), ('external', 1e-12), ('custom', 1e-12), ('centroid', 1e-10), ('cv', 1e-10), ('pair', 1e-10), ('pairdirect', 1e-10), ('allbonds', 1e-9), ('tip4pew', 1e-12)):
         state0 = None
         if kind == 'allbonds':
             def mkf():

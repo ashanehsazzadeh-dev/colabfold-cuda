@@ -1949,3 +1949,31 @@ table of types, which the engine's own kernel can take in its own pass.
   launch bound on the TAB variant too (64 registers, 8 blocks an SM: it fits) 1676 / 560. NPT 1501.
 - **Test faults of mine found on the way**: a comment put mid-line commented out the long-range correction's setting
   (the correction's test then compared nothing); the fold's state was not cleared at a rebuild.
+
+## A sparse interaction group's few atoms without the list (2026-11-27)
+
+An alchemical term's CustomNonbondedForce - a few atoms against the rest - walked the engine's whole list for the pairs
+of those few: DHFR 1384 ns/day against the plain system's 1676, ApoA1 457 (580).
+- **The direct pass**: where every group's smaller set is under a twentieth of the atoms and their union (the special
+  atoms) is at most 128, with at most 4096 exclusions among them, ommPairDirect replaces the list kernel: a thread a
+  slot against every special atom by the nearest image - their positions, parameters, group bits and excluded partners
+  in shared memory - a pair of two special atoms taken by the later one's thread alone, the special atoms' forces summed
+  a warp at a time into shared memory and once a block into their slots. The slots' ranks among them, the special
+  atoms' slots and their excluded partners' slots are found once a graph with the slot-order parameters (ommSpSlots,
+  ommSpExcl).
+- **The cull**: in a rectangular box a warp bounds its 32 slots at the current positions and, past the cutoff from the
+  special atoms' box, reads nothing more - the slots are in space's order, so most warps stop there. A triclinic box
+  evaluates every warp (the nearest-image of two boxes' centres is not a bound there).
+- **Beside the engine's pairs, not after them**: the step's own evaluation launches it on the exceptions' stream (the
+  engine's `extra` hook, ahead of the bonded terms); a trial's or a host step's evaluation keeps it after the pairs.
+- **Steps** (DHFR / ApoA1, 30 atoms against the rest): after the pairs 1170 / 488; whole warps without a pair skip the
+  expression, the set split over the grid's y in 8 1475 / 521; the slots once a graph 1497 / 524; the cull 1508 / 523;
+  on the exceptions' stream 1629 / 519; and there the y split dropped - each split repeats the cull - **1676 / 544**
+  (plain 1676 / 580). NPT 1478 at the y split.
+- **Not taken**: a bitmap of special slots for the list walk (one word an entry for two): 1363 / 463, nothing; a stream
+  of its own forked from the exceptions' 1584 / 522; y splits of 2, 4, 16, 32 on the list's side and 2, 4 beside it.
+- **A cache's fault found**: kernelOf keyed its kernels by source alone, so a second kernel of one source got the
+  first's function (CUDA_ERROR_INVALID_VALUE at its launch); modules by source, kernels by source and name now. And
+  a failed launch of the direct pass names CUDA's error.
+- **Tests**: `pair direct` (two overlapping groups, 80 special atoms, beside the barostat without the long-range
+  correction - groups with the correction under a barostat are the host's), `double pairdirect`.
