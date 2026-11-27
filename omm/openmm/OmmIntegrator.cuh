@@ -943,6 +943,16 @@ __global__ void ommRmsdForces(int np, const int* __restrict__ atom, const double
 #pragma unroll
     for (int d = 0; d < 3; d++) atomicAdd(q + d, (T)(k * (x[d] - out[9 + d] - (out[3 * d] * r[0] + out[3 * d + 1] * r[1] + out[3 * d + 2] * r[2]))));
 }
+// a CustomNonbondedForce's per-particle parameters (and its interaction groups' bits) into the engine's slot order, at
+// the kernel's precision - a pass a step, after the engine's relist: the pair kernel then loads an entry's parameters
+// beside its position, one load deep (through the slot's atom they were two, each pair waiting on both)
+template <class PT>
+__global__ void ommSlotParams(int nslots, const int* __restrict__ slotAtom, int nper, const double* __restrict__ prm, PT* __restrict__ sprm, const unsigned long long* __restrict__ grp, unsigned long long* __restrict__ sgrp) {
+    const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
+    const int a = slotAtom[s];
+    for (int k = 0; k < nper; k++) sprm[(size_t)s * nper + k] = a < 0 ? (PT)0 : (PT)prm[(size_t)a * nper + k];
+    if (grp) { sgrp[2 * s] = a < 0 ? 0ull : grp[2 * a]; sgrp[2 * s + 1] = a < 0 ? 0ull : grp[2 * a + 1]; }
+}
 // CMAPTorsionForce in a double context: cmapForces' arithmetic in double - the loop's own positions by the nearest
 // image, the coefficients in double, the forces into the double sums
 __device__ __forceinline__ double3 ommDv(const double3* x, int a, int b) { const double3 p = x[a], q = x[b]; return omm::wrapv(p.x - q.x, p.y - q.y, p.z - q.z); }
@@ -1315,7 +1325,9 @@ private:
         struct CVForce { CUfunction fn = nullptr; int n = 0, first = 0; double *glob = nullptr, *g = nullptr; double* e = nullptr; void** tabs = nullptr; };
         std::vector<CVForce> cvs;
         // a CustomNonbondedForce: a pair kernel compiled from its expression over the engine's list, after the engine's own
-        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; };
+        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; };
+        struct PairSlots { void* sprm = nullptr; unsigned long long* sgrp = nullptr; size_t bytes = 0; int slots = 0; };   // (a pair force's parameters in slot order: ommSlotParams)
+        std::vector<PairSlots> pairS;
         std::vector<PairForce> pairF; double pairVol = 0;   // (pairVol: their long-range corrections' coefficient - the energy times the volume)
         // (the custom forces' device arrays, in the order a build asks for them: a build that asks the same sizes again
         // writes into them - the graphs' pointers hold, and a changed parameter or table costs no capture)
@@ -1327,7 +1339,7 @@ private:
         void releaseExt() { ext.clear(); cvs.clear(); pairF.clear(); pairVol = 0; for (auto& b : extBuf) cudaFree(b.first); extBuf.clear(); extAtom = nullptr; extF = nullptr; extE = nullptr; extN = 0; }
         void releaseBuiltin() { for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs, (void*)dCmap, (void*)dCmapMap, (void*)dCmapCoeff, (void*)dCmapCoeffD, (void*)dRB}) if (p) cudaFree(p); dCmapCoeffD = nullptr; dRB = nullptr; nRB = 0; dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; dCmap = nullptr; dCmapMap = nullptr; dCmapCoeff = nullptr; nCmap = 0; ts.release(); termsBuilt = false; }
         void releaseTerms() { releaseExt(); releaseBuiltin(); }
-        void release() { releaseTerms(); for (void* p : {(void*)fD, (void*)dSites, (void*)dLocal, (void*)dSym, (void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
+        void release() { for (PairSlots& q : pairS) { if (q.sprm) cudaFree(q.sprm); if (q.sgrp) cudaFree(q.sgrp); } pairS.clear(); releaseTerms(); for (void* p : {(void*)fD, (void*)dSites, (void*)dLocal, (void*)dSym, (void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
     } nat;
     int seenParam = -1;
     static constexpr int NFL = 2 + omm::EXCAP;   // (a step's flags: relist, the overflow count, the overflow atoms)
@@ -1629,44 +1641,141 @@ private:
                   ex["real ommE = "] = en; ex["real dEdR = "] = en.differentiate("r").optimize(); vars["r"] = "r";
                   for (int k = 0; k < nper; k++) { std::string nm, ex_; if (k < nper0) nm = cn->getPerParticleParameterName(k); else cn->getComputedValueParameters(k - nper0, nm, ex_);
                                                    vars[nm + "1"] = "((real) pi_[" + std::to_string(k) + "])"; vars[nm + "2"] = "((real) pj_[" + std::to_string(k) + "])"; }
-                  std::vector<double> hg(ng); for (int k = 0; k < ng; k++) { vars[cn->getGlobalParameterName(k)] = "((real) globals[" + std::to_string(k) + "])"; hg[k] = (double)(float)context.getParameter(cn->getGlobalParameterName(k)); }
-                  char num[512]; const double rc = cn->getCutoffDistance(), rs = cn->getSwitchingDistance();
-                  snprintf(num, sizeof num, "#define OMM_RC2 ((real) %.17g)\n#define OMM_RS ((real) %.17g)\n#define OMM_RC ((real) %.17g)\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n#define OMM_FT %s\n#define OMM_BOX %s\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0, shared->links[0]->nb->prm.dbl ? "double" : "float", dc() ? "double" : "float");   // (OMM_BOX: the box the images are shifted by - the engine's double constants in a double context)   // (OMM_FT: the engine's slots' forces - double where its accuracy asks)
+                  std::vector<double> hg(ng); for (int k = 0; k < ng; k++) { vars[cn->getGlobalParameterName(k)] = "gl[" + std::to_string(k) + "]"; hg[k] = (double)(float)context.getParameter(cn->getGlobalParameterName(k)); }
+                  // (sparse: every interaction group has a set of under a twentieth of the atoms - an alchemical term's few against the rest)
+                  bool sparse = cn->getNumInteractionGroups() > 0;
+                  for (int q = 0; q < cn->getNumInteractionGroups(); q++) { std::set<int> s1, s2; cn->getInteractionGroupParameters(q, s1, s2); if (20 * std::min(s1.size(), s2.size()) >= (size_t)n) sparse = false; }
+                  char num[768]; const double rc = cn->getCutoffDistance(), rs = cn->getSwitchingDistance();
+                  snprintf(num, sizeof num, "#define OMM_RC2 ((real) %.17g)\n#define OMM_RS ((real) %.17g)\n#define OMM_RC ((real) %.17g)\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n#define OMM_FT %s\n#define OMM_BOX %s\n#define OMM_PT %s\n#define OMM_NG %d\n#define OMM_ISW ((real) %.17g)\n#define OMM_SPARSE %d\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0, shared->links[0]->nb->prm.dbl ? "double" : "float", dc() ? "double" : "float", dc() ? "double" : "float", std::max(ng, 1), cn->getUseSwitchingFunction() ? 1 / (rc - rs) : 0.0, sparse ? 1 : 0);   // (OMM_PT: the parameters' precision, the context's)   // (OMM_BOX: the box the images are shifted by - the engine's double constants in a double context)   // (OMM_FT: the engine's slots' forces - double where its accuracy asks)
+                  // The kernel, as the engine's own pair kernel: the group's atoms and parameters in shared memory (a
+                  // broadcast), a lane an entry of each 32 - the next entry's position and parameters loaded a pass ahead -
+                  // and every one of the group's eight atoms computed, an excluded or out-of-range pair a zero by select
+                  // (a warp's lanes hold different masks: a branch a pair ran whenever any lane took it).
                   const std::string src = std::string(num) + TB.defs +
-                      "__device__ real ommPairF(real r2, const double* pi_, const double* pj_, const double* globals, void** tabs, real& en_) {\n    const real r = SQRT(r2);\n" +
-                      cu.getExpressionUtilities().createExpressions(ex, vars, TB.tfs, TB.names, "temp") +
-                      "#if OMM_SWITCH\n    if (r > OMM_RS) { const real t = (r-OMM_RS)/(OMM_RC-OMM_RS); const real sw = 1+t*t*t*(-10+t*(15-t*6)); const real dsw = t*t*(-30+t*(60-t*30))/(OMM_RC-OMM_RS); dEdR = sw*dEdR + ommE*dsw; ommE *= sw; }\n#endif\n"
-                      "    en_ = ommE;\n    return -dEdR/r;\n}\n"
-                      "extern \"C\" __global__ void ommPair(int ngroups, int nslots, const int* __restrict__ list, const unsigned char* __restrict__ lexcl, const int* __restrict__ llen, const int* __restrict__ lcapP,\n"
-                      "        const real4* __restrict__ spos, const int* __restrict__ slotAtom, const OMM_BOX* __restrict__ box, const double* __restrict__ prm, const double* __restrict__ globals, void** tabs,\n"
-                      "        const unsigned long long* __restrict__ igrp, OMM_FT* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList) {\n"
-                      "    const int g = (blockIdx.x*blockDim.x+threadIdx.x) >> 5, l = threadIdx.x & 31;\n    if (g >= ngroups) return;\n"
-                      "    const int lcap = *lcapP; const real ax = box[0], by = box[1], cz = box[2], bx = box[6], cx = box[7], cy = box[8];\n"
-                      "    real4 ip[8]; int ia[8]; real fi[8][3]; double e = 0;\n"
-                      "    for (int a = 0; a < 8; a++) { ip[a] = spos[g*8+a]; ia[a] = slotAtom[g*8+a]; fi[a][0] = fi[a][1] = fi[a][2] = 0; }\n"
-                      "#define OMM_ONE(a, aj, dx, dy, dz) { const real r2 = dx*dx+dy*dy+dz*dz; int m_ = 1;\\\n"
-                      "        if (OMM_GROUPS) { const unsigned long long i1 = igrp[2*ia[a]], i2 = igrp[2*ia[a]+1], j1 = igrp[2*aj], j2 = igrp[2*aj+1]; m_ = __popcll((i1 & j2) | (i2 & j1)); }\\\n"
-                      "        if (r2 < OMM_RC2 && m_ > 0) { real en_; const real fr = m_*ommPairF(r2, prm+OMM_NPER*ia[a], prm+OMM_NPER*aj, globals, tabs, en_);\\\n"
-                      "            e += m_*en_; fi[a][0] += fr*dx; fi[a][1] += fr*dy; fi[a][2] += fr*dz; gx -= fr*dx; gy -= fr*dy; gz -= fr*dz; } }\n"
-                      "    if (!govf[g]) {\n        const int len = llen[g];\n        for (int k = l; k < len; k += 32) {\n"
-                      "            const int ent = list[(size_t) g*lcap+k]; const unsigned int ex = lexcl[(size_t) g*lcap+k]; const int sj = ent >> 6, code = ent & 63, aj = slotAtom[sj];\n"
-                      "            const real s1 = (real) (code/9-2), s2 = (real) (code/3%3-1), s3 = (real) (code%3-1);\n"
-                      "            real4 pj = spos[sj]; pj.x += s1*ax+s2*bx+s3*cx; pj.y += s2*by+s3*cy; pj.z += s3*cz;\n            real gx = 0, gy = 0, gz = 0;\n"
-                      "            for (int a = 0; a < 8; a++) { if (!((ex >> a) & 1u)) continue; const real dx = ip[a].x-pj.x, dy = ip[a].y-pj.y, dz = ip[a].z-pj.z; OMM_ONE(a, aj, dx, dy, dz) }\n"
-                      "            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (OMM_FT) gx); atomicAdd(&force[4*sj+1], (OMM_FT) gy); atomicAdd(&force[4*sj+2], (OMM_FT) gz); }\n        }\n"
-                      "    } else {\n        for (int sj = l; sj < nslots; sj += 32) {\n            const int aj = slotAtom[sj]; if (aj < 0 || (sj >> 3) < g) continue;\n"
-                      "            const real4 pj = spos[sj]; real gx = 0, gy = 0, gz = 0;\n"
-                      "            for (int a = 0; a < 8; a++) {\n                const int si = g*8+a, ai = ia[a]; if (ai < 0 || ((sj >> 3) == g && sj >= si)) continue;\n"
-                      "                bool excl = false; for (int q = exStart[ai]; q < exStart[ai+1]; q++) excl |= exList[q] == aj;\n                if (excl) continue;\n"
-                      "                real dx = ip[a].x-pj.x, dy = ip[a].y-pj.y, dz = ip[a].z-pj.z;\n"
-                      "                real s = rint(dz/cz); dz -= s*cz; dy -= s*cy; dx -= s*cx; s = rint(dy/by); dy -= s*by; dx -= s*bx; dx -= ax*rint(dx/ax);\n"
-                      "                OMM_ONE(a, aj, dx, dy, dz)\n            }\n"
-                      "            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (OMM_FT) gx); atomicAdd(&force[4*sj+1], (OMM_FT) gy); atomicAdd(&force[4*sj+2], (OMM_FT) gz); }\n        }\n    }\n"
-                      "    for (int a = 0; a < 8; a++) for (int c = 0; c < 3; c++) { real v = fi[a][c]; for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); fi[a][c] = v; }\n"
-                      "    if (l < 8) { real vx = 0, vy = 0, vz = 0; for (int a = 0; a < 8; a++) if (a == l) { vx = fi[a][0]; vy = fi[a][1]; vz = fi[a][2]; }\n"
-                      "        if (ia[l] >= 0) { atomicAdd(&force[4*(g*8+l)], (OMM_FT) vx); atomicAdd(&force[4*(g*8+l)+1], (OMM_FT) vy); atomicAdd(&force[4*(g*8+l)+2], (OMM_FT) vz); } }\n"
-                      "    if (energy) { for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o); if (l == 0) atomicAdd(energy, e); }\n}\n";
-                  Native::PairForce P; P.fn = kernelOf(src, "ommPair"); P.tabs = TB.tabs;
+                      "__device__ __forceinline__ real ommPairF(real r2, const OMM_PT* pi_, const OMM_PT* pj_, const real* gl, void** tabs, real& en_) {\n    const real r = SQRT(r2);\n" +
+                      cu.getExpressionUtilities().createExpressions(ex, vars, TB.tfs, TB.names, "temp") + R"OMM(
+#if OMM_SWITCH
+    { const real t = max((r-OMM_RS)*OMM_ISW, (real) 0); const real sw = 1+t*t*t*(-10+t*(15-t*6)); const real dsw = t*t*(-30+t*(60-t*30))*OMM_ISW; dEdR = sw*dEdR + ommE*dsw; ommE *= sw; }   // (no branch: under the switch t is 0)
+#endif
+    en_ = ommE;
+    return -dEdR/r;
+}
+extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restrict__ list, const unsigned char* __restrict__ lexcl, const int* __restrict__ llen, const int* __restrict__ lcapP,
+        const real4* __restrict__ spos, const int* __restrict__ slotAtom, const OMM_BOX* __restrict__ box, const OMM_PT* __restrict__ sprm, const double* __restrict__ globals, void** tabs,
+        const unsigned long long* __restrict__ sgrp, OMM_FT* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList) {
+    __shared__ real4 ip[4][8]; __shared__ OMM_PT iq[4][8*OMM_NPER];
+#if OMM_GROUPS
+    __shared__ unsigned long long ig[4][16];
+#endif
+    const int g = (blockIdx.x*blockDim.x+threadIdx.x) >> 5, l = threadIdx.x & 31, wl = threadIdx.x >> 5;
+    const bool live = g < ngroups;
+    if (live && l < 8) {
+        const int s = g*8+l; ip[wl][l] = spos[s];
+        for (int q = 0; q < OMM_NPER; q++) iq[wl][l*OMM_NPER+q] = sprm[(size_t) s*OMM_NPER+q];
+#if OMM_GROUPS
+        ig[wl][2*l] = sgrp[2*s]; ig[wl][2*l+1] = sgrp[2*s+1];
+#endif
+    }
+    __syncthreads();
+    if (!live) return;
+    real gl[OMM_NG]; for (int q = 0; q < OMM_NG; q++) gl[q] = (real) globals[q];
+    const int lcap = *lcapP; const real ax = box[0], by = box[1], cz = box[2], bx = box[6], cx = box[7], cy = box[8];
+    real fi[8][3]; real e = 0;
+#pragma unroll
+    for (int a = 0; a < 8; a++) fi[a][0] = fi[a][1] = fi[a][2] = 0;
+#if OMM_GROUPS
+    unsigned long long all1 = 0ull, all2 = 0ull;   // (the groups' sets any of this group's atoms is in)
+#pragma unroll
+    for (int a = 0; a < 8; a++) { all1 |= ig[wl][2*a]; all2 |= ig[wl][2*a+1]; }
+    if (!govf[g] && all1 == 0ull && all2 == 0ull) return;   // (none of its atoms in any group: nothing here, and its later partners' forces are theirs to list)
+#endif
+    if (!govf[g]) {
+        const int len = llen[g]; const size_t base = (size_t) g*lcap;
+        int k = l, ent = 0; unsigned int ex = 0;
+        if (k < len) { ent = list[base+k]; ex = lexcl[base+k]; }
+        real4 pjn; OMM_PT qn[OMM_NPER];
+#if !OMM_SPARSE
+        pjn = spos[ent >> 6];
+#pragma unroll
+        for (int q = 0; q < OMM_NPER; q++) qn[q] = sprm[(size_t) (ent >> 6)*OMM_NPER+q];
+#endif
+#if OMM_GROUPS
+        unsigned long long gn1 = sgrp[2*(ent >> 6)], gn2 = sgrp[2*(ent >> 6)+1];
+#endif
+        for (; k < len; k += 32) {
+            const int sj = ent >> 6, code = ent & 63; const unsigned int exc = ex; real4 pj = pjn; OMM_PT qj[OMM_NPER];
+#pragma unroll
+            for (int q = 0; q < OMM_NPER; q++) qj[q] = qn[q];
+#if OMM_GROUPS
+            const unsigned long long j1 = gn1, j2 = gn2;
+#endif
+            if (k + 32 < len) {
+                ent = list[base+k+32]; ex = lexcl[base+k+32];
+#if !OMM_SPARSE
+                pjn = spos[ent >> 6];
+#pragma unroll
+                for (int q = 0; q < OMM_NPER; q++) qn[q] = sprm[(size_t) (ent >> 6)*OMM_NPER+q];
+#endif
+#if OMM_GROUPS
+                gn1 = sgrp[2*(ent >> 6)]; gn2 = sgrp[2*(ent >> 6)+1];
+#endif
+            }
+#if OMM_GROUPS
+            if (((all1 & j2) | (all2 & j1)) == 0ull) continue;   // (no group holds a pair of this entry with the group's atoms)
+#endif
+#if OMM_SPARSE
+            pj = spos[sj];   // (few entries come this far: theirs loaded here, not a pass ahead for every entry)
+#pragma unroll
+            for (int q = 0; q < OMM_NPER; q++) qj[q] = sprm[(size_t) sj*OMM_NPER+q];
+#endif
+            const real s1 = (real) (code/9-2), s2 = (real) (code/3%3-1), s3 = (real) (code%3-1);
+            pj.x += s1*ax+s2*bx+s3*cx; pj.y += s2*by+s3*cy; pj.z += s3*cz;
+            real gx = 0, gy = 0, gz = 0;
+#pragma unroll
+            for (int a = 0; a < 8; a++) {
+                const real4 pi = ip[wl][a]; const real dx = pi.x-pj.x, dy = pi.y-pj.y, dz = pi.z-pj.z; const real r2 = dx*dx+dy*dy+dz*dz;
+                bool on = ((exc >> a) & 1u) && r2 < OMM_RC2; real m_ = 1;
+#if OMM_GROUPS
+                { const int c_ = __popcll((ig[wl][2*a] & j2) | (ig[wl][2*a+1] & j1)); on = on && c_ > 0; m_ = (real) c_; }
+#endif
+                real en_; real fr = ommPairF(on ? r2 : OMM_RC2, &iq[wl][a*OMM_NPER], qj, gl, tabs, en_);
+                fr = on ? m_*fr : (real) 0; e += on ? m_*en_ : (real) 0;
+                fi[a][0] += fr*dx; fi[a][1] += fr*dy; fi[a][2] += fr*dz; gx -= fr*dx; gy -= fr*dy; gz -= fr*dz;
+            }
+            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (OMM_FT) gx); atomicAdd(&force[4*sj+1], (OMM_FT) gy); atomicAdd(&force[4*sj+2], (OMM_FT) gz); }
+        }
+    } else {   // (its list past its room: every later slot, by the nearest image, the exclusions from the atoms' own)
+        int ia[8]; for (int a = 0; a < 8; a++) ia[a] = slotAtom[g*8+a];
+        for (int sj = l; sj < nslots; sj += 32) {
+            const int aj = slotAtom[sj]; if (aj < 0 || (sj >> 3) < g) continue;
+            const real4 pj = spos[sj]; OMM_PT qj[OMM_NPER]; for (int q = 0; q < OMM_NPER; q++) qj[q] = sprm[(size_t) sj*OMM_NPER+q];
+            real gx = 0, gy = 0, gz = 0;
+            for (int a = 0; a < 8; a++) {
+                const int si = g*8+a, ai = ia[a]; if (ai < 0 || ((sj >> 3) == g && sj >= si)) continue;
+                bool excl = false; for (int q = exStart[ai]; q < exStart[ai+1]; q++) excl |= exList[q] == aj;
+                if (excl) continue;
+                const real4 pi = ip[wl][a]; real dx = pi.x-pj.x, dy = pi.y-pj.y, dz = pi.z-pj.z;
+                real s = rint(dz/cz); dz -= s*cz; dy -= s*cy; dx -= s*cx; s = rint(dy/by); dy -= s*by; dx -= s*bx; dx -= ax*rint(dx/ax);
+                const real r2 = dx*dx+dy*dy+dz*dz; real m_ = 1;
+#if OMM_GROUPS
+                m_ = (real) __popcll((ig[wl][2*a] & sgrp[2*sj+1]) | (ig[wl][2*a+1] & sgrp[2*sj]));
+#endif
+                if (r2 < OMM_RC2 && m_ > 0) { real en_; const real fr = m_*ommPairF(r2, &iq[wl][a*OMM_NPER], qj, gl, tabs, en_);
+                    e += m_*en_; fi[a][0] += fr*dx; fi[a][1] += fr*dy; fi[a][2] += fr*dz; gx -= fr*dx; gy -= fr*dy; gz -= fr*dz; }
+            }
+            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], (OMM_FT) gx); atomicAdd(&force[4*sj+1], (OMM_FT) gy); atomicAdd(&force[4*sj+2], (OMM_FT) gz); }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 8; a++) for (int c = 0; c < 3; c++) { real v = fi[a][c]; for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); fi[a][c] = v; }
+    if (l < 8) { real vx = 0, vy = 0, vz = 0;
+#pragma unroll
+        for (int a = 0; a < 8; a++) if (a == l) { vx = fi[a][0]; vy = fi[a][1]; vz = fi[a][2]; }
+        atomicAdd(&force[4*(g*8+l)], (OMM_FT) vx); atomicAdd(&force[4*(g*8+l)+1], (OMM_FT) vy); atomicAdd(&force[4*(g*8+l)+2], (OMM_FT) vz); }
+    if (energy) { double ed = e; for (int o = 16; o; o >>= 1) ed += __shfl_xor_sync(0xffffffffu, ed, o); if (l == 0) atomicAdd(energy, ed); }
+}
+)OMM";
+                  Native::PairForce P; P.fn = kernelOf(src, "ommPair"); P.tabs = TB.tabs; P.nper = std::max(nper, 1);
                   std::vector<double> hp((size_t)n * std::max(nper, 1), 0.0); std::vector<double> pv;
                   std::map<std::vector<double>, std::vector<double>> seenCV;
                   for (int a = 0; a < n; a++) { cn->getParticleParameters(a, pv); for (double& q_ : pv) q_ = (double)(float)q_; for (int k = 0; k < nper0; k++) hp[(size_t)a * nper + k] = pv[k];
@@ -1784,12 +1893,24 @@ private:
             if (dc()) { void* pd; CK(cudaGetSymbolAddress(&pd, omm::PCD)); pcBox = (const char*)pd + offsetof(omm::PairConstsD, L); static_assert(offsetof(omm::PairConstsD, bx) == offsetof(omm::PairConstsD, L) + 6 * sizeof(double) && offsetof(omm::PairConstsD, cy) == offsetof(omm::PairConstsD, L) + 8 * sizeof(double), "L, invL, bx, cx, cy"); } const int* lcapP = (const int*)((const char*)pcp + offsetof(omm::PairConsts, lcap));
             static_assert(offsetof(omm::PairConsts, bx) == offsetof(omm::PairConsts, L) + 6 * sizeof(float) && offsetof(omm::PairConsts, cy) == offsetof(omm::PairConsts, L) + 8 * sizeof(float), "L, invL, bx, cx, cy");
             const omm::DirectArgs da = nb.directArgs();
+            // (the parameters' slot-order arrays, the engine's slots' size)
+            nat.pairS.resize(nat.pairF.size());
+            for (size_t q = 0; q < nat.pairF.size(); q++) {
+                Native::PairSlots& Q = nat.pairS[q]; const size_t bytes = (size_t)nb.maxSlots * nat.pairF[q].nper * (dc() ? 8 : 4);
+                if (Q.bytes != bytes || Q.slots != nb.maxSlots || (bool)Q.sgrp != (bool)nat.pairF[q].grp) {
+                    if (Q.sprm) cudaFree(Q.sprm); if (Q.sgrp) cudaFree(Q.sgrp); Q.sgrp = nullptr;
+                    CK(cudaMalloc(&Q.sprm, bytes)); if (nat.pairF[q].grp) CK(cudaMalloc(&Q.sgrp, 2 * (size_t)nb.maxSlots * 8)); Q.bytes = bytes; Q.slots = nb.maxSlots;
+                }
+            }
             nb.afterPairs = [this, &nb, pcBox, lcapP, da](cudaStream_t s1, bool withEnergy) {
-                for (const Native::PairForce& P : nat.pairF) {
+                for (size_t pi_ = 0; pi_ < nat.pairF.size(); pi_++) {
+                    const Native::PairForce& P = nat.pairF[pi_]; const Native::PairSlots& Q = nat.pairS[pi_];
                     int ng = nb.maxGroups, ns = nb.maxSlots; const int *list = nb.list, *llen = nb.llen, *slotAtom = nb.slotAtom, *govf = nb.govf, *exStart = da.exStart, *exList = da.exList, *lc = lcapP;
-                    const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const void* spos = dc() ? (const void*)nb.sposD : (const void*)nb.spos; const void* box = pcBox; const double *prm = P.prm, *glob = P.glob; void** tabs = P.tabs; const unsigned long long* grp = P.grp;   // (the slots' positions at the context's precision)
+                    if (dc()) ommSlotParams<double><<<(ns + 255) / 256, 256, 0, s1>>>(ns, slotAtom, P.nper, P.prm, (double*)Q.sprm, P.grp, Q.sgrp);
+                    else ommSlotParams<float><<<(ns + 255) / 256, 256, 0, s1>>>(ns, slotAtom, P.nper, P.prm, (float*)Q.sprm, P.grp, Q.sgrp);
+                    const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const void* spos = dc() ? (const void*)nb.sposD : (const void*)nb.spos; const void* box = pcBox; const void* sprm = Q.sprm; const double* glob = P.glob; void** tabs = P.tabs; const unsigned long long* sgrp = Q.sgrp;   // (the slots' positions at the context's precision)
                     void* force = nb.prm.dbl ? (void*)nb.fslotD : (void*)nb.fslot; double* en = withEnergy ? nb.energy : nullptr;
-                    void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slotAtom, &box, &prm, &glob, &tabs, &grp, &force, &en, &govf, &exStart, &exList};
+                    void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slotAtom, &box, &sprm, &glob, &tabs, &sgrp, &force, &en, &govf, &exStart, &exList};
                     if (cuLaunchKernel(P.fn, (ng * 32 + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s1, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomNonbondedForce's kernel could not be launched");
                 }
             };

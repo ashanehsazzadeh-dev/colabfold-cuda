@@ -445,11 +445,11 @@ if want('external'):
         return s
     sx = restrained(); out = {}; nat = {}
     for name, sys_, native in (('loop', sx, True), ('arrays', sx, False), ('arrays again', sx, False), ('free', S, True)):
-        c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(300)
+        c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
         out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c)[0]; del c, integ
     d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
     report('external', nat['loop'] and not nat['arrays'] and d < 3 * max(ctl, 3e-4) and eff > 10 * d,
-           f"restraints in omm-md's loop against OpenMM's kernel for them, 300 steps: {d:.2e} nm (control {ctl:.2e}; without the restraints {eff:.2e})")
+           f"restraints in omm-md's loop against OpenMM's kernel for them, 100 steps: {d:.2e} nm (control {ctl:.2e}; without the restraints {eff:.2e})")
     def scaled_(x, mols, f):
         y = x.copy()
         for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
@@ -520,11 +520,11 @@ if want('custom'):
         return s
     sc = customised(); out = {}; nat = {}
     for name, sys_, native in (('loop', sc, True), ('arrays', sc, False), ('arrays again', sc, False), ('free', S, True)):
-        c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(300)
+        c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
         out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c)[0]; del c, integ
     d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
     report('custom', nat['loop'] and not nat['arrays'] and d < 3 * max(ctl, 3e-4) and eff > 10 * d,
-           f"custom bonds, angles, torsions and compound bonds (tabulated functions in them) in omm-md's loop against OpenMM's kernels for them, 300 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
+           f"custom bonds, angles, torsions and compound bonds (tabulated functions in them) in omm-md's loop against OpenMM's kernels for them, 100 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
 
 if want('centroid'):
     # CustomCentroidBondForce in omm-md's loop (the groups' centres, the bonds over them, the forces back by weight)
@@ -652,7 +652,8 @@ if want('rmsd'):
 if want('pair'):
     # CustomNonbondedForce in omm-md's loop (a pair kernel compiled from its expression over the engine's list) against
     # OpenMM's own (its utilities' list, a step at a time): a Lennard-Jones form with per-particle parameters, a switching
-    # function and a shorter cutoff; a table by type (NBFIX's shape); interaction groups, two of them overlapping
+    # function and a shorter cutoff; a table by type (NBFIX's shape); interaction groups, two of them overlapping, and a
+    # sparse one (an alchemical term's shape)
     def paired(kind, barostat=False, cm=True):
         s, _ = build(barostat=barostat, cm=cm); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
         nbx = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf = next(f for f in nbx.getForces() if isinstance(f, mm.NonbondedForce)); n_ = s.getNumParticles()
@@ -669,10 +670,11 @@ if want('pair'):
         cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind != 'table' else 0.9); cn.setUseLongRangeCorrection(barostat is not False)
         for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
         if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
+        if kind == 'sparse': cn.addInteractionGroup(range(100, 400), range(0, n_))   # (a few atoms against every atom - themselves too: the kernel's scan that loads an entry only where a group holds it)
         if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
             for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    for kind in ('lj', 'table', 'groups', 'computed'):
+    for kind in ('lj', 'table', 'groups', 'sparse', 'computed'):
         out = {}; nat = {}
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
             c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
@@ -865,24 +867,24 @@ if want('double'):
             for k in range(nbf_.getNumExceptions()): p1, p2 = nbf_.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
             s.addForce(cn)
         return s
-    def drun(sys_, native, nh=False, steps=12, state=None):
+    def drun(sys_, native, nh=False, steps=12, state0=None):
         integ = omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False, native_loop=native) if nh else omm_openmm.LangevinMiddleIntegrator(300, 0.0, 0.002, seed=1, tune_list=False, native_loop=native)
-        c = mm.Context(sys_, integ, CUDA, {'Precision': 'double'}); stt = state or ST0; c.setPositions(stt.getPositions()); c.setVelocities(stt.getVelocities()); integ.step(steps)
+        c = mm.Context(sys_, integ, CUDA, {'Precision': 'double'}); stt = state0 or ST0; c.setPositions(stt.getPositions()); c.setVelocities(stt.getVelocities()); integ.step(steps)
         x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nl = omm_openmm.native_loop(c); del c, integ; return x, nl
     for kind, bar in (('plain', 1e-12), ('nh', 1e-12), ('external', 1e-12), ('custom', 1e-12), ('centroid', 1e-10), ('cv', 1e-10), ('pair', 1e-10), ('allbonds', 1e-9), ('tip4pew', 1e-12)):
-        state = None
+        state0 = None
         if kind == 'allbonds':
             def mkf():
                 s = systems.make(a.system, 0.9, 5e-4, None, None, app.AllBonds)[0]; i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce)); s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i); return s
-            c = mm.Context(mkf(), mm.LangevinMiddleIntegrator(300, 1, 0.002), CUDA, {'Precision': 'mixed'}); c.setPositions(POS); c.applyConstraints(1e-7); c.setVelocitiesToTemperature(300, 3); c.applyVelocityConstraints(1e-7); c.getIntegrator().step(200); state = state_ = c.getState(getPositions=True, getVelocities=True); del c
+            c = mm.Context(mkf(), mm.LangevinMiddleIntegrator(300, 1, 0.002), CUDA, {'Precision': 'mixed'}); c.setPositions(POS); c.applyConstraints(1e-7); c.setVelocitiesToTemperature(300, 3); c.applyVelocityConstraints(1e-7); c.getIntegrator().step(200); state0 = state_ = c.getState(getPositions=True, getVelocities=True); del c
         elif kind == 'tip4pew':
             ff = app.ForceField('tip4pew.xml'); mod = app.Modeller(app.Topology(), []); mod.addSolvent(ff, model='tip4pew', boxSize=mm.Vec3(3.2, 3.2, 3.2) * u.nanometer)
             def mkf():
                 sv = ff.createSystem(mod.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds, rigidWater=True, ewaldErrorTolerance=5e-4)
                 i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce)); sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i); return sv
-            c, ig = ctx(mkf()); c.setPositions(mod.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 600); c.setVelocitiesToTemperature(300 * u.kelvin, 1); ig.step(2000); state = c.getState(getPositions=True, getVelocities=True); del c, ig
+            c, ig = ctx(mkf()); c.setPositions(mod.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 600); c.setVelocitiesToTemperature(300 * u.kelvin, 1); ig.step(2000); state0 = c.getState(getPositions=True, getVelocities=True); del c, ig
         else: mkf = (lambda k: (lambda: dsys(k)))(kind)
-        xa, na = drun(mkf(), True, nh=kind == 'nh', state=state); xb, nb2 = drun(mkf(), False, nh=kind == 'nh', state=state); xc, _ = drun(mkf(), False, nh=kind == 'nh', state=state)
+        xa, na = drun(mkf(), True, nh=kind == 'nh', state0=state0); xb, nb2 = drun(mkf(), False, nh=kind == 'nh', state0=state0); xc, _ = drun(mkf(), False, nh=kind == 'nh', state0=state0)
         report(f'double {kind}', na[0] and not nb2[0] and rms(xa, xb) < bar, f"double precision, {kind}: omm-md's loop against the step on OpenMM's arrays, 12 steps: {rms(xa, xb):.2e} nm (control {rms(xb, xc):.2e})" + ('' if na[0] else f' - not the loop: {na[1]}'))
     def scaled_(x, mols, f):
         y = x.copy()

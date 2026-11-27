@@ -1903,3 +1903,26 @@ Built after all (the goal was every case): in a double context every force sum i
   1.8e-14 nm (control 2.5e-15); centroid, CV, pair 1-5e-12; AllBonds 4e-11 (control 2e-12: the solver's float
   corrections). A barostat's trial energy against the context's own: 1e-8 kJ/mol.
 - **Speed** (DHFR, double precision): 724 ns/day against 686 on OpenMM's arrays, NPT 633 against 606.
+
+## The pair kernel, tuned (2026-11-27)
+
+The first numbers (1155 ns/day on DHFR) were of an expression of zero strength, which Lepton folds away: with a real
+one the first kernel was 852 (a Lennard-Jones term), 750 (a table by type), ApoA1 249 - against 312 / 259 / 173 stepped
+by OpenMM's own, and 1665 / 580 with no such force.
+- **As the engine's pair kernel** (852 -> 1105, 750 -> 1012, ApoA1 249 -> 343): the group's atoms and parameters in
+  shared memory; every one of its eight atoms computed, an excluded or out-of-range pair a zero by select (a branch a
+  pair ran whenever any lane of the warp took it); the next entry's position and parameters loaded a pass ahead; the
+  parameters gathered into slot order each step (ommSlotParams: one load deep, not two through the slot's atom), single
+  precision in a mixed context; the globals read once; the expression's function inlined.
+- **The switching function** without its branch (1007 -> 1049).
+- **Interaction groups**: an entry no group holds with the group's atoms is passed over, a group none of whose atoms is
+  in any set returns; where every group has a set of under a twentieth of the atoms (an alchemical term) an entry's
+  position and parameters are loaded only past that test, its bits alone a pass ahead (DHFR 1298 -> 1350, ApoA1
+  420 -> 445; OpenMM's own, which visits those atoms' tiles alone: 1147 / 433). Dense groups 1198.
+- **Not taken**: a block's occupancy hint (__launch_bounds__(128, 8): 1105 -> 732, registers spilled; (128, 5): the
+  table 1017 -> 1047, the Lennard-Jones 1104 -> 1052).
+- **Where it stands**: the kernel costs what the engine's own pairs do (~50 us of DHFR's step) - a second pass over the
+  list. NBFIX itself is a Lennard-Jones table by type pair: in the engine's own kernel it would be nearly free.
+- **A test's fault found**: the double group's `state` shadowed the helper the virtual sites' group calls - the suite
+  stopped there (in the commit pushed as bd48bcb); and the custom and external comparisons at 300 steps were at their
+  systems' chaos (100 now).
