@@ -1997,3 +1997,19 @@ second pass over the list, launched after the engine's pairs on their stream. DH
   (1669, 1683).
 - **Where it stands**: the kernel itself is ~65 us of DHFR's step against the engine's 53 - a second walk of the list;
   only compiling the expression into the engine's own kernel would remove that.
+
+## A correctness pass over the pair work (2026-11-27)
+
+An independent read of 3d39a2f..9ae9400 (the table fold, the direct pass, the overflow cap, the list kernel beside the
+pairs) found no definite fault; these were tightened, and the triclinic boxes and ApoA1 run.
+- **The fold's form test**: A and B from 0.25 and 0.4 nm, the form held at 0.7 nm alone - an expression with a cap at
+  short range or a piece of its own past 0.7 nm would have folded as plain A/r^12 - B/r^6. Now held at six more
+  distances (0.12, 0.18, 0.55, 0.7, midway to the cutoff, 0.98 of it), and the table's B symmetric as well as its A.
+- **The direct pass's bounds**: its shared memory is static, so a double context's many parameters could pass 48 KB and
+  fail the compile instead of taking the list kernel - the bytes are counted and the list kernel taken past 48 KB; and a
+  group with an empty set (no special atoms, OMM_NSP 0) takes the list kernel.
+- **Tests**: `pair fold overflow` (the table through the engine's overflow atoms and a group past its room, 0.02 nm skins);
+  `pair table wide` (250 types, past the 200 classes: the separate kernel's tabulated functions, which `pair table` no
+  longer reached once it folded); and every pair case now checks the plugin's own report that the table engaged - or
+  did not - so a fold that silently fell back cannot pass. The pair cases pass on the triclinic DHFR boxes (dodecahedron,
+  truncated octahedron: the direct pass's unculled minimum-image path) and on ApoA1.

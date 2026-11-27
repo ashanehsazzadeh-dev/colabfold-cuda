@@ -655,19 +655,20 @@ if want('pair'):
     # function and a shorter cutoff; a table by type (NBFIX's shape); interaction groups, two of them overlapping, and a
     # sparse one (an alchemical term's shape)
     def paired(kind, barostat=False, cm=True):
-        s, _ = build(barostat=barostat, cm=cm, **({'skin': 0.02, 'overflow': 1024} if kind == 'direct overflow' else {})); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
+        s, _ = build(barostat=barostat, cm=cm, **({'skin': 0.02, 'overflow': 1024} if kind in ('direct overflow', 'fold overflow') else {})); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
         nbx = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf = next(f for f in nbx.getForces() if isinstance(f, mm.NonbondedForce)); n_ = s.getNumParticles()
-        if kind == 'table':
+        if kind in ('table', 'table wide'):   # ('table wide': 250 types - past the 200 classes the engine's table takes, the separate kernel's tabulated functions)
+            nt = 250 if kind == 'table wide' else 3
             cn = mm.CustomNonbondedForce('acoef(t1, t2)/r^12 - bcoef(t1, t2)/r^6'); cn.addPerParticleParameter('t')
-            A = [[1e-9 * (1 + i + j) for j in range(3)] for i in range(3)]; B = [[2e-5 * (1 + 0.5 * abs(i - j)) for j in range(3)] for i in range(3)]
-            cn.addTabulatedFunction('acoef', mm.Discrete2DFunction(3, 3, [A[i][j] for j in range(3) for i in range(3)])); cn.addTabulatedFunction('bcoef', mm.Discrete2DFunction(3, 3, [B[i][j] for j in range(3) for i in range(3)]))
-            for i in range(n_): cn.addParticle([float(i % 3)])
+            A = [[1e-9 * (1 + (i + j) % 5) for j in range(nt)] for i in range(nt)]; B = [[2e-5 * (1 + 0.5 * (abs(i - j) % 3)) for j in range(nt)] for i in range(nt)]
+            cn.addTabulatedFunction('acoef', mm.Discrete2DFunction(nt, nt, [A[i][j] for j in range(nt) for i in range(nt)])); cn.addTabulatedFunction('bcoef', mm.Discrete2DFunction(nt, nt, [B[i][j] for j in range(nt) for i in range(nt)]))
+            for i in range(n_): cn.addParticle([float(i % nt)])
         else:
             cn = mm.CustomNonbondedForce('k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=sqrt(e1*e2)' if kind != 'computed' else 'k*4*eps*((sig/r)^12-(sig/r)^6); sig=0.5*(s1+s2); eps=w1*w2'); cn.addGlobalParameter('k', 1.0); cn.addPerParticleParameter('s'); cn.addPerParticleParameter('e')
             if kind == 'computed': cn.addComputedValue('w', 'sqrt(e)*(1+0.2*k)')
             for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
-            if kind != 'fold': cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
-        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind not in ('table', 'fold') else 0.9); cn.setUseLongRangeCorrection(barostat is not False and kind != 'direct')   # (the correction over interaction groups is the host's under a barostat: 'direct' beside one without it) ('table' and 'fold': of Lennard-Jones form with the omm force's cutoff and no switch - the engine's own pair kernel's, where the classes are few)
+            if kind not in ('fold', 'fold overflow'): cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
+        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind not in ('table', 'table wide', 'fold', 'fold overflow') else 0.9); cn.setUseLongRangeCorrection(barostat is not False and kind != 'direct')   # (the correction over interaction groups is the host's under a barostat: 'direct' beside one without it) ('table' and 'fold': of Lennard-Jones form with the omm force's cutoff and no switch - the engine's own pair kernel's, where the classes are few)
         for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
         if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
         if kind == 'sparse': cn.addInteractionGroup(range(100, 400), range(0, n_))   # (a few atoms against every atom - themselves too: the kernel's scan that loads an entry only where a group holds it)
@@ -675,14 +676,27 @@ if want('pair'):
         if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
             for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    for kind in ('lj', 'table', 'fold', 'groups', 'sparse', 'direct', 'direct overflow', 'computed'):   # ('direct overflow': 0.02 nm skins and overflow atoms - the engine's, beside a direct pass)
-        out = {}; nat = {}
+    import tempfile
+    def stderr_of(fn):   # (what the plugin writes to the process's stderr while fn runs: its own fd 2, not Python's sys.stderr)
+        sys.stderr.flush(); saved = os.dup(2)
+        with tempfile.TemporaryFile() as t:
+            os.dup2(t.fileno(), 2)
+            try: r = fn()
+            finally: os.dup2(saved, 2); os.close(saved)
+            t.seek(0); return r, t.read().decode(errors='replace')
+    FOLDS = ('table', 'fold', 'fold overflow')   # (the kinds the engine's own pair kernel takes as a table: said once a context - and the others not)
+    for kind in ('lj', 'table', 'table wide', 'fold', 'fold overflow', 'groups', 'sparse', 'direct', 'direct overflow', 'computed'):   # ('direct overflow', 'fold overflow': 0.02 nm skins and overflow atoms - the engine's, beside a direct pass and through the table)
+        out = {}; nat = {}; said = ''
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
-            c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
-            out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c); del c, integ
+            def go():
+                c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
+                return arr(c.getState(getPositions=True).getPositions(asNumpy=True)), omm_openmm.native_loop(c)
+            if name == 'loop': (out[name], nat[name]), said = stderr_of(go)
+            else: out[name], nat[name] = go()
         d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
-        report(f'pair {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 1e-5) and eff > 10 * d,
-               f"a CustomNonbondedForce ({kind}) in omm-md's loop against OpenMM's own, 100 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
+        folded = 'Lennard-Jones table' in said
+        report(f'pair {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 1e-5) and eff > 10 * d and folded == (kind in FOLDS),
+               f"a CustomNonbondedForce ({kind}) in omm-md's loop against OpenMM's own, 100 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e}){'; the engine table' if folded else ''}" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
     # beside the device's barostat: a trial's energy change (the pairs' and the long-range correction's) against the context's own
     def scaled_(x, mols, f):
         y = x.copy()

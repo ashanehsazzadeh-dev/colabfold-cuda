@@ -1114,21 +1114,23 @@ private:
         std::map<std::string, double> vars; std::map<std::vector<double>, std::vector<double>> seenCV;
         for (int k = 0; k < cn.getNumGlobalParameters(); k++) vars[cn.getGlobalParameterName(k)] = (double)(float)context.getParameter(cn.getGlobalParameterName(k));
         std::vector<double> A((size_t)m * m), B((size_t)m * m); bool ok = true;
-        const double r1 = 0.25, r2 = 0.4, r3 = 0.7, x1 = std::pow(r1, -6), x2 = std::pow(r2, -6), x3 = std::pow(r3, -6);
+        const double r1 = 0.25, r2 = 0.4, x1 = std::pow(r1, -6), x2 = std::pow(r2, -6);
+        const double rc_ = cn.getCutoffDistance(), probes[] = {0.12, 0.18, 0.55, 0.7, 0.5 * (0.4 + rc_), 0.98 * rc_};   // (A and B from two distances, the form held at six more: a cap at short range or a piece past 0.7 nm is not folded)
         for (int i = 0; i < m && ok; i++) for (int j = 0; j < m && ok; j++) {
             const std::vector<double> pi(keys[i].begin(), keys[i].begin() + nper), pj(keys[j].begin(), keys[j].begin() + nper);
             for (int k = 0; k < nper; k++) { vars[cn.getPerParticleParameterName(k) + "1"] = pi[k]; vars[cn.getPerParticleParameterName(k) + "2"] = pj[k]; }
             const std::vector<double> ci = pairComputed(cn, context, pi, seenCV), cj = pairComputed(cn, context, pj, seenCV);
             for (int k = 0; k < cn.getNumComputedValues(); k++) { std::string nm, ex_; cn.getComputedValueParameters(k, nm, ex_); vars[nm + "1"] = ci[k]; vars[nm + "2"] = cj[k]; }
             auto E = [&](double r) { vars["r"] = r; return en.evaluate(vars); };
-            const double e1 = E(r1), e2 = E(r2), e3 = E(r3), a_ = (e1 / x1 - e2 / x2) / (x1 - x2), b_ = a_ * x1 - e1 / x1;
-            if (!(std::fabs(e3 - (a_ * x3 * x3 - b_ * x3)) <= 1e-9 * (std::fabs(a_) * x3 * x3 + std::fabs(b_) * x3) + 1e-13)) ok = false;
+            const double e1 = E(r1), e2 = E(r2), a_ = (e1 / x1 - e2 / x2) / (x1 - x2), b_ = a_ * x1 - e1 / x1;
+            for (double r3 : probes) { const double x3 = std::pow(r3, -6), e3 = E(r3);
+                if (!(std::fabs(e3 - (a_ * x3 * x3 - b_ * x3)) <= 1e-9 * (std::fabs(a_) * x3 * x3 + std::fabs(b_) * x3) + 1e-13)) ok = false; }
             // (with the omm force's own: 4 eps ((sigma / r)^12 - (sigma / r)^6), sigma the mean, eps the geometric mean)
             const double sg = 0.5 * (keys[i][nper] + keys[j][nper]), ep = std::sqrt(keys[i][nper + 1] * keys[j][nper + 1]), s6 = std::pow(sg, 6);
             A[(size_t)i * m + j] = a_ + 4 * ep * s6 * s6; B[(size_t)i * m + j] = b_ + 4 * ep * s6;
         }
         for (auto& fq : fns) delete fq.second;
-        for (int i = 0; i < m && ok; i++) for (int j = 0; j < i; j++) if (std::fabs(A[(size_t)i * m + j] - A[(size_t)j * m + i]) > 1e-9 * std::fabs(A[(size_t)i * m + j]) + 1e-30) ok = false;   // (a pair is one energy either way round)
+        for (int i = 0; i < m && ok; i++) for (int j = 0; j < i; j++) if (std::fabs(A[(size_t)i * m + j] - A[(size_t)j * m + i]) > 1e-9 * std::fabs(A[(size_t)i * m + j]) + 1e-30 || std::fabs(B[(size_t)i * m + j] - B[(size_t)j * m + i]) > 1e-9 * std::fabs(B[(size_t)i * m + j]) + 1e-30) ok = false;   // (a pair is one energy either way round)
         if (!ok) return false;
         // class 0: the atoms whose every A and B is zero (a water's hydrogens: the kernel passes a group's such atom over)
         std::vector<int> remap(m); nc = 1;
@@ -1727,7 +1729,9 @@ private:
                   std::vector<int> spExStart, spEx;
                   if (sparse && special.size() <= 128) { std::vector<std::vector<int>> exOf(n); for (int k = 0; k < cn->getNumExclusions(); k++) { int a, b; cn->getExclusionParticles(k, a, b); if (special.count(a)) exOf[a].push_back(b); if (special.count(b)) exOf[b].push_back(a); }
                       for (int a : special) { spExStart.push_back((int)spEx.size()); spEx.insert(spEx.end(), exOf[a].begin(), exOf[a].end()); } spExStart.push_back((int)spEx.size()); }
-                  const bool direct = sparse && special.size() <= 128 && spEx.size() <= 4096;
+                  // (and its shared memory under the 48 KB a block takes statically: the special atoms' positions, forces, parameters, group bits and exclusions - a double context's at 8 bytes)
+                  const size_t rb = dc() ? 8 : 4, spBytes = special.size() * (7 * rb + std::max(nper, 1) * rb + 16) + (special.size() + 1 + spEx.size()) * 4 + 6 * rb;
+                  const bool direct = sparse && !special.empty() && special.size() <= 128 && spEx.size() <= 4096 && spBytes <= 48 * 1024;   // (none special - a group with an empty set - takes the list kernel, which finds nothing)
                   char num[768]; const double rc = cn->getCutoffDistance(), rs = cn->getSwitchingDistance();
                   snprintf(num, sizeof num, "#define OMM_RC2 ((real) %.17g)\n#define OMM_RS ((real) %.17g)\n#define OMM_RC ((real) %.17g)\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n#define OMM_FT %s\n#define OMM_BOX %s\n#define OMM_PT %s\n#define OMM_NG %d\n#define OMM_ISW ((real) %.17g)\n#define OMM_SPARSE %d\n#define OMM_GOVONLY %d\n#define OMM_NSP %d\n#define OMM_NEX %d\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0, shared->links[0]->nb->prm.dbl ? "double" : "float", dc() ? "double" : "float", dc() ? "double" : "float", std::max(ng, 1), cn->getUseSwitchingFunction() ? 1 / (rc - rs) : 0.0, sparse ? 1 : 0, 0, direct ? (int)special.size() : 1, direct ? std::max((int)spEx.size(), 1) : 1);   // (OMM_PT: the parameters' precision, the context's)   // (OMM_BOX: the box the images are shifted by - the engine's double constants in a double context)   // (OMM_FT: the engine's slots' forces - double where its accuracy asks)
                   // The kernel, as the engine's own pair kernel: the group's atoms and parameters in shared memory (a
