@@ -1982,3 +1982,18 @@ of those few: DHFR 1384 ns/day against the plain system's 1676, ApoA1 457 (580).
   a failed launch of the direct pass names CUDA's error.
 - **Tests**: `pair direct` (two overlapping groups, 80 special atoms, beside the barostat without the long-range
   correction - groups with the correction under a barostat are the host's), `pair direct overflow`, `double pairdirect`.
+
+## The list kernel beside the engine's pairs (2026-11-27)
+
+A CustomNonbondedForce the engine cannot fold (a switch or cutoff of its own, another form, groups not sparse) is a
+second pass over the list, launched after the engine's pairs on their stream. DHFR's pair kernel is a partial wave
+(2945 groups, 736 blocks of 128 against the 864 an A100 holds at 8 a SM), so a second kernel after it waits on its tail.
+- **Forked after the relist**: the engine calls `besidePairs` (new, both precisions) just before its pair kernel; the
+  loop's step forks the list kernels there onto a stream of its own (the pairs' priority) and `afterPairs` joins them.
+  Any evaluation that does not fork them (a trial's, a host step's) has `afterPairs` launch them itself, so no path
+  can skip them. (A first build forked them from the float path alone, and the double engine's tests caught it.)
+- **Steps** (DHFR): a switched Lennard-Jones term of its own 1062 -> **1112**, two dense interaction groups 1229 ->
+  **1329**, NPT 975; ApoA1 330 either way (its pair kernel fills the device). The folded and direct cases unchanged
+  (1669, 1683).
+- **Where it stands**: the kernel itself is ~65 us of DHFR's step against the engine's 53 - a second walk of the list;
+  only compiling the expression into the engine's own kernel would remove that.

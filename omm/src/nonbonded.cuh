@@ -295,6 +295,7 @@ struct Nonbonded {
     void* tmp = nullptr; size_t tmpb = 0;
     cudaStream_t sMesh = nullptr, sExc = nullptr, sOvf = nullptr; cudaEvent_t evFork = nullptr, evMesh = nullptr, evExc = nullptr, evFlip = nullptr, evOvf = nullptr;
     std::function<void(cudaStream_t)> extra;     // more work for the exception stream (omm-md: the bonded forces)
+    std::function<void(cudaStream_t, bool)> besidePairs;   // (a caller's work forked from the pairs' stream just before the pair kernel - after the relist - and joined by afterPairs)
     // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
     // its kernels (or their early exits) overlap the mesh instead of holding it up
     std::function<void(cudaStream_t)> beforePairs;
@@ -865,6 +866,7 @@ struct Nonbonded {
             overflowForces<<<std::min((ovCap * 32 + 127) / 128, ovBlocks), 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslot, fallback, ovWork, ljTab, ljCls, ljNc);
             CK(cudaEventRecord(evOvf, sOvf));
         }
+        if (besidePairs) besidePairs(st, withEnergy);
         pairs(withEnergy, st);
         if (afterPairs) afterPairs(st, withEnergy);
         if (overflow) { CK(cudaStreamWaitEvent(st, evOvf, 0)); flipOverflow<<<(ovCap + 127) / 128, 128, 0, st>>>(overflow, ovCap, inv, slj); }
@@ -922,6 +924,7 @@ struct Nonbonded {
                 overflowForces<double><<<std::min((ovCap * 32 + 127) / 128, ovBlocks), 128, 0, sOvf>>>(overflow, ovCap, directArgs(), inv, fslotD, fallback, ovWork);
                 CK(cudaEventRecord(evOvf, sOvf));
             }
+            if (besidePairs) besidePairs(st, withEnergy);
             const int gb = (maxGroups * 32 + 127) / 128;
             if (prm.allPairs) {
                 AllPairArgs A{n, T, spos, lj, excIdx, excMask, nullptr, sposD, apRun};

@@ -1389,7 +1389,7 @@ private:
         // a CustomNonbondedForce: a pair kernel compiled from its expression over the engine's list, after the engine's own
         struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; bool fold = false; CUfunction fnDirect = nullptr; int* spRank = nullptr; int* spSlot = nullptr; int* spExStart = nullptr; int* spExAtom = nullptr; int* spExSlot = nullptr; int* aslot = nullptr; int nsp = 0, nex = 0; };   // (fnDirect: the few atoms of a sparse group's smaller sets against every slot, no list - spRank each atom's place among them or -1, spSlot their slots)   // (fold: in the engine's own pair kernel - this one for a group whose list overflowed alone)
         float2* ljTab = nullptr; int* ljClsAtom = nullptr; int ljNc = 0; int* ljScls = nullptr; int ljSlots = 0; bool ljSaid = false;   // (the engine's table: pairLJTable; ljScls: the slots' classes)
-        bool directOnExc = false; std::function<void(size_t, cudaStream_t, bool)> directLaunch;   // (directOnExc: the step's own evaluation runs the direct passes on the exceptions' stream)
+        bool directOnExc = false; std::function<void(size_t, cudaStream_t, bool)> directLaunch; std::function<void(size_t, cudaStream_t, bool)> listLaunch; cudaStream_t sPair = nullptr; cudaEvent_t evP0 = nullptr, evP1 = nullptr; bool listBeside = false;   // (listBeside: the list kernels forked beside the engine's pair kernel, on sPair - afterPairs joins them)   // (directOnExc: the step's own evaluation runs the direct passes on the exceptions' stream)
         struct PairSlots { void* sprm = nullptr; unsigned long long* sgrp = nullptr; int* rankS = nullptr; size_t bytes = 0; int slots = 0; };   // (rankS: a slot's place among a direct pass's few, -1 none, -2 no atom)   // (a pair force's parameters in slot order: ommSlotParams)
         std::vector<PairSlots> pairS;
         std::vector<PairForce> pairF; double pairVol = 0;   // (pairVol: their long-range corrections' coefficient - the energy times the volume)
@@ -1403,7 +1403,7 @@ private:
         void releaseExt() { ext.clear(); cvs.clear(); pairF.clear(); pairVol = 0; ljTab = nullptr; ljClsAtom = nullptr; ljNc = 0; for (auto& b : extBuf) cudaFree(b.first); extBuf.clear(); extAtom = nullptr; extF = nullptr; extE = nullptr; extN = 0; }
         void releaseBuiltin() { for (void* p : {(void*)dB, (void*)dA, (void*)dT, (void*)pairs, (void*)dCmap, (void*)dCmapMap, (void*)dCmapCoeff, (void*)dCmapCoeffD, (void*)dRB}) if (p) cudaFree(p); dCmapCoeffD = nullptr; dRB = nullptr; nRB = 0; dB = nullptr; dA = nullptr; dT = nullptr; pairs = nullptr; dCmap = nullptr; dCmapMap = nullptr; dCmapCoeff = nullptr; nCmap = 0; ts.release(); termsBuilt = false; }
         void releaseTerms() { releaseExt(); releaseBuiltin(); }
-        void release() { if (ljScls) cudaFree(ljScls); ljScls = nullptr; for (PairSlots& q : pairS) { if (q.sprm) cudaFree(q.sprm); if (q.sgrp) cudaFree(q.sgrp); if (q.rankS) cudaFree(q.rankS); } pairS.clear(); releaseTerms(); for (void* p : {(void*)fD, (void*)dSites, (void*)dLocal, (void*)dSym, (void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
+        void release() { if (sPair) { cudaStreamDestroy(sPair); cudaEventDestroy(evP0); cudaEventDestroy(evP1); sPair = nullptr; } if (ljScls) cudaFree(ljScls); ljScls = nullptr; for (PairSlots& q : pairS) { if (q.sprm) cudaFree(q.sprm); if (q.sgrp) cudaFree(q.sgrp); if (q.rankS) cudaFree(q.rankS); } pairS.clear(); releaseTerms(); for (void* p : {(void*)fD, (void*)dSites, (void*)dLocal, (void*)dSym, (void*)dU, (void*)dShape, (void*)x, (void*)v, (void*)f, (void*)P, (void*)flags, (void*)bwork, (void*)span, (void*)ident}) if (p) cudaFree(p); dU = nullptr; }
     } nat;
     int seenParam = -1;
     static constexpr int NFL = 2 + omm::EXCAP;   // (a step's flags: relist, the overflow count, the overflow atoms)
@@ -2047,7 +2047,7 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
         float4* posq = N.out; const int cap = std::all_of(nat.pairF.begin(), nat.pairF.end(), [](const Native::PairForce& P) { return P.fnDirect != nullptr; }) ? std::min(N.cap, nb.ovCap) : 0;   // (a CustomNonbondedForce's list kernel takes the list alone: no overflow atoms - an atom past its half skin is a relist; a direct pass reads the slots, not the list)
         const bool rf = nb.relistFirst, eh = nb.exceptionsHere; const int nx = nb.nexcNow;
         nb.relistFirst = false; nb.nexcNow = L.excFree(); nb.exceptionsHere = !nat.excTerms;   // (the relist beside the mesh: ahead of it loses with the bonded terms on the exception stream; the exceptions the constraints leave - the engine's kernel's only where they are not among the terms)
-        struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; nb.ljTab = nullptr; nb.ljCls = nullptr; nb.ljNc = 0; } } restore{nb, rf, eh, nx};
+        struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.besidePairs = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; nb.ljTab = nullptr; nb.ljCls = nullptr; nb.ljNc = 0; } } restore{nb, rf, eh, nx};
         if (nat.ljTab) {   // (the engine's table for these graphs' evaluations - not a step taken directly's: OpenMM's own kernel takes the force there)
             if (nat.ljSlots != nb.maxSlots) { if (nat.ljScls) cudaFree(nat.ljScls); CK(cudaMalloc(&nat.ljScls, (size_t)nb.maxSlots * 4)); nat.ljSlots = nb.maxSlots; }
             nb.ljTab = nat.ljTab; nb.ljCls = nat.ljScls; nb.ljNc = nat.ljNc;
@@ -2066,6 +2066,8 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
                     CK(cudaMalloc(&Q.sprm, bytes)); if (nat.pairF[q].grp) CK(cudaMalloc(&Q.sgrp, 2 * (size_t)nb.maxSlots * 8)); if (nat.pairF[q].fnDirect) CK(cudaMalloc(&Q.rankS, (size_t)nb.maxSlots * 4)); Q.bytes = bytes; Q.slots = nb.maxSlots;
                 }
             }
+            if (!nat.sPair) { int lo, hi; CK(cudaDeviceGetStreamPriorityRange(&lo, &hi)); int pr = lo; CK(cudaStreamGetPriority(gs, &pr));
+                CK(cudaStreamCreateWithPriority(&nat.sPair, cudaStreamNonBlocking, pr)); CK(cudaEventCreateWithFlags(&nat.evP0, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&nat.evP1, cudaEventDisableTiming)); }   // (the list kernels' stream beside the pairs: besidePairs)
             // (a sparse group's few atoms - their slots found once a graph - each against every slot: the list not walked)
             nat.directLaunch = [this, &nb, pcBox](size_t pi_, cudaStream_t s1, bool withEnergy) {
                 const Native::PairForce& P = nat.pairF[pi_]; const Native::PairSlots& Q = nat.pairS[pi_];
@@ -2076,15 +2078,21 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
                 const CUresult r2 = cuLaunchKernel(P.fnDirect, (ns + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s1, a2, nullptr);
                 if (r2 != CUDA_SUCCESS) { const char* nm = nullptr; cuGetErrorName(r2, &nm); throw OpenMMException(std::string("OmmLangevinMiddleIntegrator: a CustomNonbondedForce's kernel (its sparse groups' direct pass) could not be launched: ") + (nm ? nm : "?")); }
             };
-            nb.afterPairs = [this, &nb, pcBox, lcapP, da](cudaStream_t s1, bool withEnergy) {
-                for (size_t pi_ = 0; pi_ < nat.pairF.size(); pi_++) {
+            nat.listLaunch = [this, &nb, pcBox, lcapP, da](size_t pi_, cudaStream_t s1, bool withEnergy) {
                     const Native::PairForce& P = nat.pairF[pi_]; const Native::PairSlots& Q = nat.pairS[pi_];
                     int ng = nb.maxGroups, ns = nb.maxSlots; const int *list = nb.list, *llen = nb.llen, *slotAtom = nb.slotAtom, *govf = nb.govf, *exStart = da.exStart, *exList = da.exList, *lc = lcapP;
                     const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const void* spos = dc() ? (const void*)nb.sposD : (const void*)nb.spos; const void* box = pcBox; const void* sprm = Q.sprm; const double* glob = P.glob; void** tabs = P.tabs; const unsigned long long* sgrp = Q.sgrp;   // (the slots' positions at the context's precision)
                     void* force = nb.prm.dbl ? (void*)nb.fslotD : (void*)nb.fslot; double* en = withEnergy ? nb.energy : nullptr;
-                    if (P.fnDirect) { if (!nat.directOnExc) nat.directLaunch(pi_, s1, withEnergy); continue; }   // (the step's own: on the exceptions' stream - beside the engine's pairs, not after them)
                     void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slotAtom, &box, &sprm, &glob, &tabs, &sgrp, &force, &en, &govf, &exStart, &exList};
                     if (cuLaunchKernel(P.fn, (ng * 32 + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s1, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomNonbondedForce's kernel could not be launched");
+            };
+            nb.afterPairs = [this](cudaStream_t s1, bool withEnergy) {
+                const bool beside = nat.listBeside; nat.listBeside = false;
+                if (beside) CK(cudaStreamWaitEvent(s1, nat.evP1, 0));   // (the list kernels ran beside the pairs: joined here)
+                for (size_t pi_ = 0; pi_ < nat.pairF.size(); pi_++) {
+                    const Native::PairForce& P = nat.pairF[pi_];
+                    if (P.fnDirect) { if (!nat.directOnExc) nat.directLaunch(pi_, s1, withEnergy); continue; }   // (the step's own: on the exceptions' stream - beside the engine's pairs, not after them)
+                    if (!beside) nat.listLaunch(pi_, s1, withEnergy);   // (forked beside the engine's pair kernel where the evaluation calls besidePairs: the step's own)
                 }
             };
         }
@@ -2137,8 +2145,15 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
                 omm::sumSlotsChunk<<<((T.nSlots + omm::SCH - 1) / omm::SCH * 32 + 127) / 128, 128, 0, s2>>>(T.nSlots, T.slot, nat.f);
             };
             nb.overflow = s > 0 && cap > 0 && !mv ? seen : nullptr;   // (a graph starts with a re-sort: nothing overflows)
+            nb.besidePairs = [&](cudaStream_t s1, bool withEnergy) {   // (the list kernels beside the engine's pair kernel: DHFR's is a partial wave)
+                bool any = false;
+                for (size_t q = 0; q < nat.pairF.size(); q++) { if (nat.pairF[q].fnDirect) continue;
+                    if (!any) { any = true; CK(cudaEventRecord(nat.evP0, s1)); CK(cudaStreamWaitEvent(nat.sPair, nat.evP0, 0)); }
+                    nat.listLaunch(q, nat.sPair, withEnergy); }
+                if (any) { CK(cudaEventRecord(nat.evP1, nat.sPair)); nat.listBeside = true; }
+            };
             nat.directOnExc = true; nb.forces(mv, gs, true);   // (a move's: with the energy)
-            nat.directOnExc = false; nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
+            nat.directOnExc = false; nb.besidePairs = nullptr; nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr;
             if (mv) {   // (the trial and the choice on the engine; an accepted move's scaling on the loop's positions, and the step kernel's box)
                 baroHook(gs, true);
                 ommBaroApply<double3><<<(n + 255) / 256, 256, 0, gs>>>(n, nat.x, nat.ident, baroMol, baroCentre, baroInv, baroS);
