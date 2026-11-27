@@ -52,8 +52,9 @@ inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, h
   CB(cublasLtMatmul(lt, pl.op, &one, A, pl.la, B, pl.lb, &beta, D, pl.ld, D, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
 
-// ---------------------------------------------------------------- the triangle's output norm, folded
+// ---------------------------------------------------------------- the triangle's output norm, folded (fallback)
 //
+// Fallback when triout.cuh declines (sm_75, cZ != 384, F8 below sm_89, no next output, unaligned ps, or low SMEM).
 // The contraction leaves x channel-major [cH][pairs]; `layer_norm_out` and `linear_z` then wanted it row-major, so
 // the long form paid a transpose over [pairs, cH], a LayerNorm over it and a GEMM. A LayerNorm is affine a row:
 //

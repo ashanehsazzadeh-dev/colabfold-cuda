@@ -22,6 +22,7 @@
 #include "../../af3/src/flash.cuh"
 #include "pairbias.cuh"
 #include "triin.cuh"
+#include "triout.cuh"
 
 namespace rfd4p {
 
@@ -311,7 +312,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   //  nextStats: the same, left behind for the next triangle)
   // On a long chain the contraction's output is narrowed too, and the gate is transposed before it
   // is read. Both invert with length - see the table below - so they are one decision.
-  // (the long form under --fast folds its output norm into linear_z and the gated add - lt16.cuh)
+  // (the long form under --fast fuses the triangle output in triout.cuh on Ampere+ for 256 -> 384, falling back to
+  //  lt16.cuh's folded output norm otherwise)
   constexpr bool FOLD = LONG && std::is_same_v<TP, half> && std::is_same_v<TZ, half>;
   using TX = std::conditional_t<LONG, TP, float>;
   const size_t rows = d.pairs();
@@ -387,7 +389,14 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
       xT, TXT, n, (long long)ps, cH,
       std::is_same_v<TP, half> ? CUBLAS_COMPUTE_32F : computeType(), CUBLAS_GEMM_DEFAULT));
   if constexpr (FOLD) {
-    if ((cZ == 384 || cZ == 256)) {      // (lt16.cuh: the output norm folded into linear_z and the gated add)
+    if ((cZ == 384 || cZ == 256)) {      // (triout.cuh fused output on Ampere+; lt16.cuh fallback)
+      half* gate = gateIn ? gateIn : scratch<half>("rfd4p.tri.gate", ps * cZ);
+      if (!fusedIn) linear<TP, TP>(zNorm, gate, ps, cZ, cZ, wn(pre + ".linear_g.weight"), true);
+      if (triOut<TZ, TN>(xT, W(wn(pre + ".layer_norm_out.weight")), optW(wn(pre + ".layer_norm_out.bias")),
+                         wn(pre + ".linear_z.weight"), optW(wn(pre + ".linear_z.bias")),
+                         gate, pairMask, z, nextNorm, nextW, nextB, nextStats, rows, ps, cZ, cH)) {
+        return;
+      }
       const FoldedZ f = foldedZ(wn(pre + ".linear_z.weight"), W(wn(pre + ".layer_norm_out.weight")),
                                 optW(wn(pre + ".layer_norm_out.bias")), optW(wn(pre + ".linear_z.bias")), cZ, cH);
       float2* stats = scratch<float2>("rfd4p.tri.stats", rows);
@@ -396,8 +405,6 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
       CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_T, cZ, (int)ps, cH, &one, f.w, CUDA_R_16F, cH, xT, CUDA_R_16F,
                       (int)ps, &zero, y0, CUDA_R_16F, cZ, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
       const unsigned g = blocks(rows * 32, 256);
-      half* gate = scratch<half>("rfd4p.tri.gate", ps * cZ);
-      if (!fusedIn) linear<TP, TP>(zNorm, gate, ps, cZ, cZ, wn(pre + ".linear_g.weight"), true);
       if (cZ == 384) foldGateAddThenLnK<TZ, TN, 12><<<g, 256, 0, STREAM>>>(y0, stats, f.u, f.v, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ, nextStats);
       else foldGateAddThenLnK<TZ, TN, 8><<<g, 256, 0, STREAM>>>(y0, stats, f.u, f.v, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ, nextStats);
       return;
