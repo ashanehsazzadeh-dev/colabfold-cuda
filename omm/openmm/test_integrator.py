@@ -29,13 +29,13 @@ BAROSTATS = {'iso': lambda: mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25)
              'membrane-tension': lambda: M_(1 * u.bar, 200 * u.bar * u.nanometer, 300 * u.kelvin, M_.XYAnisotropic, M_.ConstantVolume, 25),
              'membrane-zfixed': lambda: M_(1 * u.bar, -100 * u.bar * u.nanometer, 300 * u.kelvin, M_.XYIsotropic, M_.ZFixed, 25),
              'flexible': lambda: mm.MonteCarloFlexibleBarostat(1 * u.bar, 300 * u.kelvin, 25)}
-def build(barostat=False, cm=True, skin=None):
+def build(barostat=False, cm=True, skin=None, overflow=None):
     s, pos, box = systems.make(a.system, 0.9, 5e-4, None, None)
     if not cm:
         for i in reversed(range(s.getNumForces())):
             if isinstance(s.getForce(i), mm.CMMotionRemover): s.removeForce(i)
     i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
-    s.addForce(omm_openmm.NonbondedForce(nb, skin=skin, skin_h=skin)); s.removeForce(i)
+    s.addForce(omm_openmm.NonbondedForce(nb, skin=skin, skin_h=skin, overflow=overflow)); s.removeForce(i)
     if barostat: s.addForce(BAROSTATS[barostat if isinstance(barostat, str) else 'iso']())
     return s, pos
 
@@ -655,7 +655,7 @@ if want('pair'):
     # function and a shorter cutoff; a table by type (NBFIX's shape); interaction groups, two of them overlapping, and a
     # sparse one (an alchemical term's shape)
     def paired(kind, barostat=False, cm=True):
-        s, _ = build(barostat=barostat, cm=cm); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
+        s, _ = build(barostat=barostat, cm=cm, **({'skin': 0.02, 'overflow': 1024} if kind == 'direct overflow' else {})); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
         nbx = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf = next(f for f in nbx.getForces() if isinstance(f, mm.NonbondedForce)); n_ = s.getNumParticles()
         if kind == 'table':
             cn = mm.CustomNonbondedForce('acoef(t1, t2)/r^12 - bcoef(t1, t2)/r^6'); cn.addPerParticleParameter('t')
@@ -671,11 +671,11 @@ if want('pair'):
         for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
         if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
         if kind == 'sparse': cn.addInteractionGroup(range(100, 400), range(0, n_))   # (a few atoms against every atom - themselves too: the kernel's scan that loads an entry only where a group holds it)
-        if kind == 'direct': cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # (fewer still, two groups overlapping: each of them against every slot, no list - pairs of two of them, a pair two groups hold, the exclusions)
+        if kind in ('direct', 'direct overflow'): cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # (fewer still, two groups overlapping: each of them against every slot, no list - pairs of two of them, a pair two groups hold, the exclusions)
         if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
             for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    for kind in ('lj', 'table', 'fold', 'groups', 'sparse', 'direct', 'computed'):
+    for kind in ('lj', 'table', 'fold', 'groups', 'sparse', 'direct', 'direct overflow', 'computed'):   # ('direct overflow': 0.02 nm skins and overflow atoms - the engine's, beside a direct pass)
         out = {}; nat = {}
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
             c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)

@@ -1970,10 +1970,15 @@ of those few: DHFR 1384 ns/day against the plain system's 1676, ApoA1 457 (580).
   expression, the set split over the grid's y in 8 1475 / 521; the slots once a graph 1497 / 524; the cull 1508 / 523;
   on the exceptions' stream 1629 / 519; and there the y split dropped - each split repeats the cull - **1676 / 544**
   (plain 1676 / 580). NPT 1478 at the y split.
+- **Overflow atoms kept**: a pair force of the list kernel forces the engine's overflow cap to 0 (that kernel walks
+  the list alone); a direct pass reads the slots, so with direct passes only the engine keeps its overflow atoms - the
+  plain system's whole ApoA1 difference at a fixed list (0.05 / 0.12 nm, 1024: plain 581, the direct pass not launched
+  558, so 13 us of a step were the cap, not the pass): **ApoA1 544 -> 562**, DHFR 1686 (its cap was 0 already), NPT
+  1511 / 523 (plain 1533 / 540). The 0.02 nm skins of the `pair direct overflow` test overflow on 2451 of 2498 steps.
 - **Not taken**: a bitmap of special slots for the list walk (one word an entry for two): 1363 / 463, nothing; a stream
   of its own forked from the exceptions' 1584 / 522; y splits of 2, 4, 16, 32 on the list's side and 2, 4 beside it.
 - **A cache's fault found**: kernelOf keyed its kernels by source alone, so a second kernel of one source got the
   first's function (CUDA_ERROR_INVALID_VALUE at its launch); modules by source, kernels by source and name now. And
   a failed launch of the direct pass names CUDA's error.
 - **Tests**: `pair direct` (two overlapping groups, 80 special atoms, beside the barostat without the long-range
-  correction - groups with the correction under a barostat are the host's), `double pairdirect`.
+  correction - groups with the correction under a barostat are the host's), `pair direct overflow`, `double pairdirect`.

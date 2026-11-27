@@ -2044,7 +2044,7 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
     // len steps of omm-md's loop into the capture on gs (md.cu's graph)
     void nativeCapture(int len, cudaStream_t gs, bool dev, int phase) {   // (dev: the barostat's moves on the device, the graph's first step `phase` steps after the last)
         OmmLink& L = *shared->links[0]; omm::Nonbonded& nb = *L.nb; OmmNextIn N; L.nextIn(N, false);
-        float4* posq = N.out; const int cap = nat.pairF.empty() ? std::min(N.cap, nb.ovCap) : 0;   // (a CustomNonbondedForce's kernel takes the list alone: no overflow atoms - an atom past its half skin is a relist)
+        float4* posq = N.out; const int cap = std::all_of(nat.pairF.begin(), nat.pairF.end(), [](const Native::PairForce& P) { return P.fnDirect != nullptr; }) ? std::min(N.cap, nb.ovCap) : 0;   // (a CustomNonbondedForce's list kernel takes the list alone: no overflow atoms - an atom past its half skin is a relist; a direct pass reads the slots, not the list)
         const bool rf = nb.relistFirst, eh = nb.exceptionsHere; const int nx = nb.nexcNow;
         nb.relistFirst = false; nb.nexcNow = L.excFree(); nb.exceptionsHere = !nat.excTerms;   // (the relist beside the mesh: ahead of it loses with the bonded terms on the exception stream; the exceptions the constraints leave - the engine's kernel's only where they are not among the terms)
         struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; nb.ljTab = nullptr; nb.ljCls = nullptr; nb.ljNc = 0; } } restore{nb, rf, eh, nx};
