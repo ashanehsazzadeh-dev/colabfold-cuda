@@ -684,7 +684,18 @@ if want('pair'):
             try: r = fn()
             finally: os.dup2(saved, 2); os.close(saved)
             t.seek(0); return r, t.read().decode(errors='replace')
-    FOLDS = ('table', 'fold', 'fold overflow')   # (the kinds the engine's own pair kernel takes as a table: said once a context - and the others not)
+    # which engine path each kind must take, from the system: the table where its classes (the force's parameters with the
+    # atom's own sigma and epsilon) are at most 200 (pairLJTable); the expression in the engine's pair kernel
+    # (ommPairFused) where it is not a table, not sparse (some group's smaller set a twentieth of the atoms or more) and not direct
+    def engine_paths(kind):
+        sys_ = paired(kind); cn = next(f for f in sys_.getForces() if isinstance(f, mm.CustomNonbondedForce))
+        nbf = next(f for f in systems.make(a.system, 0.9, 5e-4, None, None)[0].getForces() if isinstance(f, mm.NonbondedForce)); n_ = sys_.getNumParticles()
+        f32 = lambda x: float(np.float32(x))
+        classes = {tuple(f32(q) for q in cn.getParticleParameters(i)) + tuple(f32(q.value_in_unit(q.unit)) for q in nbf.getParticleParameters(i)[1:]) for i in range(n_)}
+        fold = kind in ('table', 'fold', 'fold overflow') and len(classes) <= 200
+        groups = [cn.getInteractionGroupParameters(q) for q in range(cn.getNumInteractionGroups())]
+        sparse = bool(groups) and all(20 * min(len(g1), len(g2)) < n_ for g1, g2 in groups)
+        return fold, not fold and not sparse
     for kind in ('lj', 'table', 'table wide', 'fold', 'fold overflow', 'groups', 'sparse', 'direct', 'direct overflow', 'computed'):   # ('direct overflow', 'fold overflow': 0.02 nm skins and overflow atoms - the engine's, beside a direct pass and through the table)
         out = {}; nat = {}; said = ''
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
@@ -694,9 +705,9 @@ if want('pair'):
             if name == 'loop': (out[name], nat[name]), said = stderr_of(go)
             else: out[name], nat[name] = go()
         d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
-        folded = 'Lennard-Jones table' in said
-        report(f'pair {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 1e-5) and eff > 10 * d and folded == (kind in FOLDS),
-               f"a CustomNonbondedForce ({kind}) in omm-md's loop against OpenMM's own, 100 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e}){'; the engine table' if folded else ''}" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
+        folded, fused = 'Lennard-Jones table' in said, 'evaluated in omm\'s own pair kernel' in said
+        report(f'pair {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 1e-5) and eff > 10 * d and (folded, fused) == engine_paths(kind),
+               f"a CustomNonbondedForce ({kind}) in omm-md's loop against OpenMM's own, 100 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e}){'; the engine table' if folded else ''}{'; in the engine kernel' if fused else ''}" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
     # beside the device's barostat: a trial's energy change (the pairs' and the long-range correction's) against the context's own
     def scaled_(x, mols, f):
         y = x.copy()

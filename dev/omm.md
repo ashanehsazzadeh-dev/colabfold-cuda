@@ -2013,3 +2013,23 @@ pairs) found no definite fault; these were tightened, and the triclinic boxes an
   longer reached once it folded); and every pair case now checks the plugin's own report that the table engaged - or
   did not - so a fold that silently fell back cannot pass. The pair cases pass on the triclinic DHFR boxes (dodecahedron,
   truncated octahedron: the direct pass's unculled minimum-image path) and on ApoA1.
+
+## The expression in the engine's own pair kernel (2026-11-27)
+
+The list kernel beside the engine's pairs was a second walk of the list (DHFR: ~65 us against the engine's 53). Now a
+CustomNonbondedForce that is neither a table, sparse nor direct rides in a copy of the engine's pair kernel,
+`ommPairFused` (NVRTC, the same source as the list kernel): the engine's terms - OpenMM's Coulomb by the engine's split
+polynomial, its constants baked in as literals, and the Lorentz-Berthelot LJ switched - and the expression's, each under
+its own cutoff, one list walk, a pair's two forces summed before the atomics. A group whose list overflowed its room
+takes every later slot by the nearest image, both terms (the engine's own kernel takes those from the columns).
+- **The engine's hook** `ownPairs`: in place of the plain float pair kernel (not the table's, LJPME's, the all-pairs or
+  internal-box paths, nor double). `afterPairs` fails loudly if an evaluation's pairs did not take the force, and
+  `besidePairs` does not fork it. A float engine and context only; one such force (others keep the list kernel).
+- **Steps**: DHFR switched LJ 1112 -> **1308**, NPT 975 -> **1139**, two dense groups 1329 -> **1368**; ApoA1 switched
+  LJ 330 -> **405** (plain 580). The fused kernel is 88 us of DHFR's step (the two were 53 + 65); `__launch_bounds__`
+  at 6 blocks an SM the same, at 8 it spills (1156 ns/day).
+- **Tests**: each pair case checks the plugin's report of which engine path it took - the table, the expression in the
+  engine kernel, or neither - against what the system says it must (`engine_paths`: the table where its classes, the
+  force's parameters with each atom's own sigma and epsilon, are at most 200; fused where not a table, sparse or direct).
+  On ApoA1 the fold cases are past 200 classes (CHARMM's types times the case's twelve) and fuse instead, and the groups
+  case is sparse. All suites pass (integrator 114, parity, plugin; the pair cases on the triclinic boxes and ApoA1).

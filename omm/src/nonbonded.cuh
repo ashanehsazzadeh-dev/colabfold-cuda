@@ -300,6 +300,7 @@ struct Nonbonded {
     // its kernels (or their early exits) overlap the mesh instead of holding it up
     std::function<void(cudaStream_t)> beforePairs;
     std::function<void(cudaStream_t, bool)> afterPairs;
+    std::function<bool(cudaStream_t, bool)> ownPairs;   // (a caller's kernel in place of the plain float pair kernel - the same pairs and terms, with its own: true when it ran)
     // (a caller's Lennard-Jones table by class, in the pair kernel's own pass - groupForcesT's TAB: the table, each slot's class, the classes a side; null: none)
     const float2* ljTab = nullptr; const int* ljCls = nullptr; int ljNc = 0;   // (a caller's own pair terms over the list as the pair kernel has it: after it, on its stream; with the energy)
     // ...or ahead of the fork, the mesh and the exceptions waiting for it (forces(), single precision): the pairs then
@@ -1001,6 +1002,7 @@ struct Nonbonded {
             else groupForcesT<false, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, sc6, govf, dDirect);
             return;
         }
+        if (ownPairs && ownPairs(st, withEnergy)) return;
         if (withEnergy) groupForcesT<true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
         else groupForcesT<false><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
     }

@@ -1389,9 +1389,9 @@ private:
         struct CVForce { CUfunction fn = nullptr; int n = 0, first = 0; double *glob = nullptr, *g = nullptr; double* e = nullptr; void** tabs = nullptr; };
         std::vector<CVForce> cvs;
         // a CustomNonbondedForce: a pair kernel compiled from its expression over the engine's list, after the engine's own
-        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; bool fold = false; CUfunction fnDirect = nullptr; int* spRank = nullptr; int* spSlot = nullptr; int* spExStart = nullptr; int* spExAtom = nullptr; int* spExSlot = nullptr; int* aslot = nullptr; int nsp = 0, nex = 0; };   // (fnDirect: the few atoms of a sparse group's smaller sets against every slot, no list - spRank each atom's place among them or -1, spSlot their slots)   // (fold: in the engine's own pair kernel - this one for a group whose list overflowed alone)
+        struct PairForce { CUfunction fn = nullptr; double *prm = nullptr, *glob = nullptr; unsigned long long* grp = nullptr; void** tabs = nullptr; int nper = 1; bool fold = false; CUfunction fnDirect = nullptr; CUfunction fnFused = nullptr, fnFusedE = nullptr; int* spRank = nullptr; int* spSlot = nullptr; int* spExStart = nullptr; int* spExAtom = nullptr; int* spExSlot = nullptr; int* aslot = nullptr; int nsp = 0, nex = 0; };   // (fnDirect: the few atoms of a sparse group's smaller sets against every slot, no list - spRank each atom's place among them or -1, spSlot their slots)   // (fold: in the engine's own pair kernel - this one for a group whose list overflowed alone)
         float2* ljTab = nullptr; int* ljClsAtom = nullptr; int ljNc = 0; int* ljScls = nullptr; int ljSlots = 0; bool ljSaid = false;   // (the engine's table: pairLJTable; ljScls: the slots' classes)
-        bool directOnExc = false; std::function<void(size_t, cudaStream_t, bool)> directLaunch; std::function<void(size_t, cudaStream_t, bool)> listLaunch; cudaStream_t sPair = nullptr; cudaEvent_t evP0 = nullptr, evP1 = nullptr; bool listBeside = false;   // (listBeside: the list kernels forked beside the engine's pair kernel, on sPair - afterPairs joins them)   // (directOnExc: the step's own evaluation runs the direct passes on the exceptions' stream)
+        bool directOnExc = false; std::function<void(size_t, cudaStream_t, bool)> directLaunch; std::function<void(size_t, cudaStream_t, bool)> listLaunch; cudaStream_t sPair = nullptr; cudaEvent_t evP0 = nullptr, evP1 = nullptr; bool listBeside = false; int fuseAt = -1; bool fusedRan = false, fuseSaid = false;   // (fuseAt: the force whose expression rides in the engine's own pair kernel, ommPairFused - fusedRan: this evaluation's engine pairs ran it)   // (listBeside: the list kernels forked beside the engine's pair kernel, on sPair - afterPairs joins them)   // (directOnExc: the step's own evaluation runs the direct passes on the exceptions' stream)
         struct PairSlots { void* sprm = nullptr; unsigned long long* sgrp = nullptr; int* rankS = nullptr; size_t bytes = 0; int slots = 0; };   // (rankS: a slot's place among a direct pass's few, -1 none, -2 no atom)   // (a pair force's parameters in slot order: ommSlotParams)
         std::vector<PairSlots> pairS;
         std::vector<PairForce> pairF; double pairVol = 0;   // (pairVol: their long-range corrections' coefficient - the energy times the volume)
@@ -1734,11 +1734,22 @@ private:
                   const bool direct = sparse && !special.empty() && special.size() <= 128 && spEx.size() <= 4096 && spBytes <= 48 * 1024;   // (none special - a group with an empty set - takes the list kernel, which finds nothing)
                   char num[768]; const double rc = cn->getCutoffDistance(), rs = cn->getSwitchingDistance();
                   snprintf(num, sizeof num, "#define OMM_RC2 ((real) %.17g)\n#define OMM_RS ((real) %.17g)\n#define OMM_RC ((real) %.17g)\n#define OMM_SWITCH %d\n#define OMM_NPER %d\n#define OMM_GROUPS %d\n#define OMM_FT %s\n#define OMM_BOX %s\n#define OMM_PT %s\n#define OMM_NG %d\n#define OMM_ISW ((real) %.17g)\n#define OMM_SPARSE %d\n#define OMM_GOVONLY %d\n#define OMM_NSP %d\n#define OMM_NEX %d\n", rc * rc, rs, rc, cn->getUseSwitchingFunction() ? 1 : 0, std::max(nper, 1), cn->getNumInteractionGroups() ? 1 : 0, shared->links[0]->nb->prm.dbl ? "double" : "float", dc() ? "double" : "float", dc() ? "double" : "float", std::max(ng, 1), cn->getUseSwitchingFunction() ? 1 / (rc - rs) : 0.0, sparse ? 1 : 0, 0, direct ? (int)special.size() : 1, direct ? std::max((int)spEx.size(), 1) : 1);   // (OMM_PT: the parameters' precision, the context's)   // (OMM_BOX: the box the images are shifted by - the engine's double constants in a double context)   // (OMM_FT: the engine's slots' forces - double where its accuracy asks)
+                  // (fused: the expression evaluated inside a copy of the engine's own pair kernel - its Coulomb and Lennard-Jones
+                  // terms with this force's, one walk of the list for both, where the list kernel was a second walk: a float
+                  // engine and context, the list's every entry - not a sparse or direct force's few)
+                  std::string fdef = "#define OMM_FUSE 0\n";
+                  { const omm::Nonbonded& fe = *shared->links[0]->nb; const omm::PairConsts& EP = *fe.hPC;
+                    if (!dc() && !fe.prm.dbl && !fe.prm.ljpme && !sparse && !direct) {
+                        char fb[1024]; snprintf(fb, sizeof fb, "#define OMM_FUSE 1\n#define OMM_ERC2 ((float) %.9g)\n#define OMM_EIRC2 ((float) %.9g)\n#define OMM_EIRC ((float) %.9g)\n#define OMM_KC ((float) %.9g)\n#define OMM_ESW %d\n#define OMM_ERSW ((float) %.9g)\n#define OMM_EISW ((float) %.9g)\n",
+                                 EP.rc2, EP.inv_rc2, EP.inv_rc, EP.k_coul, EP.swOn, EP.rsw, EP.invSw);
+                        fdef = fb; fdef += "__constant__ float OMM_PG[8] = {"; for (int q = 0; q < 8; q++) { char t[40]; snprintf(t, sizeof t, "(float) %.9g%s", EP.pg[q], q < 7 ? ", " : "};\n"); fdef += t; }
+                        fdef += "__constant__ float OMM_DPGS[8] = {"; for (int q = 0; q < 8; q++) { char t[40]; snprintf(t, sizeof t, "(float) %.9g%s", EP.dpgs[q], q < 7 ? ", " : "};\n"); fdef += t; }
+                        static_assert(omm::NPG == 8, "the fused kernel's polynomials: eight terms"); } }
                   // The kernel, as the engine's own pair kernel: the group's atoms and parameters in shared memory (a
                   // broadcast), a lane an entry of each 32 - the next entry's position and parameters loaded a pass ahead -
                   // and every one of the group's eight atoms computed, an excluded or out-of-range pair a zero by select
                   // (a warp's lanes hold different masks: a branch a pair ran whenever any lane took it).
-                  const std::string src = std::string(num) + TB.defs +
+                  const std::string src = std::string(num) + fdef + TB.defs +
                       "__device__ __forceinline__ real ommPairF(real r2, const OMM_PT* pi_, const OMM_PT* pj_, const real* gl, void** tabs, real& en_) {\n    const real r = SQRT(r2);\n" +
                       cu.getExpressionUtilities().createExpressions(ex, vars, TB.tfs, TB.names, "temp") + R"OMM(
 #if OMM_SWITCH
@@ -1932,8 +1943,158 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
     for (int k = threadIdx.x; k < OMM_NSP; k += blockDim.x) if (sf[k][0] != 0 || sf[k][1] != 0 || sf[k][2] != 0) { const int s = spSlot[k];
         atomicAdd(&force[4*s], (OMM_FT) sf[k][0]); atomicAdd(&force[4*s+1], (OMM_FT) sf[k][1]); atomicAdd(&force[4*s+2], (OMM_FT) sf[k][2]); }
 }
+#if OMM_FUSE
+// The engine's pair kernel (groupForcesT, float, no table or LJPME) with this force's expression in the same pass: the
+// engine's terms (OpenMM's Coulomb split by the engine's polynomial, the Lorentz-Berthelot LJ switched) and the
+// expression's, each under its own cutoff, a pair's two forces summed before the atomics. A group whose list overflowed
+// its room: every later slot by the nearest image, both terms (the engine's own kernel takes those from the columns).
+__device__ __forceinline__ float ommRsq(float x) { float y; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ float ommDPg(float u) { float s = OMM_DPGS[6];
+#pragma unroll
+    for (int j = 5; j >= 0; j--) s = s*u+OMM_DPGS[j]; return s; }
+__device__ __forceinline__ float ommPg(float u) { float s = OMM_PG[7];
+#pragma unroll
+    for (int j = 6; j >= 0; j--) s = s*u+OMM_PG[j]; return s; }
+__device__ __forceinline__ void ommLjSw(float r2, float ir, float& elj, float& frlj) {
+#if OMM_ESW
+    const float r = r2*ir; if (r <= OMM_ERSW) return;
+    const float x = (r-OMM_ERSW)*OMM_EISW, S = 1+x*x*x*(-10+x*(15-6*x)), dS = x*x*(-30+x*(60-30*x))*OMM_EISW;
+    frlj = frlj*S-elj*dS*ir; elj *= S;
+#endif
+}
+template <bool EN>
+__device__ __forceinline__ void ommFusedBody(int ngroups, int nslots, const int* __restrict__ list, const unsigned char* __restrict__ lexcl, const int* __restrict__ llen, const int* __restrict__ lcapP,
+        const float4* __restrict__ spos, const float2* __restrict__ slj, const int* __restrict__ slotAtom, const float* __restrict__ box, const float* __restrict__ sprm, const double* __restrict__ globals, void** tabs,
+        const unsigned long long* __restrict__ sgrp, float* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList) {
+    __shared__ float4 ip[4][8]; __shared__ float2 il[4][8]; __shared__ float iq[4][8*OMM_NPER];
+#if OMM_GROUPS
+    __shared__ unsigned long long ig[4][16];
+#endif
+    const int g = (blockIdx.x*blockDim.x+threadIdx.x) >> 5, l = threadIdx.x & 31, wl = threadIdx.x >> 5;
+    const bool live = g < ngroups;
+    const int lcap = *lcapP; const size_t base = (size_t) g*lcap;
+    int k = l, ent = 0, len = 0, gov = 0; unsigned int ex = 0;
+    if (live) { len = llen[g]; gov = govf[g]; if (k < len && !gov) { ent = __ldg(list+base+k); ex = __ldg(lexcl+base+k); } }
+    float4 pjn = __ldg(spos+(ent >> 6)); float2 ljn = __ldg(slj+(ent >> 6)); float qn[OMM_NPER];
+#pragma unroll
+    for (int q = 0; q < OMM_NPER; q++) qn[q] = __ldg(sprm+(size_t) (ent >> 6)*OMM_NPER+q);
+#if OMM_GROUPS
+    unsigned long long gn1 = __ldg(sgrp+2*(ent >> 6)), gn2 = __ldg(sgrp+2*(ent >> 6)+1);
+#endif
+    if (live && l < 8) {
+        const int s = g*8+l; float4 p = spos[s]; p.w *= OMM_KC; ip[wl][l] = p; il[wl][l] = slj[s];
+        for (int q = 0; q < OMM_NPER; q++) iq[wl][l*OMM_NPER+q] = sprm[(size_t) s*OMM_NPER+q];
+#if OMM_GROUPS
+        ig[wl][2*l] = sgrp[2*s]; ig[wl][2*l+1] = sgrp[2*s+1];
+#endif
+    }
+    __syncthreads();
+    if (!live) return;
+    float gl[OMM_NG]; for (int q = 0; q < OMM_NG; q++) gl[q] = (float) globals[q];
+    const float ax = box[0], by = box[1], cz = box[2], bx = box[6], cx = box[7], cy = box[8];
+    float fi[8][3]; float e = 0;
+#pragma unroll
+    for (int a = 0; a < 8; a++) fi[a][0] = fi[a][1] = fi[a][2] = 0;
+#if OMM_GROUPS
+    unsigned long long all1 = 0ull, all2 = 0ull;
+#pragma unroll
+    for (int a = 0; a < 8; a++) { all1 |= ig[wl][2*a]; all2 |= ig[wl][2*a+1]; }
+#endif
+    if (!gov) {
+        for (; k < len; k += 32) {
+            const int sj = ent >> 6, code = ent & 63; const unsigned int exc = ex; float4 pj = pjn; const float2 lj = ljn; float qj[OMM_NPER];
+#pragma unroll
+            for (int q = 0; q < OMM_NPER; q++) qj[q] = qn[q];
+#if OMM_GROUPS
+            const unsigned long long j1 = gn1, j2 = gn2;
+#endif
+            if (k + 32 < len) {
+                ent = __ldg(list+base+k+32); ex = __ldg(lexcl+base+k+32); pjn = __ldg(spos+(ent >> 6)); ljn = __ldg(slj+(ent >> 6));
+#pragma unroll
+                for (int q = 0; q < OMM_NPER; q++) qn[q] = __ldg(sprm+(size_t) (ent >> 6)*OMM_NPER+q);
+#if OMM_GROUPS
+                gn1 = __ldg(sgrp+2*(ent >> 6)); gn2 = __ldg(sgrp+2*(ent >> 6)+1);
+#endif
+            }
+            const float s1 = (float) (code/9-2), s2 = (float) (code/3%3-1), s3 = (float) (code%3-1);
+            pj.x += s1*ax+s2*bx+s3*cx; pj.y += s2*by+s3*cy; pj.z += s3*cz;
+#if OMM_GROUPS
+            const bool cAny = ((all1 & j2) | (all2 & j1)) != 0ull;   // (a group holds a pair of this entry: the expression at all)
+#endif
+            float gx = 0, gy = 0, gz = 0;
+#pragma unroll
+            for (int a = 0; a < 8; a++) {
+                const float4 pi = ip[wl][a]; const float dx = pi.x-pj.x, dy = pi.y-pj.y, dz = pi.z-pj.z; const float r2 = dx*dx+dy*dy+dz*dz;
+                const bool m = (exc >> a) & 1u;
+                const bool onE = m && r2 < OMM_ERC2; const float rs = onE ? r2 : OMM_ERC2;
+                const float ir = ommRsq(rs), ir2 = ir*ir, u = rs*OMM_EIRC2, qq = onE ? pi.w*pj.w : 0.f;
+                float fr = qq*(ir*ir2+ommDPg(u));
+                if (EN) e += qq*(ir-ommPg(u)*OMM_EIRC);
+                const float2 li = il[wl][a];
+                if (li.y != 0.f) {   // (uniform: the group's atom has LJ)
+                    const float ep24 = onE ? li.y*lj.y : 0.f, sg = li.x+lj.x, sr2 = sg*sg*ir2, sr6 = sr2*sr2*sr2;
+                    float elj = (1.f/6.f)*ep24*(sr6*sr6-sr6), frlj = ep24*sr6*(2.f*sr6-1.f)*ir2;
+                    ommLjSw(rs, ir, elj, frlj); fr += frlj; if (EN) e += elj;
+                }
+                bool on = m && r2 < OMM_RC2; float m_ = 1;
+#if OMM_GROUPS
+                if (cAny) { const int c_ = __popcll((ig[wl][2*a] & j2) | (ig[wl][2*a+1] & j1)); on = on && c_ > 0; m_ = (float) c_; } else on = false;
+#endif
+                { float en_; const float fc = ommPairF(on ? r2 : OMM_RC2, &iq[wl][a*OMM_NPER], qj, gl, tabs, en_);
+                  fr += on ? m_*fc : 0.f; if (EN) e += on ? m_*en_ : 0.f; }
+                fi[a][0] += fr*dx; fi[a][1] += fr*dy; fi[a][2] += fr*dz; gx -= fr*dx; gy -= fr*dy; gz -= fr*dz;
+            }
+            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], gx); atomicAdd(&force[4*sj+1], gy); atomicAdd(&force[4*sj+2], gz); }
+        }
+    } else {   // (its list past its room: every later slot by the nearest image, the exclusions from the atoms' own - both terms)
+        int ia[8]; for (int a = 0; a < 8; a++) ia[a] = slotAtom[g*8+a];
+        for (int sj = l; sj < nslots; sj += 32) {
+            const int aj = slotAtom[sj]; if (aj < 0 || (sj >> 3) < g) continue;
+            const float4 pj = spos[sj]; const float2 lj = slj[sj]; float qj[OMM_NPER]; for (int q = 0; q < OMM_NPER; q++) qj[q] = sprm[(size_t) sj*OMM_NPER+q];
+            float gx = 0, gy = 0, gz = 0;
+            for (int a = 0; a < 8; a++) {
+                const int si = g*8+a, ai = ia[a]; if (ai < 0 || ((sj >> 3) == g && sj >= si)) continue;
+                bool excl = false; for (int q = exStart[ai]; q < exStart[ai+1]; q++) excl |= exList[q] == aj;
+                if (excl) continue;
+                const float4 pi = ip[wl][a]; float dx = pi.x-pj.x, dy = pi.y-pj.y, dz = pi.z-pj.z;
+                float s = rintf(dz/cz); dz -= s*cz; dy -= s*cy; dx -= s*cx; s = rintf(dy/by); dy -= s*by; dx -= s*bx; dx -= ax*rintf(dx/ax);
+                const float r2 = dx*dx+dy*dy+dz*dz; float fr = 0;
+                if (r2 < OMM_ERC2) {
+                    const float ir = ommRsq(r2), ir2 = ir*ir, u = r2*OMM_EIRC2, qq = pi.w*pj.w;
+                    fr = qq*(ir*ir2+ommDPg(u)); if (EN) e += qq*(ir-ommPg(u)*OMM_EIRC);
+                    const float ep24 = il[wl][a].y*lj.y;
+                    if (ep24 != 0.f) { const float sg = il[wl][a].x+lj.x, sr2 = sg*sg*ir2, sr6 = sr2*sr2*sr2;
+                        float elj = (1.f/6.f)*ep24*(sr6*sr6-sr6), frlj = ep24*sr6*(2.f*sr6-1.f)*ir2; ommLjSw(r2, ir, elj, frlj); fr += frlj; if (EN) e += elj; }
+                }
+                float m_ = 1;
+#if OMM_GROUPS
+                m_ = (float) __popcll((ig[wl][2*a] & sgrp[2*sj+1]) | (ig[wl][2*a+1] & sgrp[2*sj]));
+#endif
+                if (r2 < OMM_RC2 && m_ > 0) { float en_; fr += m_*ommPairF(r2, &iq[wl][a*OMM_NPER], qj, gl, tabs, en_); if (EN) e += m_*en_; }
+                fi[a][0] += fr*dx; fi[a][1] += fr*dy; fi[a][2] += fr*dz; gx -= fr*dx; gy -= fr*dy; gz -= fr*dz;
+            }
+            if (gx != 0 || gy != 0 || gz != 0) { atomicAdd(&force[4*sj], gx); atomicAdd(&force[4*sj+1], gy); atomicAdd(&force[4*sj+2], gz); }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 8; a++)
+#pragma unroll
+        for (int c = 0; c < 3; c++) { float v = fi[a][c]; for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o); fi[a][c] = v; }
+    if (l < 8) { float vx = 0, vy = 0, vz = 0;
+#pragma unroll
+        for (int a = 0; a < 8; a++) if (a == l) { vx = fi[a][0]; vy = fi[a][1]; vz = fi[a][2]; }
+        atomicAdd(&force[4*(g*8+l)], vx); atomicAdd(&force[4*(g*8+l)+1], vy); atomicAdd(&force[4*(g*8+l)+2], vz); }
+    if (EN) { double ed = e; for (int o = 16; o; o >>= 1) ed += __shfl_xor_sync(0xffffffffu, ed, o); if (l == 0) atomicAdd(energy, ed); }
+}
+#define OMM_FUSED_ARGS int ngroups, int nslots, const int* __restrict__ list, const unsigned char* __restrict__ lexcl, const int* __restrict__ llen, const int* __restrict__ lcapP, \
+        const float4* __restrict__ spos, const float2* __restrict__ slj, const int* __restrict__ slotAtom, const float* __restrict__ box, const float* __restrict__ sprm, const double* __restrict__ globals, void** tabs, \
+        const unsigned long long* __restrict__ sgrp, float* force, double* energy, const int* __restrict__ govf, const int* __restrict__ exStart, const int* __restrict__ exList
+#define OMM_FUSED_PASS ngroups, nslots, list, lexcl, llen, lcapP, spos, slj, slotAtom, box, sprm, globals, tabs, sgrp, force, energy, govf, exStart, exList
+extern "C" __global__ void __launch_bounds__(128) ommPairFused(OMM_FUSED_ARGS) { ommFusedBody<false>(OMM_FUSED_PASS); }
+extern "C" __global__ void __launch_bounds__(128) ommPairFusedE(OMM_FUSED_ARGS) { ommFusedBody<true>(OMM_FUSED_PASS); }
+#endif
 )OMM";
-                  Native::PairForce P; P.fn = kernelOf(src, "ommPair"); P.tabs = TB.tabs; P.nper = std::max(nper, 1); P.fold = fold;
+                  Native::PairForce P; P.fn = kernelOf(src, "ommPair"); if (fdef[17] == '1') { P.fnFused = kernelOf(src, "ommPairFused"); P.fnFusedE = kernelOf(src, "ommPairFusedE"); } P.tabs = TB.tabs; P.nper = std::max(nper, 1); P.fold = fold;
                   std::vector<double> hp((size_t)n * std::max(nper, 1), 0.0); std::vector<double> pv;
                   std::map<std::vector<double>, std::vector<double>> seenCV;
                   for (int a = 0; a < n; a++) { cn->getParticleParameters(a, pv); for (double& q_ : pv) q_ = (double)(float)q_; for (int k = 0; k < nper0; k++) hp[(size_t)a * nper + k] = pv[k];
@@ -2051,7 +2212,7 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
         float4* posq = N.out; const int cap = std::all_of(nat.pairF.begin(), nat.pairF.end(), [](const Native::PairForce& P) { return P.fnDirect != nullptr; }) ? std::min(N.cap, nb.ovCap) : 0;   // (a CustomNonbondedForce's list kernel takes the list alone: no overflow atoms - an atom past its half skin is a relist; a direct pass reads the slots, not the list)
         const bool rf = nb.relistFirst, eh = nb.exceptionsHere; const int nx = nb.nexcNow;
         nb.relistFirst = false; nb.nexcNow = L.excFree(); nb.exceptionsHere = !nat.excTerms;   // (the relist beside the mesh: ahead of it loses with the bonded terms on the exception stream; the exceptions the constraints leave - the engine's kernel's only where they are not among the terms)
-        struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.besidePairs = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; nb.ljTab = nullptr; nb.ljCls = nullptr; nb.ljNc = 0; } } restore{nb, rf, eh, nx};
+        struct Restore { omm::Nonbonded& nb; bool rf, eh; int nx; ~Restore() { nb.relistFirst = rf; nb.exceptionsHere = eh; nb.nexcNow = nx; nb.extra = nullptr; nb.besidePairs = nullptr; nb.beforePairs = nullptr; nb.overflow = nullptr; nb.afterPairs = nullptr; nb.ownPairs = nullptr; nb.ljTab = nullptr; nb.ljCls = nullptr; nb.ljNc = 0; } } restore{nb, rf, eh, nx};
         if (nat.ljTab) {   // (the engine's table for these graphs' evaluations - not a step taken directly's: OpenMM's own kernel takes the force there)
             if (nat.ljSlots != nb.maxSlots) { if (nat.ljScls) cudaFree(nat.ljScls); CK(cudaMalloc(&nat.ljScls, (size_t)nb.maxSlots * 4)); nat.ljSlots = nb.maxSlots; }
             nb.ljTab = nat.ljTab; nb.ljCls = nat.ljScls; nb.ljNc = nat.ljNc;
@@ -2090,12 +2251,27 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
                     void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slotAtom, &box, &sprm, &glob, &tabs, &sgrp, &force, &en, &govf, &exStart, &exList};
                     if (cuLaunchKernel(P.fn, (ng * 32 + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s1, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomNonbondedForce's kernel could not be launched");
             };
+            // (one force's expression inside the engine's own pair kernel: a float engine on its plain list path, no table)
+            nat.fuseAt = -1; nat.fusedRan = false;
+            if (!nb.prm.dbl && !nb.prm.ljpme && !nb.prm.allPairs && !nb.prm.internalBox && !nb.sorted && !nat.ljTab)
+                for (size_t q = 0; q < nat.pairF.size(); q++) if (nat.pairF[q].fnFused) { nat.fuseAt = (int)q; break; }
+            if (nat.fuseAt >= 0 && !nat.fuseSaid) { nat.fuseSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the System's CustomNonbondedForce's expression is evaluated in omm's own pair kernel, beside its Coulomb and Lennard-Jones\n"); }
+            if (nat.fuseAt >= 0) nb.ownPairs = [this, &nb, pcBox, lcapP, da](cudaStream_t s1, bool withEnergy) {
+                const Native::PairForce& P = nat.pairF[nat.fuseAt]; const Native::PairSlots& Q = nat.pairS[nat.fuseAt];
+                int ng = nb.maxGroups, ns = nb.maxSlots; const int *list = nb.list, *llen = nb.llen, *slotAtom = nb.slotAtom, *govf = nb.govf, *exStart = da.exStart, *exList = da.exList, *lc = lcapP;
+                const unsigned char* lexcl = (const unsigned char*)nb.lexcl; const void* spos = nb.spos; const void* slj = nb.slj; const void* box = pcBox; const void* sprm = Q.sprm; const double* glob = P.glob; void** tabs = P.tabs; const unsigned long long* sgrp = Q.sgrp;
+                void* force = nb.fslot; double* en = withEnergy ? nb.energy : nullptr;
+                void* args[] = {&ng, &ns, &list, &lexcl, &llen, &lc, &spos, &slj, &slotAtom, &box, &sprm, &glob, &tabs, &sgrp, &force, &en, &govf, &exStart, &exList};
+                if (cuLaunchKernel(withEnergy ? P.fnFusedE : P.fnFused, (ng * 32 + 127) / 128, 1, 1, 128, 1, 1, 0, (CUstream)s1, args, nullptr) != CUDA_SUCCESS) throw OpenMMException("OmmLangevinMiddleIntegrator: a CustomNonbondedForce's kernel (in the engine's pairs) could not be launched");
+                nat.fusedRan = true; return true;
+            };
             nb.afterPairs = [this](cudaStream_t s1, bool withEnergy) {
-                const bool beside = nat.listBeside; nat.listBeside = false;
+                const bool beside = nat.listBeside; nat.listBeside = false; const bool fused = nat.fusedRan; nat.fusedRan = false;
                 if (beside) CK(cudaStreamWaitEvent(s1, nat.evP1, 0));   // (the list kernels ran beside the pairs: joined here)
                 for (size_t pi_ = 0; pi_ < nat.pairF.size(); pi_++) {
                     const Native::PairForce& P = nat.pairF[pi_];
                     if (P.fnDirect) { if (!nat.directOnExc) nat.directLaunch(pi_, s1, withEnergy); continue; }   // (the step's own: on the exceptions' stream - beside the engine's pairs, not after them)
+                    if ((int)pi_ == nat.fuseAt) { if (!fused) throw OpenMMException("OmmLangevinMiddleIntegrator: the engine's pairs did not take the CustomNonbondedForce they were to (an evaluation off the plain pair path)"); continue; }
                     if (!beside) nat.listLaunch(pi_, s1, withEnergy);   // (forked beside the engine's pair kernel where the evaluation calls besidePairs: the step's own)
                 }
             };
@@ -2151,7 +2327,7 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
             nb.overflow = s > 0 && cap > 0 && !mv ? seen : nullptr;   // (a graph starts with a re-sort: nothing overflows)
             nb.besidePairs = [&](cudaStream_t s1, bool withEnergy) {   // (the list kernels beside the engine's pair kernel: DHFR's is a partial wave)
                 bool any = false;
-                for (size_t q = 0; q < nat.pairF.size(); q++) { if (nat.pairF[q].fnDirect) continue;
+                for (size_t q = 0; q < nat.pairF.size(); q++) { if (nat.pairF[q].fnDirect || (int)q == nat.fuseAt) continue;
                     if (!any) { any = true; CK(cudaEventRecord(nat.evP0, s1)); CK(cudaStreamWaitEvent(nat.sPair, nat.evP0, 0)); }
                     nat.listLaunch(q, nat.sPair, withEnergy); }
                 if (any) { CK(cudaEventRecord(nat.evP1, nat.sPair)); nat.listBeside = true; }
