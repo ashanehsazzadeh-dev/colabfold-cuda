@@ -860,6 +860,7 @@ void OmmNonbondedForce::updateParametersInContext(Context& context) { static_cas
 KernelImpl* createIntegrator(std::string name, const Platform& platform, CudaContext& cu);   // (OmmIntegrator.cuh)
 KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu);     // (OmmBarostat.cuh)
 KernelImpl* createCustomGB(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context);   // (OmmGB.cuh)
+KernelImpl* createGBSAOBC(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context);   // (OmmGB.cuh)
 class OmmKernelFactory : public KernelFactory {
 public:
     KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
@@ -873,6 +874,13 @@ public:
             bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
             if (!omm || data.contexts.size() != 1) return CudaKernelFactory().createKernelImpl(name, platform, context);
             return createCustomGB(name, platform, *data.contexts[0], context);
+        }
+        if (name == CalcGBSAOBCForceKernel::Name()) {   // (the same rule, and omm's integrator: OpenMM's hand-written GBSAOBC kernel
+                                                        // is faster than omm's generic ones step for step - 1062 against 962 ns/day on
+                                                        // DHFR's protein - and omm's win only by keeping the step in its graphs, 1153)
+            bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
+            if (!omm || data.contexts.size() != 1 || !dynamic_cast<OmmLangevinMiddleIntegrator*>(&context.getIntegrator())) return CudaKernelFactory().createKernelImpl(name, platform, context);
+            return createGBSAOBC(name, platform, *data.contexts[0], context);
         }
         // a context over several GPUs (DeviceIndex "0,1"): omm's force on the first, whose force buffer OpenMM sums the
         // others' into; omm's integrator takes one GPU (OpenMM's integrators take several)
@@ -970,7 +978,8 @@ extern "C" OPENMM_EXPORT void registerKernelFactories() {
         Platform& p = Platform::getPlatform(i);
         if (p.getName() == "CUDA") { p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory());
                                     p.registerKernelFactory(ApplyMonteCarloBarostatKernel::Name(), new OmmKernelFactory());   // (OmmBarostat.cuh)
-                                    p.registerKernelFactory(CalcCustomGBForceKernel::Name(), new OmmKernelFactory()); }   // (OmmGB.cuh)
+                                    p.registerKernelFactory(CalcCustomGBForceKernel::Name(), new OmmKernelFactory());   // (OmmGB.cuh)
+                                    p.registerKernelFactory(CalcGBSAOBCForceKernel::Name(), new OmmKernelFactory()); }
         if (p.getName() != "CUDA") p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmDelegateFactory());   // (Reference, CPU, OpenCL, HIP...: OpenMM's own kernel)
     }
     SerializationProxy::registerProxy(typeid(OmmNonbondedForce), new OmmNonbondedForceProxy());

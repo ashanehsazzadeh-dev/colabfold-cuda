@@ -10,6 +10,7 @@
 // omm's integrator takes it into its graphs. Positions as OpenMM's kernels read them (posq, float), forces into its
 // fixed-point buffer, OpenMM's atom order throughout (the parameters by atomIndex: a reorder needs nothing redone).
 #include "openmm/CustomGBForce.h"
+#include "openmm/GBSAOBCForce.h"
 #include "openmm/cuda/CudaKernelFactory.h"
 #include "openmm/cuda/CudaExpressionUtilities.h"
 #include "lepton/Parser.h"
@@ -330,5 +331,57 @@ extern "C" __global__ void gbPairForce(int n, int T, long long pairsT, const flo
 };
 
 KernelImpl* createCustomGB(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context) { return new OmmCalcCustomGBKernel(name, platform, cu, context); }
+
+// OmmCalcGBSAOBCKernel: OpenMM's GBSAOBCForce (OBC2 with the ACE surface term) as the CustomGBForce OpenMM's own
+// documentation gives for it (CustomGBForce.h: the Born integral with its engulfed-sphere correction C, the offset 0.009 nm,
+// alpha 1, beta 0.8, gamma 4.85), its dielectrics and surface energy as constants - so omm's kernels above take it. A
+// periodic cutoff or double precision: OpenMM's own GBSAOBC kernel.
+class OmmCalcGBSAOBCKernel : public CalcGBSAOBCForceKernel {
+public:
+    OmmCalcGBSAOBCKernel(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context)
+        : CalcGBSAOBCForceKernel(name, platform), cu(cu), context(context) {}
+    void initialize(const System& sys, const GBSAOBCForce& f) override {
+        const char* why = f.getNonbondedMethod() == GBSAOBCForce::CutoffPeriodic ? "a periodic cutoff" : cu.getUseDoublePrecision() ? "double precision" : nullptr;
+        if (why) {
+            fprintf(stderr, "OmmCustomGB: the System's GBSAOBCForce is OpenMM's own kernel's (%s)\n", why);
+            own.reset(dynamic_cast<CalcGBSAOBCForceKernel*>(CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context)));
+            if (!own) throw OpenMMException("OmmCustomGB: OpenMM's CUDA platform made no GBSAOBCForce kernel");
+            own->initialize(sys, f); return;
+        }
+        custom = asCustom(f);
+        gb = std::make_unique<OmmCalcCustomGBKernel>(CalcCustomGBForceKernel::Name(), getPlatform(), cu, context);
+        gb->initialize(sys, *custom);
+        ommSharedOf(cu).deviceForces.insert(&f);   // (the System's force: omm's integrator asks by it)
+    }
+    double execute(ContextImpl& c, bool includeForces, bool includeEnergy) override { return own ? own->execute(c, includeForces, includeEnergy) : gb->execute(c, includeForces, includeEnergy); }
+    void copyParametersToContext(ContextImpl& c, const GBSAOBCForce& f) override {
+        if (own) { own->copyParametersToContext(c, f); return; }
+        custom = asCustom(f); gb->copyParametersToContext(c, *custom);
+    }
+private:
+    CudaContext& cu; ContextImpl& context;
+    std::unique_ptr<CalcGBSAOBCForceKernel> own; std::unique_ptr<OmmCalcCustomGBKernel> gb; std::unique_ptr<CustomGBForce> custom;
+    static std::unique_ptr<CustomGBForce> asCustom(const GBSAOBCForce& f) {
+        auto c = std::make_unique<CustomGBForce>();
+        char b[512]; const double pre = 138.935456 * (1 / f.getSoluteDielectric() - 1 / f.getSolventDielectric());
+        c->addPerParticleParameter("q"); c->addPerParticleParameter("radius"); c->addPerParticleParameter("scale");
+        c->addComputedValue("I", "step(r+sr2-or1)*0.5*(1/L-1/U+0.25*(1/U^2-1/L^2)*(r-sr2*sr2/r)+0.5*log(L/U)/r+C);"
+                                 "U=r+sr2; C=2*(1/or1-1/L)*step(sr2-r-or1); L=max(or1, D); D=abs(r-sr2); sr2 = scale2*or2;"
+                                 "or1 = radius1-0.009; or2 = radius2-0.009", CustomGBForce::ParticlePairNoExclusions);
+        c->addComputedValue("B", "1/(1/or-tanh(1*psi-0.8*psi^2+4.85*psi^3)/radius); psi=I*or; or=radius-0.009", CustomGBForce::SingleParticle);
+        snprintf(b, sizeof b, "%.17g*(radius+0.14)^2*(radius/B)^6-0.5*%.17g*q^2/B", 4 * M_PI * f.getSurfaceAreaEnergy(), pre);
+        c->addEnergyTerm(b, CustomGBForce::SingleParticle);
+        // (with a cutoff OpenMM's kernel shifts each pair's term to zero there - -pre q1 q2 (1/f - 1/rc), the self term
+        // unshifted: measured, 8349.04 kJ/mol on DHFR's protein at 2 nm, pre/rc times the sum of q1 q2 inside it)
+        if (f.getNonbondedMethod() == GBSAOBCForce::NoCutoff) snprintf(b, sizeof b, "-%.17g*q1*q2/f; f=sqrt(r^2+B1*B2*exp(-r^2/(4*B1*B2)))", pre);
+        else snprintf(b, sizeof b, "-%.17g*q1*q2*(1/f-%.17g); f=sqrt(r^2+B1*B2*exp(-r^2/(4*B1*B2)))", pre, 1 / f.getCutoffDistance());
+        c->addEnergyTerm(b, CustomGBForce::ParticlePairNoExclusions);
+        c->setNonbondedMethod(f.getNonbondedMethod() == GBSAOBCForce::NoCutoff ? CustomGBForce::NoCutoff : CustomGBForce::CutoffNonPeriodic);
+        c->setCutoffDistance(f.getCutoffDistance());
+        for (int a = 0; a < f.getNumParticles(); a++) { double q, r, sc; f.getParticleParameters(a, q, r, sc); c->addParticle({q, r, sc}); }
+        return c;
+    }
+};
+KernelImpl* createGBSAOBC(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context) { return new OmmCalcGBSAOBCKernel(name, platform, cu, context); }
 
 }  // namespace OmmPlugin

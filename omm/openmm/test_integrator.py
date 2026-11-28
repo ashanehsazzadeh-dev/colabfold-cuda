@@ -112,7 +112,7 @@ if want('gb'):
     pdbg = app.PDBFile(os.path.join(sys.prefix, 'share/openmm/examples/benchmarks', '5dfr_minimized.pdb'))
     def gbsys(model, method, omm):
         kw = {'nonbondedCutoff': 2.0 * u.nanometer} if method != app.NoCutoff else {}
-        sg = app.ForceField('amber14-all.xml', model).createSystem(pdbg.topology, constraints=app.HBonds, nonbondedMethod=method, **kw)
+        sg = app.ForceField(*(model if isinstance(model, tuple) else ('amber14-all.xml', model))).createSystem(pdbg.topology, constraints=app.HBonds, nonbondedMethod=method, **kw)
         if omm:
             k = next(i for i, f in enumerate(sg.getForces()) if isinstance(f, mm.NonbondedForce)); sg.addForce(omm_openmm.NonbondedForce(sg.getForce(k))); sg.removeForce(k)
         return sg
@@ -124,11 +124,12 @@ if want('gb'):
     def ef(c):
         st = c.getState(getEnergy=True, getForces=True)
         return st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole), arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
-    for model, mname in (('implicit/gbn2.xml', 'gbn2'), ('implicit/obc2.xml', 'obc2')):
+    # (amber99_obc.xml: OpenMM's GBSAOBCForce, which omm's kernels take as the CustomGBForce OpenMM documents for it)
+    for model, mname in (('implicit/gbn2.xml', 'gbn2'), ('implicit/obc2.xml', 'obc2'), (('amber99sb.xml', 'amber99_obc.xml'), 'gbsaobc')):
         for method, tag in ((app.NoCutoff, ''), (app.CutoffNonPeriodic, ' cutoff')):
             (co, io), said = stderr_of(lambda: gbctx(gbsys(model, method, True), True)); cs, is_ = gbctx(gbsys(model, method, False), False)
             (eo, fo), (es, fs) = ef(co), ef(cs); frel = float(np.sqrt(((fo - fs) ** 2).sum() / (fs ** 2).sum()))
-            ours = 'in omm\'s own kernels' in said
+            ours = 'in omm\'s own kernels' in said and (mname != 'gbsaobc' or any(isinstance(f, mm.GBSAOBCForce) for f in co.getSystem().getForces()))
             io.step(1); io.step(99); is_.step(100)
             d = rms(arr(co.getState(getPositions=True).getPositions(asNumpy=True)), arr(cs.getState(getPositions=True).getPositions(asNumpy=True)))
             report(f'gb {mname}{tag}', ours and abs(eo - es) < 0.05 and frel < 2e-6 and d < 1e-3 and omm_openmm.native_loop(co) is not None,

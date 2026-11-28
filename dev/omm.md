@@ -2078,3 +2078,21 @@ over several GPUs - is OpenMM's own kernel from its CUDA factory (said so, with 
 - **Tests**: `gb gbn2`, `gb gbn2 cutoff`, `gb obc2`, `gb obc2 cutoff` (energy, forces, 100 steps in omm's graphs against
   OpenMM's own, and that omm's kernels took it), `gb parameters` (updateParametersInContext), `gb fallback` (exclusions
   on the pair term - the NonbondedForce's exceptions, OpenMM's rule - left to OpenMM's kernel, said so).
+
+## GBSAOBCForce (2026-11-28)
+
+OpenMM's built-in OBC (amber99_obc.xml and the like; implicit/*.xml give CustomGBForces) as the CustomGBForce
+OpenMM's own documentation gives for it (CustomGBForce.h: the Born integral with its engulfed-sphere correction, offset
+0.009 nm, alpha 1, beta 0.8, gamma 4.85, the ACE surface term), its dielectrics and surface energy as constants, through
+the kernels above (OmmGB.cuh's OmmCalcGBSAOBCKernel; updateParametersInContext builds it again).
+- **With a cutoff OpenMM's kernel shifts each pair's term to zero there**: -pre q1 q2 (1/f - 1/rc), the self term not -
+  the documented form left the energy 8349.04 kJ/mol off at 2 nm on DHFR's protein, the forces the same; that number is
+  pre/rc times the sum of q1 q2 inside the cutoff, to the hundredth. Now -0.002 kJ/mol.
+- **Only under omm's integrator.** OpenMM's GBSAOBC kernel is hand-written, and step for step faster than omm's generic
+  ones (Born sums 38 us, pair energy 32, the chain folded into its nonbonded kernel; omm's 27 + 31 + 48 - the derivative of
+  the Born integral through max, abs and step): under OpenMM's integrator omm's would cost (962 against 1062 ns/day), so
+  there the factory keeps OpenMM's. In omm's graphs: 1051 -> **1153** ns/day, with a 2 nm cutoff 936 -> **1108**.
+- **Tests**: `gb gbsaobc`, `gb gbsaobc cutoff` (energy within 0.003 kJ/mol, forces 6-7e-7, 100 steps 3e-7 nm).
+- Seen in passing, not GB's: omm's force alone under OpenMM's integrator on a non-periodic protein trails stock (990 /
+  1051 without a cutoff, 836 / 936 with one - and before any of this, 705 / 723 with GBn2): the all-pairs path stepped
+  outside graphs. Not taken up.
