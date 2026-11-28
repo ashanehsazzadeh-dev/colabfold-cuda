@@ -69,6 +69,14 @@ def fresh_from(pos, vel, box, steps):
     return arr(c.getState(getPositions=True).getPositions(asNumpy=True))
 
 def rms(x, y): return float(np.sqrt(np.mean(np.sum((x - y) ** 2, axis=1))))
+import tempfile
+def stderr_of(fn):   # (what the plugin writes to the process's stderr while fn runs: its own fd 2, not Python's sys.stderr)
+    sys.stderr.flush(); saved = os.dup(2)
+    with tempfile.TemporaryFile() as t:
+        os.dup2(t.fileno(), 2)
+        try: r = fn()
+        finally: os.dup2(saved, 2); os.close(saved)
+        t.seek(0); return r, t.read().decode(errors='replace')
 
 if want('control'):
     # the same run twice: the floor every deterministic comparison is read against
@@ -95,6 +103,56 @@ if want('vacuum'):
     for nm, method in (('vacuum', app.NoCutoff), ('vacuum cutoff', app.CutoffNonPeriodic)):
         xs, x1, x50 = vac(method, 'stock'), vac(method, 1), vac(method, 50)
         report(nm, rms(x50, x1) < 3 * max(CTRL, 1e-5) and rms(x50, xs) < 1e-3, f'a protein in vacuum with its CMMotionRemover, 100 steps in graphs against a step at a time: {rms(x50, x1):.2e} nm, against OpenMM\'s own {rms(x50, xs):.2e} (a step at a time {rms(x1, xs):.2e})')
+
+if want('gb'):
+    # implicit solvent (OpenMM's app: amber14 with a GB model, a CustomGBForce): with omm's force in the System the
+    # CustomGBForce is omm's kernels' (OmmGB.cuh), without it OpenMM's own - the same protein both ways. The energy, the
+    # forces, a parameter changed in the context, 100 steps without friction in omm's graphs against OpenMM's own; and a
+    # shape omm's kernels do not take (exclusions on a pair term) left to OpenMM's, said so
+    pdbg = app.PDBFile(os.path.join(sys.prefix, 'share/openmm/examples/benchmarks', '5dfr_minimized.pdb'))
+    def gbsys(model, method, omm):
+        kw = {'nonbondedCutoff': 2.0 * u.nanometer} if method != app.NoCutoff else {}
+        sg = app.ForceField('amber14-all.xml', model).createSystem(pdbg.topology, constraints=app.HBonds, nonbondedMethod=method, **kw)
+        if omm:
+            k = next(i for i, f in enumerate(sg.getForces()) if isinstance(f, mm.NonbondedForce)); sg.addForce(omm_openmm.NonbondedForce(sg.getForce(k))); sg.removeForce(k)
+        return sg
+    def gbctx(sg, omm, steps=0):
+        integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, tune_list=False) if omm else mm.LangevinMiddleIntegrator(300, 0, 0.002)
+        c = mm.Context(sg, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(pdbg.positions)
+        c.setVelocities(np.random.default_rng(5).normal(size=(sg.getNumParticles(), 3)) * 0.3)
+        return c, integ
+    def ef(c):
+        st = c.getState(getEnergy=True, getForces=True)
+        return st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole), arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
+    for model, mname in (('implicit/gbn2.xml', 'gbn2'), ('implicit/obc2.xml', 'obc2')):
+        for method, tag in ((app.NoCutoff, ''), (app.CutoffNonPeriodic, ' cutoff')):
+            (co, io), said = stderr_of(lambda: gbctx(gbsys(model, method, True), True)); cs, is_ = gbctx(gbsys(model, method, False), False)
+            (eo, fo), (es, fs) = ef(co), ef(cs); frel = float(np.sqrt(((fo - fs) ** 2).sum() / (fs ** 2).sum()))
+            ours = 'in omm\'s own kernels' in said
+            io.step(1); io.step(99); is_.step(100)
+            d = rms(arr(co.getState(getPositions=True).getPositions(asNumpy=True)), arr(cs.getState(getPositions=True).getPositions(asNumpy=True)))
+            report(f'gb {mname}{tag}', ours and abs(eo - es) < 0.05 and frel < 2e-6 and d < 1e-3 and omm_openmm.native_loop(co) is not None,
+                   f'a CustomGBForce ({mname}) in omm\'s kernels against OpenMM\'s own: energy {eo - es:+.4f} kJ/mol of {es:.1f}, forces {frel:.2e} rel, 100 steps {d:.2e} nm' + ('' if ours else ' - not omm\'s kernels'))
+    # a parameter changed in the context (each atom's charge scaled): updateParametersInContext, both ways
+    so, ss = gbsys('implicit/obc2.xml', app.NoCutoff, True), gbsys('implicit/obc2.xml', app.NoCutoff, False)
+    co, _ = gbctx(so, True); cs, _ = gbctx(ss, False)
+    for sg, c in ((so, co), (ss, cs)):
+        g = next(f for f in sg.getForces() if isinstance(f, mm.CustomGBForce))
+        for i in range(g.getNumParticles()): p = list(g.getParticleParameters(i)); p[0] *= 0.8; g.setParticleParameters(i, p)
+        g.updateParametersInContext(c)
+    (eo, fo), (es, fs) = ef(co), ef(cs)
+    report('gb parameters', abs(eo - es) < 0.05 and float(np.sqrt(((fo - fs) ** 2).sum() / (fs ** 2).sum())) < 2e-6, f'charges scaled in the context: energy {eo - es:+.4f} kJ/mol of {es:.1f}')
+    # a shape omm's kernels leave to OpenMM's: exclusions on a pair term
+    so, ss = gbsys('implicit/obc2.xml', app.NoCutoff, True), gbsys('implicit/obc2.xml', app.NoCutoff, False)
+    nbx = next(f for f in ss.getForces() if isinstance(f, mm.NonbondedForce))
+    pairsx = [tuple(nbx.getExceptionParameters(k)[:2]) for k in range(nbx.getNumExceptions())]   # (OpenMM's rule: a CustomGBForce's exclusions are its NonbondedForce's exceptions)
+    for sg in (so, ss):
+        g = next(f for f in sg.getForces() if isinstance(f, mm.CustomGBForce))
+        for p1, p2 in pairsx: g.addExclusion(p1, p2)
+        ex, t = g.getEnergyTermParameters(2); g.setEnergyTermParameters(2, ex, mm.CustomGBForce.ParticlePair)
+    (co, _), said = stderr_of(lambda: gbctx(so, True)); cs, _ = gbctx(ss, False)
+    (eo, fo), (es, fs) = ef(co), ef(cs)
+    report('gb fallback', 'OpenMM\'s own kernel\'s (exclusions)' in said and abs(eo - es) < 0.05, f'exclusions on a pair term: OpenMM\'s own kernel, said so; energy {eo - es:+.4f} kJ/mol')
 
 if want('native'):
     # omm-md's loop in the graphs (native_loop, the default: every case here with this System runs it) against the step
@@ -695,14 +753,6 @@ if want('pair'):
         if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
             for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    import tempfile
-    def stderr_of(fn):   # (what the plugin writes to the process's stderr while fn runs: its own fd 2, not Python's sys.stderr)
-        sys.stderr.flush(); saved = os.dup(2)
-        with tempfile.TemporaryFile() as t:
-            os.dup2(t.fileno(), 2)
-            try: r = fn()
-            finally: os.dup2(saved, 2); os.close(saved)
-            t.seek(0); return r, t.read().decode(errors='replace')
     # which engine path each kind must take, from the system: the table where its classes (the force's parameters with the
     # atom's own sigma and epsilon) are at most 200 (pairLJTable); the expression in the engine's pair kernel
     # (ommPairFused) where it is not a table, not sparse (some group's smaller set a twentieth of the atoms or more) and not direct

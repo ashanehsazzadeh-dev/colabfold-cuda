@@ -2720,7 +2720,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         // (a CustomCentroidBondForce: a kernel of omm-md's loop's; OpenMM's own is not known to run in a graph - outside the loop the steps are taken one at a time)
         else if (dynamic_cast<const CustomCentroidBondForce*>(&f) || dynamic_cast<const RMSDForce*>(&f) || cvNative(f)) { needLoop = true; continue; }
         // (a CustomNonbondedForce the loop takes: OpenMM's own keeps a list of its utilities' - the host between steps)
-        else if (pairNative(f, system)) { needLoop = true; pairForces = true; continue; }   // (a CustomCVForce of the loop's kinds: OpenMM evaluates its expression on the host)
+        else if (pairNative(f, system)) { needLoop = true; pairForces = true; continue; }
+        else if (dynamic_cast<const CustomGBForce*>(&f) && shared->deviceForces.count(&f)) continue;   // (a CustomGBForce in omm's own kernels: OmmGB.cuh - on the device alone)   // (a CustomCVForce of the loop's kinds: OpenMM evaluates its expression on the host)
         else if (!dynamic_cast<const OmmNonbondedForce*>(&f) && f.usesPeriodicBoundaryConditions()) boxInGraphs = false;
         if (dynamic_cast<const HarmonicBondForce*>(&f) || dynamic_cast<const HarmonicAngleForce*>(&f) || dynamic_cast<const PeriodicTorsionForce*>(&f) ||
             dynamic_cast<const RBTorsionForce*>(&f) || dynamic_cast<const CMAPTorsionForce*>(&f) || dynamic_cast<const CustomBondForce*>(&f) ||

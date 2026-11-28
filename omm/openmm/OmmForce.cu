@@ -23,6 +23,7 @@
 #include "openmm/internal/NonbondedForceImpl.h"
 #include "openmm/cuda/CudaContext.h"
 #include "openmm/cuda/CudaPlatform.h"
+#include "openmm/cuda/CudaKernelFactory.h"
 #include "openmm/serialization/SerializationProxy.h"
 #include "openmm/serialization/SerializationNode.h"
 #include <cmath>
@@ -183,7 +184,9 @@ struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int g
                    // recorded on OpenMM's stream after its step kernels). An omm force's kernels wait for that alone - not for
                    // what OpenMM queues at a step's start (the momentum's removal, its buffers cleared: ~5 us of DHFR's 100),
                    // which only the forces' way out needs (evaluate's waitOut)
-                   cudaEvent_t evPrev = nullptr; bool prevSet = false; };
+                   cudaEvent_t evPrev = nullptr; bool prevSet = false;
+                   std::set<const void*> deviceForces;   // (OpenMM forces whose kernels here are omm's, all on the device - a CustomGBForce: OmmGB.cuh - which omm's integrator may take into its graphs)
+                   };
 static std::mutex ommSharedMu;
 static std::map<const void*, std::unique_ptr<OmmShared>> ommShared;
 static OmmShared& ommSharedOf(const CudaContext& cu) {
@@ -856,6 +859,7 @@ void OmmNonbondedForce::updateParametersInContext(Context& context) { static_cas
 // ---- the factory and the proxy
 KernelImpl* createIntegrator(std::string name, const Platform& platform, CudaContext& cu);   // (OmmIntegrator.cuh)
 KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu);     // (OmmBarostat.cuh)
+KernelImpl* createCustomGB(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context);   // (OmmGB.cuh)
 class OmmKernelFactory : public KernelFactory {
 public:
     KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
@@ -864,6 +868,11 @@ public:
             bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
             if (!omm || data.contexts.size() != 1) return new CommonApplyMonteCarloBarostatKernel(name, platform, *data.contexts[0]);
             return createBarostat(name, platform, *data.contexts[0]);
+        }
+        if (name == CalcCustomGBForceKernel::Name()) {   // (omm's, for a System with omm's force on one GPU; OpenMM's own otherwise)
+            bool omm = false; for (int i = 0; i < context.getSystem().getNumForces(); i++) omm |= dynamic_cast<const OmmNonbondedForce*>(&context.getSystem().getForce(i)) != nullptr;
+            if (!omm || data.contexts.size() != 1) return CudaKernelFactory().createKernelImpl(name, platform, context);
+            return createCustomGB(name, platform, *data.contexts[0], context);
         }
         // a context over several GPUs (DeviceIndex "0,1"): omm's force on the first, whose force buffer OpenMM sums the
         // others' into; omm's integrator takes one GPU (OpenMM's integrators take several)
@@ -908,6 +917,7 @@ public:
 }  // namespace OmmPlugin
 
 #include "OmmBarostat.cuh"
+#include "OmmGB.cuh"
 #include "OmmIntegrator.cuh"
 namespace OmmPlugin { KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu) { return new OmmApplyMonteCarloBarostatKernel(name, platform, cu); } }
 
@@ -959,7 +969,8 @@ extern "C" OPENMM_EXPORT void registerKernelFactories() {
     for (int i = 0; i < Platform::getNumPlatforms(); i++) {
         Platform& p = Platform::getPlatform(i);
         if (p.getName() == "CUDA") { p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmKernelFactory()); p.registerKernelFactory("IntegrateOmmLangevinMiddle", new OmmKernelFactory());
-                                    p.registerKernelFactory(ApplyMonteCarloBarostatKernel::Name(), new OmmKernelFactory()); }   // (OmmBarostat.cuh)
+                                    p.registerKernelFactory(ApplyMonteCarloBarostatKernel::Name(), new OmmKernelFactory());   // (OmmBarostat.cuh)
+                                    p.registerKernelFactory(CalcCustomGBForceKernel::Name(), new OmmKernelFactory()); }   // (OmmGB.cuh)
         if (p.getName() != "CUDA") p.registerKernelFactory(OmmNonbondedKernel::Name(), new OmmDelegateFactory());   // (Reference, CPU, OpenCL, HIP...: OpenMM's own kernel)
     }
     SerializationProxy::registerProxy(typeid(OmmNonbondedForce), new OmmNonbondedForceProxy());

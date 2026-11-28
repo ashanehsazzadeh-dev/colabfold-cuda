@@ -2050,3 +2050,31 @@ the step's start (the remover's) moved the clear late enough to wipe forces alre
 - **Test**: `vacuum` and `vacuum cutoff` in test_integrator.py - the protein with its remover, 100 steps in 50-step
   graphs against a step at a time (1.1e-12 nm) and OpenMM's own; with the wait taken out they read 6.6e-2 and 6.18 nm.
   Nothing ran a non-periodic System in graphs before.
+
+## CustomGBForce in omm's own kernels (2026-11-28)
+
+Implicit solvent (OpenMM's app: amber14 with implicit/gbn2.xml, gbn.xml, obc1/2.xml, hct.xml) is a CustomGBForce of one
+shape: a computed value over pairs (I, exclusions not applied), a value of each atom alone (the Born radius B), two energy
+terms of each atom and one of pairs. OpenMM's kernel was ~180 us of DHFR's protein's (2,489 atoms) 240 us step, and took
+omm's integrator off its graphs ("needs the host between steps"). OmmGB.cuh: OpenMM's CUDA kernel for a CustomGBForce
+is now omm's where the System has omm's force on one GPU (the barostat's rule), and the shape is this one - the first
+computed value over pairs, the rest of single atoms, no exclusions on a pair term, no periodic cutoff, no atom position in
+an expression, no energy derivatives, single or mixed precision. Anything else - and any System without omm's force or
+over several GPUs - is OpenMM's own kernel from its CUDA factory (said so, with the reason).
+- **Five passes** in OpenMM's order: the pair value (a warp a pair of 32-atom tiles, every pair once, both atoms' shares),
+  the atoms' values and their energy terms, the pair energy terms (forces, and their derivatives by both atoms' values),
+  the chain through the atoms' values to the pair value's, the pair value's forces. NVRTC from the expressions (OpenMM's
+  expression utilities, its tabulated functions), on OpenMM's stream, forces into its fixed-point buffer, OpenMM's atom
+  order throughout (parameters by atomIndex); the energy read back only when asked. omm's integrator takes the force into
+  its graphs (OmmShared::deviceForces).
+- **Accuracy**: energy within 0.006 kJ/mol of OpenMM's (-20066 kJ/mol), forces 4-5e-7 relative, 100 steps at friction 0
+  3e-7 nm apart - GBn2 and OBC2, every pair and a 2 nm cutoff; a parameter changed in the context the same.
+- **Steps**, DHFR's protein, ns/day (stock / omm's force under OpenMM's integrator / omm's force and integrator):
+  OBC2 888 / 992 / 1196, with a 2 nm cutoff 813 / 945 / 1150; GBn2 724 / 820 / 957, cutoff 702 / 793 / 929.
+- **What is left is arithmetic**: the passes are 40 (value), 30 (pair energy), 60 us (the value's derivative by r, both
+  directions: GBn2's Born integral - a log, reciprocals, two table lookups - twice a pair), no spills (40-56 registers).
+  Tile I's atoms read from shared memory instead of passed around the warp: no change. Storing each pair's derivative in
+  the value pass (25 MB here, N^2) would trade the 60 us for its writes and reads and a heavier value pass: not built.
+- **Tests**: `gb gbn2`, `gb gbn2 cutoff`, `gb obc2`, `gb obc2 cutoff` (energy, forces, 100 steps in omm's graphs against
+  OpenMM's own, and that omm's kernels took it), `gb parameters` (updateParametersInContext), `gb fallback` (exclusions
+  on the pair term - the NonbondedForce's exceptions, OpenMM's rule - left to OpenMM's kernel, said so).
