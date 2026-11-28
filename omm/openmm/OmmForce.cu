@@ -578,6 +578,11 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         // periodicity does not have: then the order, checked on the host once outside a capture, holds in every graph
         // after - OpenMM's integrator captures its steps too. With such a cutoff, checked at each reorder and never
         // captured: a graph replayed across a reorder would read the old order)
+        // (its kernels add into OpenMM's buffer as they go - no way out of their own for waitOut to hold: inside a capture
+        // they wait for the buffer's clearing on OpenMM's stream. Started from the step before's end alone they raced it,
+        // and a clear landing after them wiped forces already added: a vacuum protein with a CMMotionRemover, whose
+        // kernels at the step's start moved the clear later, blew up within 200 steps)
+        if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
         cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
         const bool canReorder = cu.getNonbondedUtilities().getUseCutoff();
         if (!multiDevice && !cu.getUseDoublePrecision() && n <= DIRECT_ORDER_MAX) {

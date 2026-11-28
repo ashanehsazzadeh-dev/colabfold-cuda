@@ -2033,3 +2033,20 @@ takes every later slot by the nearest image, both terms (the engine's own kernel
   force's parameters with each atom's own sigma and epsilon, are at most 200; fused where not a table, sparse or direct).
   On ApoA1 the fold cases are past 200 classes (CHARMM's types times the case's twelve) and fuse instead, and the groups
   case is sparse. All suites pass (integrator 114, parity, plugin; the pair cases on the triclinic boxes and ApoA1).
+
+## A race in the all-pairs path inside the graphs (2026-11-28)
+
+Found while sizing implicit solvent: OpenMM's DHFR protein in vacuum (2,489 atoms, NoCutoff) under omm's force and
+integrator blew up - NaN energy, velocities ~1e8 nm/ps - within 400 steps, and its step kernel read 249 us (the
+constraints iterating on garbage). Only with the System's CMMotionRemover, only inside graphs (graph_steps=1 matched
+OpenMM's own to 2.4e-4 nm/ps at friction 0), and at any of its frequencies - 1000 too, with no removal due: an empty
+kernel in place of the momentum's two did the same. The cause was ordering, not arithmetic: inside a capture omm's
+force runs on its own stream, from a graph's second step waiting only for the step before's end (evPrev), its forces'
+way into OpenMM's buffer waiting for that buffer's clearing (waitOut). The all-pairs path has no way out of its own - its
+pair and exception kernels add into OpenMM's buffer as they go - and never waited: it raced the clear, and a kernel at
+the step's start (the remover's) moved the clear late enough to wipe forces already added.
+- **Fixed**: the all-pairs kernels wait for waitOut too. The protein runs at 4276 ns/day (NoCutoff; 3872 with a
+  2 nm cutoff) where it was 610, and matches OpenMM's own to 3.1e-7 nm after 100 steps.
+- **Test**: `vacuum` and `vacuum cutoff` in test_integrator.py - the protein with its remover, 100 steps in 50-step
+  graphs against a step at a time (1.1e-12 nm) and OpenMM's own; with the wait taken out they read 6.6e-2 and 6.18 nm.
+  Nothing ran a non-periodic System in graphs before.

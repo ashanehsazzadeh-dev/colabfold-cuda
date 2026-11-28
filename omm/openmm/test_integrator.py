@@ -9,7 +9,7 @@ against the same distance for two runs that are the same by construction (the co
 """
 import argparse, os, sys
 import numpy as np
-import openmm as mm, openmm.unit as u
+import openmm as mm, openmm.app as app, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here); sys.path.insert(0, os.path.join(here, '..', 'tools'))
 import omm_openmm, systems
 ap = argparse.ArgumentParser(); ap.add_argument('--system', default='dhfr'); ap.add_argument('--only', default='')
@@ -76,6 +76,25 @@ if want('control'):
     CTRL = max(rms(x1, x2), 1e-7)
     report('control', True, f'two identical 100-step runs differ by {CTRL:.2e} nm rms')
 else: CTRL = 1e-5
+
+if want('vacuum'):
+    # a protein in vacuum (OpenMM's own DHFR benchmark structure, amber14, its CMMotionRemover kept): every pair (NoCutoff)
+    # and a cutoff without images (CutoffNonPeriodic), 100 steps without friction - in 50-step graphs, a step at a time, and
+    # OpenMM's own. The all-pairs kernels add into OpenMM's force buffer as they go: inside a graph they once raced its
+    # clearing, and with the remover's kernels at each step's start the clear lost forces - the protein blew up
+    pdbv = app.PDBFile(os.path.join(sys.prefix, 'share/openmm/examples/benchmarks', '5dfr_minimized.pdb'))
+    def vac(method, arm):
+        sv = app.ForceField('amber14-all.xml').createSystem(pdbv.topology, constraints=app.HBonds, nonbondedMethod=method, **({'nonbondedCutoff': 1.5 * u.nanometer} if method != app.NoCutoff else {}))
+        if arm != 'stock':
+            k = next(i for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce)); sv.addForce(omm_openmm.NonbondedForce(sv.getForce(k))); sv.removeForce(k)
+        integ = mm.LangevinMiddleIntegrator(300, 0, 0.002) if arm == 'stock' else omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, graph_steps=arm, tune_list=False)
+        c = mm.Context(sv, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(pdbv.positions)
+        c.setVelocities(np.random.default_rng(5).normal(size=(sv.getNumParticles(), 3)) * 0.3)
+        integ.step(1); integ.step(99)
+        return arr(c.getState(getPositions=True).getPositions(asNumpy=True))
+    for nm, method in (('vacuum', app.NoCutoff), ('vacuum cutoff', app.CutoffNonPeriodic)):
+        xs, x1, x50 = vac(method, 'stock'), vac(method, 1), vac(method, 50)
+        report(nm, rms(x50, x1) < 3 * max(CTRL, 1e-5) and rms(x50, xs) < 1e-3, f'a protein in vacuum with its CMMotionRemover, 100 steps in graphs against a step at a time: {rms(x50, x1):.2e} nm, against OpenMM\'s own {rms(x50, xs):.2e} (a step at a time {rms(x1, xs):.2e})')
 
 if want('native'):
     # omm-md's loop in the graphs (native_loop, the default: every case here with this System runs it) against the step
