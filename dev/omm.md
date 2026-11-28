@@ -2096,3 +2096,19 @@ the kernels above (OmmGB.cuh's OmmCalcGBSAOBCKernel; updateParametersInContext b
 - Seen in passing, not GB's: omm's force alone under OpenMM's integrator on a non-periodic protein trails stock (990 /
   1051 without a cutoff, 836 / 936 with one - and before any of this, 705 / 723 with GBn2): the all-pairs path stepped
   outside graphs. Not taken up.
+
+## omm's force under OpenMM's integrator, a non-periodic protein (2026-11-28): measured, nothing taken
+
+OpenMM's DHFR protein in vacuum (2,489 atoms), OpenMM's LangevinMiddleIntegrator, us a step: stock 65.3 / omm's force
+66.7 with every pair, 66.6 / 74.1 with a 2 nm cutoff. Under omm's integrator the cutoff case is 44.5 (3879 ns/day, 1.5x
+stock) - the answer for such a System is omm's integrator. One step side by side (cutoff): omm's all-pairs kernel 25.9
+us against OpenMM's nonbonded 24.2, its exceptions (12.5 us) beside it on OpenMM's stream, OpenMM's bonded kernel after
+omm's join where stock runs it first - the same work in another order.
+- **The exceptions' atomics skipped for a zero** (7,084 of the protein's 13,640 are exclusions: no mesh, so no term) and
+  the all-pairs path leaving out the constrained pairs as the list path does: 66.7 / 74.1 -> 67 / 74. Not taken.
+- **omm's graph on a stream of its own, joined at the evaluation's end** (OpenMM's ForcePostComputation), so OpenMM's
+  bonded kernel runs beside the pairs: 70.5 / 76 - slower. Not taken.
+- **The list in an internal box instead of every pair** (CNP_ALLPAIRS_MAX 0): 172 us under OpenMM's integrator, 146 under
+  omm's. The threshold stands; the cutoff kernel already skips tile pairs whose boxes are past the cutoff.
+- The forces against stock's after 200 steps read 1.8e-4 relative with positions 4e-7 nm apart - at HEAD before these
+  arms too, so not theirs.
