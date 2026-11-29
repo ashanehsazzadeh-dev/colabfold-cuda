@@ -922,3 +922,14 @@ MMA, the LayerNorm folded into the weights, and the gating linear left to its ou
 wave (75 against 70 at 224).
 Nor the triangle's output kernel in its resident form on the wide path (`triOutPK` at 8 warps for `triangleOutK`: one
 70 KB-weight-and-tile block an SM against four): 256 residues 255.4 -> 257.9 ms.
+
+**More on the triangle input kernel's blocks, nothing taken** (2026-11-29, A100).
+- Fewer blocks an SM past the first step (`triIn256K` asked for more shared memory): three an SM 98.6 / 102.3 us at
+  240 / 256 residues (four: 97 / 102.6), two 128.7 / 134.9. The step is throughput, not a lone block's latency.
+- A small pair (68 residues, `triInK` 20.2 us a call against Pallas's 16.1): the weight's 20 steps split over column
+  groups, each block holding its group whole, so a block has 4-10 serial steps where it had 20. In one wave of blocks:
+  5 groups of 8-warp blocks 19.2 us (the fold 55.9 -> 55.6 ms, inside the spread), 4 groups 20.6, 2 groups 21.4,
+  4 groups at two row tiles a warp 23.3; wherever the blocks outnumber the seats (96 residues, or 4-warp blocks at 68)
+  27.7-51 us. The weight steps are not what a small block waits for.
+- `triInK` at 2 warps (162 blocks at 68 residues) 22.3 us, the fold 55.9 -> 56.8 ms; `MIN_BLOCKS` 108 (the attention's
+  projections at 2 warps) 55.9 -> 58.6.
