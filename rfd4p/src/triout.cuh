@@ -75,7 +75,10 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
         const float* __restrict__ pairMask, half* __restrict__ z,
         TN* __restrict__ nextNorm, const float* __restrict__ nextW,
         const float* __restrict__ nextB, float2* __restrict__ statsOut,
-        size_t rows, size_t ps) {
+        size_t rows, size_t ps, unsigned gn, unsigned gnp) {
+  // gn, gnp (a padded grid, gnp != 0): the kernel's `rows` are the places of a gnp x gnp grid, as triInK writes prod's
+  // planes and the gate; place (i < gn, j < gn) is pair i * gn + j of z, pairMask, nextNorm and statsOut, the others
+  // are skipped
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   if constexpr (std::is_same_v<TN, F8>) { return; }
 #endif
@@ -89,6 +92,12 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
   float* nsc = stat + 2 * R;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const size_t row0 = (size_t)blockIdx.x * R;
+  const GridRow0 g0 = gnp ? gridRow0(row0, gnp) : GridRow0{0, 0};
+  auto pairOf = [&](size_t q, size_t& r) -> bool {
+    if (q >= rows) return false;
+    if (!gnp) { r = q; return true; }
+    return gridPair(g0, (unsigned)(q - row0), gn, gnp, r);
+  };
 
   for (int c = (int)threadIdx.x; c < cH; c += NTH) {
     nsc[c] = cnScale ? cnScale[c] : 1.f;
@@ -185,15 +194,15 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
   static_assert((R * (NC / 4)) % NTH == 0, "whole epilogue items a thread");
   float* Os = (float*)(smem + NSTAGES * STAGE) + warp * 16 * LDO;
   const int q0_ = (lane % (NC / 4)) * 4;
-  size_t row_[PER];
+  size_t row_[PER], place_[PER];
   bool valid_[PER], live_[PER];
   #pragma unroll
   for (int i = 0; i < PER; ++i) {
     const int rl = i * LPR + lane / (NC / 4);
     const size_t row = row0 + warp * 16 + rl;
-    row_[i] = row;
-    valid_[i] = row < rows;
-    live_[i] = valid_[i] && (!pairMask || pairMask[row] != 0.f);
+    place_[i] = row; row_[i] = 0;
+    valid_[i] = pairOf(row, row_[i]);
+    live_[i] = valid_[i] && (!pairMask || pairMask[row_[i]] != 0.f);
   }
   float rowSum[!OUT_NORM ? PER : 1] = {};
   float rowSq[!OUT_NORM ? PER : 1] = {};
@@ -210,7 +219,7 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
     for (int i = 0; i < PER; ++i) {
       if (live_[i]) {
         zv[i] = *reinterpret_cast<const uint2*>(z + row_[i] * cZ + c);
-        gv[i] = *reinterpret_cast<const uint2*>(gate + row_[i] * cZ + c);
+        gv[i] = *reinterpret_cast<const uint2*>(gate + place_[i] * cZ + c);
       } else if (valid_[i] && !OUT_NORM) {
         zv[i] = *reinterpret_cast<const uint2*>(z + row_[i] * cZ + c);
       }
@@ -317,8 +326,8 @@ triOutK(const half* __restrict__ prod, const float* __restrict__ cnScale,
     }
     for (int m = 0; m < 16; ++m) {
       const int rl = warp * 16 + m;
-      const size_t row = row0 + rl;
-      if (row >= rows) break;
+      size_t row;
+      if (!pairOf(row0 + rl, row)) continue;
       float4 v[Q];
       float sum = 0.f;
       #pragma unroll
@@ -358,7 +367,7 @@ template <int cH, int cZ, int WARPS, int NC, class TN, bool OUT_NORM>
 inline bool launchTriOut(const half* xT, const float* lnOutW, const float* lnOutB,
                          const std::string& wzName, const float* zBias, const half* gate,
                          const float* pairMask, half* z, TN* nextNorm, const float* nextW,
-                         const float* nextB, float2* nextStats, size_t rows, size_t ps) {
+                         const float* nextB, float2* nextStats, size_t rows, size_t ps, unsigned gn, unsigned gnp) {
   constexpr size_t smem = triOutSmem<cH, cZ, WARPS, NC, false>();
   if (!fitsSmem(smem)) return false;
   const half* wout = triOutWout(wzName, cZ, cH, NC);
@@ -370,8 +379,18 @@ inline bool launchTriOut(const half* xT, const float* lnOutW, const float* lnOut
   constexpr int R = 16 * WARPS;
   const unsigned grid = (unsigned)((rows + R - 1) / R);
   triOutK<cH, cZ, WARPS, NC, TN, OUT_NORM><<<grid, WARPS * 32, smem, STREAM>>>(
-      xT, lnOutW, lnOutB, wout, zBias, gate, pairMask, z, nextNorm, nextW, nextB, nextStats, rows, ps);
+      xT, lnOutW, lnOutB, wout, zBias, gate, pairMask, z, nextNorm, nextW, nextB, nextStats, rows, ps, gn, gnp);
   return true;
+}
+
+// Whether triOut runs for these widths and outputs on this card (its own refusals, asked before the input kernel
+// lays the planes out on a padded grid only this kernel reads).
+template <class TZ, class TN>
+inline bool triOutAvailable(bool nextNorm, bool nextStats, int cZ, int cH) {
+  if (!std::is_same_v<TZ, half> || ccOf() < 80 || cH != 256 || cZ != 384) return false;
+  if (!nextNorm && !nextStats) return false;
+  if (nextNorm && std::is_same_v<TN, F8> && ccOf() < 89) return false;
+  return fitsSmem(triOutSmem<256, 384, 4, 32, false>());
 }
 
 template <class TZ, class TN>
@@ -379,7 +398,7 @@ inline bool triOut(const half* xT, const float* lnOutW, const float* lnOutB,
                    const std::string& wzName, const float* zBias, const half* gate,
                    const float* pairMask, TZ* z, TN* nextNorm, const float* nextW,
                    const float* nextB, float2* nextStats, size_t rows, size_t ps,
-                   int cZ, int cH) {
+                   int cZ, int cH, unsigned gn = 0, unsigned gnp = 0) {
   if constexpr (!std::is_same_v<TZ, half>) {
     return false;
   } else {
@@ -388,13 +407,13 @@ inline bool triOut(const half* xT, const float* lnOutW, const float* lnOutB,
     if (nextNorm == nullptr) {
       if (!nextStats) return false;
       return launchTriOut<256, 384, 4, 32, half, false>(
-          xT, lnOutW, lnOutB, wzName, zBias, gate, pairMask, z, (half*)nullptr, nullptr, nullptr, nextStats, rows, ps);
+          xT, lnOutW, lnOutB, wzName, zBias, gate, pairMask, z, (half*)nullptr, nullptr, nullptr, nextStats, rows, ps, gn, gnp);
     }
     if constexpr (std::is_same_v<TN, F8>) {
       if (ccOf() < 89) return false;
     }
     return launchTriOut<256, 384, 4, 32, TN, true>(
-        xT, lnOutW, lnOutB, wzName, zBias, gate, pairMask, z, nextNorm, nextW, nextB, nextStats, rows, ps);
+        xT, lnOutW, lnOutB, wzName, zBias, gate, pairMask, z, nextNorm, nextW, nextB, nextStats, rows, ps, gn, gnp);
   }
 }
 

@@ -25,6 +25,10 @@
 #include "triout.cuh"
 
 namespace rfd4p {
+// (the triangle's padded grid: odd token counts from this many)
+#ifndef RFD4P_GRID_FROM
+#define RFD4P_GRID_FROM 127
+#endif
 
 struct Dims {
   int n = 0, D = 0, P = 0, C = 0, PC = 0, TRI = 0, H = 0, nlayers = 0, everyN = 2;
@@ -355,8 +359,25 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // the contraction follow the stride, and what lands in the pad rows is never read. (cuBLASLt's FP8 GEMMs refuse
   // such a row count outright - "no algorithm" - which is how this was found: dev/rfd4p-fp8-handoff.md.) An odd token count
   // still pays ~4% in the contraction, whose n x n planes have an odd leading dimension.
-  size_t ps = rows;
-  if constexpr (FOLD) { if (cZ == 384 || cZ == 256) ps = (rows + 15) / 16 * 16; }
+  // 🔴 AND AN ODD TOKEN COUNT LAYS ITS PLANES OUT ON A PADDED GRID (from RFD4P_GRID_FROM tokens, where both fused
+  // kernels run): np = n + 1, a plane an np x np matrix with pair (i, j) at i * np + j and zeros in the padding, so the
+  // contraction is np x np x np - the padding adds nothing to a sum. For an odd count cuBLAS hands the contraction a
+  // Volta `align1` kernel: 370 us a call at 257 tokens where 258's is 230, and an aligned leading dimension alone does
+  // not change its pick. The kernels walk the grid's np * np places and read or write pair i * n + j where both are
+  // under n (triInK, triOutK); `prow` is that count and `ps` its stride. The input kernel pays 10% for the mapping
+  // (measured with a grid of no padding at all: 250 registers a thread leave it no room), which under 127 tokens
+  // is what the `align1` contraction costs. A100, 60 steps: 151 tokens 1.66 -> 1.59 s, 191 2.19 -> 2.08, 257 3.96 -> 3.76,
+  // 301 5.08 -> 4.80, 383 7.51 -> 6.76, 511 12.55 -> 11.49; 241..251 level.
+  size_t ps = rows, prow = rows;
+  unsigned gn = 0, gnp = 0;
+  if constexpr (FOLD) {
+    if (cZ == 384 || cZ == 256) {
+      if (n % 2 != 0 && n >= RFD4P_GRID_FROM && triInAvailable(cZ, cH) && triOutAvailable<TZ, TN>(nextNorm != nullptr, nextStats != nullptr, cZ, cH)) {
+        gn = (unsigned)n; gnp = (unsigned)(n + 1); prow = (size_t)gnp * gnp;
+      }
+      ps = gnp ? (prow + 63) / 64 * 64 : (rows + 15) / 16 * 16;
+    }
+  }
   TP* planes = scratch<TP>("rfd4p.tri.planes", (size_t)fusedOut * ps);
   // (triin.cuh: the projection, its gating and linear_g in one kernel - `gate` then arrives with a and b)
   bool fusedIn = false;
@@ -364,10 +385,11 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   if constexpr (FOLD) {
     if (ps != rows || rows % 16 == 0) {
       gateIn = scratch<half>("rfd4p.tri.gate", ps * cZ);
-      fusedIn = zStats ? triIn(z, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, rows, ps, cZ, cH, zStats)
-                       : triIn(zNorm, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, rows, ps, cZ, cH);
+      fusedIn = zStats ? triIn(z, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, prow, ps, cZ, cH, zStats, gn, gnp)
+                       : triIn(zNorm, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, prow, ps, cZ, cH, nullptr, gn, gnp);
     }
   }
+  if (gnp && !fusedIn) { fprintf(stderr, "rfd4p: the triangle's padded grid has no fused input\n"); exit(1); }
   if (zStats && !fusedIn) { fprintf(stderr, "rfd4p: the triangle was handed norm statistics and has no fused input\n"); exit(1); }
   if (!fusedIn) {
     linearPlanes<TP>(zNorm, planes, ps, cZ, fusedOut, fused);
@@ -381,12 +403,13 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // differ only in which operand is transposed.
   TX* xT = scratch<TX>("rfd4p.tri.xt", ps * cH);
   const float one = 1.f, zero = 0.f;
+  const int nc = gnp ? (int)gnp : n;        // (the contraction's size: the padded grid's)
   constexpr cudaDataType_t TPT = std::is_same_v<TP, half> ? CUDA_R_16F : CUDA_R_32F;
   constexpr cudaDataType_t TXT = std::is_same_v<TX, half> ? CUDA_R_16F : CUDA_R_32F;
   CB(cublasGemmStridedBatchedEx(
-      H, outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, outgoing ? CUBLAS_OP_N : CUBLAS_OP_T, n, n, n, &one,
-      bT, TPT, n, (long long)ps, aT, TPT, n, (long long)ps, &zero,
-      xT, TXT, n, (long long)ps, cH,
+      H, outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, outgoing ? CUBLAS_OP_N : CUBLAS_OP_T, nc, nc, nc, &one,
+      bT, TPT, nc, (long long)ps, aT, TPT, nc, (long long)ps, &zero,
+      xT, TXT, nc, (long long)ps, cH,
       std::is_same_v<TP, half> ? CUBLAS_COMPUTE_32F : computeType(), CUBLAS_GEMM_DEFAULT));
   if constexpr (FOLD) {
     if ((cZ == 384 || cZ == 256)) {      // (triout.cuh fused output on Ampere+; lt16.cuh fallback)
@@ -394,9 +417,10 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
       if (!fusedIn) linear<TP, TP>(zNorm, gate, ps, cZ, cZ, wn(pre + ".linear_g.weight"), true);
       if (triOut<TZ, TN>(xT, W(wn(pre + ".layer_norm_out.weight")), optW(wn(pre + ".layer_norm_out.bias")),
                          wn(pre + ".linear_z.weight"), optW(wn(pre + ".linear_z.bias")),
-                         gate, pairMask, z, nextNorm, nextW, nextB, nextStats, rows, ps, cZ, cH)) {
+                         gate, pairMask, z, nextNorm, nextW, nextB, nextStats, prow, ps, cZ, cH, gn, gnp)) {
         return;
       }
+      if (gnp) { fprintf(stderr, "rfd4p: the triangle's padded grid has no fused output\n"); exit(1); }
       const FoldedZ f = foldedZ(wn(pre + ".linear_z.weight"), W(wn(pre + ".layer_norm_out.weight")),
                                 optW(wn(pre + ".layer_norm_out.bias")), optW(wn(pre + ".linear_z.bias")), cZ, cH);
       float2* stats = scratch<float2>("rfd4p.tri.stats", rows);

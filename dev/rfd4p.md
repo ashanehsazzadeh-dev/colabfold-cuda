@@ -265,9 +265,22 @@ RTX PRO 6000 (16.35 -> 12.16 and 10.80 -> 8.34 at 512).
   allocated 16 rows long, the GEMMs run over the padded count, the gating and the contraction follow the stride -
   and 121 tokens go 1.80 -> 1.39 s. 🔴 It was found because cuBLASLt's FP8 GEMMs refuse such a count outright
   ("no algorithm"), which looked like the FP8 branch's bug and was the f16 path's tax all along. AF3, AF2 and
-  ESMFold2 were checked and do not have it (255 tokens costs what 256 does in each). An odd token count still pays
-  ~4% in the contraction, whose n x n planes have an odd leading dimension; curing that wants the planes on a
-  padded GRID, which every kernel that writes a norm would have to follow.
+  ESMFold2 were checked and do not have it (255 tokens costs what 256 does in each). An odd token count paid
+  more in the contraction than that: cuBLAS hands an odd n x n x n batch a Volta `align1` kernel (257 tokens: 370 us
+  a call where 258's is 230; 511 tokens was 8% of a generation).
+- **An odd token count's planes lie on a padded grid** (2026-11-29, from 127 tokens, where both fused triangle
+  kernels run). np = n + 1; a channel's plane is an np x np matrix with pair (i, j) at i * np + j and zeros in the
+  padding, so the contraction runs np x np x np on an aligned kernel and the padding adds nothing to a sum. Only the
+  two fused kernels follow the layout: they walk the grid's places and read or write pair i * n + j of z, the mask
+  and the norm statistics (`gridPair`, one division a block). A100, 60 steps, warm: 127 tokens 1.24 -> 1.21 s,
+  151 1.66 -> 1.59, 191 2.19 -> 2.08, 257 3.96 -> 3.76, 301 5.08 -> 4.80, 383 7.51 -> 6.76, 511 12.55 -> 11.49;
+  221..251 are level to 1.5% ahead, 101 and 129 unchanged. Against the CPU reference at 129 tokens the worst stage is
+  9.97e-4 where the plain layout's is 9.69e-4 (bound 5e-3). 🔴 What it costs: the input kernel is 10% slower on the
+  grid, measured with a grid of no padding at all - at 250 registers a thread the row mapping has nowhere to live -
+  and a single base pointer with a wrap mask was slower still (350 against 336 ms). Not taken: padding to a multiple
+  of 8 (even counts lose: 250 tokens 3.16 -> 3.25 s), and an aligned leading dimension under an odd n x n x n
+  (cuBLAS keeps the `align1` kernel: 249 tokens 3.20 -> 3.43). The pair transition's GEMMs split into whole sixteens
+  of pairs and the rest changed nothing.
 - **The triangle's input side is af3's tiled GEMM at this model's widths.** The fused a/b projection, its gates,
   the mask and `linear_g` were two cuBLAS GEMMs and `gatePlanes`, a pass that read four plane sets to write two.
   `af3/src/triingemm.cuh` already does all of it in one kernel for the 384-channel AF3-lineage models - a 128 x 128

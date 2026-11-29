@@ -21,7 +21,10 @@ namespace rfd4p {
 template <int C, int H, bool RAW>
 __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const float* __restrict__ mask,
     const half* __restrict__ Wg, half* __restrict__ a, half* __restrict__ b, half* __restrict__ t2, size_t pp, size_t cs,
-    const float2* __restrict__ stats, const float2* __restrict__ uv) {
+    const float2* __restrict__ stats, const float2* __restrict__ uv, unsigned gn, unsigned gnp) {
+  // gn, gnp (a padded grid, gnp != 0): the kernel's rows are the places of a gnp x gnp grid, q = i * gnp + j, pp of
+  // them; place (i < gn, j < gn) is pair i * gn + j of X, mask and stats, the others are zeros. a, b and t2 are written
+  // by place, so a channel's plane is a gnp x gnp matrix whose padding is zero (the contraction's, trunk.cuh)
   constexpr int NAB = H / 32, NT = NAB + C / 128, LDT = 72;
   extern __shared__ __align__(16) unsigned char smem[];
   int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
@@ -29,24 +32,31 @@ __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const 
   const int t = gridDim.y > 1 ? (int)blockIdx.x : (int)(blockIdx.x % NT);
   const size_t row0 = (gridDim.y > 1 ? (size_t)blockIdx.y : (size_t)(blockIdx.x / NT)) * 128;
   const half* Wt = Wg + (size_t)t * C * 128;
+  const GridRow0 g0 = gnp ? gridRow0(row0, gnp) : GridRow0{0, 0};
+  auto pairOf = [&](size_t q, size_t& r) -> bool {
+    if (q >= pp) return false;
+    if (!gnp) { r = q; return true; }
+    return gridPair(g0, (unsigned)(q - row0), gn, gnp, r);
+  };
   float msk[4][2];
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       size_t q = row0 + wm * 64 + mi * 16 + g + h * 8;
-      float v = 0.f;
-      if (t < NAB && q < pp) v = mask ? mask[q] : 1.f;
+      float v = 0.f; size_t r;
+      if (t < NAB && pairOf(q, r)) v = mask ? mask[r] : 1.f;
       msk[mi][h] = v;
     }
   }
   float acc[4][8][4] = {};
-  tgMain<C>(X, Wt, row0, pp, smem, acc);
+  tgMain<C>(X, Wt, row0, pp, smem, acc, C, 32, 0, gn, gnp);
   if constexpr (RAW) {
 #pragma unroll
     for (int mi = 0; mi < 4; ++mi) {
       const size_t q0 = row0 + wm * 64 + mi * 16 + g, q1 = q0 + 8;
-      const float2 s0 = q0 < pp ? stats[q0] : make_float2(0.f, 0.f), s1 = q1 < pp ? stats[q1] : make_float2(0.f, 0.f);
+      size_t p0, p1;
+      const float2 s0 = pairOf(q0, p0) ? stats[p0] : make_float2(0.f, 0.f), s1 = pairOf(q1, p1) ? stats[p1] : make_float2(0.f, 0.f);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const int col = wn * 64 + j * 8 + 2 * tig;
@@ -159,8 +169,9 @@ inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw) {
 inline bool triInAvailable(int C, int H) { return ccOf() >= 80 && C == 384 && H == 256 && fitsSmem(triInGemmSmem()); }
 // True if it ran: a, b at planes[0], planes[2 H cs] (linearPlanes' places for the gated a and b), t2 [pairs][C].
 // `stats` non-null: X is the raw z and its layer_norm_in is folded (triInK's RAW form).
+// gn, gnp: the padded grid (triInK); `pairs` is then its gnp * gnp places.
 inline bool triIn(const half* X, const float* mask, const std::string& pre, half* a, half* b, half* t2, size_t pairs,
-                  size_t cs, int C, int H, const float2* stats = nullptr) {
+                  size_t cs, int C, int H, const float2* stats = nullptr, unsigned gn = 0, unsigned gnp = 0) {
   constexpr size_t smem = triInGemmSmem();
   if (!triInAvailable(C, H)) return false;
   const TriInW w = triInWeights(pre, C, H, stats != nullptr);
@@ -170,11 +181,11 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
   if (stats) {
     static bool attr = false;
     if (!attr) { smemAttr((triInK<384, 256, true>), (int)smem); attr = true; }
-    triInK<384, 256, true><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, stats, w.uv);
+    triInK<384, 256, true><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, stats, w.uv, gn, gnp);
   } else {
     static bool attr = false;
     if (!attr) { smemAttr((triInK<384, 256, false>), (int)smem); attr = true; }
-    triInK<384, 256, false><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, nullptr, nullptr);
+    triInK<384, 256, false><<<grid, 128, smem, STREAM>>>(X, mask, w.w, a, b, t2, pairs, cs, nullptr, nullptr, gn, gnp);
   }
   return true;
 }
