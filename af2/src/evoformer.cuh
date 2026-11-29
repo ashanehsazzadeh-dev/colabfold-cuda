@@ -1472,6 +1472,9 @@ triSplitK(const float* __restrict__ proj, const float* __restrict__ gate, const 
   }
 }
 #include "../../af3/src/triblocked.cuh"
+#ifndef AF2_WIDE_L
+#define AF2_WIDE_L 113
+#endif
 // one operand's [projection | gate] (C, 2C) f16 and its 2C bias, side 0 = a (the first C columns), 1 = b
 __global__ void operand2K(const float* proj, const float* gate, const float* pb, const float* gb, half* w, float* bias,
                           int C, int side) {
@@ -1564,7 +1567,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     if (!roomFor(5 * plane * C * 2, TRI_FAST_HELD)) {
       releaseScratch({ "ftri." });
       needF32Pair("af2 blocked triangle");
-      if (C == 128 && af2Wide128() && L >= 80 &&
+      if (C == 128 && af2Wide128() && L >= AF2_WIDE_L &&
           fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8)))
         triangleBlockedFused2(pair, pairOnes ? nullptr : pairMask, L, C, T, blk, outgoing);
       else triangleBlocked2(pair, pairMask, L, C, T, blk, outgoing);
@@ -1578,7 +1581,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   // 🔴 ON AN SM WITH AN A100's SHARED MEMORY, af3's streaming kernels as AF3 runs them at 128 channels: the input
   // kernel at two row tiles a warp (biased), a bf16 contraction, and the output kernel streaming its weight 16 columns
   // a stage with the bias in its epilogue - where the narrow output kernel holds the whole weight at one block an SM.
-  if (FAST && C == 128 && af2Wide128() && L >= 80 && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
+  if (FAST && C == 128 && af2Wide128() && L >= AF2_WIDE_L && fitsSmem(triIn256Smem<__nv_bfloat16>(128, 8))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
     const half* wt = w.wt;
@@ -1668,7 +1671,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
   // af3's streaming triangle kernels at 128 channels, biased, the weight 16 columns a stage, MT=2 (two 16-row
   // tiles a warp, 128 rows a block; XROUNDS=2 -> 25.0 KB, 2 blocks/SM in 64 KB), and the contraction f16
   // into f32 (no bf16 MMA there) cleanly into triangleOutRun (32.0 KB, 2 blocks/SM in 64 KB)
-  if (FAST && C == 128 && L >= 80 &&
+  if (FAST && C == 128 && L >= AF2_WIDE_L &&
       fitsSmem(std::max(triIn256Smem<half>(128, 4, 2, 2), triangleOutSmem<128, 4, float, 32, float>()))) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     TriFused w = triFusedWeights(T, blk, C);
@@ -2062,7 +2065,7 @@ inline bool af2Pair16Ok(int L) {
   static const int major = ccMajor();
   if (major < 8 || !FAST || shortPair((size_t)L * L, 128)) return false;
   bool tri = triFusedFits<__nv_bfloat16>() ||
-             (L >= 80 && fitsSmem(std::max(triIn256Smem<half>(128, 8), triangleOutSmem<128, 4, float, 32, float>())));
+             (L >= AF2_WIDE_L && fitsSmem(std::max(triIn256Smem<half>(128, 8), triangleOutSmem<128, 4, float, 32, float>())));
   if (!tri || !gridFusedFits()) return false;
   for (const char* S : { "evoformer/extra_msa_stack/", "evoformer/evoformer_iteration/" }) {
     for (const char* A : { "triangle_attention_starting_node", "triangle_attention_ending_node" }) {

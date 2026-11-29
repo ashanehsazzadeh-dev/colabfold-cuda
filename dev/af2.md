@@ -519,6 +519,18 @@ ran, its lines had left L2. With the head the fast index the other halves are st
 blocks in another order): 261 / 522 residues 279.7 -> 277.0, 1045 -> 1042 ms, 261 with a 512-row alignment (the MSA row
 and column attention take the same kernel) 1065.6 -> 1057.0; level at 68 and 1,044.
 
+**The wide pair kernels from 113 residues, not 80** (`AF2_WIDE_L`). Below, the small forms (triInK, triOutPK, the
+4-warp gridInK) are the faster set: 80 / 88 / 104 / 112 residues 68.8 -> 60.1, 74.4 -> 70.2, 79.2 -> 75.0,
+82.0 -> 77.7 ms; at 120 the wide forms lead (93.4 against 94.7). Undetermined folds move 0.06-0.13 A.
+
+**A pair kernel's time is a staircase in the pair's size** - measured, nothing taken. The blocks an SM holds are few
+(triIn256K four of 128 rows, 432 on the card), a wave of them takes one block's latency whether full or not, and the
+blocks left over start only when the first wave ends: triIn256K takes 70 us at 421 blocks (232 residues) and 97 at 450
+(240), then nothing more until 648; triangleOutK steps at 864 and 1,296 blocks, gridInK at 540 and 675. A fold: 232 /
+240 residues 212 / 242 ms, 256 / 264 260 / 280, 288 / 296 311 / 341. A work queue would not change it (the leftover
+tiles still wait for a slot), only tiles a fraction the size would, and those lose more than they save (the 64-row
+triangle input kernel above).
+
 Not taken, measured the same day: the triangle input kernel on 64-row blocks or 8 warps for a mid-sized pair (261
 residues 287.2 -> 288.7 and 294.1 ms), and the attention's leftover queries (n mod 64) on a one-tile-a-warp launch of
 their own (261 residues 279.8 -> 296.3 ms, 522 1045 -> 1090: a second launch cannot overlap the first, and its blocks
