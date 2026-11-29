@@ -1040,6 +1040,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
     const size_t r = L % perHeadBlocks, group = r / ((size_t)sw * nq), within = r % ((size_t)sw * nq);
     const size_t left = perHead - group * sw, gsz = left < (size_t)sw ? left : (size_t)sw;
     b = (L / perHeadBlocks) * perHead + group * sw + within % gsz; qt = within / gsz;
+  } else if (sw < 0) {
+    // the heads of one row group back to back (the head the fast index): a row's q, k, v and gate interleave the heads
+    // in each position's record, so a head's 64-byte pieces are half of the 128-byte lines it pulls - the next head's
+    // blocks find the other halves in L2
+    b = ((size_t)blockIdx.y % (size_t)heads) * perHead + (size_t)blockIdx.y / (size_t)heads; qt = blockIdx.x;
   } else { b = blockIdx.y; qt = blockIdx.x; }
   int h = (int)(b / perHead); size_t rl = (b % perHead) * RR + rg;
   const bool live = RR == 1 || rl < rowsHere;                        // a last block's spare row computes, stores nothing
@@ -1508,6 +1513,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
 // (three warps a block - 96 queries, K and V a third less L2 traffic a score, still 12 warps an SM - measured level at
 // 6,000 tokens and 12% behind at 1,000: past the L2 (66% busy in Nsight Compute) the kernel is latency-bound at 168
 // registers a thread, three blocks an SM; key tiles of 32, 64 or 80 are 2-5% behind 48 at 6,000 too)
+// FA2_HEAD_FAST (AF2's binary, with LF_ACC16): the blocks' order below 3,500 tokens, flashGrid2R's sw < 0
+#ifndef FA2_HEAD_FAST
+#define FA2_HEAD_FAST LF_ACC16
+#endif
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1, bool NB = false, bool ONE = false, class OT = half, bool SPEC = false>
 void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale,
                     const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
@@ -1522,7 +1531,7 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC>), bytes); attr = true; }
   dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
   flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, bias, stride, out, n, heads, scale, qBias, rows,
-                                                                              rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : 0);
+                                                                              rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_HEAD_FAST ? -1 : 0);
 }
 // 64-key tiles for the dense 32-wide grid attention where an SM holds two of its blocks (an A100, a Hopper part): on
 // the A100 4-7% faster than 48 at every length measured - 256 to 8,192 tokens, 0.145 against 0.156 ms at 256, 4.59 against

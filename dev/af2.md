@@ -512,6 +512,13 @@ residual in f32: a block is 64 rows i of one column j. Warm folds, 4 passes, A10
 and 1, 2 or 4 columns a block are level. A determined fold moves 0.015 A (a 68-mer) and 6MRR 1.904 -> 1.907 A; the
 undetermined 5CAJ from its sequence 19.54 -> 18.98 A (pLDDT 31.3 -> 31.4), re-recorded.
 
+**The attention's blocks, a row's heads back to back** (`FA2_HEAD_FAST`, flashGrid2R's `sw < 0`; AF2's binary only).
+The projection interleaves the heads in each position's record, so a head's q, k, v and gate are 64-byte pieces - half
+of each 128-byte line it pulls. The grid ran one head's rows, then the next head's: by the time a row's second head
+ran, its lines had left L2. With the head the fast index the other halves are still there. Bit-identical (the same
+blocks in another order): 261 / 522 residues 279.7 -> 277.0, 1045 -> 1042 ms, 261 with a 512-row alignment (the MSA row
+and column attention take the same kernel) 1065.6 -> 1057.0; level at 68 and 1,044.
+
 Not taken, measured the same day: the triangle input kernel on 64-row blocks or 8 warps for a mid-sized pair (261
 residues 287.2 -> 288.7 and 294.1 ms), and the attention's leftover queries (n mod 64) on a one-tile-a-warp launch of
 their own (261 residues 279.8 -> 296.3 ms, 522 1045 -> 1090: a second launch cannot overlap the first, and its blocks
