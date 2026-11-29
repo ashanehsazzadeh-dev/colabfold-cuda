@@ -322,6 +322,7 @@ Interleaved warm 60-step generation (`--fast`, FP8 transition on / `--no-fp8`):
 
 | card | 128 tokens | 256 | 512 |
 |---|---:|---:|---:|
+| A100 (`sm_80`, Ampere) | 1.25 → **1.18 s** (-6%) | 3.38 → **3.21 s** (-5%) | 11.82 → **11.16 s** (-6%) |
 | RTX A6000 (`sm_86`, Ampere) | 1.84 → **1.73 s** (-6%) | 5.91 → **5.44 s** (-8%) | 22.97 → **21.14 s** (-8%) |
 | L40S (`sm_89`, Ada, FP8 on) | 0.92 → **0.88 s** (-5%) | 3.75 → **3.52 s** (-6%) | 16.20 → **14.64 s** (-10%) |
 | L40S (`sm_89`, Ada, `--no-fp8`) | 1.01 → **0.96 s** (-5%) | 4.22 → **3.96 s** (-6%) | 17.41 → **15.96 s** (-8%) |
@@ -332,7 +333,7 @@ Interleaved warm 60-step generation (`--fast`, FP8 transition on / `--no-fp8`):
 
 T4 (`sm_75`) is gated off via `ccOf() < 80` (matching `triInAvailable`). Full `rfd4p/gate.py` structural checks pass on
 GB10 and RTX 5090 (signatures shift vs. the A100 non-FP8 baseline as expected on a chaotic sampler; A100's baseline
-will need `--write` upstream), and `rfd4p/gate.py --only=gate-fold,gate-oracle-motif,checks,refusals` passes on A6000
+was re-recorded with `--write` on 2026-11-29, where the port also matches the CPU reference as before: worst stage 1.11e-3 against 1.09e-3, bound 5e-3), and `rfd4p/gate.py --only=gate-fold,gate-oracle-motif,checks,refusals` passes on A6000
 and L40S. Designability at 128 tokens on GB10 (16 designs, `ef2-fast-600m` refolds): 13/16 (`< 2 Å`, median 0.43 Å,
 mean pLDDT 90.0) with FP8 on, 12/16 (median 0.35 Å, mean pLDDT 89.2) with `--no-fp8`. `--exact` is untouched.
 
