@@ -500,6 +500,23 @@ arms interleaved, three folds an arm, median of the repeats: **68 residues 225.4
 margin is inside the first fold's own spread. More than the 0-2% a card running none of the new kernels was expected
 to move, which is the translation-unit trap paying rather than costing for once.
 
+### A single sequence's outer product mean in a kernel of its own (2026-11-29)
+
+With one unmasked MSA row the update is `pair[i][j] += inv * (left[i] . T[.][j] + b)` with K = 32, so the work is the
+pair's read and write. It ran as a cuBLASLt bf16 GEMM into the bf16 pair, both f16 operands split in two to keep their
+bits (K 136), on a one-stage 256 x 128 tile: 47.5 us a call at 261 residues and 156 at 522, where ColabFold's Pallas
+kernel for the same step (`opm_update`) takes 21 and 110 - found by profiling the two side by side. `opmUpdate1K`
+(evoformer.cuh) feeds the f16 operands to the MMAs as they are, accumulates 16 x 128 outputs in f32 and adds the
+residual in f32: a block is 64 rows i of one column j. Warm folds, 4 passes, A100: 68 / 261 / 522 / 1,044 residues
+59.5 -> 57.5, 287.2 -> 279.7, 1058 -> 1045, 5205 -> 5165 ms; with an alignment unchanged (another path). 2 or 4 warps
+and 1, 2 or 4 columns a block are level. A determined fold moves 0.015 A (a 68-mer) and 6MRR 1.904 -> 1.907 A; the
+undetermined 5CAJ from its sequence 19.54 -> 18.98 A (pLDDT 31.3 -> 31.4), re-recorded.
+
+Not taken, measured the same day: the triangle input kernel on 64-row blocks or 8 warps for a mid-sized pair (261
+residues 287.2 -> 288.7 and 294.1 ms), and the attention's leftover queries (n mod 64) on a one-tile-a-warp launch of
+their own (261 residues 279.8 -> 296.3 ms, 522 1045 -> 1090: a second launch cannot overlap the first, and its blocks
+walk every key alone - Pallas gets this from one launch with a branch on the block index).
+
 ### CUDA graphs from two passes, captured behind the pass before (2026-10-26)
 
 Every pass after the first replays one graph of its ~1,500-1,700 kernels, which closes the gaps between launches - ~2 ms

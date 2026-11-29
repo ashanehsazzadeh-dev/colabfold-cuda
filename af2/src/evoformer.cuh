@@ -1086,6 +1086,101 @@ inline std::pair<const half*, const float*> opmWeights(const std::string& Op, in
   }
   return {it->second.wt, it->second.bias};
 }
+// ---- a single sequence's outer product mean, its second GEMM and the add in one kernel. With one unmasked MSA row the
+// update is pair[i][j] += inv * (sum_d left[i][d] T[d][j] + b), T = W right (the batched GEMM above): K is 32, so the
+// work is the pair's read and write. cuBLASLt's bf16 GEMM into the bf16 pair needs both f16 operands split in two
+// (K 136) to keep their bits and picks a one-stage 256 x 128 tile for it; here the f16 operands feed the MMAs as they
+// are, the 16 x 128 outputs accumulate in f32 and the residual is added in f32. A block is 16 * WARPS rows i of
+// one column j (the 32 x 128 weight tile T[.][j]) for JB columns in turn.
+template <int WARPS, int JB>
+__global__ void __launch_bounds__(WARPS * 32) opmUpdate1K(const half* __restrict__ left, const half* __restrict__ T,
+    __nv_bfloat16* __restrict__ pair, const float* __restrict__ ob, float inv, int L) {
+  constexpr int C = 128, WD = 32, R = 16 * WARPS, NTH = 32 * WARPS, LDX = WD + 8, LDW = C + 8, KS = WD / 16, NT = C / 8;
+  constexpr int LDY = C / 2 + 4;
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* Ws = (half*)smem; half* Xs = Ws + WD * LDW;
+  int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  float* Ys = reinterpret_cast<float*>(Xs + R * LDX) + warp * 16 * LDY;
+  const int i0 = (int)blockIdx.x * R, j0 = (int)blockIdx.y * JB;
+  {
+    const int r0_ = (int)threadIdx.x / (WD / 8), c0 = ((int)threadIdx.x % (WD / 8)) * 8;
+#pragma unroll
+    for (int it = 0; it < R * (WD / 8) / NTH; ++it) {
+      int r = r0_ + it * (NTH / (WD / 8)), i = i0 + r;
+      cpAsync16(Xs + r * LDX + c0, left + (size_t)(i < L ? i : 0) * WD + c0, i < L);
+    }
+  }
+  constexpr int EP = 16 * (C / 2) / 4 / 32, LPR = 32 / (C / 8);
+  const int rl0 = lane / (C / 8), cl0 = (lane % (C / 8)) * 4;
+  float4 b4[2];
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) b4[hh] = *reinterpret_cast<const float4*>(ob + hh * (C / 2) + cl0);
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  for (int jj = 0; jj < JB; ++jj) {
+    const int j = j0 + jj;
+    if (j >= L) break;
+    if (jj) __syncthreads();
+    {
+      const int k0 = (int)threadIdx.x / (C / 8), c0 = ((int)threadIdx.x % (C / 8)) * 8;
+#pragma unroll
+      for (int it = 0; it < WD * (C / 8) / NTH; ++it) {
+        int k = k0 + it * (NTH / (C / 8));
+        cpAsync16(Ws + k * LDW + c0, T + ((size_t)k * L + j) * C + c0, true);
+      }
+    }
+    cpCommit();
+    uint2 pv[2][EP];
+#pragma unroll
+    for (int i = 0; i < EP; ++i) {
+      int ii = i0 + warp * 16 + i * LPR + rl0;
+      if (ii < L) {
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh)
+          pv[hh][i] = *reinterpret_cast<const uint2*>(pair + ((size_t)ii * L + j) * C + hh * (C / 2) + cl0);
+      }
+    }
+    cpWait<0>();
+    __syncthreads();
+    float acc[NT][4] = {};
+    uint32_t xa[KS][4], f[2][4];
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) ldsm4(xa[ks], Xs + (warp * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8);
+    ldsm4t(f[0], Ws + kl * LDW + cl);
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+      for (int et = 0; et < NT; et += 2) {
+        const int cur = (et >> 1) & 1;
+        if (et + 2 < NT) ldsm4t(f[cur ^ 1], Ws + (ks * 16 + kl) * LDW + (et + 2) * 8 + cl);
+        else if (ks + 1 < KS) ldsm4t(f[cur ^ 1], Ws + ((ks + 1) * 16 + kl) * LDW + cl);
+        mma16816(acc[et], xa[ks], f[cur][0], f[cur][1]); mma16816(acc[et + 1], xa[ks], f[cur][2], f[cur][3]);
+      }
+    }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+#pragma unroll
+      for (int e8 = 0; e8 < NT / 2; ++e8) {
+        int et = hh * (NT / 2) + e8, c = e8 * 8 + tig * 2;
+        *reinterpret_cast<float2*>(Ys + g * LDY + c) = make_float2(acc[et][0], acc[et][1]);
+        *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[et][2], acc[et][3]);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < EP; ++i) {
+        int rl = i * LPR + rl0, ii = i0 + warp * 16 + rl;
+        if (ii >= L) continue;
+        float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + cl0);
+        const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[hh][i].y));
+        float4 v = make_float4(lo.x + inv * (a4.x + b4[hh].x), lo.y + inv * (a4.y + b4[hh].y), hi.x + inv * (a4.z + b4[hh].z), hi.y + inv * (a4.w + b4[hh].w));
+        pairSt4<__nv_bfloat16>(reinterpret_cast<float*>(pair), ((size_t)ii * L + j) * C + hh * (C / 2) + cl0, v);
+      }
+      __syncwarp();
+    }
+  }
+}
+template <int WARPS, int JB> constexpr size_t opmUpdate1Smem() { return (size_t)32 * 136 * 2 + (size_t)16 * WARPS * 40 * 2 + (size_t)WARPS * 16 * 68 * 4; }
+constexpr int OPM1_WARPS = 4, OPM1_JB = 1;   // (2 or 4 warps and 1, 2 or 4 columns a block: level at 68, 261 and 522 residues)
+
 inline void outerProductMean(Trunk& t, const std::string& S, int blk, const float* msa, int rowsN, int C,
                              const float* msaMask) {
   int L = t.L; size_t rows = (size_t)rowsN * L; const int O = 32;
@@ -1134,6 +1229,13 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const float inv = ones ? 1.f / (1e-3f + (float)rowsN) : 1.f;
       int K = O * rowsN;
+      if (ones && PAIR16 && rowsN == 1) {
+        constexpr int R1 = 16 * OPM1_WARPS;
+        opmUpdate1K<OPM1_WARPS, OPM1_JB><<<dim3((unsigned)((L + R1 - 1) / R1), (unsigned)((L + OPM1_JB - 1) / OPM1_JB)), 32 * OPM1_WARPS,
+                                          opmUpdate1Smem<OPM1_WARPS, OPM1_JB>(), STREAM>>>(
+          lt, T, reinterpret_cast<__nv_bfloat16*>(t.pair), P(Op + "/output_b", blk), inv, L);
+        return;
+      }
       if (ones && PAIR16 && rowsN <= 4) {
         int Ka = 4 * K + 8;
         size_t M = (size_t)L * 128;
