@@ -1936,7 +1936,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // pair - on Colab's RTX PRO 6000 54 calls of cublasLt's globalKernel a 2,500-residue pass, and timing its other
     // candidates found none without it)
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair, false, pairs, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, pair, L, 0, pairs, tr);
+    else gridOutRaw<C>(o, w.out, ob, pair, L, 0, pairs, tr, true, true);
     return;
   }
   {   // the bias, all of it before any row is attended (and before any is written): LN + the 16-column
@@ -1958,7 +1958,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     if (f8) flash8Run(qkvg, kv8, kv8 + rows * Wp, bias, stride, o, L, H, bc, scale, nullptr);
     else flashGrid<half>(qkvg, bias, stride, mask, o, L, H, w.Dp, b0, bc, tr, scale);
     if (!tr && !PAIR16 && ccMajor() != 12) ltGemm(o, w.out, pair + b0 * L * C, false, rows, Wp, C, ob, false, 1.f);
-    else gridOutRaw<C>(o, w.out, ob, pair, L, b0 * L, rows, tr);
+    else gridOutRaw<C>(o, w.out, ob, pair, L, b0 * L, rows, tr, true, true);
   }
 }
 inline void triangleAttention(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,

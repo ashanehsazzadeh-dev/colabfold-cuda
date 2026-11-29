@@ -897,3 +897,26 @@ On an A100 (40 GB), model_1_ptm, 4 passes with early stop off, 512:1024 alignmen
 
 Longer chains keep the lead: 2,610 residues in 61.0 s against ColabFold's 178.1 s. Sequence to PDB in a cold process
 is 0.59 s for 6MRR and 2.47 s for 5CAJ with its 7907-row alignment.
+
+**The attention's output projection kept resident** (2026-11-29, `gridOutPK`; the idea from colabfold-kernels'
+persistent triangle input kernel). A block stages the 35 KB weight once and walks 128-row tiles, the grid what the card
+seats (two 8-warp blocks an SM), where a block a tile restaged the weight for every 17 KB of rows. A warm pass's calls
+on the A100: 192 residues 29.5 -> 26.6 us, 224 37.3 -> 34.8, 256 46.5 -> 42.8, 320 68.5 -> 67.4, 448 126.1 -> 121.7,
+522 169.8 -> 163.6; folds 261 / 522 / 1,044 residues 273.9 -> 273.5, 1043 -> 1040, 5171 -> 5150 ms, 261 with an MSA
+1059 -> 1053. Bit-identical (the gate's served arm 0.0000 A). Other shapes at 224 / 256: 4 warps at three blocks an SM
+34.3 / 44.5, 4 warps with the next tile's rows in flight (two an SM) 35.0 / 43.6, 2 warps 37.1 / 47.3. Pallas's
+(not persistent) is still 36.6 at 256.
+
+Not taken, the same idea for the triangle input kernel (`triIn256K`: 69.8 us at 224 residues, 102.6 at 256). Its
+weight is 160 KB, so a resident block holds a group of the 20 weight steps and every row is read once a group:
+- rows LayerNorm'd in the kernel, once a group: 5 groups 138 / 167 us (8 warps, two blocks an SM), 144 / 176 (4 warps,
+  three), 4 groups 156 / 196, 2 groups 124 / 155 (one 8-warp block an SM) - a row's LayerNorm costs about four weight
+  steps;
+- rows LayerNorm'd once by a pre-pass (15 / 21 us) and copied in: 5 groups 81 / 99 us, 4 groups 99 / 125, 2 groups
+  90 / 113, 10 groups 108 / 138 - before the pre-pass, level with the stepped kernel at best: the rows cross the
+  memory bus once a group;
+- five blocks an SM of the kernel as it is (540 seats, 256 residues in one wave; rounds for the rows, 102 registers a
+  thread): 134 us at 240 residues, 141 at 256 - the registers spill.
+Pallas's kernel gets under the step (93 us at 256) with two groups, raw bf16 rows by asynchronous copy into a bf16
+MMA, the LayerNorm folded into the weights, and the gating linear left to its output kernel; it is behind at a full
+wave (75 against 70 at 224).
