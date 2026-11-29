@@ -5,6 +5,7 @@
 #include "flash2.cuh"
 #include "globalattn.cuh"
 #include "outln.cuh"
+#include "smallmsa.cuh"
 #include "fp8msa.cuh"
 #include "fp8pair.cuh"
 
@@ -27,6 +28,10 @@ struct Trunk {
 // and the transition's second layer, bf16 GEMMs accumulating in place - read and write half; converted in before the
 // blocks and out after them (af2.cu). Set where every block's MSA path has a bf16 form: --fast, every MSA row live,
 // no template rows, 8 heads of 32 on an Ampere part
+// (a single sequence's column attention as its gated values alone, above this many residues)
+#ifndef AF2_COL_VG_L
+#define AF2_COL_VG_L 0
+#endif
 inline LF_TLS bool MSA16 = false;
 // ...and in f16 where there is no bf16 tensor core (a T4: sm_75). AF2's MSA stays below ~1,000 in magnitude (5CAJ with its
 // alignment 700, single-sequence 493, barnase-barstar 937, a 1,000-residue deep fold 518 - f16's range is 65,504), and
@@ -558,11 +563,20 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
         ltGemm(o, msaWeight<B16>(w.out, (size_t)Wp * C), m16, !BF, rows, Wp, C, P(R + "/attention/output_b", blk), false, 1.f, 0, 0, BF);
         return;
       }
-      half* xn = scratch<half>("frow.xn", rows * C);
-      layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
-                                                                                P(R + "/query_norm/offset", blk));
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
-      ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+      if (BF && C == 256 && sm::on(rows)) {
+        // a single sequence's rows: the q/k/v/gate projection over the weight's columns (smallmsa.cuh)
+        half* xn = scratch<half>("frow.xn", rows * C);
+        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
+                                                                                  P(R + "/query_norm/offset", blk));
+        sm::smallGemm<256, half, sm::SM_LIN>(xn, rows, nullptr, nullptr, sm::tiled(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp),
+                                             w.qkvgBias, 4 * Wp, qkvg);
+      } else {
+        half* xn = scratch<half>("frow.xn", rows * C);
+        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(R + "/query_norm/scale", blk),
+                                                                                  P(R + "/query_norm/offset", blk));
+        ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
+      }
       if (!t.msaOnes) {
         half* oh = scratch<half>("fatt.o", rows * Wp);
         flashGrid<half>(qkvg, bias, stride, msaMask, oh, L, w.H, w.Dp, 0, rowsN, false, 1.f / sqrtf((float)w.D));
@@ -646,7 +660,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
                                                                               P(A + "/query_norm/offset", blk), f8m::XN_SCALE);
       const std::string ln = S + "msa_transition/input_layer_norm";
       const bool emit = C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C, { F8_TR_LN }));
-      if (L > 262 && rowsN == 1 && t.msaOnes && emit) {
+      if (L > AF2_COL_VG_L && rowsN == 1 && t.msaOnes && emit) {
         half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
         f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp), vg, CUDA_R_16F, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f, 1.f / f8m::XN_SCALE);
         F8* xt = scratch<F8>(F8_TR_LN, rows * C);
@@ -691,9 +705,19 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xn, rows, P(A + "/query_norm/scale", blk),
                                                                                 P(A + "/query_norm/offset", blk));
     const std::string ln = S + "msa_transition/input_layer_norm";
-    if (L > 262 && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
+    if (L > AF2_COL_VG_L && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
-      ltGemm(xn, attnVgWeight(w, C), vg, true, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f);
+      if (C == 256 && sm::on(rows))
+        sm::smallGemm<256, half, sm::SM_LIN>(xn, rows, nullptr, nullptr, sm::tiled(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp),
+                                             w.qkvgBias + 2 * Wp, 2 * Wp, vg);
+      else ltGemm(xn, attnVgWeight(w, C), vg, true, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f);
+      if (C == 256 && sm::on(rows)) {      // (the transition's small kernels read its LayerNorm'd rows f16: smallmsa.cuh)
+        half* xt = scratch<half>(sm::SM_TR_LN, rows * C);
+        outLn256<B16, half, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
+                                       P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+        return;
+      }
       B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                     P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
@@ -848,6 +872,24 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
           f8m::gemm(mid8, w2, x16 + r0 * C, CUDA_R_16BF, r, I, C, P(T + "/transition2/bias", blk), false, 1.f, 1.f / f8m::MID_SCALE);
         }
         return;
+      }
+      if constexpr (BF) {
+        if (I == 1024 && sm::on(rows)) {
+          // a single sequence's rows: two kernels over the weights' columns (smallmsa.cuh), the LayerNorm in the first
+          // where no kernel before emitted it, the bias and ReLU in it, the second's bias and the residual in the second
+          const void* emitted = takeEmittedLn(T + "/input_layer_norm", blk, x, rows);
+          const bool emittedHalf = emitted && emitted == (const void*)scratch<half>(sm::SM_TR_LN, rows * C);
+          half* h = scratch<half>("ftr.smh", rows * (size_t)I);
+          const std::string key = T + "#" + std::to_string(blk);
+          const half* w1 = sm::tiled(key + "/w1", PH(T + "/transition1/weights", blk), C, I);
+          if (emittedHalf) sm::smallGemm<256, half, sm::SM_RELU>((const half*)emitted, rows, nullptr, nullptr, w1, P(T + "/transition1/bias", blk), I, h);
+          else if (emitted) sm::smallGemm<256, B16, sm::SM_RELU>((const B16*)emitted, rows, nullptr, nullptr, w1, P(T + "/transition1/bias", blk), I, h);
+          else sm::smallGemm<256, B16, sm::SM_RELU>(x16, rows, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                                                   w1, P(T + "/transition1/bias", blk), I, h);
+          sm::smallGemm<1024, half, sm::SM_ADD>(h, rows, nullptr, nullptr, sm::tiled(key + "/w2", PH(T + "/transition2/weights", blk), I, C),
+                                                P(T + "/transition2/bias", blk), C, x16);
+          return;
+        }
       }
       B16* xh = scratch<B16>("ftr.xn16", chunk * C);
       B16* mh;

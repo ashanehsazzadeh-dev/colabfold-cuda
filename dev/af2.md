@@ -536,6 +536,21 @@ residues 287.2 -> 288.7 and 294.1 ms), and the attention's leftover queries (n m
 their own (261 residues 279.8 -> 296.3 ms, 522 1045 -> 1090: a second launch cannot overlap the first, and its blocks
 walk every key alone - Pallas gets this from one launch with a branch on the block index).
 
+**A single sequence's MSA track** (2026-11-29, from colabfold-kernels' `small.py`, where the idea was found).
+Two changes. The column attention's one-key shortcut - its softmax over one key is 1, so the output is the gated
+value: a value-and-gate GEMM and the output kernel's VG form, no attention kernel - ran only past 262 residues and now
+runs at every length (68 residues 57.7 -> 57.1 ms, 128 95.2 -> 93.4, 256 259.3 -> 255.8, 261 277.0 -> 274.3). And up
+to 128 residues the MSA's GEMMs run in `smallGemmK` (smallmsa.cuh): a block owns one 16-column tile of the weight
+and 32 rows, so the weight is read once across the grid - the q/k/v/gate projection 6.4 -> 5 us at 72 rows, the
+value-and-gate GEMM 6 -> 4.3, the transition's two 14.9 -> 14.0; the column attention emits the transition's
+LayerNorm'd rows f16 for it. Together: 68 residues 57.7 -> 55.9 ms, 80 60.1 -> 58.3, 96 71.5 -> 69.9, 112 77.7 -> 75.7.
+Past 128 rows cuBLASLt's GEMMs are level (136, 168, 264 rows) or ahead (528: 1043.6 -> 1048), so the kernel stops
+there. 🔴 It pays far less here than in Pallas (57 -> 52.5 ms at 68 residues there), where what it replaced was a
+GEMM and two or three elementwise kernels a projection; here each was one cuBLASLt GEMM already. Measured on the way:
+the LayerNorm inside the kernel (7.8 us, every column block norming its rows again, against 2.7 + 5 apart), bf16
+rows converted in the kernel (8.6 against 5.6 us from f16 rows), 1,024-wide rows loaded and stored a chunk at a time
+(15.5 us; 8.4 by asynchronous copies), two and four column tiles a block, and 64 rows a block - each level or behind.
+
 Not taken, 2026-11-29 (the step from 232 to 240 residues is three kernels going from four blocks an SM to five:
 triIn256K 70 -> 97 us, gridInK 67 -> 81, triangleOutK 57 -> 71): the triangle input kernel on three row tiles a warp
 (192-row blocks, three seated: 232 / 240 / 248 / 256 / 296 residues 211.6 -> 224.4, 240.6 -> 242.0, 251.3 -> 252.3,
