@@ -920,3 +920,5 @@ weight is 160 KB, so a resident block holds a group of the 20 weight steps and e
 Pallas's kernel gets under the step (93 us at 256) with two groups, raw bf16 rows by asynchronous copy into a bf16
 MMA, the LayerNorm folded into the weights, and the gating linear left to its output kernel; it is behind at a full
 wave (75 against 70 at 224).
+Nor the triangle's output kernel in its resident form on the wide path (`triOutPK` at 8 warps for `triangleOutK`: one
+70 KB-weight-and-tile block an SM against four): 256 residues 255.4 -> 257.9 ms.
