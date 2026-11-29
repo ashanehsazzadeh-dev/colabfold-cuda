@@ -281,6 +281,10 @@ RTX PRO 6000 (16.35 -> 12.16 and 10.80 -> 8.34 at 512).
   of 8 (even counts lose: 250 tokens 3.16 -> 3.25 s), and an aligned leading dimension under an odd n x n x n
   (cuBLAS keeps the `align1` kernel: 249 tokens 3.20 -> 3.43). The pair transition's GEMMs split into whole sixteens
   of pairs and the rest changed nothing.
+  Also measured and not taken, the same day: the input kernel's main loop on 2, 4 or 5 copy stages (3 is level with
+  4 and 5 at 128 / 256 / 512 tokens; 2 loses 2-3%), and the contraction through cuBLASLt on a named tile - 128x128
+  is 1% ahead of cuBLAS's own pick at 288 and 320 tokens and level at 160..258 and 352..448, the other seven
+  candidates level or behind.
 - **The triangle's input side is af3's tiled GEMM at this model's widths.** The fused a/b projection, its gates,
   the mask and `linear_g` were two cuBLAS GEMMs and `gatePlanes`, a pass that read four plane sets to write two.
   `af3/src/triingemm.cuh` already does all of it in one kernel for the 384-channel AF3-lineage models - a 128 x 128
