@@ -536,6 +536,12 @@ residues 287.2 -> 288.7 and 294.1 ms), and the attention's leftover queries (n m
 their own (261 residues 279.8 -> 296.3 ms, 522 1045 -> 1090: a second launch cannot overlap the first, and its blocks
 walk every key alone - Pallas gets this from one launch with a branch on the block index).
 
+Not taken, 2026-11-29 (the step from 232 to 240 residues is three kernels going from four blocks an SM to five:
+triIn256K 70 -> 97 us, gridInK 67 -> 81, triangleOutK 57 -> 71): the triangle input kernel on three row tiles a warp
+(192-row blocks, three seated: 232 / 240 / 248 / 256 / 296 residues 211.6 -> 224.4, 240.6 -> 242.0, 251.3 -> 252.3,
+258.0 -> 260.5, 338.5 -> 349.5 ms; only 288 gains, 309.9 -> 305.8), and its rows normed a round at a time (25 KB a
+block, six seated: 211.6 -> 213.4, 240.6 -> 245.1, 251.3 -> 256.0, 258.0 -> 262.8, 261 residues 277 -> 282).
+
 ### CUDA graphs from two passes, captured behind the pass before (2026-10-26)
 
 Every pass after the first replays one graph of its ~1,500-1,700 kernels, which closes the gaps between launches - ~2 ms
