@@ -28,7 +28,7 @@ static const char* AF3_HELP = R"({cmd} - AlphaFold 3 and the eight models built 
 
 usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
 
-  {cmd} --job=kras.json --out=kras.pdb
+  {cmd} --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
   {cmd} --sequence=MKV...:GSH... --model=boltz2 --search --samples=5 --out=complex.cif
 
 The weights are downloaded the first time, the input featurised in this process while the GPU starts, and the
@@ -187,7 +187,8 @@ FOLD
 
 OUTPUT (for --out=fold.pdb)
   fold.pdb                        the structure, B-factors pLDDT
-  fold_confidences.json           per-atom pLDDT, PAE, contact probabilities (AlphaFold 3's layout)
+  fold_confidences.json           per-atom pLDDT, PAE, and (monomer models) contact probabilities
+                                  (AlphaFold 3's layout)
   fold_summary_confidences.json   pTM, ipTM, mean pLDDT
   fold.a3m                        the searched alignment
 
@@ -197,8 +198,8 @@ DIAGNOSTICS
 
 PRECISION
   --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
-                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32 but for the
-                           attention and transition kernels' (f16)
+                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32 except in
+                           the attention and transition kernels (f16)
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
 
@@ -213,7 +214,7 @@ static const char* EF2_HELP = R"({cmd} - ESMFold2, natively: a sequence (or job)
 usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
 
   {cmd} --sequence=MKV... --out=fold.pdb
-  {cmd} --job=calmodulin_4calcium.json --model=ef2-fast-300m --out=cam.pdb
+  {cmd} --job=fixtures/af3-jobs/calmodulin_4calcium.json --model=ef2-fast-300m --out=cam.pdb
 
 Its language model stands in for the alignment, so nothing leaves the machine. The weights are downloaded the
 first time, the input featurised in this process while the GPU starts, and the fold writes the structure and
@@ -242,7 +243,7 @@ FOLD
   --out=<path>             fold.pdb by default
   --seed=N                 the sampler's noise (0)
   --steps=N                scheduled sampler steps: 15 (11 run), raised to 64 when the input has a ligand,
-                           ion or modified residue, which fewer steps tear apart
+                           ion or modified residue (which fewer steps tear apart) or past 2,048 residues
   --passes=N               the trunk's passes (the checkpoint's: its recycles + 1, else 4)
   --update=exponential     the sampler's step x = r^S x + (1 - r^S) d (Blitz's) rather than Euler's;
                            --schedule=geometric spaces the levels evenly in log sigma (15 scheduled then run 13);
@@ -278,8 +279,8 @@ static const char* BIOEMU2_HELP = R"({cmd} - BioEmu2, natively: a sequence (or j
 usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--out=<path>] [options]
 
   {cmd} --sequence=MKV... --out=fold.pdb
-  {cmd} --job=6mrr.json --mode=equilibrium --samples=10 --out=ens.pdb
-  {cmd} --job=6mrr.json --propagate-from=ens.pdb --lag-ns=1 --propagation-steps=5 --samples=2 --out=traj.pdb
+  {cmd} --job=fixtures/bioemu2/6mrr.json --mode=equilibrium --samples=10 --out=ens.pdb
+  {cmd} --job=fixtures/bioemu2/6mrr.json --propagate-from=ens.pdb --lag-ns=1 --propagation-steps=5 --samples=2 --out=traj.pdb
 
 microsoft/bioemu2-preview (MIT). The weights are downloaded the first time, the input featurised in this process
 while the GPU starts, and every sample written. It has NO confidence head: the structures carry no pLDDT, and the
@@ -299,8 +300,9 @@ MODE
   --mode=structure         one most-likely structure a sample (default)
   --mode=equilibrium       samples of the equilibrium ensemble
   --contacts=<file.json>   contact restraints (BioEmu2's Contact list; see bioemu2/README.md)
-  --propagate-from=<pdb|cif> --lag-ns=<ns> --propagation-steps=<k>
+  --propagate-from=<pdb|cif> [--lag-ns=<ns>] [--propagation-steps=<k>]
                            a trajectory from a structure of this same input, k steps of the lag each
+                           (lag 1 ns and 1 step by default)
 
 FOLD
   --out=<path>             fold.pdb by default; sample k > 0 to <stem>_sample-<k>.pdb

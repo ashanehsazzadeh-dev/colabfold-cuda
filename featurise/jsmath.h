@@ -5,6 +5,16 @@
 // a different conformer. Math.hypot is V8's own: normalise by the largest, Kahan-sum the squares, sqrt times the
 // largest (builtins/math.tq). sqrt, abs, min, max, floor are exact everywhere. Built with -ffp-contract=off, since
 // a fused multiply-add is a different rounding.
+// The sin/cos/tan/asin/acos/atan/atan2/log/exp kernels below are derived from fdlibm 5.3, by way of V8's
+// src/base/ieee754.cc, and keep its notice:
+//
+//   Copyright (C) 1993-2004 by Sun Microsystems, Inc. All rights reserved.
+//
+//   Developed at SunSoft, a Sun Microsystems, Inc. business.
+//   Permission to use, copy, modify, and distribute this
+//   software is freely granted, provided that this notice
+//   is preserved.
+//
 #pragma once
 #include <cmath>
 #include <cstdint>
