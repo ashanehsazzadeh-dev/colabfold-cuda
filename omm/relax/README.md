@@ -10,10 +10,10 @@ predicted protein PDB.
 ## Quick start
 
 `cf-af2` links the relax in when it is built (`./build.sh` at the top of the checkout). `omm-relax` is built by hand
-(`-arch=sm_80` is an A100; give your card's compute capability):
+(`-arch=native` builds for this machine's GPU; or give a compute capability, `-arch=sm_80` for an A100):
 
 ```
-C=/usr/local/cuda; $C/bin/nvcc -O3 -std=c++17 -arch=sm_80 -Iomm/relax -o omm/omm-relax omm/relax/relax_main.cu omm/relax/lbfgs/lbfgs.cpp
+nvcc -O3 -std=c++17 -arch=native -Iomm/relax -o omm/omm-relax omm/relax/relax_main.cu omm/relax/lbfgs/lbfgs.cpp
 ```
 
 ```

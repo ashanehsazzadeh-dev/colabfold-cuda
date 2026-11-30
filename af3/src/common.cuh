@@ -2778,7 +2778,7 @@ inline std::vector<float> download(const float* d, size_t n) {
 }
 // Compare a device tensor against an exported oracle tensor, if that oracle exists.
 inline void check(const char* label, const float* d, size_t n, const std::string& oracle) {
-  if (!M.has(oracle)) { printf("  %-24s (no oracle %s)\n", label, oracle.c_str()); return; }
+  if (!M.has(oracle)) return;                     // a plain fold carries no oracle: nothing to say
   if (M.len(oracle) != n) {
     printf("  %-24s LENGTH %zu against the oracle's %zu\n", label, n, M.len(oracle)); return;
   }

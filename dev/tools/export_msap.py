@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""MSA Pairformer's weights for the native port (cuda/msap), in cuda/af3's model.idx/model.bin format.
+"""MSA Pairformer's weights for the native port (msap/, cf-msap), in the model.idx/model.bin format the ports read.
 
-    ~/venv_msap/bin/python dev/tools/export_msap.py [msap/weights] [--weights=~/msap/weights]
+    pip install torch numpy huggingface_hub
+    python3 dev/tools/export_msap.py [<out dir>] [--weights=<checkpoint dir>]
+
+<out dir> defaults to weights/ at the top of the checkout, where cf-msap looks. The checkpoint (yakiyama/MSA-Pairformer
+on Hugging Face, ~223 MB) is downloaded into <checkpoint dir> (default ~/.cache/localfold/msap-checkpoint) if it is not
+there already; a directory holding model_cuex.bin, contact.bin and confind_contact.bin also works. The export is
+~446 MB of float32.
 
 The checkpoint is yakiyama/MSA-Pairformer's (model_cuex.bin, contact.bin, confind_contact.bin; bfloat16 but the
 contact heads), every tensor written float32 - the widening is exact. The modules MSA Pairformer shares with
@@ -30,13 +36,25 @@ import torch
 
 args = [x for x in sys.argv[1:] if not x.startswith("--")]
 opts = dict(x[2:].split("=", 1) for x in sys.argv[1:] if x.startswith("--") and "=" in x)
-out_dir = args[0] if args else os.path.join(os.path.dirname(__file__), "..", "..", "msap", "weights")
-src = os.path.expanduser(opts.get("weights", "~/msap/weights"))
-sd = {}
-for n in ("model_cuex.bin", "contact.bin", "confind_contact.bin"):
+out_dir = args[0] if args else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "weights")
+src = os.path.expanduser(opts.get("weights", "~/.cache/localfold/msap-checkpoint"))
+FILES = ("model_cuex.bin", "contact.bin", "confind_contact.bin")
+def find(n):
     hits = glob.glob(f"{src}/*/snapshots/*/{n}") or glob.glob(f"{src}/{n}")
-    if not hits: sys.exit(f"no {n} under {src} (MSAPairformer.from_pretrained(weights_dir=...) fetches it)")
-    sd.update(torch.load(hits[0], map_location="cpu", weights_only=True))
+    return hits[0] if hits else None
+if not all(find(n) for n in FILES):
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        sys.exit(f"Error: no MSA Pairformer checkpoint under {src}, and huggingface_hub is not installed to fetch it "
+                 "(pip install huggingface_hub)")
+    print(f"downloading yakiyama/MSA-Pairformer into {src}")
+    snapshot_download("yakiyama/MSA-Pairformer", cache_dir=src, allow_patterns=list(FILES))
+sd = {}
+for n in FILES:
+    hit = find(n)
+    if not hit: sys.exit(f"Error: no {n} under {src}")
+    sd.update(torch.load(hit, map_location="cpu", weights_only=True))
 used = set()
 def t(name):
     used.add(name)

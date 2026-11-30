@@ -891,7 +891,7 @@ int foldMain(int argc, char** argv) {
     else if (!f.compare(0, 10, "--metrics=")) o.metrics = f.substr(10);
     else if (f == "--refold") o.refold = "af3";
     else if (f == "--refold=af3" || f == "--refold=af2") o.refold = f.substr(9);
-    else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
+    else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (o.weights.empty() && o.int8.empty()) {
     fprintf(stderr, "one of --weights=<dir> or --int8=<dir> is required\n");

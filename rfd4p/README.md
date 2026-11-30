@@ -21,7 +21,8 @@ generated 53 residues, 458 atoms over 60 steps (120 trunk passes) -> design.pdb
 ./cf-rfd4p --job=cpp/rfd4p/featurise/gate-raw-6mrr.json --seed=7 --out=scaffold.cif
 ```
 
-Each run writes the featurised job beside the job file (`<job>.featurised/`); `--work-dir=<dir>` puts it elsewhere.
+Each run writes the featurised job beside the job file (`<job>.featurised/` and `<job>.featurised-gen/`);
+`--work-dir=<dir>` puts them elsewhere (`<dir>` and `<dir>-gen`).
 The first run downloads the published int8 bundle of the weights (331 MB of core shards, plus the 138 MB encoder
 that partial diffusion and inverse folding read) into `~/.cache/localfold`, or into `--weights-dir=<dir>`.
 
@@ -168,7 +169,7 @@ rest of upstream's batch invariants.
 | `--weights=<dir>` | | float32 weights exported from NVIDIA's checkpoint, instead of the bundle |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the bundle is kept, and downloaded to when absent |
 | `--config=<config.json>` | the bundle's | the checkpoint's `config.json` |
-| `--work-dir=<dir>` | `<job>.featurised` | where the featurised input is written |
+| `--work-dir=<dir>` | `<job>.featurised` | where the featurised input is written (and `<dir>-gen` beside it) |
 | `--ccd-dir=<dir>` | `~/.cache/localfold/ccd` | where components fetched from the RCSB (for a raw structure's non-standard residues) are cached |
 
 ### Advanced options
@@ -207,19 +208,19 @@ Institute for Protein Design, University of Washington; released by NVIDIA).
 
 The port reads LocalFold's published int8 bundle by default: int8 codes with a float16 scale a block of 64, decoded
 on the device, 331 MB of core shards and 138 MB of encoder against 1,226 MB of float32. A design from it is a
-different sample from the float32 checkpoint's at the same seed (0.15 A of mean CA apart at matched settings), not
+different sample from the float32 checkpoint's at the same seed (0.15 Å of mean CA apart at matched settings), not
 a worse one. `--weights=<dir>` reads float32 weights exported from NVIDIA's checkpoint instead.
 
 ## Accuracy
 
-Against the CPU reference, stage by stage on the float32 checkpoint, the trunk's worst stage is 5.80e-07 with
-`--exact` and 1.09e-03 on the default path. A design is a chain - consecutive CA-CA around 3.8 A - and keeps its
-motif; inverse folding holds the input backbone to 0.0005 A. The sampler is chaotic, so a design reproduces at the
+Against LocalFold's CPU (JavaScript) reference, stage by stage on the float32 checkpoint, the trunk's worst stage is 5.80e-07 with
+`--exact` and 1.09e-03 on the default path. A design is a chain - consecutive CA-CA around 3.8 Å - and keeps its
+motif; inverse folding holds the input backbone to 0.0005 Å. The sampler is chaotic, so a design reproduces at the
 same seed on the same GPU and lands on another member of the distribution on another card.
 
 ## Speed
 
-An unconditioned monomer, 60 steps, the `medium` recycle schedule (180 trunk passes), `--fast`, the warm design of
+An unconditioned monomer, 60 steps, the `medium` recycle schedule (180 trunk passes), the default (fast) path, the warm design of
 `--designs=3`; seconds:
 
 | | 128 tokens | 256 | 512 |

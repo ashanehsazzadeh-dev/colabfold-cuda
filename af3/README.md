@@ -17,27 +17,28 @@ bash build.sh af3                          # once: the binary for this GPU (and 
 
 One process does everything: it downloads the weights the first time, featurises the input, runs the MSA search if
 asked, and folds. No Python or Node is needed. The KRAS job takes 1.6 s from command to PDB on an A100 once the
-weights are on disk. `--help` prints every option.
+weights are on disk. `--help` prints the options; a few advanced ones appear only in this README.
 
 Requirements: an NVIDIA GPU (T4 and newer: sm_75, sm_80, sm_86, sm_89, ...), the CUDA toolkit to build (`nvcc`,
-cuBLAS), `g++`, and `curl` and `gzip` at run time (for the weight download and the MMseqs2 search).
+cuBLAS, CUPTI's headers), `g++`, and at run time `curl`, `gzip` and libzstd (the weight download and the MMseqs2
+search). See the [top README](../README.md#what-you-need).
 
 ## Models
 
 `--model=` picks the checkpoint. All nine run through this one binary on af3-any-model's published int8 weights
 (huggingface.co/sokrypton/af3-any-model), each with its own conventions.
 
-| `--model=` | model | download | differences |
+| `--model=` | model | download (about twice that on disk) | differences |
 |---|---|---:|---|
 | `af3` (default) | AlphaFold 3 | 350 MB | its weights need DeepMind's terms accepted (see [Weights and licence](#weights-and-licence)) |
 | `boltz2` | Boltz-2 | 487 MB | reads pocket and contact constraints; a contact may name a ligand atom |
-| `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB), whose embeddings it reads; reads pocket and contact constraints; its own sampler; no `--gpus` |
+| `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; no `--gpus` |
 | `protenix2` | Protenix-2 | 292 MB | |
 | `intellifold2` | IntelliFold-2 | 800 MB | wider pair: fewer tokens fit on a card |
 | `rosettafold3` | RoseTTAFold3 | 352 MB | diffusion sampler only |
 | `opendde` | OpenDDE | 541 MB | wider pair: fewer tokens fit on a card; no `--gpus` |
 | `openbind0` | OpenBind-0 | 351 MB | |
-| `mol1` | Mol-1 (Molence Bio) | 503 MB | Protenix-2's model at c_z 448 with a PairMixer stack and a 320-wide trunk |
+| `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
@@ -182,7 +183,7 @@ For `--out=fold.pdb`:
 | `fold_sample<k>.pdb` + its two JSONs | each sample (`fold_seed<s>_sample<k>.pdb` with several seeds) |
 | `fold_ranking_scores.csv` | seed, sample, ranking score |
 | `fold.a3m` | the searched alignment (`--search`) |
-| `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass, tokens x 384 and tokens x tokens x 128 |
+| `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass, tokens x single width and tokens x tokens x pair width (384 and 128 for AlphaFold 3) |
 | `fold_distogram.npy` | `--save-distogram`: tokens x tokens x bins, the head's probabilities |
 
 The mmCIF is written as AlphaFold 3 writes it (entities, polymer sequences and chains declared, pLDDT in
@@ -210,22 +211,22 @@ Every set of weights carries its authors' licence; check it before use beyond re
 
 Each model is checked stage by stage against af3-any-model's reference implementation and folded against deposited
 structures. The table gives the relative error of the trunk's pair output against the reference, and the CA RMSD of
-6MRR folded from its sequence on the published int8 weights (one sample):
+6MRR folded from its sequence on the published int8 weights (one sample, the gate's case and default settings):
 
 | model | trunk pair against its reference | 6MRR |
 |---|---|---:|
-| AlphaFold 3 | 3.0e-5 | 0.620 A |
-| Boltz-2 | 4.5e-7 | 0.573 A |
-| Protenix-2 | 1.0e-6 | 1.536 A |
-| IntelliFold-2 | 4.5e-2 (on its int5 bundle: the quantisation) | 1.564 A |
-| RoseTTAFold3 | 4.85e-2 (on its int5 bundle) | 1.644 A |
-| OpenBind-0 | 5.4e-7 | 1.716 A |
-| OpenDDE | 9.6e-7 | 1.519 A |
-| Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 A over five samples |
-| Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 A over five seeds |
+| AlphaFold 3 | 3.0e-5 | 0.612 Å |
+| Boltz-2 | 4.5e-7 | 0.579 Å |
+| Protenix-2 | 1.0e-6 | 1.504 Å |
+| IntelliFold-2 | 4.5e-2 (measured on a quantised copy: the quantisation) | 1.575 Å |
+| RoseTTAFold3 | 4.85e-2 (measured on a quantised copy) | 1.014 Å |
+| OpenBind-0 | 5.4e-7 | 1.718 Å |
+| OpenDDE | 9.6e-7 | 0.821 Å |
+| Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
+| Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
 
-With their crystals as templates, 5CAJ folds to 0.139 A and barnase-barstar to 0.493 A (AlphaFold 3, single
-sequence); 5CAJ with its alignment folds to 1.93 A, pLDDT 95.1.
+With their crystals as templates, 5CAJ folds to 0.49 Å and barnase-barstar to 0.55 Å (AlphaFold 3, single
+sequence); 5CAJ with its alignment folds to 2.02 Å, pLDDT 95.3.
 
 ## Speed
 

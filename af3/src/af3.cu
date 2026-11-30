@@ -121,7 +121,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--wait-input=0")) { waitInput = true; waitForever = true; }   // (standalone: its own featuriser)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;
     else if (!strcmp(argv[i], "--detach-output")) {}                              // (read below)
-    else { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
+    else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }     // (as af2 and ef2 refuse one)
   }
   if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
   if (memoryGB > 0) memBudget((size_t)(memoryGB * 1e9));     // (before the weights: they count)

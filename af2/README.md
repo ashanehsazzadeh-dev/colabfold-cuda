@@ -20,8 +20,8 @@ SEQ=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE     # 6
 One command does everything: the model's weights are downloaded the first time, the input is prepared, the MMseqs2
 search runs if asked, and the fold writes the structure and its confidences.
 
-Requirements: an NVIDIA GPU (T4 or newer); to build, the CUDA toolkit (`nvcc`, cuBLAS) and `g++`; at run time,
-`curl` and `gzip`. `--help` prints every option; with no arguments the binary prints a short usage.
+Requirements: an NVIDIA GPU (T4 or newer); to build, the CUDA toolkit (`nvcc`, cuBLAS, CUPTI's headers) and `g++`; at
+run time, `curl`, `gzip` and libzstd (see the [top README](../README.md#what-you-need)). `--help` prints every option; with no arguments the binary prints a short usage.
 
 More examples:
 
@@ -102,7 +102,7 @@ For `--out=fold.pdb`:
 | file | |
 |---|---|
 | `fold.pdb` | the structure; B-factors are pLDDT, one chain per input chain |
-| `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities, token chain/residue ids - AlphaFold 3's layout, so the same viewers read it |
+| `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities (monomer models only), token chain/residue ids - AlphaFold 3's layout, so the same viewers read it |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
 | `fold.a3m` | the searched alignment (`--search`) |
 | `fold_relaxed.pdb` | (`--relax`) the relaxed structure, hydrogens included, B-factors the residue's pLDDT |
@@ -117,7 +117,7 @@ AF2 multimer: 199 residues, 1 MSA rows, 1 extra, 4 passes (loaded in 0.3 s)
   pass 2/4: mean pLDDT 38.13  pTM 0.2012  ipTM 0.0789  moved 4.09 A
   pass 3/4: mean pLDDT 39.90  pTM 0.2126  ipTM 0.0839  moved 4.77 A
   pass 4/4: mean pLDDT 42.20  pTM 0.2591  ipTM 0.0906  moved 1.45 A
-mean pLDDT 42.20  pTM 0.2591  ipTM 0.0906  -> bb.pdb  (4 passes, 495.9 ms)
+mean pLDDT 42.20  pTM 0.2591  ipTM 0.0906  -> 1brs.pdb  (4 passes, 495.9 ms)
 ```
 
 `moved` is how far the structure changed since the previous pass: the RMS change of every CA-CA distance, the same
@@ -140,18 +140,19 @@ downloads them without folding (it takes `--weights-dir` too).
 ## Accuracy
 
 With `--exact`, the atoms agree with the float32 JAX reference to 2e-5 or better (most cases ~1e-6). On the default
-fast path they are within 4e-4 to 5.5e-3, and pLDDT within 0.01. Against deposited structures (the gate's cases):
+fast path they are within 4e-4 to 5.5e-3, and pLDDT within 0.01. Against deposited structures, on the published
+weights (the gate's cases and baseline):
 
 | case | CA RMSD | pLDDT |
 |---|---:|---:|
-| 6MRR from its sequence | 1.882 A | 85.17 |
-| 5CAJ with its 7907-row alignment | 1.827 A | 96.07 |
-| 5CAJ with its crystal as a template | 0.205 A | 97.39 |
-| 1BRS A:D with its crystal as a template | 0.287 A | 94.94 |
+| 6MRR from its sequence | 1.91 Å | 84.6 |
+| 5CAJ with its 7907-row alignment | 1.83 Å | 95.9 |
+| 5CAJ with its crystal as a template | 0.22 Å | 97.2 |
+| 1BRS A:D with its crystal as a template | 0.28 Å | 95.4 |
 
-The published int5 weights cost little against DeepMind's float32 ones: 6MRR 1.900 A / pLDDT 84.58 against 1.882 /
-85.17, 5CAJ with its own crystal 0.217 A / 97.22 against 0.205 / 97.4. This port and ColabFold fold 6MRR and 5CAJ to
-within 0.02 A of each other against the crystal.
+The published int5 weights cost little against DeepMind's float32 ones: 6MRR 1.88 Å / pLDDT 85.2 and 5CAJ with its
+crystal 0.21 Å / 97.4 on float32. This port and ColabFold fold 6MRR and 5CAJ to within 0.02 Å of each other against
+the crystal.
 
 ## Speed
 
@@ -174,8 +175,9 @@ inputs and settings on both sides. Seconds, `cf-af2` / ColabFold, and the speed-
 
 ## Checking it
 
-`python3 af2/gate.py` folds six cases (6MRR from its sequence; 5CAJ from its sequence, with its alignment and with its
-crystal as a template; 1BRS A:D from its sequences and with its crystal), scores them against the deposited
+`python3 af2/gate.py` folds seven cases (6MRR from its sequence, and twelve copies of it as one monomer input; 5CAJ
+from its sequence, with its alignment and with its crystal as a template; 1BRS A:D from its sequences and with its
+crystal), scores them against the deposited
 structures and holds them to `gate-baseline.json`. `python3 af2/gate.py --write` re-records the baseline after a
 deliberate change. The baseline is the machine's own: a fold does not reproduce to the digit on another GPU.
 

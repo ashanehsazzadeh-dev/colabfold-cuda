@@ -1,4 +1,4 @@
-# Handoff: make Milot's AF2 kernels (ColabFold's Pallas path) catch up with LocalFold's CUDA AF2
+# Notes: ColabFold's Pallas kernels against the native CUDA AF2 (the work behind the colabfold-kernels PRs)
 
 > Moved here from LocalFold's `docs/` on 2026-11-16. Written while the native ports lived inside LocalFold, so
 > its paths are LocalFold's: `cuda/<x>` is this repository's `<x>`, `metal/` is colabfold-metal, and `tools/`,
@@ -14,18 +14,7 @@ borrow, not code to call.
 Everything below was measured on this box (A100-SXM4-40GB, driver 580) on 2026-10-21..23 unless it says
 otherwise.
 
-## Rules
-
-- Work in your own venv and your own clone of the kernels. Do not modify `~/.venv-colabfold-k08` (it is the
-  baseline every number here was taken on) or `~/.venv-colabfold` (the older 2.3.20 install).
-- Do not push to `mirditalab/colabfold-kernels` or `sokrypton/alphafold`. Keep changes as local commits or
-  patches; the user decides what goes upstream.
-- A speedup only counts with the structure gate below passing. Compare arms on THIS box, alternated in one
-  sitting: the A100 drifts, and a number from another machine is not a bar.
-- The GPU is shared with other sessions. `nvidia-smi` before a timing run; if something else is on the card,
-  wait.
-
-## What "Milot's kernels" are
+## What ColabFold's fast kernels are
 
 Three PyPI packages, all MIT, pulled in by AlphaFold's ColabFold fork:
 

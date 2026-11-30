@@ -92,7 +92,7 @@ def run_oracle(name, job, dump, export, flags, weights, fast):
 def ca(pdb, chain=None):
     out = []
     for line in open(pdb):
-        if line.startswith(("ATOM", "HETATM")) and line[12:16] == " CA " and (chain is None or line[21] == chain):
+        if line.startswith(("ATOM", "HETATM")) and line[12:16] == " CA " and line[16] in " A" and (chain is None or line[21] == chain):
             out.append([float(line[30:38]), float(line[38:46]), float(line[46:54])])
     return out
 

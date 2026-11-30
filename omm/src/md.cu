@@ -34,6 +34,9 @@ static int run(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto val = [&](const char* k) { size_t m = strlen(k); return a.compare(0, m, k) == 0 ? a.substr(m) : std::string(); };
+        if (a == "--help" || a == "-h") { printf("usage: omm-md --system=<file.ommsys> [--steps=10000] [--dt=0.002] [--temperature=300] [--friction=1] [--seed=1]\n"
+               "              [--report=1000] [--graph=50] [--tolerance=1e-5] [--check]\n"
+               "  (advanced: --skin= --skin-h= --overflow= --c= --P= --c1= --col= --nf= --sorted; see omm/README.md)\n"); return 0; }
         if (!val("--system=").empty()) sys_path = val("--system=");
         else if (!val("--steps=").empty()) steps = std::stoll(val("--steps="));
         else if (!val("--dt=").empty()) dt = std::stod(val("--dt="));
@@ -53,10 +56,10 @@ static int run(int argc, char** argv) {
         else if (!val("--col=").empty()) prm.colw = std::stod(val("--col="));
         else if (!val("--nf=").empty()) prm.nf = std::stoi(val("--nf="));
         else if (a == "--sorted") prm.sorted = true;
-        else { fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
+        else { fprintf(stderr, "Error: unknown argument %s (--help)\n", a.c_str()); return 1; }
     }
     if (prm.sorted) { autoSkin = autoCap = false; ovCap = 0; }   // (no list: no skins, no overflow atoms)
-    if (sys_path.empty()) { fprintf(stderr, "--system=<file.ommsys> is required\n"); return 1; }
+    if (sys_path.empty()) { fprintf(stderr, "Error: --system=<file.ommsys> is required (--help)\n"); return 1; }
     if (report % K) { fprintf(stderr, "--report must be a multiple of --graph\n"); return 1; }
     if (!check && steps <= report) { fprintf(stderr, "--steps (%lld) must be past --report (%d): the first report interval warms up untimed\n", steps, report); return 1; }
     if (K < 2 || K % 2) { fprintf(stderr, "--graph must be even and at least 2 (the momentum sums alternate)\n"); return 1; }

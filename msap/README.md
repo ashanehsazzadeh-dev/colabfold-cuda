@@ -18,7 +18,8 @@ The model is 22 layers, 111.4 M parameters:
 
 ```
 bash build.sh msap                              # builds ./cf-msap
-python3 dev/tools/export_msap.py weights        # once: export the weights to ./weights (needs torch; see "Weights")
+pip install torch numpy huggingface_hub        # once, for the export below
+python3 dev/tools/export_msap.py               # once: download and export the weights to ./weights (see "Weights")
 ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/
 ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/ --conservation --jacobian=CERN
 ```
@@ -43,7 +44,7 @@ draws a subsample of 512 rows (see "The subsample" below).
 | `--cov=N --qid=N` | 70, 15 | the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P |
 | `--chain-breaks=i,j` | none | the residue each chain after the first starts at. A ColabFold `#len1,len2` header gives them too. The token index is shifted by 100 from each break on, as the reference does |
 | `--embeddings` | off | also write `query.npy` and `pair.npy` |
-| `--contacts-only` | off | stop after layer 18: the same contacts, about 15% faster (no logits, no embeddings) |
+| `--contacts-only` | off | stop after layer 18 (0-based; 19 of the 22 layers run): the same contacts, about 15% faster (no logits, no embeddings) |
 | `--no-query-bias` | off | uniform sequence weights in the outer product (the reference's `turn_off_query_biasing`) |
 | `--conservation` | off | per-position conservation (below) |
 | `--jacobian[=AAs]` | off | the categorical Jacobian, over all 20 amino acids or those named (below) |
@@ -109,7 +110,7 @@ The reference (`MSA_Pairformer.dataset.MSA`) does two things:
 1. It runs hhfilter (`-id 90 -diff N -cov 70 -qid 30 -qsc -20`).
 2. It then greedily adds the row with the largest mean Hamming distance to the rows already chosen, until it has N rows.
 
-Here, step 1 is coverage ≥ 70% and identity to the query ≥ 15% (`--cov`, `--qid`; the authors' notebook's defaults) (msa-tools' `filter`, [sokrypton/msa-tools](https://github.com/sokrypton/msa-tools)). Step 2 is the reference's own greedy, on the device with integer sums. It takes 40-72 ms for up to 21,008 rows.
+Here, step 1 keeps rows with coverage ≥ 70% and identity to the query ≥ 15% (`--cov`, `--qid`, the authors' notebook's defaults), using msa-tools' `filter` ([sokrypton/msa-tools](https://github.com/sokrypton/msa-tools)). Step 2 is the reference's own greedy, on the device with integer sums. It takes 40-72 ms for up to 21,008 rows.
 
 hhfilter's `-id 90 -diff` is left out. The table is the reference model's top-L long-range Cβ contacts (|i-j| ≥ 24, Cβ < 8 Å against the crystal), with top-L/2 in brackets:
 
@@ -123,11 +124,18 @@ The greedy stage does the selecting. A redundancy cut before it is quadratic in 
 
 ## Weights
 
-The weights are not fetched. Export them once from the authors' release with `dev/tools/export_msap.py` (it needs
-torch; the checkpoint is fetched by `MSAPairformer.from_pretrained`). The script reads the checkpoint from
-`~/msap/weights` (`--weights=<dir>` to name another) and writes to the directory given as its first argument.
-`cf-msap` reads `weights/` beside the binary by default, so `python3 dev/tools/export_msap.py weights` from the
-repository root puts them where it looks; otherwise name the directory with `cf-msap --weights=<dir>`.
+`cf-msap` does not download its weights: export them once from the authors' release.
+
+```
+pip install torch numpy huggingface_hub
+python3 dev/tools/export_msap.py
+```
+
+- The script downloads the checkpoint (yakiyama/MSA-Pairformer on Hugging Face, about 223 MB) into
+  `~/.cache/localfold/msap-checkpoint`, unless it is already there. `--weights=<dir>` names another checkpoint
+  directory, which may also be a plain directory holding `model_cuex.bin`, `contact.bin` and `confind_contact.bin`.
+- It writes about 446 MB of float32 weights to `weights/` at the top of the checkout, where `cf-msap` looks
+  (git ignores it). Give another directory as its first argument and pass it to `cf-msap --weights=<dir>`.
 
 ## License
 
@@ -145,7 +153,7 @@ subsample table above.
 
 The reference is run in bf16 with cuEquivariance, its README's settings. The time is the best of three warm calls. The native peak is the whole process on the card (nvidia-smi), weights and CUDA context included; the reference's peak is PyTorch's allocator. Where the card has room the triangles take faster whole-plane forms, so a native peak is what a run took on an otherwise empty 40 GB card, not what it needs.
 
-| rows × residues | this port, `--fast` | the reference | speed-up |
+| rows × residues | this port (the default, fast path) | the reference | speed-up |
 |---|---|---|---|
 | 512 × 247 (1TIM) | 175 ms, 2.5 GB | 437 ms, 2.9 GB | 2.5× |
 | 512 × 261 (5CAJ) | 191 ms, 2.6 GB | 480 ms | 2.5× |

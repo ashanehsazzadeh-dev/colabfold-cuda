@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Set up the native CUDA ports on a fresh machine (a Colab VM: T4, L4 or A100) from the published bundles:
+# Set up cf-af3, cf-af2 and cf-ef2 on a fresh machine (a Colab VM: T4, L4 or A100): build them for this GPU, then
+# download their weights into ~/.cache/localfold.
 #
 #   bash colab_setup.sh [--accept-model-terms=alphafold3] [ef2] [af3] [af2]    (all three when none is named)
 #
-# The weights fetched natively (cpp/featurise/fetch-weights, by model: the registry's `remote:` bundles for ESMFold2
-# and AF2, af3-any-model's int8 blob for AF3 - which asks for DeepMind's terms, or takes --accept-model-terms=alphafold3,
-# handed on to fetch-weights),
-# read as they are, decoded on the device - each port built for this GPU (nvidia-smi's compute capability), and the
-# native featurisers beside them (cpp/featurise: no Node - a job is featurised in C++, byte for byte the page's).
-# Idempotent: a bundle already on disk is not fetched again.
+# AlphaFold 3's weights need DeepMind's terms accepted: pass --accept-model-terms=alphafold3, or the script stops at
+# that download (after building everything and fetching the others). Running it again fetches nothing twice.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")" && pwd)"
 terms=(); ports=()

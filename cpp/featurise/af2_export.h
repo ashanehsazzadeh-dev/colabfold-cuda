@@ -336,7 +336,7 @@ inline Af2Export exportAf2(const Args& args) {
     // here as there, where they had been dropped in silence and the fold run from one row under "the file's own
     // alignments". --a3m or --search names an alignment instead, as the page's MSA dial does
     if (job.hasAlignments && args.option("a3m").empty() && !args.has("search"))
-        throw std::runtime_error("the job's own alignments are AlphaFold 3's - choose an AlphaFold 3-lineage model, or set the MSA to search");
+        throw std::runtime_error("the job's own alignments are AlphaFold 3's - fold it with cf-af3, or name an alignment with --a3m or --search");
     sequence = request.sequence;
   }
   std::string a3mPath = args.option("a3m");

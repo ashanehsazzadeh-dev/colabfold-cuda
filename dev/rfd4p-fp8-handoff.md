@@ -135,13 +135,6 @@ Write each result into the report section at the bottom.
    (`plm`), also measured only on the GB10. `python3 ef2/gate.py` on an FP8 card, with and without `--no-fp8`,
    would give them a second card.
 
-### Rules
-
-- **Do not merge `archive/rfd4p-fp8-tri` into `main`.** Report, and the user decides.
-- Do not `--write` any gate baseline from an FP8 arm.
-- Commit fixes and results to the WIP branch, or to a new branch off `main` for a fix to the shipped transition.
-- Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-
 ## Report
 
 ### 2026-11-14, Colab: RTX PRO 6000 Blackwell (sm_120) and L4 (sm_89), driver 580.82.07, CUDA 13.0

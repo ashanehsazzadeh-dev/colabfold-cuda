@@ -65,7 +65,8 @@ and mean deletion as input. ESMFold2 also has 48 trunk blocks (against 24) and a
 ## Input
 
 - `--job=<job.json>` - an AlphaFold 3 job file: proteins, DNA, RNA, ligands by CCD code or SMILES, ions, glycans,
-  modified residues and bases, declared bonds and `userCCD`. All nine of AlphaFold 3's loadable example jobs fold.
+  modified residues and bases, declared bonds and `userCCD`. Every job in `fixtures/af3-jobs/` folds except
+  `alphafold_input.json`, which carries AlphaFold 3 alignments these models do not read.
 - or `--sequence=<A>:<B>:...` with
   - `--kinds=protein,dna,rna` - each chain's kind, in order (protein when absent),
   - `--ligands=GOL,ATP` - ligands by CCD code; `--smiles='CCO|c1ccccc1'` - ligands by SMILES, `|`-separated,
@@ -171,7 +172,7 @@ sample, the checkpoint's own step count, the same targets on both sides. Seconds
 - ESMFold2 keeps two 256-channel pair representations, so per token it needs more memory than af3 or af2; large
   inputs take memory-saving paths on their own. From a single sequence the default model folds up to about 3,000
   residues on a T4 (15 GB; 3,200 does not) and 6,000 on a 40 GB A100 (7,000 does not). Across 8 x 40 GB
-  (`--gpus=8`) 16,549 tokens fit (checked on one of the eight GPUs' share). Past its limit a fold ends in "out
+  (`--gpus=8`) 16,549 tokens fit (estimated from one GPU's share). Past its limit a fold ends in "out
   of device memory" rather than being refused up front.
 - A refusal is one sentence, `Error: ...`, and a nonzero exit.
 

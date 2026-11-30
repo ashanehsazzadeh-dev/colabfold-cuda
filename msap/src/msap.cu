@@ -722,8 +722,8 @@ static const char* USAGE =
   "  ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/\n"
   "  ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/ --conservation --jacobian=CERN\n"
   "\n"
-  "  The weights are exported once from the authors' checkpoint (needs torch):\n"
-  "    python3 dev/tools/export_msap.py weights      (into weights/ beside the binary; or --weights=<dir>)\n"
+  "  The weights are exported once from the authors' checkpoint (pip install torch numpy huggingface_hub):\n"
+  "    python3 dev/tools/export_msap.py              (downloads it, writes weights/ beside the binary)\n"
   "\n"
   "OUTPUT (in --out=<dir>)\n"
   "  cb_contacts.npy [L][L], confind_contacts.npy [L][L]   contact probabilities (Cb after layer 15, ConFind after 18)\n"
@@ -738,7 +738,7 @@ static const char* USAGE =
   "  --chain-breaks=i,j       for a complex: the residue each chain after the first starts at (a ColabFold\n"
   "                           '#len1,len2' header gives them too)\n"
   "  --embeddings             also write query.npy and pair.npy\n"
-  "  --contacts-only          stop after the last contact head (layer 19 of 22): no logits, no embeddings\n"
+  "  --contacts-only          stop after layer 18, the last contact head (19 of the 22 layers run): no logits, no embeddings\n"
   "  --no-query-bias          uniform sequence weights in the outer product (the reference's turn_off_query_biasing)\n"
   "  --conservation           conservation.npy [L][20]: each query position masked in turn, the language-model head's\n"
   "                           amino-acid probabilities there (ARNDCEQGHILKMFPSTWYV)\n"
@@ -784,7 +784,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--exact")) FAST = false;   // (as every port names it)
     else if (!strcmp(argv[i], "--fast")) {}               // (the default, accepted as every port accepts it)
     else if (!strcmp(argv[i], "--check")) checking = true;
-    else { fprintf(stderr, "unknown flag %s\n%s", argv[i], USAGE); return 1; }
+    else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
   }
   if (!FAST && std::find(argv + 1, argv + argc, std::string("--fast")) != argv + argc) {
     fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1;
@@ -800,6 +800,11 @@ int main(int argc, char** argv) {
     char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     std::string dir = n > 0 ? std::string(self, n) : "."; dir = dir.substr(0, dir.rfind('/'));
     weights = dir + "/weights";
+  }
+  if (access((weights + "/model.idx").c_str(), R_OK) != 0) {
+    fprintf(stderr, "Error: no MSA Pairformer weights in %s: export them first with python3 dev/tools/export_msap.py "
+            "(msap/README.md, \"Weights\"), or name another directory with --weights=\n", weights.c_str());
+    return 1;
   }
   M.load(weights);
   if (!oracle.empty()) M.load(oracle);

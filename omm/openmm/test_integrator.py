@@ -352,7 +352,7 @@ for kind, mode in [(k, m) for k in ('iso', 'aniso', 'membrane', 'flexible') for 
     v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
     bs = omm_openmm.barostat_state(c)
     report(f'barostat {kind} {mode}', abs(v1 - v0) > 1e-3 and ((bs is not None and nm_ - 3 <= bs['tried'] + bs['tight'] <= nm_ and (bs['tight'] < 10 or kind == 'flexible') and 4 < bs['accepted'] < 0.9 * nm_) if mode == 'device' else bs is None),
-           f'{type(BAROSTATS[kind]()).__name__} every 25 steps, its moves {"on the device" if mode == "device" else "OpenMM\'s"}: volume {v0:.3f} -> {v1:.3f} nm^3 over {nst} steps' +
+           f'{type(BAROSTATS[kind]()).__name__} every 25 steps, its moves {"on the device" if mode == "device" else "by OpenMM"}: volume {v0:.3f} -> {v1:.3f} nm^3 over {nst} steps' +
            (f", {bs['accepted']} of {bs['tried']} accepted" if bs else ''))
 
 for mode in ('device', 'openmm') if want('npt-forces') else ():

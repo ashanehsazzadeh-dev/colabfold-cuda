@@ -15,7 +15,7 @@ carry `null` pLDDT, PAE and pTM (and say why) beside the contact probabilities.
 ```
 bash build.sh bioemu2                     # builds ./cf-bioemu2 for this GPU
 ./cf-bioemu2 --job=fixtures/bioemu2/6mrr.json --out=out.pdb
-./cf-bioemu2 --sequence=GWSTELEKHREELKKEFLKKEGITNVEIRIDNGRLEVRVEGGTEERLKRFLEELRQKLEKKGYTVDDIKIE \
+./cf-bioemu2 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
              --samples=8 --seed=3 --out=out.pdb
 ./cf-bioemu2 --job=fixtures/bioemu2/6mrr.json --mode=equilibrium --samples=10 --out=ens.pdb
 ./cf-bioemu2 --job=fixtures/bioemu2/6mrr.json --propagate-from=ens.pdb --lag-ns=1 --propagation-steps=5 \
@@ -46,7 +46,7 @@ There are no templates and no alignment search: bring an alignment with `--a3m` 
 | `--passes=N` | 4 | trunk passes |
 | `--mode=structure\|equilibrium` | structure | `equilibrium` samples the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
 | `--contacts=<json>` | none | contact conditioning, BioEmu2's `Contact` form (`[{"token1": {"asym_id", "res_id"[, "atom_name"]}, "token2": ..., "max_distance"}]`; a named atom must be a token's centre). Example: `fixtures/bioemu2/contacts.json` |
-| `--propagate-from=<pdb\|cif> --lag-ns=1 --propagation-steps=N` | none | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |
+| `--propagate-from=<pdb\|cif> [--lag-ns=1] [--propagation-steps=1]` | none (lag 1 ns, 1 step) | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |
 | `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers. `edm_gd` steers each denoised estimate with physicality potentials (bond lengths and angles, clashes, chirality, planarity); `edm_fk` adds Feynman-Kac resampling across the samples; `edm_fkc` is the Feynman-Kac corrector (slower). Not with a propagation |
 | `--potentials=<yaml>` | the vendor's | steering potentials, in the vendor's `--potentials` format. Examples in `fixtures/bioemu2/potentials/` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
@@ -70,7 +70,7 @@ For `--out=fold.pdb`:
 |---|---|
 | `fold.pdb` | sample 0 |
 | `fold_sample-<k>.pdb` | sample k |
-| `fold_confidences.json` | the contact probabilities (P(d < 8 A) from the distogram), token chain and residue ids, null confidences |
+| `fold_confidences.json` | the contact probabilities (P(d < 8 Å) from the distogram), token chain and residue ids, null confidences |
 | `fold_summary_confidences.json` | the summary's fields, null: BioEmu2 has no confidence head |
 
 ## Weights and licence
@@ -86,12 +86,10 @@ heteromer), the worst stage relative RMS is 1.6e-6 to 3.6e-6 in float32 and 1.7e
 int8 blob decodes to af3-any-model's own dequantised values, so the int8 fold's residual - trunk 5e-3 to 7e-3,
 distogram 2.7e-2, denoiser 2.4e-2 at sigma 160 - is the quantisation, not this port.
 
-Fold accuracy, 6MRR from its sequence alone (its crystal, CA RMSD, 5 samples): this port 2.78-3.04 A (mean 2.875,
-int8; 2.80-3.04 / 2.88 on the float32 blob), af3-any-model's own `run_alphafold.py --model bioemu2` 2.88-3.20 A
-(mean 3.06). Bond geometry against the CCD's ideals on the same targets, this port against the reference's samples: ligand + SEP 0.084
-against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 0.052 on both.
+Fold accuracy, 6MRR from its sequence alone (CA RMSD to its crystal, 5 samples): 1.55-1.57 Å (mean 1.56). Bond geometry against the CCD's ideals on the same targets, this port against the reference's samples: ligand + SEP 0.084
+against 0.077 Å, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 0.052 on both.
 
-## Timings
+## Speed
 
 Against BioEmu2's own code on an A100-SXM4-40GB: warm, 5 samples, 200 steps, the trunk and the sampler timed on both
 sides. Seconds, `cf-bioemu2` / the reference:
@@ -107,7 +105,6 @@ sides. Seconds, `cf-bioemu2` / the reference:
 - No confidence head: no pLDDT, PAE or pTM.
 - At least 2 sampler steps.
 - A propagation runs only with the plain `edm` sampler.
-- `--fast` and `--exact` together are refused.
 - A refusal is one line, `Error: ...`, and a nonzero exit.
 
 ## Checking it

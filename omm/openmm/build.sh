@@ -1,10 +1,10 @@
 #!/bin/bash
 # omm's OpenMM plugin: omm/openmm/lib/libOmmPlugin.so, against the OpenMM in ENV (its include/ and lib/) with the CUDA
 # toolkit in CUDA. Load it with omm_openmm.load() (Platform.loadPluginsFromDirectory on omm/openmm/lib).
-#   omm/openmm/build.sh [ENV=$CONDA_PREFIX] [CUDA=/usr/local/cuda] [ARCH=sm_80]
+#   omm/openmm/build.sh [ENV=$CONDA_PREFIX] [CUDA=<toolkit; default: the nvcc on the PATH's>] [ARCH=<sm_XX; default: this GPU's>]
 set -e
 cd "$(dirname "$0")"
-ENV=${ENV:-$CONDA_PREFIX}; CUDA=${CUDA:-/usr/local/cuda}; ARCH=${ARCH:-sm_80}
+ENV=${ENV:-$CONDA_PREFIX}; CUDA=${CUDA:-$(dirname "$(dirname "$(command -v nvcc)")")}; ARCH=${ARCH:-native}
 [ -f "$ENV/include/openmm/cuda/CudaContext.h" ] || { echo "no OpenMM CUDA headers under ENV=$ENV" >&2; exit 1; }
 LIB=$CUDA/targets/x86_64-linux/lib; [ -d "$LIB" ] || LIB=$CUDA/lib64
 mkdir -p lib

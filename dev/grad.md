@@ -627,9 +627,8 @@ gate (6MRR, 20 steps: the loss above its floor must halve):
   0.181 and 0.727 -> 0.230; the bond's error 0.50 -> 0.03); 20 do not halve it.
   Still AF3's: the sampler (the bundle's,
   as Protenix's inference). Not emulated: Adam's coupled
-  `weight_decay` 1e-8, and the scheduler's first decay one step later than Protenix's. Protenix's README now calls the
-  Protenix-v2 weights proprietary; they were first released fully open, and that release is the one used here -
-  cleared by the user's lawyers (2026-11-11). The code is Apache 2.0.
+  `weight_decay` 1e-8, and the scheduler's first decay one step later than Protenix's. The weights used are those of
+  Protenix-v2's first, open release; the code is Apache 2.0.
 - 🔴 **Boltz-2's pocket / contact conditioning** (`boltz2contact.h` the sampler, `boltz2contact.cuh` the module): in
   the structure stage a step's example draws Boltz-2's conditioning (featurizerv2_train.py `process_token_features`:
   pocket 0.15, contact 0.15, cutoffs 4-20, geometric p 0.3), and z_init takes ContactConditioning's term - its class

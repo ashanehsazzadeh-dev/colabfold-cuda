@@ -2,7 +2,7 @@
 """Add chai-lab's structure token-pair weights to af3-any-model's published chai1 blobs - the weights its converter drops.
 
   ~/.venv-lfjax/bin/python dev/tools/add_chai1_structure_to_blob.py --bundle model-chai1-f32 \
-      --reference /tmp/claude-1000/af3up/src chai1/chai1.bin.zst chai1/chai1.fp16.bin.zst chai1/chai1.int8.bin.zst
+      --reference <af3-any-model checkout>/src chai1/chai1.bin.zst chai1/chai1.fp16.bin.zst chai1/chai1.int8.bin.zst
 
 chai-lab's diffusion module reads a pair input of its own, its STRUCTURE token-pair features, through the second
 halves of `input_projs.TOKEN_PAIR` and `bond_loss_input_proj` (dev/tools/export_chai1_structure_pair.py, which puts

@@ -20,7 +20,7 @@ ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', de
 ap.add_argument('--ps', type=float, default=200); ap.add_argument('--equil-ps', type=float, default=20); ap.add_argument('--sample-ps', type=float, default=1)
 ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
 ap.add_argument('--arms', default='omm-md,omm,stock', help='which of omm-md (the standalone engine), omm (the plugin), omm+int (the plugin and its integrator), stock')
-ap.add_argument('--sys-file', default=None, help='the .ommsys export for the omm-md arm (default ~/md-bench/sys/<system>.ommsys)')
+ap.add_argument('--sys-file', default=None, help='the .ommsys export for the omm-md arm (default <system>.ommsys in the current directory)')
 a = ap.parse_args()
 CUDA = mm.Platform.getPlatformByName('CUDA')
 dt = a.dt * 1e-3; steps = int(round(a.ps / dt)); sample = int(round(a.sample_ps / dt)); equil = int(round(a.equil_ps / dt))
@@ -67,7 +67,7 @@ def run_openmm(arm):
     return np.array(t), np.array(E), np.array(PE), np.array(T), np.array(rho), nd
 
 def run_ommmd():
-    path = a.sys_file or os.path.expanduser(f'~/md-bench/sys/{a.system}.ommsys')
+    path = a.sys_file or f'{a.system}.ommsys'
     exe = os.path.join(here, '..', 'omm-md')
     rep = sample; tot = steps + equil
     tot = (tot // rep + 1) * rep

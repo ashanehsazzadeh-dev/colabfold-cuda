@@ -237,7 +237,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", required=True)
     ap.add_argument("--inputs", required=True)
-    ap.add_argument("--out", default="/home/ubuntu/localdesign/oracle-dumps")
+    ap.add_argument("--out", default="oracle-dumps")
+    ap.add_argument("--upstream", default="", help="the RFD4-Proteina checkout, to record its commit")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--nsteps", type=int, default=None)
     ap.add_argument("--no-layers", action="store_true", help="skip per-layer state dumps (large for big n)")
@@ -290,7 +291,7 @@ def main() -> None:
         "rng": STATE["rng"],
         "tensor_index": {k: {"shape": list(v.shape), "dtype": str(v.dtype)} for k, v in tensors.items()},
         "torch": torch.__version__,
-        "upstream_commit": os.popen("git -C /home/ubuntu/RFD4-Proteina rev-parse HEAD").read().strip(),
+        "upstream_commit": os.popen(f"git -C {args.upstream} rev-parse HEAD").read().strip() if args.upstream else "",
     }
     (out_dir / f"{args.case}.json").write_text(json.dumps(meta, indent=1, default=str))
     total = sum(v.numel() * v.element_size() for v in tensors.values())

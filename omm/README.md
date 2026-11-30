@@ -15,7 +15,8 @@ builds its default splitting on. cuPotential's compute core is a closed binary; 
 | `omm-md` | for benchmarking and checking | a standalone NVT engine. It runs only systems exported by `omm/tools/export_system.py` (the benchmark systems in `omm/tools/systems.py`), prints energies, temperature and speed, and writes no trajectory |
 
 There is no `cf-` command for omm at the top of the checkout. The plugin and `omm-md` are built by hand (below), on
-Linux with the CUDA toolkit. The build lines use `-arch=sm_80` (an A100); give your card's compute capability instead.
+Linux with the CUDA toolkit (`nvcc` on the PATH). The build lines use `-arch=native`, which compiles for the GPU in
+this machine; give a compute capability instead (`-arch=sm_80` for an A100) to build for another.
 
 ## Quick start
 
@@ -23,7 +24,7 @@ The OpenMM plugin. It needs OpenMM's CUDA headers (conda's `openmm` package has 
 OpenMM 8.4):
 
 ```
-ENV=$CONDA_PREFIX CUDA=/usr/local/cuda omm/openmm/build.sh      # writes omm/openmm/lib/libOmmPlugin.so; ARCH=sm_80 by default
+ENV=$CONDA_PREFIX omm/openmm/build.sh      # writes omm/openmm/lib/libOmmPlugin.so (CUDA= the toolkit, ARCH= the card: both found by default)
 ```
 
 ```python
@@ -133,7 +134,7 @@ The full list of what the plugin and its integrators take, with measurements, is
 ## omm-md
 
 ```
-C=/usr/local/cuda; $C/bin/nvcc -O3 -std=c++17 -arch=sm_80 -o omm/omm-md omm/src/md.cu -lcufft     # CUDA 12.4 or later
+nvcc -O3 -std=c++17 -arch=native -o omm/omm-md omm/src/md.cu -lcufft     # CUDA 12.4 or later
 python omm/tools/export_system.py --system=dhfr --out=dhfr.ommsys       # (or jac, apoa1, cellulose, stmv: tools/systems.py)
 omm/omm-md --system=dhfr.ommsys --steps=100000 [--dt=0.002] [--check]
 ```
@@ -274,10 +275,11 @@ There is no `gate.py` for omm. Its checks need OpenMM in Python and a GPU:
 ```
 python omm/openmm/test_parity.py [--system=dhfr] [--only=name,...]       # each NonbondedForce setting against stock OpenMM's PME in double
 python omm/openmm/test_integrator.py [--system=dhfr] [--only=name,...]   # omm's integrators against what a user does between steps
-python omm/tools/validate.py nve|nvt|npt --system=dhfr --ps=200          # long runs against stock OpenMM: drift, energy, density
+python omm/tools/validate.py nve|nvt|npt --system=dhfr --sys-file=dhfr.ommsys --ps=200   # long runs against stock OpenMM: drift, energy, density
 ```
 
-Each test prints ok or FAIL with its numbers. `omm-md --check` compares an exported system's forces with OpenMM's.
+These need the plugin built, and `validate.py`'s default arms `omm/omm-md` and the exported system (`--sys-file=`,
+the export above; or `--arms=omm,stock` without them). Each test prints ok or FAIL with its numbers. `omm-md --check` compares an exported system's forces with OpenMM's.
 
 ## Credits and licence
 

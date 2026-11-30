@@ -52,7 +52,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     // the page's rule (web/app.js): a job's own alignments are AlphaFold 3's - refused, where they had been dropped in
     // silence (the fold run from each chain's own row); --a3m names an alignment instead
     if (job.hasAlignments && args.option("a3m").empty())
-      throw std::runtime_error("the job's own alignments are AlphaFold 3's - choose an AlphaFold 3-lineage model, or set the MSA to search");
+      throw std::runtime_error("the job's own alignments are AlphaFold 3's - fold it with cf-af3, or name an alignment with --a3m");
     request = expandEntities(job.entities);
     haveJob = true;
     sequence = request.sequence;

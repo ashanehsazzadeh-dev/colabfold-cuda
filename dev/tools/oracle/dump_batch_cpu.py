@@ -74,7 +74,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--case", required=True)
     ap.add_argument("--inputs", required=True, help="annotated CIF or condition-spec yaml/json")
-    ap.add_argument("--out", default="/home/ubuntu/localdesign/oracle-dumps")
+    ap.add_argument("--out", default="oracle-dumps")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--cutoff", type=int, default=64, help="path_length_search_cutoff (checkpoint: 64)")
     ap.add_argument("--seg-lengths", default=None,

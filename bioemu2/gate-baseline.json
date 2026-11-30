@@ -1,34 +1,34 @@
 {
  "6mrr": {
-  "best": 2.784,
-  "caca": 3.836,
-  "mean": 2.875,
-  "ms": 3503.5,
-  "rmsd": 2.784
+  "best": 1.551,
+  "caca": 3.839,
+  "mean": 1.56,
+  "ms": 1104.2,
+  "rmsd": 1.558
  },
  "6mrr-equilibrium": {
-  "best": 3.749,
-  "caca": 3.853,
-  "mean": 4.22,
-  "ms": 3842.2,
-  "rmsd": 4.766
+  "best": 1.068,
+  "caca": 3.867,
+  "mean": 2.754,
+  "ms": 1099.3,
+  "rmsd": 1.647
  },
  "6mrr-gol-sep": {
-  "best": 2.472,
-  "caca": 3.794,
-  "ligand": 0.084,
-  "mean": 2.75,
-  "ms": 3842.2,
-  "rmsd": 2.472
+  "best": 0.328,
+  "caca": 3.793,
+  "ligand": 0.087,
+  "mean": 1.342,
+  "ms": 1201.0,
+  "rmsd": 1.567
  },
  "6mrr-propagation": {
-  "caca": 3.855,
+  "caca": 3.857,
   "frames": 10,
-  "ms": 6670.4,
-  "step1": 0.644
+  "ms": 2158.5,
+  "step1": 0.27
  },
  "rna-dna": {
-  "ms": 3223.3,
-  "nucleic": 0.037
+  "ms": 862.7,
+  "nucleic": 0.036
  }
 }

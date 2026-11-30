@@ -132,3 +132,12 @@ reference's own. Worst stage relRMS on the float32 blob:
 | 6MRR + a SMILES glycerol | 2.5e-6 | 2.0e-3 |
 | 6MRR equilibrium, two contacts | 2.1e-6 | 3.2e-3 |
 | heteromer (156 tokens, 41 paired MSA rows; one pass) | 1.6e-6 | 1.7e-3 |
+
+## 2026-11-30: the 6MRR fixture was 71 residues
+
+`fixtures/bioemu2/6mrr.json` (and `6mrr-gol-sep.json`, `6mrr-nag-ret.json`, `smiles.json`) carried a 71-residue
+sequence: K14, E43 and D64 twice, read from the crystal's alternate conformers (altlocs A and B) as residues. The gate's
+CA reader took both altlocs too, so the crystal also gave 71 CAs and the two agreed with each other. Every "6MRR"
+accuracy figure for BioEmu2 before this date - this port's 2.78-3.04 A and af3-any-model's 2.88-3.20 A - is that
+71-mer's. The fixtures carry the real 68-residue sequence now, the gate keeps altloc A only, and the baseline was
+re-recorded: 1.55-1.57 A (mean 1.56). The timings were taken on the real 68-mer and are unaffected.

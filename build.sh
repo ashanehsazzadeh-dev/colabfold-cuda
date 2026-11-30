@@ -1,26 +1,24 @@
 #!/usr/bin/env bash
-# Build the native ports for this machine's GPU, and the native featurisers beside them:
+# Build the ports for this machine's GPU, and the featurisers beside them:
 #
-#   bash build.sh [af3] [af2] [ef2] [bioemu2] (af3, af2 and ef2 when none is named: cf-<port>)
-#   bash build.sh msap                         (MSA Pairformer: contacts from an alignment, built only when named)
-#   bash build.sh featurise                    (the featurisers alone: no GPU, no nvcc)
+#   bash build.sh                              cf-af3, cf-af2 and cf-ef2
+#   bash build.sh [af3] [af2] [ef2] [bioemu2] [rfd4p] [msap]   the ports named
+#   bash build.sh featurise                    the featurisers alone (no GPU, no nvcc)
 #
-# The featurisers (cpp/featurise: one binary linked as af3-featurise, af2-featurise, ef2-featurise and
-# resolve-templates - host C++, no GPU, a job JSON in and each port's input out, byte for byte the page's) are built
-# first and always, so a fold needs no Node at all.
-# Each port is compiled for the card nvidia-smi reports (sm_75 a T4, sm_89 an L4, sm_80 an A100), the three
-# in parallel, each to a temporary file moved into place only when whole - so cf-<port> either
-# does not exist or is a finished binary, and a fold never starts on half of one. While it runs,
-# /tmp/localfold-cuda-build holds this script's pid (python/localfold/worker.py waits on it rather than
-# refusing a fold that arrives mid-build); the log is /tmp/localfold-cuda-build.log. A port already
-# built for this card from these sources is left alone.
+# The featurisers (cpp/featurise: host C++, a job JSON in and each port's input out, and the weight fetcher) are
+# built first and always. Each port is compiled for the card nvidia-smi reports (sm_75 a T4, sm_89 an L4, sm_80 an
+# A100), in parallel, each to a temporary file moved into place only when whole, so cf-<port> is either absent or a
+# finished binary. A port already built for this card from these sources is left alone. While a build runs,
+# /tmp/localfold-cuda-build holds this script's pid (LocalFold's Colab worker waits on it); the log is
+# /tmp/localfold-cuda-build.log.
 #
-# For a prebuilt binary that runs on any card (the wheel, .github/workflows/wheel.yml - no GPU needed to build):
-#   --archs="75 80 86 89 90 100 120"           compile for each of these, plus PTX of the last for newer cards
+# For a binary that runs on other cards (no GPU needed to build):
+#   --archs="75 80 86 89 90"                   compile for each of these, plus PTX of the last for newer cards
+#                                              (100 and 120, Blackwell, need CUDA 12.8 or newer)
 #   --rpath='$ORIGIN/../../nvidia/cublas/lib'   where the binaries look for cuBLAS (pip's nvidia-cublas-cu12)
-# and --cuda-home=<toolkit dir> where CUPTI's header is looked for (default: the toolkit of the nvcc on the PATH).
-# A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch proof
-# (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
+#   --cuda-home=<toolkit dir>                  where CUPTI's header is looked for (default: the nvcc on the PATH's)
+# A TEST build only: --define=NAME[=VALUE] (repeatable) compiles the ports with -DNAME[=VALUE] - the shared-scratch
+# proof (af3/src/common.cuh, LF_SCRATCH_PROOF; dev/scratch_proof.py), never a shipped binary's.
 # No environment variable is read: every setting is one of these flags.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -51,9 +49,8 @@ if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's 
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi
 rpath=(); [ -z "$rpath_dir" ] || rpath=(-Xlinker -rpath -Xlinker "$rpath_dir")
-# CUPTI's header (af3/src/profile.cuh; the library itself is dlopen'd only for --profile): a toolkit from NVIDIA's
-# runfile or .deb puts it in <cuda>/extras/CUPTI/include, which nvcc does not search - python/manylinux_build.sh adds it
-# through CPATH, and this is the same directory for a local build. Absent (a conda toolkit has it in include/), nothing.
+# CUPTI's header (af3/src/profile.cuh; the library itself is loaded only for --profile): NVIDIA's runfile and .deb
+# toolkits put it in <cuda>/extras/CUPTI/include, which nvcc does not search; a conda toolkit has it in include/.
 cupti=(); nvcc_bin="$(command -v nvcc 2>/dev/null || true)"
 for root in "$cuda_home" "${nvcc_bin:+$(dirname "$(dirname "$nvcc_bin")")}"; do
   [ -n "$root" ] && [ -f "$root/extras/CUPTI/include/cupti.h" ] && { cupti=(-I"$root/extras/CUPTI/include"); break; }
@@ -90,25 +87,8 @@ done
 # nothing with AF3's - a contig and a selection language rather than a job of chains - and the only
 # code the two have in common is jsmath and the JSON reader, which it includes.
 rfbin="$here/cpp/rfd4p/featurise/rfd4p-featurise"
-# 🔴 EVERY HEADER IT INCLUDES, NOT JUST THE .cpp. The stamp named five files and the structure
-# path lives in three more (`atoms.h`, `cif.h`, `chirality.h`), so a change to a transform stage
-# left the binary untouched and the gate diffed the PREVIOUS build against the new reference -
-# green or red for reasons nothing in the diff explains.
-# 🔴 GLOBBED, NOT ENUMERATED, BECAUSE THIS LIST WENT STALE TWICE AND BOTH TIMES THE GATE DIFFED
-# A BINARY NOBODY HAD BUILT. First it named five files while `atoms.h`, `cif.h` and
-# `chirality.h` were outside it; then it named those and the structure path landed in
-# `selection.h`, `contig.h` and `conditions.h`, which were outside it too - so a mutation left
-# in `selection.h` survived a clean `build.sh rfd4p` and the `cif` arm reported the SELECTION
-# LANGUAGE inverted on nine structures with the source plainly correct. A hand-written list of
-# inputs is a list that falls behind the code; the FOLD binary's stamp below already globs this
-# directory, and these two must not disagree about what the featuriser is made of.
-#
-# 🔴 AND A STAMP SAYS THE SOURCES HAVE NOT MOVED, NOT THAT THIS BINARY CAME FROM THEM. A
-# falsification run that compiles `featurise.cpp` by hand writes the binary and leaves the stamp
-# alone, so the next `build.sh` matches the stamp, skips the build, and the gate measures the
-# MUTATION with every source restored and `git status` clean - which is how the `cif` arm was
-# read twice as a defect in one sitting. `rm <binary>.stamp` after any hand build; mutate
-# through a scratch copy where you can.
+# The stamp hashes every source the featuriser is made of (globbed, so a new header cannot fall outside it). A stamp
+# says the sources have not moved, not that this binary came from them: after compiling by hand, rm <binary>.stamp.
 rfstamp="$(cat "$here"/cpp/rfd4p/featurise/*.cpp "$here"/cpp/rfd4p/featurise/*.h \
   "$here"/cpp/rfd4p/featurise/*.inc \
   "$here"/cpp/rfd4p/src/assign.h "$here"/cpp/rfd4p/src/superpose.h "$here"/cpp/rfd4p/src/schedule.h \
@@ -162,13 +142,7 @@ for port in "${ports[@]}"; do
   # (rfd4p is built on ef2's ops and af3's flash, and links its OWN featuriser object -
   # cpp/rfd4p/featurise, whose pipeline shares nothing with AF3's - so `--job=<spec>` featurises
   # and folds in one process)
-  # 🔴 AND ITS FEATURISER'S SOURCES ARE IN THE STAMP, because it LINKS that object. The stamp
-  # below hashes `cpp/featurise` - the AF3 lineage's - and rfd4p's pipeline lives in
-  # `cpp/rfd4p/featurise`, so a change there rebuilt `rfd4p-featurise` and left
-  # `cf-rfd4p` linked against the PREVIOUS object. A structure job featurised correctly
-  # through the standalone binary and refused through the fold one, with nothing in the diff to
-  # explain it. Same shape as the stamp that hashed five files while the structure path lived
-  # in three more.
+  # (its own featuriser's sources are in the stamp too, since cf-rfd4p links that object)
   # (and its .h headers in cpp/rfd4p - metrics.h, oracle.h, symmetry.h - which `src/*.cu*` does not match)
   [ "$port" != rfd4p ] || { extra=("$here"/ef2/src/*.cuh "$here"/cpp/rfd4p/src/*.h "$here"/cpp/rfd4p/featurise/*.cpp \
     "$here"/cpp/rfd4p/featurise/*.h "$here"/cpp/rfd4p/featurise/*.inc); \

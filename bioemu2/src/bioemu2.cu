@@ -503,7 +503,7 @@ static int foldMain(int argc, char** argv) {
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
-    if (ex && fa) { fprintf(stderr, "--fast and --exact are the two precisions: give one\n"); return 1; }
+    if (ex && fa) { fprintf(stderr, "Error: --fast and --exact are the two precisions: give one\n"); return 1; }
     fast = !ex; }
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -513,7 +513,7 @@ static int foldMain(int argc, char** argv) {
     else if (!a.compare(0, 9, "--oracle=")) o.oracle = a.substr(9);
     else if (a == "--fast" || a == "--exact") {}   // (above)
     else if (!a.compare(0, 8, "--serve=")) serveDir = a.substr(8);
-    else if (!flagInto(a, o)) { fprintf(stderr, "unknown flag %s\n", argv[i]); return 1; }
+    else if (!flagInto(a, o)) { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (weights.empty()) { fprintf(stderr, "--weights=<dir holding bioemu2*.bin.zst>\n"); return 1; }
   if (!optsValid(o)) return 1;

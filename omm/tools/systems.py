@@ -6,7 +6,7 @@
                        benchmark.py builds them (amber20-dhfr, amber20-cellulose, amber20-stmv)
   dhfr-dodec, dhfr-octa DHFR (5dfr_minimized.pdb) solvated by OpenMM's Modeller in a rhombic dodecahedron and a truncated
                        octahedron (1 nm padding, 0.15 M NaCl): triclinic boxes, in OpenMM's reduced form - built once and
-                       kept beside the other systems (~/md-bench/sys/<name>.xml / .pdb), so every run takes the same one
+                       kept beside the other systems (~/.cache/localfold/omm-systems/<name>.pdb), so every run takes the same one
 Every system: PME, HBonds (or the constraints passed); hmass (amu) repartitions hydrogen mass as benchmark.py does (1.5 with its 4 fs step).
 """
 import os, sys
@@ -31,7 +31,8 @@ def make(name, cutoff, tol, hmass=None, amber_suite=None, constraints=app.HBonds
     if name in SHAPES:
         D = os.path.join(sys.prefix, 'share/openmm/examples/benchmarks')
         ff = app.ForceField('amber14-all.xml', 'amber14/tip3p.xml')
-        cache = os.path.expanduser(f'~/md-bench/sys/{name}.pdb')
+        cache = os.path.expanduser(f'~/.cache/localfold/omm-systems/{name}.pdb')
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
         if not os.path.exists(cache):
             pdb = app.PDBFile(os.path.join(D, '5dfr_minimized.pdb'))
             m = app.Modeller(pdb.topology, pdb.positions)

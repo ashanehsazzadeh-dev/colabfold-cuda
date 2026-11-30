@@ -84,7 +84,7 @@ grad/train-of3 --bundle=<bundle directory> --examples=work/6mrr/example.txt \
 
 - **Weights** (`--bundle=<dir>`): a LocalFold bundle directory (a `manifest.json` and its shards, such as
   `model-openbind0-f32`, the default) or an af3-any-model weights directory as `fetch-weights` downloads it. The
-  measurements here use float32 bundles; one card's used the int8 weights. Nothing is downloaded by the trainer.
+  measurements here use float32 bundles; the RTX PRO 6000 runs used the int8 weights. Nothing is downloaded by the trainer.
 - **Examples** (`--examples=<file>`, required): one line per datapoint,
   `input truth [resolution=X] [weight=W] [preferred=i[,j]] [perms=P] [set=S]`, drawn by weight. `input` is a
   featurised input directory, `truth` the atom coordinates. `set=` is the dataset the line belongs to: `pdb`,
@@ -222,34 +222,34 @@ in GiB. train-of3 ran with `--tf32 --bf16 --offload-pairs --bf16-confidence --sa
 weights on the RTX PRO 6000 and the float32 bundle on the others. `grad/bench_train.sh` measures the train-of3 step on
 your card.
 
-| tokens | A100 OpenBind-0 (s) | A100 train-of3 (s) | A100 speedup | GH200 OpenBind-0 (s) | GH200 train-of3 (s) | GH200 speedup | RTX PRO 6000 OpenBind-0 (s) | RTX PRO 6000 train-of3 (s) | RTX PRO 6000 speedup | A100 OpenBind-0 (GiB) | A100 train-of3 (GiB) | GH200 OpenBind-0 (GiB) | GH200 train-of3 (GiB) | RTX PRO 6000 OpenBind-0 (GiB) | RTX PRO 6000 train-of3 (GiB) |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 256 | 6.3 | 2.02 | 3.1x | 4.3 | 1.19 | 3.6x | 3.24 | 2.09 | 1.6x | 14.1 | 15.5 | 14.1 | 15.2 | 14.3 | 22.6 |
-| 384 | 12.0 | 3.24 | 3.7x | 6.2 | 1.71 | 3.6x | 6.88 | 3.33 | 2.1x | 29 | 18.3 | 27.3 | 19.5 | 27.1 | 32.1 |
-| 512 | out of memory | 5.13 | | 10.0 | 2.61 | 3.8x | 13.0 | 5.35 | 2.4x | | 21.5 | 45.7 | 24.2 | 46.5 | 42.0 |
-| 640 | | 7.69 | | 16.2 | 3.91 | 4.1x | 22.1 | 7.87 | 2.8x | | 26.9 | 70.1 | 28.7 | 66.7 | 45.9 |
-| 768 | | 11.0 | | out of memory | 5.54 | | out of memory | 10.9 | | | 32.8 | | 32.9 | | 47.6 |
-| 896 | | 16.0 | | | 7.70 | | | 14.7 | | | 38.9 | | 40.0 | | 62.0 |
-| 1024 | | out of memory | | | 9.80 | | | 18.9 | | | | | 49.2 | | 72.8 |
-| 1280 | | | | | 16.8 | | | 30.4 | | | | | 69.6 | | 82.5 |
-| 1536 | | | | | 30.5 | | | 47.1 | | | | | 93.2 | | 92.2 |
-| 1792 | | | | | out of memory | | | out of memory | | | | | | | |
+Time per step, seconds:
 
-train-of3's step on each card (`--tf32 --bf16 --offload-pairs --bf16-confidence --sample-batch=4`, 48 samples; the
-int8 weights on the Blackwell card, the float32 bundle on the others):
+| tokens | A100: OpenBind-0 | train-of3 | speed-up | GH200: OpenBind-0 | train-of3 | speed-up | RTX PRO 6000: OpenBind-0 | train-of3 | speed-up |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 6.3 | 2.02 | 3.1x | 4.3 | 1.19 | 3.6x | 3.24 | 2.09 | 1.6x |
+| 384 | 12.0 | 3.24 | 3.7x | 6.2 | 1.71 | 3.6x | 6.88 | 3.33 | 2.1x |
+| 512 | out of memory | 5.13 |  | 10.0 | 2.61 | 3.8x | 13.0 | 5.35 | 2.4x |
+| 640 |  | 7.69 |  | 16.2 | 3.91 | 4.1x | 22.1 | 7.87 | 2.8x |
+| 768 |  | 11.0 |  | out of memory | 5.54 |  | out of memory | 10.9 |  |
+| 896 |  | 16.0 |  |  | 7.70 |  |  | 14.7 |  |
+| 1024 |  | out of memory |  |  | 9.80 |  |  | 18.9 |  |
+| 1280 |  |  |  |  | 16.8 |  |  | 30.4 |  |
+| 1536 |  |  |  |  | 30.5 |  |  | 47.1 |  |
+| 1792 |  |  |  |  | out of memory |  |  | out of memory |  |
 
-| tokens | GH200 | RTX PRO 6000 Blackwell | A100 40 GB |
-|---|---|---|---|
-| 256 | 2.0 s | 2.5 s | 3.9 s |
-| 384 | 3.1 s | 4.1 s | 6.1 s |
-| 512 | 4.6 s | 6.5 s | 9.2 s |
-| 640 | 6.9 s | 9.3 s | 13.4 s |
-| 768 | 9.7 s | 12.9 s | 18.6 s |
-| 896 | 12.9 s | 17.4 s | 24.9 s, 38.3 GiB |
-| 1024 | 16.7 s | 22.5 s | out of memory |
-| 1280 | 27.1 s | 35.9 s | |
-| 1536 | 43.4 s, 91.8 GiB | 52.9 s, 92.2 GiB | |
-| 1792 | out of memory | out of memory | |
+Peak memory, GiB (blank where the step ran out of memory):
+
+| tokens | A100: OpenBind-0 | train-of3 | GH200: OpenBind-0 | train-of3 | RTX PRO 6000: OpenBind-0 | train-of3 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 14.1 | 15.5 | 14.1 | 15.2 | 14.3 | 22.6 |
+| 384 | 29 | 18.3 | 27.3 | 19.5 | 27.1 | 32.1 |
+| 512 |  | 21.5 | 45.7 | 24.2 | 46.5 | 42.0 |
+| 640 |  | 26.9 | 70.1 | 28.7 | 66.7 | 45.9 |
+| 768 |  | 32.8 |  | 32.9 |  | 47.6 |
+| 896 |  | 38.9 |  | 40.0 |  | 62.0 |
+| 1024 |  |  |  | 49.2 |  | 72.8 |
+| 1280 |  |  |  | 69.6 |  | 82.5 |
+| 1536 |  |  |  | 93.2 |  | 92.2 |
 
 One block's backward at training crop sizes on an A100, in ms, against PyTorch 2.7:
 
@@ -278,8 +278,8 @@ AF2's 48-block stack at L 256, forward then backward, in ms:
   inference bundle.
 - **Not trainable yet**: chai-1 and OpenDDE (the core refuses them); Mol-1's constraint embedder.
 - **Recipe details not matched**: OpenFold3's validation ranking (mean pLDDT is used here); Boltz-2's confidence-stage
-  data settings (the checkpoint does not record them); Protenix's coupled weight decay of 1e-8 and its scheduler's
-  first decay one step earlier; on several GPUs Boltz-2 clips the gradient after averaging, this trainer before it.
+  data settings (the checkpoint does not record them); Protenix's coupled weight decay of 1e-8, and its learning-rate
+  schedule's first decay (this trainer's comes one step later); on several GPUs Boltz-2 clips the gradient after averaging, this trainer before it.
 - **Data not built here**: OpenFold3's disordered set (`set=disordered` trains what it is given); RNA alignments
   (nhmmer's, supplied precomputed); Boltz-2's taxonomy-based MSA pairing.
 - **Open checks**: Mol-1's float64 whole-step check (one tensor is off and unexplained; it is not in the gate), and
@@ -303,6 +303,18 @@ recipe's losses against its reference, the whole-step and bf16 checks, and a smo
 with `ALL GATES PASS` or `SOME GATE FAILED`. It needs the weight bundles under the repository root, AF2 data prepared
 by the development scripts, and several Python environments for the references (JAX, PyTorch with OpenFold3, Boltz,
 Protenix, RF3); a missing bundle or environment is reported, not skipped silently.
+
+The gate is the developers' and expects their layout under `$HOME`:
+
+| path | what |
+|---|---|
+| `~/venv` | PyTorch, numpy, gemmi, RDKit (the example builder and the OpenFold3 references) |
+| `~/.venv-lfjax` | JAX with af3-any-model installed (the AF2 and AF3-lineage references) |
+| `~/venv_ef2`, `~/venv_boltz`, `~/venv_protenix`, `~/venv_rf3` | PyTorch with `esm`, Boltz 2.2.1, Protenix and RF3's Foundry installed |
+| `~/beta/of3-src`, `~/beta/protenix-src`, `~/beta/boltz-cp`, `~/beta/af3am-src` | source checkouts of OpenFold3, Protenix, Boltz and af3-any-model |
+| `~/.boltz/boltz2_conf.ckpt` | Boltz-2's checkpoint |
+
+To run it elsewhere, create these (symbolic links work) or edit the paths at the top of `grad/run_gates.sh`.
 
 ## Credits
 
