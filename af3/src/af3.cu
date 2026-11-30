@@ -1071,8 +1071,10 @@ static int foldMain(int argc, char** argv) {
     for (auto& w : hostWork) w.get();
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
-        printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f  ipTM %.4f  ranking %.4f -> %s\n", (unsigned long long)dp->sd,
-               dp->sk, dp->ck.meanPlddt, dp->ck.ptm, dp->ck.iptm, dp->score, dp->path.c_str());
+        // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
+        char ip[32] = ""; if (dp->ck.iptm == dp->ck.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", dp->ck.iptm);
+        printf("  seed %llu sample %d: mean pLDDT %.2f  pTM %.4f%s  ranking %.4f -> %s\n", (unsigned long long)dp->sd,
+               dp->sk, dp->ck.meanPlddt, dp->ck.ptm, ip, dp->score, dp->path.c_str());
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
         ranking.push_back(row);
       }
@@ -1108,7 +1110,10 @@ static int foldMain(int argc, char** argv) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
       for (auto& [k, v] : STAGE_MS) printf("  %-16s %9.1f ms  %4.1f%%\n", k.c_str(), v, 100 * v / total);
     }
-    printf("mean pLDDT %.2f  pTM %.4f  ipTM %.4f  -> %s\n", conf.meanPlddt, conf.ptm, conf.iptm, out.c_str());
+    {
+      char ip[32] = ""; if (conf.iptm == conf.iptm) snprintf(ip, sizeof ip, "  ipTM %.4f", conf.iptm);
+      printf("mean pLDDT %.2f  pTM %.4f%s  -> %s\n", conf.meanPlddt, conf.ptm, ip, out.c_str());
+    }
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
            seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));

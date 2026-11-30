@@ -12,8 +12,9 @@ It is checked stage by stage against a JAX AlphaFold 2 reference on the same inp
 
 ```
 bash build.sh af2                          # once: builds the binary for this GPU
-./cf-af2 --sequence=GWSTELEKHREEL... --search --out=6mrr.pdb
-./cf-af2 --sequence=<barnase>:<barstar> --model=model_1_multimer_v3 --search --out=1brs.pdb
+SEQ=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE     # 6MRR
+./cf-af2 --sequence=$SEQ --search --out=6mrr.pdb
+./cf-af2 --job=fixtures/af3-jobs/barnase_barstar.json --model=model_1_multimer_v3 --search --out=1brs.pdb
 ```
 
 One command does everything: the model's weights are downloaded the first time, the input is prepared, the MMseqs2
@@ -26,9 +27,10 @@ More examples:
 
 ```
 ./cf-af2 --out=ub.pdb --job=fixtures/af3-jobs/ubiquitin_monomer.json --model=model_3_ptm   # any of the ten
-./cf-af2 --out=5caj.pdb --sequence=<SEQ> --a3m=fixtures/5caj-a.a3m
-./cf-af2 --out=5caj.pdb --sequence=<SEQ> --template=fixtures/5caj-crystal.pdb:A
-./cf-af2 --out=1brs.pdb --sequence=<A>:<D> --model=model_1_multimer_v3 \
+Q=$(sed -n 2p fixtures/5caj-a.a3m)        # 5CAJ's query, the alignment's first sequence
+./cf-af2 --out=5caj.pdb --sequence=$Q --a3m=fixtures/5caj-a.a3m
+./cf-af2 --out=5caj.pdb --sequence=$Q --template=fixtures/5caj-crystal.pdb:A
+./cf-af2 --out=1brs.pdb --job=fixtures/af3-jobs/barnase_barstar.json --model=model_1_multimer_v3 \
     --template=fixtures/1brs-crystal.pdb:A+D
 ```
 

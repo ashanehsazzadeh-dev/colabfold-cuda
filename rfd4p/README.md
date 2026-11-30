@@ -21,6 +21,7 @@ generated 53 residues, 458 atoms over 60 steps (120 trunk passes) -> design.pdb
 ./cf-rfd4p --job=cpp/rfd4p/featurise/gate-raw-6mrr.json --seed=7 --out=scaffold.cif
 ```
 
+Each run writes the featurised job beside the job file (`<job>.featurised/`); `--work-dir=<dir>` puts it elsewhere.
 The first run downloads the published int8 bundle of the weights (331 MB of core shards, plus the 138 MB encoder
 that partial diffusion and inverse folding read) into `~/.cache/localfold`, or into `--weights-dir=<dir>`.
 

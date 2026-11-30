@@ -992,27 +992,41 @@ int main(int argc, char** argv) {
     if (!strncmp(argv[i], "--job=", 6)) return jobMain(argc, argv);
   }
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
-    fprintf(stderr,
-      "usage: cf-rfd4p --job=<spec.json|yaml> [--out=design.pdb] [options]\n"
-      "       cf-rfd4p <input dir> (--int8=<bundle> | --weights=<dir>) [--oracle=<dir>] ...   (a featurised directory)\n"
+    const bool help = argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"));
+    fprintf(help ? stdout : stderr,
+      "cf-rfd4p - RFD4-Proteina, natively: a design job in, a new all-atom protein out.\n"
       "\n"
+      "usage: cf-rfd4p --job=<job.json|yaml> [--out=design.pdb] [options]\n"
+      "\n"
+      "  ./cf-rfd4p --job=cpp/rfd4p/featurise/gate-fold.json --out=design.pdb\n"
+      "  ./cf-rfd4p --job=cpp/rfd4p/featurise/gate-oracle-ppi.json --designs=3 --out=binder.pdb\n"
+      "  (the job file's fields: rfd4p/README.md)\n"
+      "\n"
+      "OPTIONS\n"
       "  --out=<path>            design.pdb by default; a .cif name writes mmCIF (design 2 on to <stem>_2, ...)\n"
       "  --designs=N             designs from one featurisation, each with its own noise (seed + design)\n"
       "  --seed=N                the job's seed (0), for the featuriser and the sampler alike\n"
       "  --example=<name>        which example of a spec holding several (upstream's YAML)\n"
-      "  --config=<config.json>  the checkpoint's config.json (the bundle's own by default)\n"
       "  --metrics=<file.json>   upstream's design metrics and pre-oracle filters, written per design\n"
       "  --refold[=af3|af2]      with --metrics: refold each design that passes the filters with ./cf-af3 (default) or ./cf-af2\n"
       "  --work-dir=<dir>        where the featurised input is written (<job>.featurised)\n"
       "  --ccd-dir=<dir>         where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)\n"
-      "  --int8=<bundle> | --weights=<dir> | --weights-dir=<dir>\n"
-      "                          the published int8 bundle (fetched under --weights-dir the first time), or float weights\n"
-      "  --exact                 float32 throughout (the oracle arm); the default is TF32 and f16 on the tensor cores\n"
+      "  --weights-dir=<dir>     where the published int8 weights are kept, and downloaded to the first time\n"
+      "                          (default ~/.cache/localfold)\n"
+      "  --int8=<bundle> | --weights=<dir>\n"
+      "                          another int8 bundle directory, or float32 weights exported from NVIDIA's checkpoint\n"
+      "  --config=<config.json>  the checkpoint's config.json (the bundle's own by default)\n"
+      "\n"
+      "PRECISION AND DIAGNOSTICS\n"
+      "  --exact                 float32 throughout, slower; the default is TF32 and f16 on the tensor cores\n"
       "  --no-fp8                on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
       "  --mem                   device memory in use at each phase, and the largest scratch buffers\n"
+      "\n"
+      "DEVELOPMENT (checking against the reference)\n"
+      "  cf-rfd4p <input dir> (--int8=<bundle> | --weights=<dir>) ...   fold an already featurised directory\n"
       "  --oracle=<dir> --gen-oracle=<dir> --enc-oracle=<dir> --dump-sample=<path>\n"
-      "                          the reference's stages compared, and the sampler's state dumped (rfd4p/README.md)\n");
-    return 1;
+      "                          the reference's stages compared, and the sampler's state dumped (dev/rfd4p.md)\n");
+    return help ? 0 : 1;
   }
   return foldMain(argc, argv);
 }

@@ -715,28 +715,46 @@ inline bool checking = false;
 #define CHECK(...) do { if (checking) check(__VA_ARGS__); } while (0)
 
 static const char* USAGE =
-  "cf-msap --a3m=<alignment> --out=<dir> [--exact] [--depth=512] [--chain-breaks=i,j] [--weights=<dir>]\n"
-  "               [--embeddings | --contacts-only] [--cov=70] [--qid=15] [--no-query-bias] [--conservation]\n"
-  "               [--jacobian[=ACDE...] [--jacobian-full] [--batch=N]] [--no-fp8] [--mem] [--stages]\n"
-  "  writes <dir>/cb_contacts.npy and confind_contacts.npy [L][L], logits.npy [L][26] (the query's 26 tokens,\n"
-  "  ARNDCEQGHILKMFPSTWYVXBZUO-), subsample.a3m (the rows the model read), and with --embeddings query.npy [L][464]\n"
-  "  (the final MSA's query row) and pair.npy [L][L][256] (the pair after the last layer); seq_weights.npy [layers][S] the\n"
-  "  outer product's sequence weights, rows in subsample.a3m's order\n"
-  "  --cov, --qid: the rows kept before the greedy subsample, % coverage of the query and % identity to it (hhfilter's)\n"
-  "  --no-query-bias: uniform sequence weights in the outer product (the reference's turn_off_query_biasing)\n"
-  "  --conservation: conservation.npy [L][20] - each query position masked in turn, the LM head's amino-acid probabilities\n"
-  "    there (ARNDCEQGHILKMFPSTWYV)\n"
-  "  --jacobian[=ACDE...]: the categorical Jacobian - each query position mutated to each amino acid (all 20, or those\n"
-  "    named: the notebook's approximation is CERN), the change of every position's logits - jacobian_contacts.npy [L][L]\n"
-  "    (the notebook's jac_to_con); --jacobian-full also jacobian.npy [L][K][L][20] (base minus mutant)\n"
-  "    Both run with the first pass's sequence weights fixed (the notebook's fix_weights), --batch=N variants a pass\n"
-  "    (default: what fits the card, up to 16)\n"
-  "  --chain-breaks: the residue each chain after the first starts at (a ColabFold '#' header gives them)\n"
-  "  --exact: every activation float32 (the reference arm, ~4x slower; the pair is bf16 otherwise)\n"
-  "  --contacts-only: stop at the last contact head's layer (19 of 22) - no logits, no embeddings\n"
-  "  --no-fp8: on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
-  "  --mem: device memory in use at each phase, and the largest scratch buffers; --stages: each stage's time\n"
-  "cf-msap --oracle=<dump dir> [--check]    dev/tools/oracle/dump_msap.py's subsample, its stages compared\n";
+  "cf-msap - MSA Pairformer, natively: an alignment in, residue contacts out.\n"
+  "\n"
+  "usage: cf-msap --a3m=<alignment> --out=<dir> [options]\n"
+  "\n"
+  "  ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/\n"
+  "  ./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/ --conservation --jacobian=CERN\n"
+  "\n"
+  "  The weights are exported once from the authors' checkpoint (needs torch):\n"
+  "    python3 dev/tools/export_msap.py weights      (into weights/ beside the binary; or --weights=<dir>)\n"
+  "\n"
+  "OUTPUT (in --out=<dir>)\n"
+  "  cb_contacts.npy [L][L], confind_contacts.npy [L][L]   contact probabilities (Cb after layer 15, ConFind after 18)\n"
+  "  logits.npy [L][26]       the query's language-model logits, tokens ARNDCEQGHILKMFPSTWYVXBZUO-\n"
+  "  subsample.a3m            the rows the model read; seq_weights.npy [layers][S] their outer-product weights\n"
+  "  query.npy [L][464], pair.npy [L][L][256]   with --embeddings: the final MSA's query row, the last layer's pair\n"
+  "\n"
+  "OPTIONS\n"
+  "  --weights=<dir>          the exported weights (default: weights/ beside the binary)\n"
+  "  --depth=N                the subsample's depth (512)\n"
+  "  --cov=N --qid=N          rows kept before the subsample: % coverage of the query and % identity to it (70, 15)\n"
+  "  --chain-breaks=i,j       for a complex: the residue each chain after the first starts at (a ColabFold\n"
+  "                           '#len1,len2' header gives them too)\n"
+  "  --embeddings             also write query.npy and pair.npy\n"
+  "  --contacts-only          stop after the last contact head (layer 19 of 22): no logits, no embeddings\n"
+  "  --no-query-bias          uniform sequence weights in the outer product (the reference's turn_off_query_biasing)\n"
+  "  --conservation           conservation.npy [L][20]: each query position masked in turn, the language-model head's\n"
+  "                           amino-acid probabilities there (ARNDCEQGHILKMFPSTWYV)\n"
+  "  --jacobian[=ACDE...]     the categorical Jacobian: each query position mutated to each amino acid (all 20, or those\n"
+  "                           named; CERN is the authors' notebook's shortcut) -> jacobian_contacts.npy [L][L]\n"
+  "  --jacobian-full          with --jacobian, also jacobian.npy [L][K][L][20] (base minus mutant)\n"
+  "  --batch=N                variants a pass for --conservation and --jacobian (default: what fits, up to 16)\n"
+  "\n"
+  "PRECISION AND DIAGNOSTICS\n"
+  "  --exact                  every activation float32, ~4x slower (the default stores f16, the pair bf16)\n"
+  "  --no-fp8                 on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them\n"
+  "  --mem                    device memory in use at each phase, and the largest scratch buffers\n"
+  "  --stages                 each stage's time\n"
+  "\n"
+  "DEVELOPMENT\n"
+  "  cf-msap --oracle=<dump dir> [--check]   dev/tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
 int main(int argc, char** argv) {
   processSettings(argc, argv);     // (the process's own flags, out of argv: af3/src/common.cuh)
@@ -744,6 +762,7 @@ int main(int argc, char** argv) {
   std::string weights, oracle, a3m, out, breaksArg; int maxDepth = 512; bool embeddings = false, contactsOnly = false;
   float cov = 0.7f, qid = 0.15f;
   bool conservation = false, jacobianAll = false, jacobianFull = false; std::string jacobian; int batchArg = 0;       // (the authors' notebook's defaults: coverage 70%, query identity 15%)
+  for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;

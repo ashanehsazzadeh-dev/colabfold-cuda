@@ -32,32 +32,43 @@ its README: every option, what each model takes, its outputs, its accuracy and i
 
 ## What you need
 
-- An NVIDIA GPU, a T4 or newer (sm_75, sm_80, sm_86, sm_89, ...).
-- Linux, the CUDA toolkit (`nvcc` and cuBLAS; built here with 12.2, and on Colab with 13), and `g++` with C++17.
-- `curl` and `gzip`, used for the weight download and the alignment search.
-- Python 3, only to run the gates.
+- **Linux with an NVIDIA GPU**, a T4 or newer (compute capability 7.5 and up: T4, A10, L4, A100, H100, RTX, Blackwell).
+  `nvidia-smi` should list it.
+- **The CUDA toolkit**, 12.x or 13.x, which provides `nvcc` and cuBLAS (`nvcc --version` to check), and a driver
+  that supports it.
+- **`g++`** with C++17 (g++ 9 or newer), and **`curl`** and **`gzip`** for the weight downloads and the alignment search.
+- **Disk for the weights**, downloaded the first time a model is used into `~/.cache/localfold`: 74-117 MB for an
+  AlphaFold 2 model, 290-800 MB for an AlphaFold 3-lineage model (Chai-1 adds 2.5 GB for its language model), about
+  350 MB for ESMFold2's default model (its two large released models add 5.5 GB).
+- Python 3 only to run the gates (the regression tests).
 
 ## Install
 
 ```
 git clone https://github.com/sokrypton/colabfold-cuda
 cd colabfold-cuda
-bash build.sh                 # ./cf-af3, ./cf-af2 and ./cf-ef2, for the GPU in this machine (a few minutes)
-bash build.sh bioemu2 rfd4p msap   # any others, by name: ./cf-bioemu2, ./cf-rfd4p, ./cf-msap
+bash build.sh                       # ./cf-af3, ./cf-af2 and ./cf-ef2 for the GPU in this machine
+bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them
 ```
 
-`build.sh` compiles for the card `nvidia-smi` reports and rebuilds only what changed. It builds the featurisers
-first, and those need no GPU at all (`bash build.sh featurise`).
+- A build takes a few minutes (about 3 on a many-core machine, longer on a two-core Colab VM). `build.sh` says what it
+  is compiling and, at the end, which binaries are ready; if a build fails it prints the end of its log
+  (`/tmp/localfold-cuda-build.log`).
+- It rebuilds only what changed, so run it again after `git pull`.
+- To build for other GPUs, or on a machine without one: `bash build.sh --archs="75 80 89"` (compute capabilities).
+- The featurisers alone (no GPU, no CUDA toolkit): `bash build.sh featurise`.
+- On Google Colab, `bash colab_setup.sh` builds `cf-af3`, `cf-af2` and `cf-ef2` and fetches their weights in one step
+  (`--accept-model-terms=alphafold3` accepts AlphaFold 3's terms, below).
 
 ## Your first fold
 
 ```
 ./cf-af3 --job=fixtures/af3-jobs/kras_g12c_sotorasib.json --out=kras.pdb
-./cf-af3 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE \
-         --model=boltz2 --search --out=6mrr.pdb
-./cf-af2 --sequence=GWSTELEKHREEL... --search --out=6mrr-af2.pdb
-./cf-ef2 --sequence=GWSTELEKHREEL... --out=6mrr-ef2.pdb
-./cf-bioemu2 --sequence=GWSTELEKHREEL... --samples=10 --out=6mrr-ensemble.pdb
+SEQ=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE     # 6MRR, 68 residues
+./cf-af3 --sequence=$SEQ --model=boltz2 --search --out=6mrr.pdb
+./cf-af2 --sequence=$SEQ --search --out=6mrr-af2.pdb
+./cf-ef2 --sequence=$SEQ --out=6mrr-ef2.pdb
+./cf-bioemu2 --sequence=$SEQ --samples=10 --out=6mrr-ensemble.pdb
 ```
 
 - `--model=` picks the checkpoint, `--search` fetches alignments and templates from the ColabFold MMseqs2 server,

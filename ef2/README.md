@@ -14,7 +14,8 @@ without a head; Synthyra trained one on the same frozen trunk).
 
 ```
 bash build.sh ef2                          # once: builds the binary for this GPU
-./cf-ef2 --sequence=GWSTELEKHREEL... --out=6mrr.pdb
+SEQ=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE     # 6MRR
+./cf-ef2 --sequence=$SEQ --out=6mrr.pdb
 ./cf-ef2 --job=fixtures/af3-jobs/calmodulin_4calcium.json --out=cam.pdb
 ```
 
@@ -27,10 +28,10 @@ first download. `--help` prints every option; with no arguments the binary print
 More examples:
 
 ```
-./cf-ef2 --out=1brs.pdb --sequence=<A>:<D>                  # chains joined by ':'
-./cf-ef2 --out=gol.pdb --sequence=<SEQ> --ligands=GOL --modify=SEP@3
+./cf-ef2 --out=1brs.pdb --job=fixtures/af3-jobs/barnase_barstar.json        # a complex
+./cf-ef2 --out=gol.pdb --sequence=$SEQ --ligands=GOL --modify=SEP@3
 ./cf-ef2 --out=dna.pdb --sequence=GCGATCGATCGC:GCGATCGATCGC --kinds=dna,dna
-./cf-ef2 --out=lig.pdb --sequence=<SEQ> "--smiles=OCC(O)CO"
+./cf-ef2 --out=lig.pdb --sequence=$SEQ "--smiles=OCC(O)CO"
 ./cf-ef2 --out=kras.pdb --job=fixtures/af3-jobs/kras_g12c_sotorasib.json
 ```
 
@@ -45,8 +46,9 @@ More examples:
 ### The released models: ESMFold2-Fast and ESMFold2
 
 ```
-./cf-ef2 --out=6mrr.pdb --model=ef2-fast --sequence=GWSTELEKHREEL...
-./cf-ef2 --out=6mrr.pdb --model=ef2 --sequence=GWSTELEKHREEL... --a3m=<one A3M per protein chain>
+./cf-ef2 --out=6mrr.pdb --model=ef2-fast --sequence=$SEQ
+Q=$(sed -n 2p fixtures/5caj-a.a3m)
+./cf-ef2 --out=5caj.pdb --model=ef2 --sequence=$Q --a3m=fixtures/5caj-a.a3m   # one A3M per protein chain
 ```
 
 What they add over the two fast models: ESM-C 6B as the language model, a recycle that refines the language model's
