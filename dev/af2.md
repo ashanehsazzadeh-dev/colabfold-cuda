@@ -988,3 +988,8 @@ no timing moved (AF3 6MRR's trunk 68.5-68.9 ms, Boltz-2 103-104; AF2 and ESMFold
   condition its own outer condition implies.
 Checked and not a problem: on a B200 `gridInSets` cannot shadow the tcgen05 projection (that one needs the e4m3 k/v
 buffers, which `gridInSets` refuses). The T4 build (all three ports at sm_75) compiles.
+- ...and the small-pair kernels in warp sets and gridOutPK taken on compute capability 8.0 only (`smallSetsCard`,
+  af3/src/fusedtriangle.cuh): every number above is an A100's, and elsewhere they had replaced kernels tuned on that
+  card (an RTX PRO 6000's 16-warp forms, an L4's, a B200's) with nothing measured. ESMFold2's threshold is 60 there and
+  80 elsewhere. The A100 unchanged (68 / 128 residues 49.5 / 87.2 ms, ESMFold2's trunk at 68 / 80 tokens 23.0 / 24.8,
+  AF3 6MRR's 68.0); every gate green.

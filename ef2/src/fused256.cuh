@@ -6,8 +6,8 @@
 
 // ---------------------------------------------------------------- launchers
 // The fused 256-channel kernels from 80 tokens - from 60 where their small-pair forms in warp sets (triInSK, triOutWK,
-// transitionUpSK below: 64-row blocks, one an SM) take every length from 60 to 79, i.e. a card of 100 SMs or more on
-// which they fit. Measured on the A100: the fused trunk against the unfused one, warm, at 40 / 48 / 56 / 64 tokens
+// transitionUpSK below: 64-row blocks, one an SM) take every length from 60 to 79: an A100 (smallSetsCard), whose
+// 108 SMs hold them. Measured on the A100: the fused trunk against the unfused one, warm, at 40 / 48 / 56 / 64 tokens
 // 19.9 / 20.2 / 20.5 / 21.5 ms against 13.4 / 15.9 / 19.1 / 22.7. Below 100 SMs (an L4's 58, a T4) the fused kernels'
 // ordinary forms run there, which lose to the unfused ones below 80 - and the threshold also decides EF2_Z16 (the
 // trunk's pair held bf16), so a card that does not gain keeps its precision as well.
@@ -39,7 +39,7 @@ void triangleOut(const TP* prod, const float* sc, const float* of, const half* W
   if constexpr (std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
     static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
     const size_t plane = (size_t)Lp * Lp, smem = triOutWSmem<256, 4, 2, TP>();
-    if (ccMajor() >= 8 && !rm.J && !rm.T && (plane + 63) / 64 <= (size_t)sms && fitsSmem(smem)) {
+    if (smallSetsCard() && !rm.J && !rm.T && (plane + 63) / 64 <= (size_t)sms && fitsSmem(smem)) {
       const half* wt = triangleOutTiles(Wout, 256, 16);
       WITH_PAIR_T(
         static bool attr = false;
@@ -77,7 +77,7 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<T2, half>) {
     static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
     const size_t s8 = triInSSmem<256, 8, 2, TA>(), s4 = triInSSmem<256, 4, 2, TA>();
-    if (ccMajor() >= 8 && !rm.J && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && a && b && t2) {
+    if (smallSetsCard() && !rm.J && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && a && b && t2) {
       if ((pp + 63) / 64 <= (size_t)sms && fitsSmem(s4)) {
         WITH_PAIR_T(
           static bool attr4 = false;
@@ -131,7 +131,7 @@ void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a
 inline int fused256MinTokens() {
   static const int t = [] {
     int dev, sms = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const bool sets = ccMajor() >= 8 && sms >= 100 && fitsSmem(triInSSmem<256, 4, 2, __nv_bfloat16>()) &&
+    const bool sets = smallSetsCard() && sms >= 100 && fitsSmem(triInSSmem<256, 4, 2, __nv_bfloat16>()) &&
                       fitsSmem(triOutWSmem<256, 4, 2, __nv_bfloat16>()) && fitsSmem(transitionUpSSmem<256, 4, 2>());
     return sets ? 60 : 80;
   }();

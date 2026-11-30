@@ -1210,7 +1210,7 @@ inline bool triInSets(const float* pair, const float* mask, const float* lnS, co
   using B = __nv_bfloat16;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
-  if (ccMajor() < 8) return false;
+  if (!smallSetsCard()) return false;
   const size_t nb64 = (plane + 63) / 64;
   const size_t s44 = triInSSmem<128, 4, 4, B>(), s42 = triInSSmem<128, 4, 2, B>();
   const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
@@ -1238,7 +1238,7 @@ inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float*
   using B = __nv_bfloat16;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   const size_t nb = (plane + 63) / 64, smem = triOutSSmem<128, 4, 2, B>();
-  if (ccMajor() < 8 || nb > (size_t)sms || !fitsSmem(smem)) return false;   // (bias: AF2's, or none)
+  if (!smallSetsCard() || nb > (size_t)sms || !fitsSmem(smem)) return false;   // (bias: AF2's, or none)
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((triOutSK<128, 4, 2, B, PT>), (int)smem); attr = true; }
@@ -1255,7 +1255,7 @@ inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, co
                        int C, int NQ, bool swap) {
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
-  if (ccMajor() < 8 || C != 128 || NQ != 512 || kv8 || heads > 8) return false;
+  if (!smallSetsCard() || C != 128 || NQ != 512 || kv8 || heads > 8) return false;
   const size_t nb = (rows + 63) / 64, s4 = gridInSSmem<128, 512, 4, 4>(), s2 = gridInSSmem<128, 512, 4, 2>();
   const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
 #define GRID_IN_SETS(SETS, smem) \

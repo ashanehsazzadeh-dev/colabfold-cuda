@@ -443,7 +443,7 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
       // blocks of two sets at 96 / 112 tokens 34.2 / 37.7 against 34.4 / 36.8.)
       static const int smsU = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
       const size_t smemU = transitionUpSSmem<256, 4, 2>();
-      if (ccMajor() >= 8 && (I % 32) == 0 && (r + 63) / 64 <= (size_t)smsU && fitsSmem(smemU)) {
+      if (smallSetsCard() && (I % 32) == 0 && (r + 63) / 64 <= (size_t)smsU && fitsSmem(smemU)) {
         static bool attrU = false;
         if (!attrU) { smemAttr((transitionUpSK<256, 4, 2, B16, B16>), (int)smemU); attrU = true; }
         transitionUpSK<256, 4, 2, B16, B16><<<(unsigned)((r + 63) / 64), 256, smemU, STREAM>>>(

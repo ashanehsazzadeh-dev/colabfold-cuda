@@ -599,7 +599,7 @@ inline bool transitionSets(float* x, size_t rows, int C, int I, const float* lnS
   constexpr int SETS = RELU ? 4 : FT_SWIGLU_SETS;
   static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   const size_t nb = (rows + 63) / 64, smem = ftSSmem<128, 4, SETS, RELU>();
-  if (ccMajor() < 8 || C != 128 || I != 512 || (RELU && !LF_ACC16) || nb > (size_t)sms || !fitsSmem(smem)) return false;
+  if (!smallSetsCard() || C != 128 || I != 512 || (RELU && !LF_ACC16) || nb > (size_t)sms || !fitsSmem(smem)) return false;
   const half* w1t = transitionW1Tiles<RELU>(W1, C, I, 16);
   WITH_PAIR_T(
     static LF_TLS bool attr = false;

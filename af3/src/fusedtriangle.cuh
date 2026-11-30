@@ -10,6 +10,10 @@
 // The same skeleton as fusedtransition.cuh: a warp's 16 rows as MMA A fragments in registers, the
 // weights streamed through shared memory, outputs straight from the accumulators.
 #pragma once
+// The small-pair kernels in warp sets (triInSK, gridInSK, triOutSK, gridOutSK, fusedTransitionSK, triOutWK,
+// transitionUpSK) and gridOutPK were measured on an A100 only, and on another card they would have replaced kernels
+// that were tuned there (an RTX PRO 6000's 16-warp forms, an L4's, a B200's): taken only on compute capability 8.0.
+inline bool smallSetsCard() { return ccOf() == 80; }
 #include "flash.cuh"
 #include <cuda_bf16.h>
 
@@ -1918,7 +1922,7 @@ inline bool gridOutSets(const half* gathered, const half* Wout, const float* ob,
   static const int smsS = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   if constexpr (C == 128) {
     const size_t smemS = gridOutSSmem<128, 4, 2>();
-    if (ccMajor() >= 8 && q0 == 0 && (rows + 63) / 64 <= (size_t)smsS && fitsSmem(smemS)) {
+    if (smallSetsCard() && q0 == 0 && (rows + 63) / 64 <= (size_t)smsS && fitsSmem(smemS)) {
       WITH_PAIR_T(
         static LF_TLS bool attrS = false;
         if (!attrS) { smemAttr((gridOutSK<128, 4, 2, PT>), (int)smemS); attrS = true; }
@@ -1946,7 +1950,7 @@ inline bool gridOutPersist(const half* gathered, const half* Wout, const float* 
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
     return (size_t)perSm >= SEAT * (gridOutSmem(WARPS, C) + 1024) ? sms * SEAT : 0;
   }();
-  if (ccMajor() < 8 || !seats || !fitsSmem(smem) || tiles <= (size_t)seats) return false;
+  if (!smallSetsCard() || !seats || !fitsSmem(smem) || tiles <= (size_t)seats) return false;
   WITH_PAIR_T(
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((gridOutPK<C, WARPS, PT, 1, SEAT>), (int)smem); attr = true; }
