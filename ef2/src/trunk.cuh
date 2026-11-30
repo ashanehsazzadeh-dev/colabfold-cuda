@@ -438,6 +438,17 @@ inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
     for (size_t r0 = 0; r0 < P; r0 += chunk) {
       size_t r = std::min(chunk, P - r0);
       B16* rows = reinterpret_cast<B16*>(pair) + r0 * C;
+      // a small pair, every 64-row block an SM to itself (to 83 tokens): the kernel in two warp sets (transitionUpSK,
+      // af3's fused256.cuh) - the trunk at 68 / 80 tokens 25.2 -> 22.9, 26.0 -> 24.7 ms. (Four sets 22.8 / 24.7; 128-row
+      // blocks of two sets at 96 / 112 tokens 34.2 / 37.7 against 34.4 / 36.8.)
+      static const int smsU = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+      const size_t smemU = transitionUpSSmem<256, 4, 2>();
+      if (ccMajor() >= 8 && (I % 32) == 0 && (r + 63) / 64 <= (size_t)smsU && fitsSmem(smemU)) {
+        static bool attrU = false;
+        if (!attrU) { smemAttr((transitionUpSK<256, 4, 2, B16, B16>), (int)smemU); attrU = true; }
+        transitionUpSK<256, 4, 2, B16, B16><<<(unsigned)((r + 63) / 64), 256, smemU, STREAM>>>(
+          reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
+      } else
       transitionUpK<256, WU, 32, 1, B16, B16><<<(unsigned)((r + R - 1) / R), 32 * WU, smem, STREAM>>>(
         reinterpret_cast<float*>(rows), F(Tn + "inputLayerNormScale"), F(Tn + "inputLayerNormOffset"), w1t, g, r, I);
       const __nv_bfloat16* w2 = Wbf("f/" + Tn + "transition2");

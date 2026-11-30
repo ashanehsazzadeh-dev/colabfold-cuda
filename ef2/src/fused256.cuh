@@ -5,9 +5,10 @@
 #include "../../af3/src/fused256.cuh"
 
 // ---------------------------------------------------------------- launchers
-// (66 since the triangle's input kernel runs in warp sets at a small pair, triIn256Form: the fused trunk against the
-// unfused one, warm, at 40 / 56 / 68 / 76 tokens 23.9 / 24.5 / 26.4 / 27.2 ms against 13.3 / 18.7 / 27.8 / 30.8; it was 80)
-constexpr int FUSED256_MIN_TOKENS = 66;
+// (60 since the three fused kernels run in warp sets at a small pair - triIn256Form, triangleOut, transition256: the
+// fused trunk against the unfused one, warm, at 40 / 48 / 56 / 64 tokens 19.9 / 20.2 / 20.5 / 21.5 ms against 13.4 / 15.9 /
+// 19.1 / 22.7; it was 80)
+constexpr int FUSED256_MIN_TOKENS = 60;
 // their shared memory: 66-80 KB a block, beyond a T4's 64 KB - which takes the T4 forms below instead
 constexpr size_t TRI_IN256_SMEM = (size_t)128 * (256 + 8) * 2, TRI_OUT256_SMEM = (size_t)256 * 65 * 4 + 2 * 64 * 4,
                  TRANS_UP256_SMEM = transitionUpSmem<256, 8>();
@@ -29,6 +30,21 @@ void transitionUp(const float* x, const float* sc, const float* of, const half* 
 template <int WARPS, class TP, class T2 = half, int NC = 16>
 void triangleOut(const TP* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair,
                  int L, int Lp, RectMap rm = {}) {
+  // a small pair, every 64-row block an SM to itself (to 83 tokens): the kernel in two warp sets, the weight streamed
+  // (triOutWK, af3's fused256.cuh) - the trunk at 68 / 80 tokens 26.3 -> 25.1, 27.3 -> 26.0 ms. (Four sets 26.3 / 26.9;
+  // 128-row blocks of two sets at 96 / 112 tokens 34.9 / 39.7 against 34.3 / 36.6.)
+  if constexpr (std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
+    static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+    const size_t plane = (size_t)Lp * Lp, smem = triOutWSmem<256, 4, 2, TP>();
+    if (ccMajor() >= 8 && !rm.J && !rm.T && (plane + 63) / 64 <= (size_t)sms && fitsSmem(smem)) {
+      const half* wt = triangleOutTiles(Wout, 256, 16);
+      WITH_PAIR_T(
+        static bool attr = false;
+        if (!attr) { smemAttr((triOutWK<256, 4, 2, TP, PT>), (int)smem); attr = true; }
+        triOutWK<256, 4, 2, TP, PT><<<(unsigned)((plane + 63) / 64), 256, smem, STREAM>>>(prod, sc, of, wt, t2, pair, L, Lp, plane));
+      return;
+    }
+  }
   triangleOutRun<256, WARPS, TP, T2, NC>(prod, sc, of, Wout, t2, pair, L, Lp, nullptr, rm);
 }
 template <int WARPS, class TA, int XROUNDS = 1, int MT = 1, class T2 = half>

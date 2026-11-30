@@ -620,3 +620,13 @@ blocks an SM lose to the 128-row form (96 / 112: 36.8 / 39.3). With it the fused
 about 64 tokens, so `FUSED256_MIN_TOKENS` is 66 where it was 80: at 40 / 56 / 68 / 76 tokens fused 23.9 / 24.5 / 26.4 /
 27.2 ms against unfused 13.3 / 18.7 / 27.8 / 30.8. Not done: the same for `transitionUpK` (90 us a call at 96 tokens)
 and `triangleOutK` at 256 channels (43 us), both at one block an SM there.
+
+**...and the other two fused kernels** (the same day): `triOutWK` (the triangle's output kernel in warp sets with the
+weight streamed in 16-column tiles a set - 135 KB of it cannot be held whole as `triOutSK` holds 128 channels') and
+`transitionUpSK`, both two sets of 4 warps on 64-row blocks while each has an SM to itself (to 83 tokens). The trunk,
+warm: the output kernel 68 / 80 tokens 26.3 -> 25.1, 27.3 -> 26.0 ms; the up projection 25.2 -> 22.9, 26.0 -> 24.7.
+Their 128-row forms lose (output 96 / 112 tokens 34.9 / 39.7 against 34.3 / 36.6; up projection 34.2 / 37.7 against
+34.4 / 36.8), and four sets are level with two. `FUSED256_MIN_TOKENS` 66 -> 60 (fused against unfused at 40 / 48 / 56 /
+64 tokens 19.9 / 20.2 / 20.5 / 21.5 against 13.4 / 15.9 / 19.1 / 22.7). The trunk now, warm, against the start of the
+day: 68 / 76 / 80 tokens 27.8 -> 23.1, 30.8 -> 24.3, 33.1 -> 24.9 ms; 96 / 112 36.3 -> 34.3, 38.7 -> 36.8; 128 unchanged
+(57). A step is left at 84 tokens (24.9 -> 33.5 ms), where the 64-row blocks stop fitting one an SM.
