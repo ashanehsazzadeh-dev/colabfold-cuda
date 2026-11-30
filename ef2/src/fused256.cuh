@@ -5,10 +5,13 @@
 #include "../../af3/src/fused256.cuh"
 
 // ---------------------------------------------------------------- launchers
-// (60 since the three fused kernels run in warp sets at a small pair - triIn256Form, triangleOut, transition256: the
-// fused trunk against the unfused one, warm, at 40 / 48 / 56 / 64 tokens 19.9 / 20.2 / 20.5 / 21.5 ms against 13.4 / 15.9 /
-// 19.1 / 22.7; it was 80)
-constexpr int FUSED256_MIN_TOKENS = 60;
+// The fused 256-channel kernels from 80 tokens - from 60 where their small-pair forms in warp sets (triInSK, triOutWK,
+// transitionUpSK below: 64-row blocks, one an SM) take every length from 60 to 79, i.e. a card of 100 SMs or more on
+// which they fit. Measured on the A100: the fused trunk against the unfused one, warm, at 40 / 48 / 56 / 64 tokens
+// 19.9 / 20.2 / 20.5 / 21.5 ms against 13.4 / 15.9 / 19.1 / 22.7. Below 100 SMs (an L4's 58, a T4) the fused kernels'
+// ordinary forms run there, which lose to the unfused ones below 80 - and the threshold also decides EF2_Z16 (the
+// trunk's pair held bf16), so a card that does not gain keeps its precision as well.
+inline int fused256MinTokens();
 // their shared memory: 66-80 KB a block, beyond a T4's 64 KB - which takes the T4 forms below instead
 constexpr size_t TRI_IN256_SMEM = (size_t)128 * (256 + 8) * 2, TRI_OUT256_SMEM = (size_t)256 * 65 * 4 + 2 * 64 * 4,
                  TRANS_UP256_SMEM = transitionUpSmem<256, 8>();
@@ -123,4 +126,14 @@ void triIn256(const float* pair, const float* mask, const std::string& Tn, TA* a
   // (the 8-warp form's arm removed in 40aeaf6)
   if (fused256Big() && twoTiles) triIn256Form<4, TA, 1, 2, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
   else triIn256Form<16, TA, 8, 1, T2>(pair, mask, Tn, a, b, t2, n, np, cs, rm);
+}
+
+inline int fused256MinTokens() {
+  static const int t = [] {
+    int dev, sms = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    const bool sets = ccMajor() >= 8 && sms >= 100 && fitsSmem(triInSSmem<256, 4, 2, __nv_bfloat16>()) &&
+                      fitsSmem(triOutWSmem<256, 4, 2, __nv_bfloat16>()) && fitsSmem(transitionUpSSmem<256, 4, 2>());
+    return sets ? 60 : 80;
+  }();
+  return t;
 }

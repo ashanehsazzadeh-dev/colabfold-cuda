@@ -231,7 +231,7 @@ static int foldInput(const Opts& o, bool warm) {
   // 128 MB, ~350 tokens). Below that the scratch is kept - re-allocating it cost every phase cudaMallocs
   // (the trunk's pair bf16 where z_init streams and every block takes the fused bf16 forms: trunk.cuh's EF2_Z16)
   EF2_Z16 = streamZ && FAST && C == 256 &&
-            T >= FUSED256_MIN_TOKENS && fused256Fits();
+            T >= fused256MinTokens() && fused256Fits();
   // 🔴 AND ON A CARD WITH NO bf16 TENSOR INSTRUCTIONS TOO (a T4, sm_75; 2026-11-14). The pair's STORAGE type and the
   // triangle's OPERAND type are two things: the fused kernels read and write a bf16 pair whatever they multiply, so a
   // T4 holds z in 16 bits with f16 operands into an f32 product a block at a time (trunk.cuh, triangleBlockedFusedAs;
@@ -511,7 +511,7 @@ static int foldMain(int argc, char** argv) {
   if (warming) {
     int wt = 0, wa = 0;
     if (sscanf(warmShape.c_str(), "%d,%d", &wt, &wa) != 2 || wt < 1 || wa < 1) { fprintf(stderr, "--warm=T,A\n"); return 1; }
-    // at most 96 tokens (past FUSED256_MIN_TOKENS, so a large input's kernels are the ones warmed): a warm
+    // at most 96 tokens (past fused256MinTokens(), so a large input's kernels are the ones warmed): a warm
     // fold the input's size outlasted the upload it hides behind - 5CAJ's 261 made the fold 0.2 s slower
     if (wt > 96) { wa = std::max(1, (int)((long)wa * 96 / wt)); wt = 96; }
     std::string dir = writeWarmInput(wt, wa);

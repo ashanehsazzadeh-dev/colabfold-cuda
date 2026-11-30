@@ -973,3 +973,18 @@ two warp sets, a set a half of the output columns and its own epilogue (the tria
 where it was two). The triangle's output kernel 12.9 -> 12.0 us a call at 68 residues (four sets 50.6 ms a fold against
 two's 49.7), the attention's output projection 7.2 -> 6.8; the fold 50.2 -> 49.5 ms, 80 residues 52.3 -> 51.8.
 With all five kernels in sets a 68-residue pass is 12.7 ms of kernels where it was 14.3 (Pallas 12.8).
+
+**Review fixes** (2026-11-30, an independent read of 389cd47..8d8741c). Four changes, every gate green after them and
+no timing moved (AF3 6MRR's trunk 68.5-68.9 ms, Boltz-2 103-104; AF2 and ESMFold2 as before):
+- `fusedTransitionSK`'s SwiGLU form (AF3's) handed each warp set's f32 sum to set 0 rounded to f16 - a rounding the
+  one-set kernel never made, and +inf past 65504. The sets' sums now go over in the accumulators' own type (f32 for
+  AF3, f16 for AF2's f16 accumulators): 101 KB a block, still one an SM.
+- `gridOutPersist` only for a bf16 pair at 128 channels, as measured: the f32 pair's form spills (192 bytes of stack
+  at the block's 128 registers) and the 64-channel template stack's was never timed.
+- ESMFold2's fused threshold (`fused256MinTokens`, ef2/src/fused256.cuh) is 60 only where the small-pair forms take
+  every length from 60 to 79 (100 SMs or more, the forms fitting), else 80: it also decides EF2_Z16, the trunk's pair
+  in bf16, so a T4 or an L4 - where the forms do not run - had taken a different trunk and slower kernels at 60-79.
+- The single-sequence column attention's old SM_LIN + outLn16K arm removed: unreachable since the SM_GATE form, whose
+  condition its own outer condition implies.
+Checked and not a problem: on a B200 `gridInSets` cannot shadow the tcgen05 projection (that one needs the e4m3 k/v
+buffers, which `gridInSets` refuses). The T4 build (all three ports at sm_75) compiles.

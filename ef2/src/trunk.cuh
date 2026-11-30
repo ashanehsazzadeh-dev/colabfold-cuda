@@ -591,7 +591,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
-      if (C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits() &&
+      if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
           (bf16Mma() || PAIR16)) {      // (a T4: the fused blocks where its pair is 16-bit - ef2.cu, EF2_Z16)
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedFusedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
@@ -599,7 +599,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
         triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
         triangleBlockedEf2(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
       }
-      if (C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) transition256(pair, (size_t)L * L, C, B + "pairTransition/");
+      if (C == 256 && L >= fused256MinTokens() && fused256Fits()) transition256(pair, (size_t)L * L, C, B + "pairTransition/");
       else transitionFast(pair, (size_t)L * L, C, B + "pairTransition/");
       return;
     }
@@ -607,7 +607,7 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // the fused kernels' 64-128-pair tiles leave a small pair track's device idle: measured, warm, trunk of
   // 4 passes - 68 tokens 43.2 ms unfused against 52.7 fused; 92: 71.5 / 58.3; 195: 201 / 190;
   // 261: 368 / 320; 476: 1131 / 953
-  if (FAST && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Fits()) {
+  if (FAST && C == 256 && L >= fused256MinTokens() && fused256Fits()) {
     triangle256(pair, mask, L, C, B + "triangleMultiplicationOutgoing/", true);
     triangle256(pair, mask, L, C, B + "triangleMultiplicationIncoming/", false);
     transition256(pair, (size_t)L * L, C, B + "pairTransition/");
@@ -777,7 +777,7 @@ __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restri
   if (i < n) y[i] += __bfloat162float(x[i]);
 }
 inline bool ef2Pair16(int L, int C) {
-  return FAST && C == 256 && L >= FUSED256_MIN_TOKENS && fused256Big() && bf16Mma() &&
+  return FAST && C == 256 && L >= fused256MinTokens() && fused256Big() && bf16Mma() &&
          !shortPair((size_t)L * L, C);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,

@@ -300,12 +300,16 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
 // them, then set k takes chunks k, k + SETS, ... of the I-wide intermediate through stages of its own, into f16
 // accumulators of its own; the sets' sums are added in f32 with the bias and the residual (so not the one-set kernel's
 // bits: each set's f16 running sum is a quarter or half as long).
-template <int C, int RW, int SETS> __host__ __device__ constexpr size_t ftSTail() { return (size_t)RW * SETS * 16 * (C / 2 + 4) * 2; }
+// (the sets' sums handed over in the accumulators' own type: f16 for AF2's f16 accumulators, f32 for AF3's - rounded to
+// f16 there they took an extra rounding the one-set kernel never made, and an overflow past 65504)
+template <int C, int RW, int SETS, bool RELU = true> __host__ __device__ constexpr size_t ftSTail() {
+  return (size_t)RW * SETS * 16 * (C / 2 + 4) * (LF_ACC16 && RELU ? 2 : 4);
+}
 template <int C, int RW, int SETS, bool RELU = true> constexpr size_t ftSSmem() {
-  const size_t rows = (size_t)16 * RW * (C + 8) * 2, tail = ftSTail<C, RW, SETS>();
+  const size_t rows = (size_t)16 * RW * (C + 8) * 2, tail = ftSTail<C, RW, SETS, RELU>();
   return rows + (size_t)SETS * 2 * ftStage<C, 16, RELU>() + (tail <= rows ? 0 : tail);
 }
-// RELU false: AF3's SwiGLU form - W1's two halves, no biases, the sets' sums accumulated in f32 and handed over f16
+// RELU false: AF3's SwiGLU form - W1's two halves, no biases, the sets' sums accumulated and handed over in f32
 template <int C, int RW, int SETS, class PT, bool RELU = true>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
 fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
@@ -321,7 +325,9 @@ fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, cons
   auto W1a = [&](int s) { return (half*)(smem + XB + (set * 2 + s) * STAGE); };
   auto W1b = [&](int s) { return W1a(s) + (RELU ? 0 : C * NC); };
   auto W2s = [&](int s) { return W1b(s) + C * NC; };
-  half* Y = (half*)(ftSTail<C, RW, SETS>() <= XB ? smem : smem + XB + SETS * 2 * STAGE);      // [WARPS][16][LDY]
+  constexpr bool A16 = LF_ACC16 && RELU;
+  using YT = std::conditional_t<A16, half, float>;
+  YT* Y = (YT*)(ftSTail<C, RW, SETS, RELU>() <= XB ? smem : smem + XB + SETS * 2 * STAGE);      // [WARPS][16][LDY]
   const size_t row0 = (size_t)blockIdx.x * R;
   const int steps = I / NC / SETS;
   constexpr int IT1 = C * (NC / 8) / NTS, IT2 = NC * (C / 8) / NTS;
@@ -347,7 +353,6 @@ fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, cons
   uint32_t xa[KS][4];
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) { ldsm4(xa[ks], Xs + (rw * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8); }
-  constexpr bool A16 = LF_ACC16 && RELU;
   using AT = std::conditional_t<A16, uint32_t, float>;
   AT acc[NT][A16 ? 2 : 4] = {};
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
@@ -399,7 +404,7 @@ fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, cons
   constexpr int LPR = 32 / (C / 8);
   const int rl0 = lane / (C / 8), c4 = (lane % (C / 8)) * 4;
   const size_t baseRow = row0 + rw * 16 + rl0;
-  half* Yw = Y + warp * 16 * LDY;
+  YT* Yw = Y + warp * 16 * LDY;
 #pragma unroll
   for (int hh = 0; hh < 2; ++hh) {
     const int c = hh * (C / 2) + c4;
@@ -419,8 +424,8 @@ fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, cons
         *reinterpret_cast<uint32_t*>(Yw + g * LDY + c8) = acc[et][0];
         *reinterpret_cast<uint32_t*>(Yw + (g + 8) * LDY + c8) = acc[et][1];
       } else {
-        *reinterpret_cast<half2*>(Yw + g * LDY + c8) = __floats2half2_rn(acc[et][0], acc[et][1]);
-        *reinterpret_cast<half2*>(Yw + (g + 8) * LDY + c8) = __floats2half2_rn(acc[et][2], acc[et][3]);
+        *reinterpret_cast<float2*>(Yw + g * LDY + c8) = make_float2(acc[et][0], acc[et][1]);
+        *reinterpret_cast<float2*>(Yw + (g + 8) * LDY + c8) = make_float2(acc[et][2], acc[et][3]);
       }
     }
     __syncthreads();
@@ -434,9 +439,15 @@ fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, cons
         v.x += b4.x; v.y += b4.y; v.z += b4.z; v.w += b4.w;
 #pragma unroll
         for (int s = 0; s < SETS; ++s) {
-          const uint2 h = *reinterpret_cast<const uint2*>(Y + ((s * RW + rw) * 16 + rl0 + i * LPR) * LDY + c4);
-          const float2 lo = __half22float2(asH2(h.x)), hi = __half22float2(asH2(h.y));
-          v.x += lo.x; v.y += lo.y; v.z += hi.x; v.w += hi.y;
+          const YT* y = Y + ((s * RW + rw) * 16 + rl0 + i * LPR) * LDY + c4;
+          if constexpr (A16) {
+            const uint2 h = *reinterpret_cast<const uint2*>(y);
+            const float2 lo = __half22float2(asH2(h.x)), hi = __half22float2(asH2(h.y));
+            v.x += lo.x; v.y += lo.y; v.z += hi.x; v.w += hi.y;
+          } else {
+            const float4 f = *reinterpret_cast<const float4*>(y);
+            v.x += f.x; v.y += f.y; v.z += f.z; v.w += f.w;
+          }
         }
         pairSt4<PT>(x, row * C + c, v);
       }

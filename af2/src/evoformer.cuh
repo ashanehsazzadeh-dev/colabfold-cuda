@@ -721,17 +721,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
         EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
         return;
       }
-      if (C == 256 && sm::on(rows))
-        sm::smallGemm<256, half, sm::SM_LIN>(xn, rows, nullptr, nullptr, sm::tiled(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp),
-                                             w.qkvgBias + 2 * Wp, 2 * Wp, vg);
-      else ltGemm(xn, attnVgWeight(w, C), vg, true, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f);
-      if (C == 256 && sm::on(rows)) {      // (the transition's small kernels read its LayerNorm'd rows f16: smallmsa.cuh)
-        half* xt = scratch<half>(sm::SM_TR_LN, rows * C);
-        outLn256<B16, half, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
-                                       P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);
-        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
-        return;
-      }
+      ltGemm(xn, attnVgWeight(w, C), vg, true, rows, C, 2 * Wp, w.qkvgBias + 2 * Wp, false, 0.f);
       B16* xt = scratch<B16>(TR_LN, rows * C);
       outLn256<B16, B16, B16, true>((const B16*)vg, (const B16*)msaWeight<B16>(w.out, (size_t)Wp * C),
                                     P(A + "/attention/output_b", blk), m16, P(ln + "/scale", blk), P(ln + "/offset", blk), xt, rows);

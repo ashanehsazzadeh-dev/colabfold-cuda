@@ -1935,6 +1935,9 @@ inline bool gridOutSets(const half* gathered, const half* Wout, const float* ob,
 template <int C = 128>
 inline bool gridOutPersist(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   if (gridOutSets<C>(gathered, Wout, ob, pair, n, q0, rows, tr)) return true;
+  // (measured on AF2's bf16 pair at 128 channels only: an f32 pair's residual rows and f32 accumulators spill at this
+  // block's 128 registers - 192 bytes of stack - and the 64-channel template stack was never timed)
+  if (C != 128 || !PAIR16) return false;
   constexpr int WARPS = 8, R = 16 * WARPS, SEAT = 2;
   const size_t smem = gridOutSmem(WARPS, C), tiles = (rows + R - 1) / R;
   static const int seats = [] {
