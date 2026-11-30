@@ -295,6 +295,131 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
   }
 }
 
+// AF2's pair transition (ReLU, C 128, 16-column chunks of the intermediate) for a SMALL pair, in warp sets (triInSK's
+// reason, fused256.cuh): a block is RW row tiles of 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of
+// them, then set k takes chunks k, k + SETS, ... of the I-wide intermediate through stages of its own, into f16
+// accumulators of its own; the sets' sums are added in f32 with the bias and the residual (so not the one-set kernel's
+// bits: each set's f16 running sum is a quarter or half as long).
+template <int C, int RW, int SETS> __host__ __device__ constexpr size_t ftSTail() { return (size_t)RW * SETS * 16 * (C / 2 + 4) * 2; }
+template <int C, int RW, int SETS> constexpr size_t ftSSmem() {
+  const size_t rows = (size_t)16 * RW * (C + 8) * 2, tail = ftSTail<C, RW, SETS>();
+  return rows + (size_t)SETS * 2 * ftStage<C, 16, true>() + (tail <= rows ? 0 : tail);
+}
+template <int C, int RW, int SETS, class PT>
+__global__ void __launch_bounds__(RW * SETS * 32, 1)
+fusedTransitionSK(float* __restrict__ x, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+    const half* __restrict__ W1t, const half* __restrict__ W2, size_t rows, int I,
+    const float* __restrict__ b1, const float* __restrict__ b2) {
+  constexpr int NC = 16, WARPS = RW * SETS, R = 16 * RW, NTS = 32 * RW, LDX = C + 8, KS = C / 16, NT = C / 8, LDY = C / 2 + 4;
+  constexpr size_t STAGE = ftStage<C, NC, true>(), XB = (size_t)R * LDX * 2;
+  static_assert(C == 128 && (C * (NC / 8)) % NTS == 0 && (NC * (C / 8)) % NTS == 0 && R % WARPS == 0, "whole pieces a thread, whole rows a warp");
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW, tix = (int)threadIdx.x - set * NTS;
+  half* Xs = (half*)smem;
+  auto W1a = [&](int s) { return (half*)(smem + XB + (set * 2 + s) * STAGE); };
+  auto W2s = [&](int s) { return W1a(s) + C * NC; };
+  half* Y = (half*)(ftSTail<C, RW, SETS>() <= XB ? smem : smem + XB + SETS * 2 * STAGE);      // [WARPS][16][LDY]
+  const size_t row0 = (size_t)blockIdx.x * R;
+  const int steps = I / NC / SETS;
+  constexpr int IT1 = C * (NC / 8) / NTS, IT2 = NC * (C / 8) / NTS;
+  const int k0_1 = tix / (NC / 8), c0_1 = (tix % (NC / 8)) * 8, sw1 = stageSw<NC>(k0_1, c0_1);
+  const int k0_2 = tix / (C / 8), c0_2 = (tix % (C / 8)) * 8, sw2 = w2Sw<C>(k0_2, c0_2);
+  auto issue = [&](int j, int st) {
+    half *a = W1a(st) + sw1, *w2 = W2s(st) + sw2;
+    const half* src1 = W1t + ((size_t)j * C + k0_1) * NC + c0_1;
+    const half* src2 = W2 + (size_t)(j * NC + k0_2) * C + c0_2;
+#pragma unroll
+    for (int it = 0; it < IT1; ++it) { const int off = it * (NTS / (NC / 8)) * NC; cpAsync16(a + off, src1 + off, true); }
+#pragma unroll
+    for (int it = 0; it < IT2; ++it) { const int off = it * (NTS / (C / 8)) * C; cpAsync16(w2 + off, src2 + off, true); }
+    cpCommit();
+  };
+  issue(set, 0);
+  lnRowsToShared<C, R, WARPS, PT>(x, [&](int r) { size_t row = row0 + r; return row < rows ? row : SIZE_MAX; }, lnScale, lnOffset, Xs, LDX, warp, lane);
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) { ldsm4(xa[ks], Xs + (rw * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8); }
+  uint32_t acc[NT][2] = {};
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  for (int it = 0; it < steps; ++it) {
+    const int j = it * SETS + set, st = it & 1;
+    float2 b1v[NC / 8];
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; ++nt) { b1v[nt] = __ldg(reinterpret_cast<const float2*>(b1 + j * NC + nt * 8 + tig * 2)); }
+    cpWait<0>();
+    __syncthreads();
+    if (it + 1 < steps) { issue(j + SETS, st ^ 1); }
+    const half *a = W1a(st), *w2 = W2s(st);
+    float ha[NC / 8][4] = {};
+    {
+      uint32_t fa[2][4];
+      ldsm4t(fa[0], a + stageSw<NC>(kl, cl));
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) {
+        const int cur = ks & 1;
+        if (ks + 1 < KS) { ldsm4t(fa[cur ^ 1], a + stageSw<NC>((ks + 1) * 16 + kl, cl)); }
+        mma16816(ha[0], xa[ks], fa[cur][0], fa[cur][1]); mma16816(ha[1], xa[ks], fa[cur][2], fa[cur][3]);
+      }
+    }
+    auto relu = [&](int nt, int e) { return fmaxf(ha[nt][e] + ((e & 1) ? b1v[nt].y : b1v[nt].x), 0.f); };
+    uint32_t pa[4];
+    pa[0] = pack2(relu(0, 0), relu(0, 1)); pa[1] = pack2(relu(0, 2), relu(0, 3));
+    pa[2] = pack2(relu(1, 0), relu(1, 1)); pa[3] = pack2(relu(1, 2), relu(1, 3));
+    uint32_t vb[2][4];
+    ldsm4t(vb[0], w2 + w2Sw<C>(kl, cl));
+#pragma unroll
+    for (int et = 0; et < NT; et += 2) {
+      const int cur = (et >> 1) & 1;
+      if (et + 2 < NT) { ldsm4t(vb[cur ^ 1], w2 + w2Sw<C>(kl, (et + 2) * 8 + cl)); }
+      mma16816h(acc[et], pa, vb[cur][0], vb[cur][1]); mma16816h(acc[et + 1], pa, vb[cur][2], vb[cur][3]);
+    }
+  }
+  // every set's sums a half of the columns at a time through Y; set 0's warps add them, the bias and the residual
+  constexpr int LPR = 32 / (C / 8);
+  const int rl0 = lane / (C / 8), c4 = (lane % (C / 8)) * 4;
+  const size_t baseRow = row0 + rw * 16 + rl0;
+  half* Yw = Y + warp * 16 * LDY;
+#pragma unroll
+  for (int hh = 0; hh < 2; ++hh) {
+    const int c = hh * (C / 2) + c4;
+    float4 pv[16 / LPR];
+    if (set == 0) {
+#pragma unroll
+      for (int i = 0; i < 16 / LPR; ++i) {
+        const size_t row = baseRow + i * LPR;
+        if (row < rows) { pv[i] = pairLd4<PT>(x, row * C + c); }
+      }
+    }
+    __syncthreads();                         // (the stages, or the half before, are read)
+#pragma unroll
+    for (int e8 = 0; e8 < NT / 2; ++e8) {
+      const int et = hh * (NT / 2) + e8, c8 = e8 * 8 + tig * 2;
+      *reinterpret_cast<uint32_t*>(Yw + g * LDY + c8) = acc[et][0];
+      *reinterpret_cast<uint32_t*>(Yw + (g + 8) * LDY + c8) = acc[et][1];
+    }
+    __syncthreads();
+    if (set == 0) {
+      const float4 b4 = *reinterpret_cast<const float4*>(b2 + c);
+#pragma unroll
+      for (int i = 0; i < 16 / LPR; ++i) {
+        const size_t row = baseRow + i * LPR;
+        if (row >= rows) continue;
+        float4 v = pv[i];
+        v.x += b4.x; v.y += b4.y; v.z += b4.z; v.w += b4.w;
+#pragma unroll
+        for (int s = 0; s < SETS; ++s) {
+          const uint2 h = *reinterpret_cast<const uint2*>(Y + ((s * RW + rw) * 16 + rl0 + i * LPR) * LDY + c4);
+          const float2 lo = __half22float2(asH2(h.x)), hi = __half22float2(asH2(h.y));
+          v.x += lo.x; v.y += lo.y; v.z += hi.x; v.w += hi.y;
+        }
+        pairSt4<PT>(x, row * C + c, v);
+      }
+    }
+  }
+}
+
 // AlphaFold 2's transition at C 256 (its MSA, bf16 rows - the MSA16 stack's) in one kernel. fusedTransitionK holds a
 // warp's whole 16 x C output, which at C 256 is 128 accumulators a lane beside the 64 of its LayerNorm'd rows (255
 // registers). Here a PAIR of warps shares 16 rows and splits the output's columns: each computes half of a 32-column

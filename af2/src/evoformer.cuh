@@ -825,6 +825,23 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   gemm(gated, P(A + "/attention/output_w", blk), out, rows, Wd, C);
   addBiasSwapInto(msa, out, P(A + "/attention/output_b", blk), rowsN, L, C, true);
 }
+// The pair transition where every 64-row block has an SM to itself (fusedTransitionSK, four warp sets: to 83 residues
+// on an A100): a call at 68 residues 23.9 -> 18.6 us, the fold 51.2 -> 50.5 ms. false: not taken. (Two sets where an
+// SM holds two or three blocks lose: 96 / 112 / 128 / 144 residues 65.3 -> 66.5, 71.1 -> 71.9, 87.2 -> 89.9,
+// 100.9 -> 103.1 ms.)
+inline bool transitionSets(float* x, size_t rows, int C, int I, const float* lnS, const float* lnO, const half* W1,
+                           const half* W2, const float* b1, const float* b2) {
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  const size_t nb = (rows + 63) / 64, smem = ftSSmem<128, 4, 4>();
+  if (ccMajor() < 8 || C != 128 || I != 512 || !LF_ACC16 || nb > (size_t)sms || !fitsSmem(smem)) return false;
+  const half* w1t = transitionW1Tiles<true>(W1, C, I, 16);
+  WITH_PAIR_T(
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((fusedTransitionSK<128, 4, 4, PT>), (int)smem); attr = true; }
+    fusedTransitionSK<128, 4, 4, PT><<<(unsigned)nb, 32 * 4 * 4, smem, STREAM>>>(x, lnS, lnO, w1t, W2, rows, I, b1, b2));
+  return true;
+}
+
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
   // at 128 channels (the pair stacks) af3's fused transition, its ReLU-with-bias form: the LayerNorm'd
@@ -833,6 +850,10 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
   if (FAST && C == 128 && f8p::transition8(T + "#" + std::to_string(blk), x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                            PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                            P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
+    return;
+  if (FAST && transitionSets(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+                             PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
+                             P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
   if (FAST && fusedTransitionRaw<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                                        PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),

@@ -961,3 +961,9 @@ seats, triOutPK 113 tiles on 108 blocks.
 a 64-row block has an SM to itself, two to 2.5 blocks an SM; set 0 makes the pair bias after its chunks. A call at 68
 residues 16.3 -> 12.0 us; the fold 68 / 96 / 112 / 128 residues 52.7 -> 51.2, 65.7 -> 65.3, 71.4 -> 71.1,
 88.3 -> 87.2 ms (144: 100.8 -> 101.3 with it, so it stops before). Bit-identical.
+
+**...and the pair transition** (`fusedTransitionSK`, the same day): four sets each a quarter of the intermediate's 32
+chunks, into f16 accumulators of their own, the sets' sums added in f32 with the bias and residual. Only where a
+block has an SM to itself (to 83 residues): a call at 68 residues 23.9 -> 18.6 us, the fold 51.2 -> 50.5 ms (6MRR
+1.898 -> 1.899 A: a set's f16 running sum is a quarter as long). Two sets at two or three blocks an SM lose: 96 / 112
+/ 128 / 144 residues 65.3 -> 66.5, 71.1 -> 71.9, 87.2 -> 89.9, 100.9 -> 103.1 ms.
