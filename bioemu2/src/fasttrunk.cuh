@@ -9,6 +9,9 @@
 // 🔴 THE INCOMING TRIANGLE SWAPS a AND b: ef2's incoming is sum_k a[k][j] b[k][i] and Boltz's sum_k a[k][i] b[k][j],
 // so the incoming block's "a" is BioEmu2's b. The outgoing one (sum_k a[i][k] b[j][k]) is the same in both.
 #pragma once
+// The fused 256-channel pair kernels from 80 tokens, as ESMFold2 took them before its small-pair forms: BioEmu2's
+// trunk at 68 tokens is faster unfused (1.30 s against 1.375 for five samples on an A100), so ESMFold2's 60 is not taken.
+constexpr int BIOEMU2_FUSED_MIN = 80;
 #include "trunk.cuh"
 // (declared for ef2's streamed z_init, which this port never calls: ESMFold2's language-model shim is not here)
 int lmPairBlock(int T, int P);
@@ -126,10 +129,10 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
     int Lp = (T + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri.", "ftr.", "be2.pwa.", "be2.opm.", "be2.tr.", "be2.ie.", "be2.cl.", "be2.pt.", "be2.zi." });
-      if (T >= fused256MinTokens() && fused256Fits() && bf16Mma()) {
+      if (T >= BIOEMU2_FUSED_MIN && fused256Fits() && bf16Mma()) {
         triangleBlockedFusedEf2(z, nullptr, T, C, Tn, outgoing);
       } else {
-        // (the plain blocked form - fewer than fused256MinTokens() tokens, or no bf16 tensor instructions - reads the
+        // (the plain blocked form - fewer than BIOEMU2_FUSED_MIN tokens, or no bf16 tensor instructions - reads the
         // f32 interleaved projection and gate, which ef2Triangle derives only in f16: without them W() refused the
         // fold at "model has no f/be2/.../gate" - a short input on a card short of room)
         const char* names[2][2] = {{"projection", "p_in/weight"}, {"gate", "g_in/weight"}};
@@ -144,13 +147,13 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
       return;
     }
   }
-  if (T >= fused256MinTokens() && fused256Fits()) triangle256(z, nullptr, T, C, Tn, outgoing);
+  if (T >= BIOEMU2_FUSED_MIN && fused256Fits()) triangle256(z, nullptr, T, C, Tn, outgoing);
   else triangleFast(z, pairOnes((size_t)T * T), T, C, Tn, outgoing);
 }
 inline void pairTransitionFast(float* z, const std::string& p, int l) {
   const int T = D_.T, C = 256;
   const std::string Tn = ef2Transition(p, l);
-  if (T >= fused256MinTokens() && fused256Fits()) transition256(z, (size_t)T * T, C, Tn);
+  if (T >= BIOEMU2_FUSED_MIN && fused256Fits()) transition256(z, (size_t)T * T, C, Tn);
   else transitionFast(z, (size_t)T * T, C, Tn);
 }
 

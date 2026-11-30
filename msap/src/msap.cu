@@ -826,7 +826,9 @@ int main(int argc, char** argv) {
   for (int b : breaks) if (b <= 0 || b >= L) { fprintf(stderr, "a chain break at %d is outside 1..%d\n", b, L - 1); return 1; }
   const int C = 256, Cm = 464;
   // (the conditions ef2 keeps ESMFold2's pair bf16 under)
-  PAIR_BF16 = FAST && C == 256 && L >= fused256MinTokens() && fused256Fits() && bf16Mma();
+  // (the fused bf16 pair from 80 tokens, as before ESMFold2's small-pair forms lowered its own threshold: not measured here)
+  constexpr int MSAP_FUSED_MIN = 80;
+  PAIR_BF16 = FAST && C == 256 && L >= MSAP_FUSED_MIN && fused256Fits() && bf16Mma();
   const int depth = (int)M.meta("meta/depth"), cbLayer = (int)M.meta("meta/contactLayer"), cfLayer = (int)M.meta("meta/confindContactLayer");
   size_t R = (size_t)S * L, P = (size_t)L * L;
   printf("msap: %d rows x %d columns, %zu chains, %d layers%s (input %.0f ms)\n", S, L, breaks.size() + 1, depth,
