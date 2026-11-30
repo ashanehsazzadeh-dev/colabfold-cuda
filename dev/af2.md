@@ -941,3 +941,18 @@ residues: `smallGemm`'s `SM_GATE` (the weight tiled eight value columns then the
 channel's value and gate: 4.2 us), `SM_ADD` for the output projection (4.6) and `layerNormVK` for the transition's
 rows (2.6) - 16.7 -> 11.4 us. 68 / 96 / 128 residues 55.9 -> 55.0, 69.9 -> 69.3, 93.3 -> 92.3 ms. The gated value is
 f16 where it was bf16 (6MRR 1.900 -> 1.898 A).
+
+**A small pair's triangle input kernel in warp SETS** (2026-11-30, `triInSK`). Nsight Compute on `triInK` at 68
+residues: one 4-warp block an SM, a warp per scheduler, issuing an instruction every 4.4 cycles (77% of cycles no
+warp eligible, the top stall a fixed-latency dependency - its own chain of MMAs). The card is idle; a call is one
+warp's chain. So a block is four row tiles times SETS sets of warps: the rows LayerNorm'd once by all of them, then
+set k takes the weight's steps k, k + SETS, ... through stages of its own - a warp's chain 20 / SETS steps and
+16 / SETS rows of LayerNorm. (Splitting the columns over BLOCKS, above, repeated the LayerNorm in every block and did
+not pay.) Four sets while every 64-row block has an SM to itself (to 83 residues), two while an SM seats three (to
+144), on the small forms' path and the wide one's: a call at 68 residues 20.2 -> 14.5 us; the fold 68 / 80 / 88 / 96 /
+104 / 112 residues 55.0 -> 52.8, 57.5 -> 55.2, 70.2 -> 63.7, 69.3 -> 65.7, 75.0 -> 69.2, 77.7 -> 71.4 ms, 120 / 128 /
+136 / 144 90.6 -> 86.8, 92.3 -> 88.3, 103.0 -> 99.1, 104.1 -> 100.8. Bit-identical (the same arithmetic a row). Past
+its one wave it is worse than what it replaces: 128-row blocks of two sets 94.2 at 128 residues, 118.8 at 160
+(streaming kernel 116.8). `AF2_WIDE_L` stays 113: the wide forms at 96 / 104 / 112 residues 66.8 / 70.2 / 72.1.
+The remaining step at 113-120 residues (71.4 -> 86.8 ms) is the other kernels' first wave: gridInK 113 blocks on 108
+seats, triOutPK 113 tiles on 108 blocks.

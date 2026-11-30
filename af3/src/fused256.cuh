@@ -767,6 +767,141 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
   }
 }
 
+// The triangle's input kernel for a SMALL pair, where the card is idle and a call is one block's latency (68 residues:
+// 81 blocks on 108 SMs, each warp stalled three cycles in four on its own chain of MMAs): a block is RW row tiles of
+// 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of them (16 / SETS rows a warp), then set k takes the
+// weight's steps k, k + SETS, ... through stages of its own, so a warp's chain is 20 / SETS steps where it was 20.
+// triIn256K's weight tiles, outputs and arithmetic (C 128, biased, the whole plane).
+// (the a/b and t2 staging take the rows' memory, once the rows are fragments, where they fit it)
+template <int C, int RW, int SETS, class TA> __host__ __device__ constexpr size_t triInSTail() {
+  return (size_t)SETS * 2 * 8 * (16 * RW + 8) * sizeof(TA) + (size_t)RW * SETS * 16 * 32 * 2;
+}
+template <int C, int RW, int SETS, class TA> constexpr size_t triInSSmem() {
+  const size_t rows = (size_t)16 * RW * (C + 8) * 2, tail = triInSTail<C, RW, SETS, TA>();
+  return rows + (size_t)SETS * 2 * (2 * C * 16 * 2) + (tail <= rows ? 0 : tail);
+}
+template <int C, int RW, int SETS, class TA, class PT>
+__global__ void __launch_bounds__(RW * SETS * 32, 1)
+triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
+    const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
+    TA* __restrict__ a, TA* __restrict__ b, half* __restrict__ t2, int n, int np, size_t cs,
+    const float* __restrict__ bias) {
+  constexpr int NC = 16, CH = NC / 2, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDW = NC, KS = C / 16, LDT = R + 8;
+  constexpr size_t STAGE = (size_t)2 * C * LDW * 2, XB = (size_t)R * LDX * 2, TB = (size_t)2 * CH * LDT * sizeof(TA);
+  constexpr int abSteps = C / CH, allSteps = abSteps + C / NC / 2, steps = allSteps / SETS;
+  static_assert(allSteps % SETS == 0 && abSteps % SETS == 0, "the sets reach the gating linear's steps together");
+  static_assert((C * (NC / 8)) % NTS == 0 && R % WARPS == 0, "whole pieces a thread, whole rows a warp");
+  auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
+  const unsigned pp = (unsigned)np * (unsigned)np;
+  auto pairOf = [&](unsigned q) -> size_t {
+    if (q >= pp) return SIZE_MAX;
+    unsigned i = q / (unsigned)np, j = q - i * (unsigned)np;
+    return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
+  };
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW, tix = (int)threadIdx.x - set * NTS;
+  half* Xs = (half*)smem;
+  auto W0 = [&](int s) { return (half*)(smem + XB + (set * 2 + s) * STAGE); };
+  auto W1 = [&](int s) { return W0(s) + C * LDW; };
+  unsigned char* tail = triInSTail<C, RW, SETS, TA>() <= XB ? smem : smem + XB + SETS * 2 * STAGE;
+  TA* Ta = (TA*)(tail + set * TB);
+  TA* Tb = Ta + CH * LDT;
+  half* Ys = (half*)(tail + SETS * TB) + warp * 16 * 32;
+  const unsigned row0 = blockIdx.x * R;
+  constexpr int ITER = C * (NC / 8) / NTS;
+  const int k0 = tix / (NC / 8), c0_ = (tix % (NC / 8)) * 8, swk = sw(k0, c0_);
+  auto issue = [&](int j, int st) {
+    half *w0 = W0(st) + swk, *w1 = W1(st) + swk;
+    const half* base = j < abSteps ? Wt + ((size_t)j * C + k0) * NC + c0_
+                                   : Wt + ((size_t)(abSteps + 2 * (j - abSteps)) * C + k0) * NC + c0_ + (size_t)2 * C * C;
+    const size_t w1Off = j < abSteps ? (size_t)2 * C * C : (size_t)C * NC;
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+      int off = it * (NTS / (NC / 8)) * NC;
+      cpAsync16(w0 + off, base + off, true);
+      cpAsync16(w1 + off, base + off + w1Off, true);
+    }
+    cpCommit();
+  };
+  issue(set, 0);
+  lnRowsToShared<C, R, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) { ldsm4(xa[ks], Xs + (rw * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8); }
+  const int lr0 = rw * 16 + g, lr1 = lr0 + 8;
+  const size_t pr0 = pairOf(row0 + lr0), pr1 = pairOf(row0 + lr1);
+  const float m0 = pr0 != SIZE_MAX ? (mask ? mask[pr0] : 1.f) : 0.f, m1 = pr1 != SIZE_MAX ? (mask ? mask[pr1] : 1.f) : 0.f;
+  const int ch0 = tix / (R / 8), r8 = (tix % (R / 8)) * 8;
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  for (int it = 0; it < steps; ++it) {
+    const int j = it * SETS + set, st = it & 1;
+    const bool gating = j >= abSteps;
+    cpWait<0>();
+    __syncthreads();
+    if (it + 1 < steps) { issue(j + SETS, st ^ 1); }
+    const half *w0 = W0(st), *w1 = W1(st);
+    float p[NC / 8][4] = {}, q[NC / 8][4] = {};
+    uint32_t f0[4], f1[4];
+    ldsm4t(f0, w0 + sw(kl, cl));
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      ldsm4t(f1, w1 + sw(ks * 16 + kl, cl));
+      mma16816(p[0], xa[ks], f0[0], f0[1]); mma16816(p[1], xa[ks], f0[2], f0[3]);
+      if (ks + 1 < KS) { ldsm4t(f0, w0 + sw((ks + 1) * 16 + kl, cl)); }
+      mma16816(q[0], xa[ks], f1[0], f1[1]); mma16816(q[1], xa[ks], f1[2], f1[3]);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; ++nt) {
+      int col = gating ? 4 * C + 2 * (j - abSteps) * NC + nt * 8 + tig * 2 : j * NC + nt * 8 + tig * 2;
+      int qcol = gating ? col + NC : 2 * C + col;
+      float2 bp = __ldg(reinterpret_cast<const float2*>(bias + col));
+      float2 bq = __ldg(reinterpret_cast<const float2*>(bias + qcol));
+      p[nt][0] += bp.x; p[nt][1] += bp.y; p[nt][2] += bp.x; p[nt][3] += bp.y;
+      q[nt][0] += bq.x; q[nt][1] += bq.y; q[nt][2] += bq.x; q[nt][3] += bq.y;
+    }
+    if (gating) {
+      int c0 = 2 * (j - abSteps) * NC;                         // p the first tile's columns, q the second's
+      const int sy = (g >> 1) & 3;
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        int c8p = (nt ^ sy) * 8 + tig * 2, c8q = ((nt + 2) ^ sy) * 8 + tig * 2;
+        *reinterpret_cast<half2*>(Ys + g * 32 + c8p) = __floats2half2_rn(p[nt][0], p[nt][1]);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8p) = __floats2half2_rn(p[nt][2], p[nt][3]);
+        *reinterpret_cast<half2*>(Ys + g * 32 + c8q) = __floats2half2_rn(q[nt][0], q[nt][1]);
+        *reinterpret_cast<half2*>(Ys + (g + 8) * 32 + c8q) = __floats2half2_rn(q[nt][2], q[nt][3]);
+      }
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        int r = i * 8 + g, c = tig * 8, csw = (tig ^ sy) * 8;
+        unsigned qa = row0 + rw * 16 + r;
+        if (qa < pp) { *reinterpret_cast<uint4*>(t2 + (size_t)qa * C + c0 + c) = *reinterpret_cast<const uint4*>(Ys + r * 32 + csw); }
+      }
+      __syncwarp();
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) {
+        int ch = nt * 4 + tig;
+        Ta[ch * LDT + lr0] = TA(p[nt][0] * sigmH(q[nt][0]) * m0);
+        Tb[ch * LDT + lr0] = TA(p[nt][1] * sigmH(q[nt][1]) * m0);
+        Ta[ch * LDT + lr1] = TA(p[nt][2] * sigmH(q[nt][2]) * m1);
+        Tb[ch * LDT + lr1] = TA(p[nt][3] * sigmH(q[nt][3]) * m1);
+      }
+      __syncthreads();
+      if (tix < CH * (R / 8)) {
+        unsigned row = row0 + r8;
+        if (row < cs) {
+          size_t at = (size_t)(j * CH + ch0) * cs + row;
+          *reinterpret_cast<uint4*>(a + at) = *reinterpret_cast<const uint4*>(Ta + ch0 * LDT + r8);
+          *reinterpret_cast<uint4*>(b + at) = *reinterpret_cast<const uint4*>(Tb + ch0 * LDT + r8);
+        }
+      }
+    }
+  }
+}
+
 inline const half* triangleOutTiles(const half* Wout, int C, int NC) {
   static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;

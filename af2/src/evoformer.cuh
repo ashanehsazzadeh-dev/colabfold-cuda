@@ -1611,6 +1611,30 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
   );
   releaseScratch({ "trib." });
 }
+// The triangle's input kernel while its 64-row blocks fit the card in ONE wave (triInSK, a bf16 pair's a and b at 128
+// channels): four warp sets a block where every block has an SM to itself (to 83 residues on an A100), two sets where
+// an SM holds three (to 144). false: not taken - past that the streaming kernels. A100, the fold: 68 residues
+// 55.0 -> 52.8 ms, 88 70.2 -> 63.7, 112 77.7 -> 71.4, 128 92.3 -> 88.3, 144 104.1 -> 100.8. (128-row blocks of two
+// sets lose to both: 128 residues 94.2, 160 118.8 against the streaming kernel's 116.8.)
+inline bool triInSets(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt,
+                      __nv_bfloat16* a, __nv_bfloat16* b, half* t2, int L, int Lp, size_t plane, const float* bias) {
+  using B = __nv_bfloat16;
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
+  if (ccMajor() < 8) return false;
+  const size_t nb64 = (plane + 63) / 64;
+  const size_t s44 = triInSSmem<128, 4, 4, B>(), s42 = triInSSmem<128, 4, 2, B>();
+  const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
+#define TRI_IN_SETS(RW, SETS, smem, nb) \
+  WITH_PAIR_T( \
+    static LF_TLS bool attr = false; \
+    if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT>), (int)(smem)); attr = true; } \
+    triInSK<128, RW, SETS, B, PT><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias))
+  if (nb64 <= (size_t)sms && fitsSmem(s44)) { TRI_IN_SETS(4, 4, s44, nb64); return true; }
+  if (nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
+#undef TRI_IN_SETS
+  return false;
+}
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf" }
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
@@ -1673,6 +1697,7 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
     const size_t smem = triIn256Smem<__nv_bfloat16>(128, 8);
+    if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), wt, a, b, t2, L, Lp, plane, w.bias))
     WITH_PAIR_T(
       static LF_TLS bool attr = false;
       if (!attr) { smemAttr((triIn256K<128, 4, __nv_bfloat16, 1, true, PT, 2>), (int)smem); attr = true; }
@@ -1714,8 +1739,9 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
     TriFused w = triFusedWeights(T, blk, C);
     __nv_bfloat16* a = scratch<__nv_bfloat16>("ftri.abf", plane * C); __nv_bfloat16* b = scratch<__nv_bfloat16>("ftri.bbf", plane * C);
     half* t2 = scratch<half>("ftri.t2", plane * C);
-    triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
-                                  w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
+    if (!triInSets(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk), w.wt, a, b, t2, L, Lp, plane, w.bias))
+      triInRaw<__nv_bfloat16, true>(pair, maskIn, P(T + "/left_norm_input/scale", blk), P(T + "/left_norm_input/offset", blk),
+                                    w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
     triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
