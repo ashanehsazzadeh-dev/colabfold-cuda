@@ -24,7 +24,7 @@ static std::function<Args(const std::string&)> withAll(const std::vector<std::st
 
 // what each port takes: the short form with no arguments, the whole reference with --help (<port>/README.md says the
 // same at more length)
-static const char* AF3_HELP = R"({cmd} - AlphaFold 3 and the seven models of its lineage, natively: a job in, a structure out.
+static const char* AF3_HELP = R"({cmd} - AlphaFold 3 and the eight models built on it, natively: a job in, a structure out.
 
 usage: {cmd} (--job=<job.json> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
 
@@ -87,7 +87,7 @@ FOLD
   --update=euler --schedule=karras
                            AlphaFold 3's own sampler: Euler's step on its rho-7 schedule. The default is the
                            exponential step x' = r^S x + (1 - r^S) D on noise levels even in log sigma, which
-                           reaches 200 Euler steps' geometry at 25 (docs/AF3.md); --no-churn drops the noise
+                           reaches 200 Euler steps' geometry at 25; --no-churn drops the noise
                            injection
   --af3-defaults           AlphaFold 3's own run settings: 10 recycles, 5 samples
   --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk
@@ -124,7 +124,7 @@ DIAGNOSTICS
   --profile                the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's extras/CUPTI/lib64)
 
 PRECISION
-  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
@@ -183,6 +183,7 @@ FOLD
   --tolerance=<A>          stop early once a pass moves the structure less than this
   --frames=<dir>           each pass as it lands: pass-PP-of-NN.pdb and .json, pae-PP-of-NN.u8,
                            contacts-PP-of-NN.u8
+  --relax                  (CUDA) AlphaFold 2's amber relax on the fold: <stem>_relaxed.pdb beside it
 
 OUTPUT (for --out=fold.pdb)
   fold.pdb                        the structure, B-factors pLDDT
@@ -195,7 +196,7 @@ DIAGNOSTICS
   --profile                the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's extras/CUPTI/lib64)
 
 PRECISION
-  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32 but for the
                            attention and transition kernels' (f16)
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
@@ -219,7 +220,7 @@ first time, the input featurised in this process while the GPU starts, and the f
 its confidences.
 
 MODELS (--model=)
-  ef2-fast-600m        the website's ESMFold2 (default): ESM-C 600M, 129 MB + 224 MB
+  ef2-fast-600m        ESMFold2 on ESM-C 600M (default), 129 MB + 224 MB
   ef2-fast-300m        its 300M sibling, 129 MB + 130 MB
   ef2-fast, ef2
                        the released checkpoints on ESM-C 6B, downloaded the first time (ef2/README.md)
@@ -245,7 +246,7 @@ FOLD
   --passes=N               the trunk's passes (the checkpoint's: its recycles + 1, else 4)
   --update=exponential     the sampler's step x = r^S x + (1 - r^S) d (Blitz's) rather than Euler's;
                            --schedule=geometric spaces the levels evenly in log sigma (15 scheduled then run 13);
-                           --no-churn drops the noise injection. Measured in docs/EF2FAST.md: no default changes
+                           --no-churn drops the noise injection (alternatives to the default sampler)
   --frames=<dir>           intermediate results as they land: contacts-00-of-01.u8 after the trunk,
                            frame-SSSS-NNNN.pdb every sampler step
   --inputs-window=128      the atom inputs' attention window, in atoms (biohub's 128); 0 attends densely
@@ -261,7 +262,7 @@ GPUS AND DIAGNOSTICS
   --profile                the trunk's busiest kernels, and the start-up's times (needs CUPTI)
 
 PRECISION
-  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
@@ -292,12 +293,12 @@ INPUT
   --paired-a3m=<...>       ...and the paired rows of a complex, the same way
   --ccd=<components.cif>   read CCD components from this local dictionary instead of the RCSB
   --ccd-dir=<dir>          where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)
-  (no templates, no search: search with msa-search, or fold through the page)
+  (no templates and no search: bring an alignment with --a3m or in the job)
 
 MODE
   --mode=structure         one most-likely structure a sample (default)
   --mode=equilibrium       samples of the equilibrium ensemble
-  --contacts=<file.json>   contact restraints, the page's format
+  --contacts=<file.json>   contact restraints (BioEmu2's Contact list; see bioemu2/README.md)
   --propagate-from=<pdb|cif> --lag-ns=<ns> --propagation-steps=<k>
                            a trajectory from a structure of this same input, k steps of the lag each
 
@@ -325,7 +326,7 @@ DIAGNOSTICS
   --mem                    device memory in use at each phase, and the largest scratch buffers
 
 PRECISION
-  --exact                  float32 throughout - the path the reference oracles hold to 1e-6; slower. The default
+  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
                            is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
