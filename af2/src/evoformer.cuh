@@ -707,6 +707,20 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     const std::string ln = S + "msa_transition/input_layer_norm";
     if (L > AF2_COL_VG_L && rowsN == 1 && t.msaOnes && BF && C == oln::C && Wp == oln::C && fitsSmem(oln::SMEM) && (!AF2_TIGHT || roomFor(rows * C * 2, { TR_LN }))) {
       half* vg = scratch<half>("fatt.qkvg", (rows + 128) * 2 * Wp);
+      if (C == 256 && Wp == 256 && sm::on(rows)) {
+        // a few rows: the gate applied in the value-and-gate kernel (a tile holds a channel's value and gate), the
+        // output projection over the weight's columns, then the transition's LayerNorm - where outLn16K streamed the
+        // 128 KB weight through each 16-row block in eight stages
+        const std::string key = A + "#" + std::to_string(blk);
+        sm::smallGemm<256, half, sm::SM_GATE>(xn, rows, nullptr, nullptr, sm::tiledVg(key + "/vgt", attnVgWeight(w, C), C, Wp),
+                                              w.qkvgBias + 2 * Wp, 2 * Wp, vg);
+        sm::smallGemm<256, half, sm::SM_ADD>(vg, rows, nullptr, nullptr, sm::tiled(key + "/out", w.out, Wp, C),
+                                             P(A + "/attention/output_b", blk), C, m16);
+        half* xt = scratch<half>(sm::SM_TR_LN, rows * C);
+        layerNormVK<256, B16, half><<<lnVGrid(rows), 256, 0, STREAM>>>(m16, xt, rows, P(ln + "/scale", blk), P(ln + "/offset", blk));
+        EMITTED_LN = EmittedLn{ ln, blk, msa, xt, rows };
+        return;
+      }
       if (C == 256 && sm::on(rows))
         sm::smallGemm<256, half, sm::SM_LIN>(xn, rows, nullptr, nullptr, sm::tiled(A + "#" + std::to_string(blk) + "/vg", attnVgWeight(w, C), C, 2 * Wp),
                                              w.qkvgBias + 2 * Wp, 2 * Wp, vg);

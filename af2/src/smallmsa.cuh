@@ -7,6 +7,8 @@
 //
 //   smallGemm<K, TI, SM_LIN | SM_RELU>   out (f16) = act(rows @ W + b), the rows LayerNorm'd here when lnS is given
 //   smallGemm<K, TI, SM_ADD>             x (bf16, in place) += rows @ W + b
+//   smallGemm<K, TI, SM_GATE>            out (f16, N / 2 wide) = (rows @ Wv + bv) * sigmoid(rows @ Wg + bg): W's tiles
+//                                        eight value columns then their eight gates (tiledVg), b the values' then the gates'
 //
 // K is the rows' width, 256 or 1,024 (a block holds a 256-wide quarter's A fragments in registers and reloads them a
 // quarter at a time); W comes tiled, [N / 16][K][16] (tileColumns). At 72 rows: the q/k/v/gate projection's GEMM
@@ -18,7 +20,7 @@
 
 namespace sm {
 constexpr int NC = 16, C = 256;
-enum { SM_LIN = 0, SM_RELU = 1, SM_ADD = 2 };
+enum { SM_LIN = 0, SM_RELU = 1, SM_ADD = 2, SM_GATE = 3 };
 template <int K, int WARPS> __host__ __device__ constexpr size_t smemOf() {
   return (size_t)16 * WARPS * (K + 8) * 2 + 2 * (size_t)C * NC * 2;
 }
@@ -113,6 +115,16 @@ __global__ void __launch_bounds__(32 * WARPS) smallGemmK(const TI* __restrict__ 
       mma16816(acc[1], xa[ks], f[cur][2], f[cur][3]);
     }
     if (kq != KQ - 1) { continue; }
+    if constexpr (MODE == SM_GATE) {
+      // acc[0]: the tile's eight values, acc[1]: their gates - a thread has both of a channel
+      const size_t ra = row0 + warp * 16 + g, rb = ra + 8;
+      const int c = n * (NC / 2) + tig * 2;
+      const float2 bv = __ldg(reinterpret_cast<const float2*>(bias + c)), bg = __ldg(reinterpret_cast<const float2*>(bias + N / 2 + c));
+      half* out = reinterpret_cast<half*>(outv) + c;
+      if (ra < rows) { *reinterpret_cast<half2*>(out + ra * (size_t)(N / 2)) = __floats2half2_rn((acc[0][0] + bv.x) * sigm(acc[1][0] + bg.x), (acc[0][1] + bv.y) * sigm(acc[1][1] + bg.y)); }
+      if (rb < rows) { *reinterpret_cast<half2*>(out + rb * (size_t)(N / 2)) = __floats2half2_rn((acc[0][2] + bv.x) * sigm(acc[1][2] + bg.x), (acc[0][3] + bv.y) * sigm(acc[1][3] + bg.y)); }
+      continue;
+    }
     // the tile's 16 columns of this warp's 16 rows: a thread holds rows g and g + 8 at columns nt * 8 + tig * 2, + 1
     const size_t ra = row0 + warp * 16 + g, rb = ra + 8;
 #pragma unroll
@@ -158,7 +170,25 @@ inline const half* tiled(const std::string& key, const half* W, int K, int N) {
   return cache[key] = out;
 }
 
-// out [rows][N] (f16; SM_ADD: bf16, added into) from x [rows][K]; lnS null: x's rows as they are
+// [Wv | Wg] ([K][2 Wp], f16) as SM_GATE streams it: [Wp / 8][K][8 value columns, their 8 gates]
+__global__ void tileVgK(const half* __restrict__ W, int K, int Wp, half* __restrict__ out) {
+  const size_t e = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  if (e >= (size_t)K * 2 * Wp) return;
+  const int c = (int)(e % NC); const size_t rest = e / NC; const int k = (int)(rest % K), t = (int)(rest / K);
+  *reinterpret_cast<uint4*>(out + e) = *reinterpret_cast<const uint4*>(W + (size_t)k * 2 * Wp + (c ? Wp : 0) + t * (NC / 2));
+}
+inline const half* tiledVg(const std::string& key, const half* W, int K, int Wp) {
+  static LF_TLS std::map<std::string, half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { cache.clear(); }); hooked = true; }
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  half* out = wpool<half>((size_t)K * 2 * Wp);
+  tileVgK<<<(unsigned)(((size_t)K * 2 * Wp / 8 + 255) / 256), 256, 0, STREAM>>>(W, K, Wp, out);
+  return cache[key] = out;
+}
+
+// out [rows][N] (f16; SM_ADD: bf16, added into; SM_GATE: N / 2 wide) from x [rows][K]; lnS null: x's rows as they are
 template <int K, class TI, int MODE>
 inline void smallGemm(const TI* x, size_t rows, const float* lnS, const float* lnO, const half* Wt, const float* bias,
                       int N, void* out) {

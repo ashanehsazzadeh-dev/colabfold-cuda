@@ -933,3 +933,11 @@ Nor the triangle's output kernel in its resident form on the wide path (`triOutP
   27.7-51 us. The weight steps are not what a small block waits for.
 - `triInK` at 2 warps (162 blocks at 68 residues) 22.3 us, the fold 55.9 -> 56.8 ms; `MIN_BLOCKS` 108 (the attention's
   projections at 2 warps) 55.9 -> 58.6.
+
+**A single sequence's column attention, the gate in the small GEMM** (2026-11-30). With one key the column attention's
+output is the gated value times the output weight; `outLn16K`'s gated form took that at 11.8 us a call at 68 rows
+(a 128 KB weight streamed through each 16-row block in eight stages) after the value-and-gate GEMM's 4.9. Now, to 128
+residues: `smallGemm`'s `SM_GATE` (the weight tiled eight value columns then their eight gates, so a thread holds a
+channel's value and gate: 4.2 us), `SM_ADD` for the output projection (4.6) and `layerNormVK` for the transition's
+rows (2.6) - 16.7 -> 11.4 us. 68 / 96 / 128 residues 55.9 -> 55.0, 69.9 -> 69.3, 93.3 -> 92.3 ms. The gated value is
+f16 where it was bf16 (6MRR 1.900 -> 1.898 A).
