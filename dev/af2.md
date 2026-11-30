@@ -956,3 +956,8 @@ its one wave it is worse than what it replaces: 128-row blocks of two sets 94.2 
 (streaming kernel 116.8). `AF2_WIDE_L` stays 113: the wide forms at 96 / 104 / 112 residues 66.8 / 70.2 / 72.1.
 The remaining step at 113-120 residues (71.4 -> 86.8 ms) is the other kernels' first wave: gridInK 113 blocks on 108
 seats, triOutPK 113 tiles on 108 blocks.
+
+**...and the triangle attention's input projection** (`gridInSK`, the same day): four sets of 32-column chunks while
+a 64-row block has an SM to itself, two to 2.5 blocks an SM; set 0 makes the pair bias after its chunks. A call at 68
+residues 16.3 -> 12.0 us; the fold 68 / 96 / 112 / 128 residues 52.7 -> 51.2, 65.7 -> 65.3, 71.4 -> 71.1,
+88.3 -> 87.2 ms (144: 100.8 -> 101.3 with it, so it stops before). Bit-identical.

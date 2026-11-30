@@ -1465,6 +1465,141 @@ gridOutPK(const half* __restrict__ gathered, const half* __restrict__ Wout,
     }
   }
 }
+// gridInK for a SMALL pair, in warp sets (as triInSK, fused256.cuh: the card idle, a call one warp's chain): a block is
+// RW row tiles of 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of them, then set k takes the weight's
+// 32-column chunks k, k + SETS, ... through stages of its own; set 0 then makes the pair bias. The whole grid in one
+// call, f16 outputs, the bias in the (i, j) order of the rows read (swap == tr), heads <= 8.
+template <int C, int NQ, int RW, int SETS> __host__ __device__ constexpr size_t gridInSTail() { return (size_t)RW * SETS * 16 * (32 + 8) * 2; }
+template <int C, int NQ, int RW, int SETS> constexpr size_t gridInSSmem() {
+  const size_t rows = (size_t)16 * RW * (C + 8) * 2, tail = gridInSTail<C, NQ, RW, SETS>();
+  return rows + (size_t)SETS * 2 * C * 32 * 2 + (tail <= rows ? 0 : tail);
+}
+template <int C, int NQ, int RW, int SETS, class PT>
+__global__ void __launch_bounds__(RW * SETS * 32, 1)
+gridInSK(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
+    const half* __restrict__ Wq, half* __restrict__ out, int n, size_t rows, bool tr, const half* __restrict__ Wb,
+    half* __restrict__ bias, int heads, int stride, const float* __restrict__ qb) {
+  constexpr int NC = 32, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDY = NC + 8, KS = C / 16;
+  constexpr size_t STAGE = (size_t)C * NC * 2, XB = (size_t)R * LDX * 2;
+  constexpr int chunks = NQ / NC, steps = chunks / SETS;
+  static_assert(chunks % SETS == 0 && steps % 2 == 0 && (C * (NC / 8)) % NTS == 0 && (C * 2) % NTS == 0 && R % WARPS == 0, "whole chunks a set, whole pieces a thread");
+  static_assert((size_t)C * 24 * 2 <= STAGE, "the bias projection fits a stage");
+  auto sw = [](int k, int c) { return stageSw<NC>(k, c); };
+  extern __shared__ __align__(16) unsigned char smem[];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW, tix = (int)threadIdx.x - set * NTS;
+  half* Xs = (half*)smem;
+  auto Wst = [&](int s) { return (half*)(smem + XB + (set * 2 + s) * STAGE); };
+  half* Ys = (half*)(gridInSTail<C, NQ, RW, SETS>() <= XB ? smem : smem + XB + SETS * 2 * STAGE) + warp * 16 * LDY;
+  half* Wbs = (half*)(smem + XB);                                   // set 0's stage 0, idle in its last step
+  const size_t row0 = (size_t)blockIdx.x * R;
+  auto pairOf = [&](size_t q) -> size_t {
+    if (q >= rows) return SIZE_MAX;
+    if (!tr) return q;
+    unsigned u = (unsigned)q, a = u / (unsigned)n;
+    return (size_t)(u - a * (unsigned)n) * n + a;
+  };
+  constexpr int ITER = C * (NC / 8) / NTS;
+  const int k0 = tix / (NC / 8), c0 = (tix % (NC / 8)) * 8;
+  auto issue = [&](int j, int st) {
+    half* w = Wst(st);
+#pragma unroll
+    for (int it = 0; it < ITER; ++it) {
+      const int k = k0 + it * (NTS / (NC / 8));
+      cpAsync16(w + sw(k, c0), Wq + (size_t)k * NQ + j * NC + c0, true);
+    }
+    cpCommit();
+  };
+  issue(set, 0);
+  lnRowsToShared<C, R, WARPS, PT>(pair, [&](int r) { return pairOf(row0 + r); }, lnScale, lnOffset, Xs, LDX, warp, lane);
+  __syncthreads();
+  uint32_t xa[KS][4];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) { ldsm4(xa[ks], Xs + (rw * 16 + (lane & 15)) * LDX + ks * 16 + (lane >> 4) * 8); }
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
+  const int r_base = lane / (NC / 8), c_out = (lane % (NC / 8)) * 8;
+  for (int it = 0; it < steps; ++it) {
+    const int j = it * SETS + set, st = it & 1;
+    const bool gate = j * NC >= 3 * (NQ / 4);
+    float2 qbv[NC / 8];
+    if (qb && gate) {
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) { qbv[nt] = __ldg(reinterpret_cast<const float2*>(qb + j * NC + nt * 8 + tig * 2)); }
+    }
+    cpWait<0>();
+    __syncthreads();
+    if (it + 1 < steps) { issue(j + SETS, st ^ 1); }
+    else if (bias && set == 0) {
+#pragma unroll
+      for (int i = 0; i < C * 2 / NTS; ++i) {
+        const int t = i * NTS + tix, k = t / 2, c = (t % 2) * 8;
+        cpAsync16(Wbs + k * 24 + c, Wb + (size_t)k * 16 + c, true);
+      }
+      cpCommit();
+    }
+    const half* w = Wst(st);
+    float acc[NC / 8][4] = {};
+    uint32_t f[2][4];
+    ldsm4t(f[0], w + sw(kl, cl));
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+#pragma unroll
+      for (int n2 = 0; n2 < NC / 16; ++n2) {
+        const int cur = (ks * (NC / 16) + n2) & 1;
+        if (n2 + 1 < NC / 16) { ldsm4t(f[cur ^ 1], w + sw(ks * 16 + kl, (n2 + 1) * 16 + cl)); }
+        else if (ks + 1 < KS) { ldsm4t(f[cur ^ 1], w + sw((ks + 1) * 16 + kl, cl)); }
+        mma16816(acc[2 * n2], xa[ks], f[cur][0], f[cur][1]);
+        mma16816(acc[2 * n2 + 1], xa[ks], f[cur][2], f[cur][3]);
+      }
+    }
+    if (qb && gate) {
+#pragma unroll
+      for (int nt = 0; nt < NC / 8; ++nt) { acc[nt][0] += qbv[nt].x; acc[nt][1] += qbv[nt].y; acc[nt][2] += qbv[nt].x; acc[nt][3] += qbv[nt].y; }
+    }
+#pragma unroll
+    for (int nt = 0; nt < NC / 8; ++nt) {
+      const int c = nt * 8 + tig * 2;
+      *reinterpret_cast<half2*>(Ys + g * LDY + c) = __floats2half2_rn(acc[nt][0], acc[nt][1]);
+      *reinterpret_cast<half2*>(Ys + (g + 8) * LDY + c) = __floats2half2_rn(acc[nt][2], acc[nt][3]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 16 * (NC / 8) / 32; ++i) {
+      const int r = i * (32 / (NC / 8)) + r_base;
+      const size_t row = row0 + rw * 16 + r;
+      if (row < rows) { *reinterpret_cast<uint4*>(out + row * NQ + j * NC + c_out) = *reinterpret_cast<const uint4*>(Ys + r * LDY + c_out); }
+    }
+    __syncwarp();
+  }
+  if (!bias) return;
+  cpWait<0>();
+  __syncthreads();
+  if (set != 0) return;
+  float acc[4] = {};
+  {
+    uint32_t f[2][4];
+    ldsm4t(f[0], Wbs + kl * 24 + cl);
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      const int cur = ks & 1;
+      if (ks + 1 < KS) { ldsm4t(f[cur ^ 1], Wbs + ((ks + 1) * 16 + kl) * 24 + cl); }
+      mma16816(acc, xa[ks], f[cur][0], f[cur][1]);
+    }
+  }
+  const int h0 = tig * 2;
+  Ys[h0 * 20 + g] = __float2half(LOG2E * acc[0]);
+  Ys[(h0 + 1) * 20 + g] = __float2half(LOG2E * acc[1]);
+  Ys[h0 * 20 + g + 8] = __float2half(LOG2E * acc[2]);
+  Ys[(h0 + 1) * 20 + g + 8] = __float2half(LOG2E * acc[3]);
+  __syncwarp();
+  const int r = lane & 15;
+  const size_t q = row0 + rw * 16 + r;
+  if (q < rows) {
+    const unsigned Q = (unsigned)q, qa = Q / (unsigned)n, qc = Q - qa * (unsigned)n;
+    const size_t base = (size_t)qa * stride + qc, hStep = (size_t)n * stride;
+    for (int h = lane >> 4; h < heads; h += 2) { bias[h * hStep + base] = Ys[h * 20 + r]; }
+  }
+}
 #ifndef GI_T4_NC
 #define GI_T4_NC 32
 #endif
