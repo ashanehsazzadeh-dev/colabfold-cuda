@@ -126,10 +126,10 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
     int Lp = (T + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri.", "ftr.", "be2.pwa.", "be2.opm.", "be2.tr.", "be2.ie.", "be2.cl.", "be2.pt.", "be2.zi." });
-      if (T >= FUSED256_MIN_TOKENS && fused256Fits() && bf16Mma()) {
+      if (T >= fused256MinTokens() && fused256Fits() && bf16Mma()) {
         triangleBlockedFusedEf2(z, nullptr, T, C, Tn, outgoing);
       } else {
-        // (the plain blocked form - fewer than FUSED256_MIN_TOKENS tokens, or no bf16 tensor instructions - reads the
+        // (the plain blocked form - fewer than fused256MinTokens() tokens, or no bf16 tensor instructions - reads the
         // f32 interleaved projection and gate, which ef2Triangle derives only in f16: without them W() refused the
         // fold at "model has no f/be2/.../gate" - a short input on a card short of room)
         const char* names[2][2] = {{"projection", "p_in/weight"}, {"gate", "g_in/weight"}};
@@ -144,13 +144,13 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
       return;
     }
   }
-  if (T >= FUSED256_MIN_TOKENS && fused256Fits()) triangle256(z, nullptr, T, C, Tn, outgoing);
+  if (T >= fused256MinTokens() && fused256Fits()) triangle256(z, nullptr, T, C, Tn, outgoing);
   else triangleFast(z, pairOnes((size_t)T * T), T, C, Tn, outgoing);
 }
 inline void pairTransitionFast(float* z, const std::string& p, int l) {
   const int T = D_.T, C = 256;
   const std::string Tn = ef2Transition(p, l);
-  if (T >= FUSED256_MIN_TOKENS && fused256Fits()) transition256(z, (size_t)T * T, C, Tn);
+  if (T >= fused256MinTokens() && fused256Fits()) transition256(z, (size_t)T * T, C, Tn);
   else transitionFast(z, (size_t)T * T, C, Tn);
 }
 
