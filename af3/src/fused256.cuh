@@ -781,7 +781,7 @@ template <int C, int RW, int SETS, class TA> __host__ __device__ constexpr size_
   const size_t rows = (size_t)16 * RW * (C + 8) * 2, stage = (size_t)2 * C * 16 * 2, late = SETS * stage + triInSTail<C, RW, SETS, TA>();
   return SETS * stage + (rows > late ? rows : late);
 }
-template <int C, int RW, int SETS, class TA, class PT>
+template <int C, int RW, int SETS, class TA, class PT, bool BIAS = false>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
 triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const half* __restrict__ Wt,
@@ -857,7 +857,7 @@ triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
     for (int nt = 0; nt < NC / 8; ++nt) {
       int col = gating ? 4 * C + 2 * (j - abSteps) * NC + nt * 8 + tig * 2 : j * NC + nt * 8 + tig * 2;
       int qcol = gating ? col + NC : 2 * C + col;
-      if (bias) {
+      if constexpr (BIAS) {
         float2 bp = __ldg(reinterpret_cast<const float2*>(bias + col));
         float2 bq = __ldg(reinterpret_cast<const float2*>(bias + qcol));
         p[nt][0] += bp.x; p[nt][1] += bp.y; p[nt][2] += bp.x; p[nt][3] += bp.y;
@@ -998,9 +998,15 @@ inline bool triInSets(const float* pair, const float* mask, const float* lnS, co
   const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
 #define TRI_IN_SETS(RW, SETS, smem, nb) \
   WITH_PAIR_T( \
-    static LF_TLS bool attr = false; \
-    if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT>), (int)(smem)); attr = true; } \
-    triInSK<128, RW, SETS, B, PT><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias))
+    if (bias) { \
+      static LF_TLS bool attr = false; \
+      if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT, true>), (int)(smem)); attr = true; } \
+      triInSK<128, RW, SETS, B, PT, true><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias); \
+    } else { \
+      static LF_TLS bool attr = false; \
+      if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT, false>), (int)(smem)); attr = true; } \
+      triInSK<128, RW, SETS, B, PT, false><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias); \
+    })
   if (nb64 <= (size_t)sms && fitsSmem(s44)) { TRI_IN_SETS(4, 4, s44, nb64); return true; }
   if (nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
 #undef TRI_IN_SETS
