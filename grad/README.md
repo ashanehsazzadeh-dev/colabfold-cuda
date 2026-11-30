@@ -202,7 +202,9 @@ development notes.
 |---|---|
 | AF2 Evoformer block and stacks | af3-any-model's JAX `jax.vjp` in float64 |
 | AF2 whole model, embedder and heads | af3-any-model's JAX on a real input |
-| AF2 structure module, template embedders | the AF2 port's float32 path, on real trunk outputs |
+| AF2 structure module | the AF2 port's float32 path on real trunk outputs; as AF2 trains it (every iteration's side chain, the rotation's stopped gradient), DeepMind's own module under `jax.vjp` in float64 |
+| AF2 template embedders | the AF2 port's float32 path, on real trunk outputs |
+| AF2 training losses (`af2loss.h`, for the trainer in progress) | DeepMind's own loss functions under `jax.grad` in float64, on a crystal's truth |
 | AF3-lineage blocks, denoiser, embedder, templates, confidence head (nine families) | the af3 port's float32 path |
 | OpenDDE structural tokens and confidence head | the af3 port, on 6MRR |
 | ESMFold2 atom stack, trunk glue, confidence head | the ef2 port and the vendor's own float32 tensors on 6MRR |

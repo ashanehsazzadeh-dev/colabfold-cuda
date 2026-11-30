@@ -1,14 +1,19 @@
-// AlphaFold 2's structure module for training (grad/af2sm.cuh), two ways:
+// AlphaFold 2's structure module for training (grad/af2sm.cuh), three ways:
 //   1. float32: the whole module - eight IPA fold iterations and the side chain - against af2's structureModule()
 //      on model_1_ptm's weights (af2/weights-model_1_ptm) and a real input's sequence (af2/data-test59),
-//      random single and pair representations;
-//   2. -DGRAD_F64: the backward against central differences on a small random module, the real residue tables, every
-//      output a cotangent (the trajectory, the last act, both angle forms, atom14 and atom37), with and without
-//      stopRotGradient.
+//      the trunk's single and pair from its oracle;
+//   2. --dump=<dir> (float32): the same, as AF2 trains it (stopRotGradient), with a cotangent on every output - the
+//      trajectory, every iteration's angles in both forms, the last act, atoms and group frames - writing the case,
+//      the outputs and every gradient for grad/af2sm_oracle.py, which runs DeepMind's own StructureModule
+//      (folding.py's generate_affines) under jax.vjp to hold them to;
+//   3. -DGRAD_F64: the backward against central differences on a small random module, the real residue tables, every
+//      output a cotangent, without and with the dropout (a fixed seed: the same function both ways); with
+//      stopRotGradient it only runs (the stop is not the forward's derivative: (2) is its check).
 //
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-af2sm grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
-//   grad/test-af2sm [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59]
+//   grad/test-af2sm [--weights=af2/weights-model_1_ptm] [--input=af2/data-test59] [--dump=<dir>]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-af2sm-f64 grad/test_af2sm.cu -lcublas -lcublasLt -ldl -lcurand
+#include <fstream>
 #include "cli.h"
 #include "../af2/src/evoformer.cuh"
 #include "../af2/src/structure.cuh"
@@ -55,12 +60,13 @@ static g::af2::ResidueTables tables(const int* aatype) {
 
 int main(int argc, char** argv) {
   int failed = 0;
-  std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59";
+  std::string weights = "af2/weights-model_1_ptm", input = "af2/data-test59", dump;
   bool sens = false;            // --sens: the port against itself, its inputs moved by float32's last place
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strcmp(argv[i], "--sens")) sens = true;
+    else if (!strncmp(argv[i], "--dump=", 7)) dump = argv[i] + 7;
     else g::cli::unknown(argv[i]);
   }
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
@@ -123,11 +129,48 @@ int main(int argc, char** argv) {
   cmp("angles (normalised)", r.angles, o.angles, (size_t)L * 14);
   cmp("atom14", r.pos14, o.pos14, (size_t)L * 42);
   cmp("atom37", r.pos37, o.pos37, (size_t)L * 111);
+  if (!dump.empty()) {
+    // as AF2 trains it: the rotation's gradient stopped between iterations; a cotangent on every output
+    m.stopRotGradient = true;
+    const int N = m.iterations;
+    g::ARENA.reset();
+    g::af2::SmRun q;
+    g::af2::smForward(m, q, single, pair, mask, T, L);
+    auto dev = [&](const std::vector<double>& h) { return devReal(h); };
+    std::vector<double> cTraj = gauss((size_t)N * L * 12, 51, 1), cAct = gauss((size_t)L * m.C, 52, 1),
+                        cUn = gauss((size_t)N * L * 14, 53, 1), cAng = gauss((size_t)N * L * 14, 54, 1),
+                        c14 = gauss((size_t)L * 42, 55, 1), cFr = gauss((size_t)L * 96, 56, 1);
+    g::real *ds, *dz;
+    GK(cudaMalloc(&ds, (size_t)L * m.C * sizeof(g::real))); GK(cudaMalloc(&dz, pairs * m.C2 * sizeof(g::real)));
+    GK(cudaMemset(ds, 0, (size_t)L * m.C * sizeof(g::real))); GK(cudaMemset(dz, 0, pairs * m.C2 * sizeof(g::real)));
+    ps.zeroGrad();
+    g::af2::smBackward(m, q, mask, T, dev(cTraj), dev(cAct), dev(cUn), dev(cAng), dev(c14), nullptr, dev(cFr), ds, dz);
+    CK(cudaStreamSynchronize(STREAM));
+    if (system(("mkdir -p " + dump).c_str()) != 0) return 1;
+    auto put = [&](const std::string& n, const std::vector<double>& v) {
+      std::ofstream f(dump + "/" + n + ".bin", std::ios::binary); f.write((const char*)v.data(), v.size() * 8);
+    };
+    auto putD = [&](const std::string& n, const g::real* d, size_t len) { auto h = g::host(d, len); put(n, std::vector<double>(h.begin(), h.end())); };
+    std::vector<int> aaH(L); GK(cudaMemcpy(aaH.data(), Idev("aatype"), L * 4, cudaMemcpyDeviceToHost));
+    put("meta", {(double)L, (double)N}); put("aatype", std::vector<double>(aaH.begin(), aaH.end()));
+    put("seq_mask", std::vector<double>(hostF(W("seq_mask"), L).begin(), hostF(W("seq_mask"), L).end()));
+    put("single", sH); put("pair", zH);
+    putD("traj", q.traj, (size_t)N * L * 12); putD("act", q.acts[N], (size_t)L * m.C); putD("un", q.unAll, (size_t)N * L * 14);
+    putD("angles", q.anglesAll, (size_t)N * L * 14); putD("pos14", q.pos14, (size_t)L * 42); putD("frames", q.frames, (size_t)L * 96);
+    put("c_traj", cTraj); put("c_act", cAct); put("c_un", cUn); put("c_angles", cAng); put("c_pos14", c14); put("c_frames", cFr);
+    putD("g_single", ds, (size_t)L * m.C); putD("g_pair", dz, pairs * m.C2);
+    std::ofstream names(dump + "/params.txt");
+    int k = 0;
+    for (auto* p : ps.all) { putD("p" + std::to_string(k), p->g, p->n); names << p->name << " " << p->n << "\n"; ++k; }
+    printf("wrote %s (stopRotGradient: the oracle is grad/af2sm_oracle.py)\n", dump.c_str());
+  }
 #else
-  for (bool stopRot : {false, true}) {
+  for (int arm = 0; arm < 3; ++arm) {
+    const bool stopRot = arm == 2;
     const int L = 7, pad = 1;
     g::af2::StructureModule m;
     m.C = 24; m.C2 = 8; m.H = 2; m.Cs = 4; m.Pq = 2; m.Pv = 3; m.iterations = 3; m.Csc = 8; m.stopRotGradient = stopRot;
+    if (arm == 1) { m.dropRate = 0.3f; m.dropSeed = 11; }
     g::Params ps;
     g::af2::forEachParam(m, [&](const std::string& nm, g::Param& p, size_t len) { g::allocParam(p, nm, len); ps.add(p); });
     unsigned k = 7;
@@ -151,18 +194,20 @@ int main(int argc, char** argv) {
     };
     g::real *ctTraj = devReal(zeroPad(gauss((size_t)m.iterations * L * 12, 31, 1), 12, m.iterations)),
             *ctAct = devReal(zeroPad(gauss((size_t)L * m.C, 32, 1), m.C, 1)),
-            *ctUn = devReal(zeroPad(gauss((size_t)L * 14, 33, 1), 14, 1)),
-            *ctAng = devReal(zeroPad(gauss((size_t)L * 14, 34, 1), 14, 1)),
+            *ctUn = devReal(zeroPad(gauss((size_t)m.iterations * L * 14, 33, 1), 14, m.iterations)),
+            *ctAng = devReal(zeroPad(gauss((size_t)m.iterations * L * 14, 34, 1), 14, m.iterations)),
+            *ctFr = devReal(zeroPad(gauss((size_t)L * 96, 37, 1), 96, 1)),
             *ct14 = devReal(zeroPad(gauss((size_t)L * 42, 35, 1), 42, 1)),
             *ct37 = devReal(zeroPad(gauss((size_t)L * 111, 36, 1), 111, 1));
     g::real *ds, *dz;
     GK(cudaMalloc(&ds, (size_t)L * m.C * sizeof(g::real))); GK(cudaMalloc(&dz, pairs * m.C2 * sizeof(g::real)));
     GK(cudaMemset(ds, 0, (size_t)L * m.C * sizeof(g::real))); GK(cudaMemset(dz, 0, pairs * m.C2 * sizeof(g::real)));
     // outputs the gradcheck differences, kept outside the arena
-    g::real *oTraj, *oAct, *oUn, *oAng, *o14, *o37;
+    g::real *oTraj, *oAct, *oUn, *oAng, *o14, *o37, *oFr;
+    const size_t NA = (size_t)m.iterations * L * 14;
     for (auto pp : {std::make_pair(&oTraj, (size_t)m.iterations * L * 12), std::make_pair(&oAct, (size_t)L * m.C),
-                    std::make_pair(&oUn, (size_t)L * 14), std::make_pair(&oAng, (size_t)L * 14), std::make_pair(&o14, (size_t)L * 42),
-                    std::make_pair(&o37, (size_t)L * 111)})
+                    std::make_pair(&oUn, NA), std::make_pair(&oAng, NA), std::make_pair(&o14, (size_t)L * 42),
+                    std::make_pair(&o37, (size_t)L * 111), std::make_pair(&oFr, (size_t)L * 96)})
       GK(cudaMalloc(pp.first, pp.second * sizeof(g::real)));
     auto fwd = [&] {
       g::ARENA.reset();
@@ -170,21 +215,22 @@ int main(int argc, char** argv) {
       g::af2::smForward(m, r, single, pair, mask, T, L);
       auto cp = [&](g::real* d, const g::real* s, size_t n) { GK(cudaMemcpyAsync(d, s, n * sizeof(g::real), cudaMemcpyDeviceToDevice, g::STREAM)); };
       cp(oTraj, r.traj, (size_t)m.iterations * L * 12); cp(oAct, r.acts[m.iterations], (size_t)L * m.C);
-      cp(oUn, r.un, (size_t)L * 14); cp(oAng, r.angles, (size_t)L * 14); cp(o14, r.pos14, (size_t)L * 42); cp(o37, r.pos37, (size_t)L * 111);
+      cp(oUn, r.unAll, NA); cp(oAng, r.anglesAll, NA); cp(o14, r.pos14, (size_t)L * 42); cp(o37, r.pos37, (size_t)L * 111);
+      cp(oFr, r.frames, (size_t)L * 96);
     };
     ps.zeroGrad();
     g::ARENA.reset();
     g::af2::SmRun r;
     g::af2::smForward(m, r, single, pair, mask, T, L);
-    g::af2::smBackward(m, r, mask, T, ctTraj, ctAct, ctUn, ctAng, ct14, ct37, ds, dz);
+    g::af2::smBackward(m, r, mask, T, ctTraj, ctAct, ctUn, ctAng, ct14, ct37, ctFr, ds, dz);
     g::GradCheck gc;
     gc.add("in/single", single, ds, (size_t)L * m.C);
     gc.add("in/pair", pair, dz, pairs * m.C2);
     for (auto* p : ps.all) gc.add(*p);
     gc.output(oTraj, ctTraj, (size_t)m.iterations * L * 12); gc.output(oAct, ctAct, (size_t)L * m.C);
-    gc.output(oUn, ctUn, (size_t)L * 14); gc.output(oAng, ctAng, (size_t)L * 14);
-    gc.output(o14, ct14, (size_t)L * 42); gc.output(o37, ct37, (size_t)L * 111);
-    printf("AF2 structure module (small, random; stopRotGradient %d):\n", stopRot);
+    gc.output(oUn, ctUn, NA); gc.output(oAng, ctAng, NA);
+    gc.output(o14, ct14, (size_t)L * 42); gc.output(o37, ct37, (size_t)L * 111); gc.output(oFr, ctFr, (size_t)L * 96);
+    printf("AF2 structure module (small, random; stopRotGradient %d, dropout %.1f):\n", stopRot, m.dropRate);
     if (stopRot) {
       // the stopped rotation is not the forward's derivative: what is checked is everything the stop does not touch,
       // the last iteration's own parameters' route is unchanged - so this arm checks only that it runs and is finite

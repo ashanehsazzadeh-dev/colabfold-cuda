@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
               *dsg = g::ARENA.zeros((size_t)L * hd.Cs);
       g::af2::HeadOut d{}; d.distogram = ctD; d.plddt = ctP;
       g::af2::headsBackward(hd, q.hs, mainS.msaIn.back(), mainS.pairIn.back(), q.sr.acts[sm.iterations], L, N, d, nullptr, dm, dz, dact);
-      g::af2::smBackward(sm, q.sr, seqMask, T, ctT, dact, nullptr, nullptr, nullptr, nullptr, dsg, dz);
+      g::af2::smBackward(sm, q.sr, seqMask, T, ctT, dact, nullptr, nullptr, nullptr, nullptr, nullptr, dsg, dz);
       hd.single.backward(mainS.msaIn.back(), dsg, dm, L, true);
       mainS.backward(msaMask, pairMask, dm, dz);
       g::real* de = g::ARENA.zeros((size_t)E * L * emb.Ce);
@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
   g::af2::HeadOut d{}; d.plddt = ctP; d.pae = ctA; d.distogram = ctD; d.maskedMsa = ctM; d.resolved = ctR;
   // the heads first (their pLDDT reads the structure module's act), then the structure module (its single and pair)
   g::af2::headsBackward(hd, r.hs, mainS.msaIn.back(), mainS.pairIn.back(), r.sr.acts[sm.iterations], L, N, d, nullptr, dm, dz, dact);
-  g::af2::smBackward(sm, r.sr, seqMask, T, ctT, dact, nullptr, nullptr, ct14, nullptr, dsg, dz);
+  g::af2::smBackward(sm, r.sr, seqMask, T, ctT, dact, nullptr, nullptr, ct14, nullptr, nullptr, dsg, dz);
   hd.single.backward(mainS.msaIn.back(), dsg, dm, L, true);          // (the single is the msa's first row's projection)
   mainS.backward(msaMask, pairMask, dm, dz);
   ext.backward(extraMask, pairMask, de, dz);

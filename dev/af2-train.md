@@ -32,11 +32,9 @@ masking, recycling), `train_openfold.py` and `openfold/utils/lr_schedulers.py`.
 1. **The losses** - done (2026-11-30). `grad/af2loss.h`: the truth from atom37 and every loss with its gradient into
    the model's outputs, on the host in float64. `grad/test-af2loss` + `grad/af2_loss_oracle.py` hold it to DeepMind's
    own functions under `jax.grad`; see below.
-2. **The structure module's training outputs.** `af2sm.cuh` makes the side chain on the last iteration only; AF2's
-   chi and angle-norm losses read every iteration's angles, and the side-chain FAPE reads the last iteration's eight
-   group frames, which it does not output. Wanted: the angle ResNet on every iteration (forward and backward), the
-   group frames out with their cotangent, and `stopRotGradient` on (AF2's training stops the rotation's gradient
-   between iterations). The structure module's dropout (0.1) too.
+2. **The structure module's training outputs** - done (2026-11-30). Every iteration's side chain (the chi and
+   angle-norm losses read all eight), the last iteration's eight group frames out with their cotangent (the side-chain
+   FAPE), the fold iteration's dropout, and `stopRotGradient` held to DeepMind's module; see below.
 3. **An example.** mmCIF + A3M (+ templates) to AF2's features through the native featuriser (cpp/featurise), plus the
    truth (atom37 from the mmCIF); the crop; cluster/extra sampling, block deletion and BERT masking - held to
    OpenFold's `data_transforms.py` on fixed seeds where it can be.
@@ -77,3 +75,36 @@ get_alt_atom14's product a coordinate at a time (its `Vecs * array` is a tuple r
 
 Speed: on the host, threaded; at 510 residues the whole loss with its gradients is about a second, the side-chain FAPE
 and the clash term most of it. It wants the GPU before long crops train in earnest (milestone 4).
+
+### 2026-11-30: the structure module as AF2 trains it
+
+`grad/af2sm.cuh` now makes the side chain on every iteration, as folding.py's FoldIteration does: the angle ResNet on
+the iteration's act and its affine before the rotation's stop, every iteration's angles kept (`SmRun::unAll`,
+`anglesAll`, [8, L, 14]) and the last's atoms and eight global group frames (`frames`, [L, 8, 12], angstroms).
+`smBackward` takes cotangents on all of them; each iteration's ResNet is replayed before its backward, so the
+module keeps nothing more than the angles. The fold iteration's dropout (`dropRate`, `dropSeed`): elementwise on
+`act + attn` and on the transition's residual sum, each before its LayerNorm, as FoldIteration places it - a counter
+hash of the seed and the element, so the replay draws the same mask.
+
+**The rotation's stop is real in DeepMind's code.** `affine.apply_rotation_tensor_fn(jax.lax.stop_gradient)` stops
+the quaternion as well as the rotation, and the next iteration rebuilds its rotation from the quaternion, so the
+gradient reaches the next iteration through the translation alone - `stopRotGradient`'s semantics exactly. The traj
+and the side chain read the affine before the stop.
+
+The checks, all passing:
+
+| | |
+|---|---|
+| float32 forward against the AF2 port (test59, 59 residues, model_1_ptm; 1BRS, 199, multimer v3) | <= 3.6e-7, unchanged |
+| float64 backward against central differences (small random module, every output a cotangent) | 51 tensors <= 1.4e-7; with dropout 0.3, <= 7.7e-7 |
+| **DeepMind's StructureModule under `jax.vjp`, float64, model_1_ptm's npz** (`test-af2sm --dump` + `af2sm_oracle.py`) | outputs <= 3.2e-7; d single 8.6e-7, d pair 5.8e-7; every parameter <= 1.4e-6 |
+| the same with the stop taken out of the native side | d single 0.71, d pair 0.60: the oracle sees the stop |
+| `test-af2model` (the whole model, against JAX) and its f64 gradcheck | unchanged, PASS |
+
+Two parameter gradients are zero in exact arithmetic - the key's bias and the pair bias's bias each add one constant
+to every logit of a query's softmax over the keys - so the oracle holds them absolutely, against their weights'
+gradient (2.4e-6 and 3.7e-7). The monomer checkpoint fuses k and v (`kv_scalar`, `kv_point_local`) and lays a point
+projection out x | y | z across heads; the oracle cuts DeepMind's gradients the way `cpp/featurise/af2_weights.h`
+cuts the weights.
+
+`grad/run_gates.sh` runs both oracles (the losses on 1BRS and 5CAJ, the structure module on test59).

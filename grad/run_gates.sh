@@ -18,7 +18,7 @@ case "$SM$J" in *[!0-9a]*) echo "--sm= takes a compute capability (80, 90a) and 
 cd "$(dirname "$0")/.."   # (this repository's root)
 NV="nvcc -std=c++17 -arch=sm_$SM"
 fail=0
-run() { echo "== $*"; "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst" || true; "$@" > /dev/null 2>&1 || fail=1; }
+run() { echo "== $*"; "$@" 2>&1 | grep -E "PASS|FAIL|ABOVE|against|gradcheck:|worst|HELD|DIFFER" || true; "$@" > /dev/null 2>&1 || fail=1; }
 # the builds run --jobs=<n> at a time (16 by default): each is one nvcc of the whole header set, ~2 min, and
 # one after another the 55 of them were most of the suite's two hours with the box's other cores idle
 BL=$(mktemp -d)
@@ -42,6 +42,7 @@ build grad/test-af2sm -O1 grad/test_af2sm.cu
 build grad/test-af2io -O1 grad/test_af2io.cu
 build grad/test-af2io-f64 -O2 -DGRAD_F64 grad/test_af2io.cu
 build grad/test-af2sm-f64 -O2 -DGRAD_F64 grad/test_af2sm.cu
+build grad/test-af2loss -O2 grad/test_af2loss.cu
 build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu af2/src/fp8pair.cu
 build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
@@ -122,6 +123,20 @@ for d in grad/data/af2-block*/ grad/data/af2-extra-block/; do run grad/test-af2-
 run grad/test-af2sm
 run grad/test-af2sm --input=af2/data-1brs --weights=af2/weights-model_1_multimer_v3   # (199 residues: past a 128-thread block)
 run grad/test-af2sm-f64
+# AF2's training losses (af2loss.h), and the structure module as AF2 trains it, against DeepMind's own code under
+# jax.grad and jax.vjp: an alphafold checkout (steineggerlab/alphafold main, `git archive` to ~/af2-loss-ref), JAX at
+# ~/.venv-lfjax and model_1_ptm's npz
+AFREF=$HOME/af2-loss-ref; AFNPZ=$HOME/lfjax/af2_params/params_model_1_ptm.npz; AFPY=$HOME/.venv-lfjax/bin/python
+if [ -d $AFREF/alphafold ] && [ -x $AFPY ] && [ -f $AFNPZ ]; then
+  al=$(mktemp -d)
+  run grad/test-af2loss --pdb=fixtures/1brs-crystal.pdb --out=$al/1brs --max-res=200 --clamped=0.7
+  run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2_loss_oracle.py $al/1brs
+  run grad/test-af2loss --pdb=fixtures/5caj-crystal.pdb --out=$al/5caj --clamped=0 --seed=3
+  run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2_loss_oracle.py $al/5caj
+  run grad/test-af2sm --dump=$al/sm
+  run env PYTHONPATH=$AFREF $AFPY -W ignore grad/af2sm_oracle.py $al/sm $AFNPZ
+  rm -rf "${al:?}"
+else echo "== af2_loss_oracle.py, af2sm_oracle.py: no alphafold checkout at $AFREF, JAX at $AFPY or $AFNPZ here"; fail=1; fi
 run grad/test-af2io
 run grad/test-af2io-f64
 run grad/test-af2model                                  # the whole model, pass 0, against JAX

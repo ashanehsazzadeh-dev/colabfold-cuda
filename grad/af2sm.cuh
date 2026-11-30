@@ -1,14 +1,18 @@
 // AlphaFold 2's structure module for training: the eight shared-weight fold iterations (invariant point attention,
-// the transition, the backbone update) and the side chain of the last, forward with saves and backward into every
-// parameter, the single and pair representations - what FAPE, the side-chain and the torsion losses need.
+// the transition, the backbone update, the dropout) and the side chain of each (the angles of every iteration, the
+// atoms and the eight group frames of the last), forward with saves and backward into every parameter, the single and
+// pair representations - what FAPE, the side-chain and the torsion losses need (grad/af2loss.h).
 // af2/src/structure.cuh's structureModule() is what the forward is held to (af3-any-model's folding.py:
 // FoldIteration, InvariantPointAttention, MultiRigidSidechain). A rigid is 12 numbers: the rotation row-major, then
 // the translation (nanometres inside the module; the outputs scale it by positionScale).
 //
-// Per iteration only its input activation and rigid are kept; each iteration is replayed before its backward. The
+// Per iteration only its input activation and rigid are kept; each iteration, and its side chain, is replayed before
+// its backward. The
 // pair's LayerNorm and its attention_2d bias are made once and shared by all eight, as in the forward.
-// stopRotGradient: AlphaFold 2's own training stops the rotation's gradient between iterations; af3-any-model's
-// folding.py, which the port follows, does not (the stop_gradient there is commented out) - off by default.
+// stopRotGradient: AlphaFold 2 stops the rotation's gradient between iterations (folding.py's FoldIteration stops the
+// quaternion, from which the next iteration rebuilds its rotation; the traj and the side chain read the affine before
+// the stop); af3-any-model's folding.py, which the port follows, does not (the stop_gradient there is commented out) -
+// off by default, on to train. grad/af2sm_oracle.py holds it to DeepMind's own module.
 #pragma once
 #include "ops.cuh"
 
@@ -339,7 +343,7 @@ __device__ inline void normAngles(const real* un, real* sinA, real* cosA, real* 
   }
 }
 __global__ void sidechainK(const real* un, const real* rig, real scale, ResidueTables T, const real* seqMask, real* angles,
-                           real* pos14, real* pos37, int L) {
+                           real* pos14, real* pos37, real* frames, int L) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
   int aa = min(max(T.aatype[i], 0), 19);
@@ -351,6 +355,7 @@ __global__ void sidechainK(const real* un, const real* rig, real scale, ResidueT
   for (int g = 0; g < 8; ++g) {
     real glob[12];
     rCompose(bb, cur[g], glob);
+    if (frames) for (int k = 0; k < 12; ++k) frames[((size_t)i * 8 + g) * 12 + k] = glob[k];
     for (int a = 0; a < 14; ++a) {
       if (T.atom14Group[aa * 14 + a] != g) continue;
       real p[3];
@@ -364,9 +369,10 @@ __global__ void sidechainK(const real* un, const real* rig, real scale, ResidueT
     for (int x = 0; x < 3; ++x) pos37[((size_t)i * 37 + a) * 3 + x] = pos14[((size_t)i * 14 + s) * 3 + x] * m;
   }
 }
-// d angles (normalised), d pos14, d pos37 (any null) -> dun (written), drig (added)
+// d angles (normalised), d pos14, d pos37, d frames (the eight global group frames; any null) -> dun (written), drig (added)
 __global__ void sidechainBwdK(const real* un, const real* rig, real scale, ResidueTables T, const real* seqMask,
-                              const real* dangles, const real* dpos14, const real* dpos37, real* dun, real* drig, int L) {
+                              const real* dangles, const real* dpos14, const real* dpos37, const real* dframes, real* dun,
+                              real* drig, int L) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
   int aa = min(max(T.aatype[i], 0), 19);
@@ -386,6 +392,7 @@ __global__ void sidechainBwdK(const real* un, const real* rig, real scale, Resid
   real dbb[12] = {0}, dcur[8][12] = {{0}};
   for (int g = 0; g < 8; ++g) {
     real dglob[12] = {0};
+    if (dframes) for (int k = 0; k < 12; ++k) dglob[k] = dframes[((size_t)i * 8 + g) * 12 + k];
     for (int a = 0; a < 14; ++a) {
       if (T.atom14Group[aa * 14 + a] != g) continue;
       const real* lp = T.litPos + ((size_t)aa * 14 + a) * 3;
@@ -431,11 +438,47 @@ __global__ void sidechainBwdK(const real* un, const real* rig, real scale, Resid
   for (int k = 0; k < 12; ++k) drig[i * 12 + k] += dbb[k] * (k >= 9 ? scale : (real)1);
 }
 
+// an iteration's angles normalised (l2_normalize, epsilon 1e-12), and the backward of that alone
+__global__ void normAnglesK(const real* un, real* angles, int n) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n) return;
+  real s = un[t * 2], c = un[t * 2 + 1], inv = 1 / sqrt(fmax(s * s + c * c, (real)1e-12));
+  angles[t * 2] = s * inv; angles[t * 2 + 1] = c * inv;
+}
+__global__ void normAnglesBwdK(const real* un, const real* dangles, real* dun, int n) {     // dun written
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n) return;
+  real s = un[t * 2], c = un[t * 2 + 1], n2 = s * s + c * c, r = sqrt(fmax(n2, (real)1e-12));
+  real ds = dangles ? dangles[t * 2] : 0, dc = dangles ? dangles[t * 2 + 1] : 0;
+  if (n2 > (real)1e-12) {
+    real sn = s / r, cn = c / r, dot = sn * ds + cn * dc;
+    dun[t * 2] = (ds - sn * dot) / r; dun[t * 2 + 1] = (dc - cn * dot) / r;
+  } else { dun[t * 2] = ds / r; dun[t * 2 + 1] = dc / r; }
+}
+// the structure module's dropout (FoldIteration's safe_dropout: elementwise, at the rate of its config, 0.1 in
+// training), a counter hash of (seed, element) so that the replay before a backward draws the same mask; the same
+// kernel scales the gradient
+__device__ __forceinline__ unsigned long long smMix(unsigned long long x) {
+  x += 0x9e3779b97f4a7c15ull;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+__global__ void smDropK(real* x, size_t n, float rate, unsigned long long seed) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n) return;
+  const float u = (float)(smMix(seed ^ smMix(t)) >> 40) * (1.f / 16777216.f);
+  x[t] = u < rate ? (real)0 : x[t] / (1 - (real)rate);
+}
+
 // ---------------------------------------------------------------- the module
 struct StructureModule {
   int C = 384, C2 = 128, H = 12, Cs = 16, Pq = 4, Pv = 8, iterations = 8, Csc = 128;
   real positionScale = 10;
   bool stopRotGradient = false;
+  float dropRate = 0;                  // the fold iteration's dropout (AF2's training: 0.1); 0 off
+  unsigned long long dropSeed = 0;     // a step's masks (set it afresh each step)
+  unsigned long long dropKey(int iter, int which) const { return dropSeed * 64 + (unsigned long long)iter * 2 + which + 1; }
   LayerNorm singleLn, pairLn, attnLn, transLn;
   Linear initial, qs, ks, vs, qp, kp, vp, b2d, out, tr0, tr1, tr2, quat;
   Param pointWeights;
@@ -477,16 +520,61 @@ struct IterSave {
   real *qs, *ks, *vs, *qpl, *kpl, *vpl, *qg, *kg, *vg, *V, *attn, *O, *o2d, *fin, *upd, *x1, *t1, *h0, *h1, *x2, *act, *u, *rig;
   LnSave la, lt;
 };
-// everything a call keeps for its backward: the shared part, each iteration's input, the side chain's
+// everything a call keeps for its backward: the shared part, each iteration's input; the side chain is replayed
 struct SmRun {
   real *initial, *act0, *act2d, *b2d, *w;
   LnSave ls, lp;
   std::vector<real*> acts, rigs;      // [iterations + 1] each: an iteration's input (and the last one's output)
   real *traj;                          // [iterations, L, 12] the rigids with translations scaled
-  real *ra, *ri, *sc0, *sb[3], *sc[3], *r1[2], *un, *angles, *pos14, *pos37;
+  real *ri;                            // relu(initial), the side chain's second input
+  real *unAll, *anglesAll;             // [iterations, L, 14] every iteration's angles, unnormalised and normalised
+  real *un, *angles;                   // the last iteration's (into the two above)
+  real *pos14, *pos37, *frames;        // the last iteration's atoms and its eight global group frames [L, 8, 12]
   int L = 0;
 };
-inline IterSave iterForward(StructureModule& m, const SmRun& run, const real* act, const real* rig, const real* mask, int L) {
+inline void smDrop(const StructureModule& m, real* x, size_t n, int iter, int which) {
+  if (m.dropRate > 0) smDropK<<<blocks(n), 256, 0, STREAM>>>(x, n, m.dropRate, m.dropKey(iter, which));
+}
+// the side chain's ResNet (MultiRigidSidechain): relu(act) and relu(initial) projected and summed, two residual
+// blocks, the unnormalised angles
+struct ScSave { real *ra, *sb[3], *sc[3], *r1[2]; };
+inline ScSave scForward(StructureModule& m, const real* act, const real* ri, real* un, int L) {
+  ScSave r{};
+  const int C = m.C, S = m.Csc;
+  r.ra = ARENA.get((size_t)L * C); reluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r.ra, act, (size_t)L * C);
+  r.sc[0] = ARENA.get((size_t)L * S); m.scIn.forward(r.ra, r.sc[0], L); m.scIn1.forward(ri, r.sc[0], L, 1);
+  for (int b = 0; b < 2; ++b) {
+    r.sb[b] = ARENA.get((size_t)L * S); reluK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(r.sb[b], r.sc[b], (size_t)L * S);
+    real* h = ARENA.get((size_t)L * S); m.res1[b].forward(r.sb[b], h, L);
+    r.r1[b] = ARENA.get((size_t)L * S); reluK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(r.r1[b], h, (size_t)L * S);
+    r.sc[b + 1] = cloneR(r.sc[b], (size_t)L * S); m.res2[b].forward(r.r1[b], r.sc[b + 1], L, 1);
+  }
+  r.sb[2] = ARENA.get((size_t)L * S); reluK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(r.sb[2], r.sc[2], (size_t)L * S);
+  m.angles.forward(r.sb[2], un, L);
+  return r;
+}
+// dun -> every parameter; dact, dinitial (added: the act and the initial, before their relus)
+inline void scBackward(StructureModule& m, const ScSave& r, const real* act, const real* initial, const real* ri,
+                       const real* dun, real* dact, real* dinitial, int L) {
+  const int C = m.C, S = m.Csc;
+  real* dsc = ARENA.get((size_t)L * S); m.angles.backward(r.sb[2], dun, dsc, L);
+  reluBwdK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(dsc, r.sc[2], (size_t)L * S);
+  for (int b = 1; b >= 0; --b) {
+    real* dr1 = ARENA.get((size_t)L * S); m.res2[b].backward(r.r1[b], dsc, dr1, L);
+    real* h = ARENA.get((size_t)L * S); m.res1[b].forward(r.sb[b], h, L);
+    reluBwdK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(dr1, h, (size_t)L * S);
+    real* dsb = ARENA.get((size_t)L * S); m.res1[b].backward(r.sb[b], dr1, dsb, L);
+    reluBwdK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(dsb, r.sc[b], (size_t)L * S);
+    add(dsc, dsb, (size_t)L * S);            // sc[b + 1] = sc[b] + ...
+  }
+  real* dra = ARENA.get((size_t)L * C); m.scIn.backward(r.ra, dsc, dra, L);
+  reluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dra, act, (size_t)L * C); add(dact, dra, (size_t)L * C);
+  real* dri = ARENA.get((size_t)L * C);
+  m.scIn1.backward(ri, dsc, dri, L);
+  reluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dri, initial, (size_t)L * C); add(dinitial, dri, (size_t)L * C);
+}
+inline IterSave iterForward(StructureModule& m, const SmRun& run, const real* act, const real* rig, const real* mask, int L,
+                            int iter) {
   IterSave s{};
   const int H = m.H, Cs = m.Cs, Pq = m.Pq, Pv = m.Pv, C = m.C, J = Cs + 3 * Pv;
   s.qs = ARENA.get((size_t)L * H * Cs); m.qs.forward(act, s.qs, L);
@@ -510,12 +598,14 @@ inline IterSave iterForward(StructureModule& m, const SmRun& run, const real* ac
   ipaFinalK<<<blocks((size_t)L * H), 256, 0, STREAM>>>(s.O, s.o2d, rig, s.fin, L, H, Cs, Pv, m.C2);
   s.upd = ARENA.get((size_t)L * C); m.out.forward(s.fin, s.upd, L);
   s.x1 = cloneR(act, (size_t)L * C); add(s.x1, s.upd, (size_t)L * C);
+  smDrop(m, s.x1, (size_t)L * C, iter, 0);              // FoldIteration: dropout on act + attn, then its LayerNorm
   s.t1 = ARENA.get((size_t)L * C); s.la = lnForward(m.attnLn, s.x1, s.t1, L);
   s.h0 = ARENA.get((size_t)L * C); m.tr0.forward(s.t1, s.h0, L);
   real* r0 = ARENA.get((size_t)L * C); reluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r0, s.h0, (size_t)L * C);
   s.h1 = ARENA.get((size_t)L * C); m.tr1.forward(r0, s.h1, L);
   real* r1 = ARENA.get((size_t)L * C); reluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r1, s.h1, (size_t)L * C);
   s.x2 = cloneR(s.t1, (size_t)L * C); m.tr2.forward(r1, s.x2, L, 1);
+  smDrop(m, s.x2, (size_t)L * C, iter, 1);              // ...and on the transition's residual sum
   s.act = ARENA.get((size_t)L * C); s.lt = lnForward(m.transLn, s.x2, s.act, L);
   s.u = ARENA.get((size_t)L * 6); m.quat.forward(s.act, s.u, L);
   s.rig = ARENA.get((size_t)L * 12); rigidUpdateK<<<blocks(L, 128), 128, 0, STREAM>>>(rig, s.u, s.rig, L);
@@ -523,7 +613,8 @@ inline IterSave iterForward(StructureModule& m, const SmRun& run, const real* ac
 }
 // d act', d rig' -> d act, d rig (written); d act2d, d b2d, d w (added)
 inline void iterBackward(StructureModule& m, const SmRun& run, const IterSave& s, const real* act, const real* rig,
-                         const real* dactOut, const real* drigOut, real* dact, real* drig, real* dact2d, real* db2d, real* dw, int L) {
+                         const real* dactOut, const real* drigOut, real* dact, real* drig, real* dact2d, real* db2d, real* dw, int L,
+                         int iter) {
   Scratch scratch;
   const int H = m.H, Cs = m.Cs, Pq = m.Pq, Pv = m.Pv, C = m.C, J = Cs + 3 * Pv;
   GK(cudaMemsetAsync(drig, 0, (size_t)L * 12 * sizeof(real), STREAM));
@@ -532,6 +623,7 @@ inline void iterBackward(StructureModule& m, const SmRun& run, const IterSave& s
   real* dA = cloneR(dactOut, (size_t)L * C);
   m.quat.backward(s.act, du, dA, L, true);
   real* dx2 = ARENA.get((size_t)L * C); lnBackward(m.transLn, s.lt, dA, dx2, L, false);
+  smDrop(m, dx2, (size_t)L * C, iter, 1);
   real* dt1 = cloneR(dx2, (size_t)L * C);
   {
     real *r1 = ARENA.get((size_t)L * C), *dr1 = ARENA.get((size_t)L * C), *r0 = ARENA.get((size_t)L * C), *dr0 = ARENA.get((size_t)L * C);
@@ -544,6 +636,7 @@ inline void iterBackward(StructureModule& m, const SmRun& run, const IterSave& s
     m.tr0.backward(s.t1, dr0, dt1, L, true);
   }
   real* dx1 = ARENA.get((size_t)L * C); lnBackward(m.attnLn, s.la, dt1, dx1, L, false);
+  smDrop(m, dx1, (size_t)L * C, iter, 0);
   GK(cudaMemcpyAsync(dact, dx1, (size_t)L * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));   // the residual
   real* dfin = ARENA.get((size_t)L * m.Fw()); m.out.backward(s.fin, dx1, dfin, L);
   real *dO = ARENA.get((size_t)L * H * J), *do2d = ARENA.get((size_t)L * H * m.C2);
@@ -570,8 +663,9 @@ inline void iterBackward(StructureModule& m, const SmRun& run, const IterSave& s
   m.qp.backward(act, dqpl, dact, L, true); m.kp.backward(act, dkpl, dact, L, true); m.vp.backward(act, dvpl, dact, L, true);
 }
 
-// The whole module. single [L, C], pair [L*L, C2], seqMask [L], tables (aatype, ...). Writes run.traj, the last
-// iteration's act, angles, pos14, pos37.
+// The whole module. single [L, C], pair [L*L, C2], seqMask [L], tables (aatype, ...). Writes run.traj, every
+// iteration's angles (FoldIteration makes a side chain on each, its affine before the rotation's stop), and the last
+// iteration's act, atoms and group frames.
 inline void smForward(StructureModule& m, SmRun& r, const real* single, const real* pair, const real* mask,
                       const ResidueTables& T, int L) {
   const int C = m.C, N = m.iterations; const size_t pairs = (size_t)L * L;
@@ -582,71 +676,59 @@ inline void smForward(StructureModule& m, SmRun& r, const real* single, const re
   r.b2d = ARENA.get(pairs * m.H); m.b2d.forward(r.act2d, r.b2d, pairs);
   r.w = ARENA.get(m.H);
   softplusScaleK<<<1, 32, 0, STREAM>>>(m.pointWeights.w, r.w, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
+  r.ri = ARENA.get((size_t)L * C); reluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r.ri, r.initial, (size_t)L * C);
   r.acts.assign(N + 1, nullptr); r.rigs.assign(N + 1, nullptr);
   for (int k = 0; k <= N; ++k) { r.acts[k] = ARENA.get((size_t)L * C); r.rigs[k] = ARENA.get((size_t)L * 12); }
   r.traj = ARENA.get((size_t)N * L * 12);
+  r.unAll = ARENA.get((size_t)N * L * 14); r.anglesAll = ARENA.get((size_t)N * L * 14);
   GK(cudaMemcpyAsync(r.acts[0], r.act0, (size_t)L * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
   identityRigidK<<<blocks(L, 128), 128, 0, STREAM>>>(r.rigs[0], L);
   for (int k = 0; k < N; ++k) {
     Scratch sc;
-    IterSave s = iterForward(m, r, r.acts[k], r.rigs[k], mask, L);
+    IterSave s = iterForward(m, r, r.acts[k], r.rigs[k], mask, L, k);
     GK(cudaMemcpyAsync(r.acts[k + 1], s.act, (size_t)L * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     GK(cudaMemcpyAsync(r.rigs[k + 1], s.rig, (size_t)L * 12 * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     scaleRigidK<<<blocks((size_t)L * 12), 256, 0, STREAM>>>(s.rig, r.traj + (size_t)k * L * 12, L, m.positionScale, false);
+    real* un = r.unAll + (size_t)k * L * 14;
+    scForward(m, r.acts[k + 1], r.ri, un, L);
+    if (k < N - 1) normAnglesK<<<blocks((size_t)L * 7), 256, 0, STREAM>>>(un, r.anglesAll + (size_t)k * L * 14, L * 7);
   }
-  // the side chain on the last iteration: sum of relu inputs' projections, two residual blocks, the angles
-  const int S = m.Csc; const real* act = r.acts[N];
-  r.ra = ARENA.get((size_t)L * C); reluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r.ra, act, (size_t)L * C);
-  r.ri = ARENA.get((size_t)L * C); reluK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(r.ri, r.initial, (size_t)L * C);
-  r.sc[0] = ARENA.get((size_t)L * S); m.scIn.forward(r.ra, r.sc[0], L); m.scIn1.forward(r.ri, r.sc[0], L, 1);
-  for (int b = 0; b < 2; ++b) {
-    r.sb[b] = ARENA.get((size_t)L * S); reluK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(r.sb[b], r.sc[b], (size_t)L * S);
-    real* h = ARENA.get((size_t)L * S); m.res1[b].forward(r.sb[b], h, L);
-    r.r1[b] = ARENA.get((size_t)L * S); reluK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(r.r1[b], h, (size_t)L * S);
-    r.sc[b + 1] = cloneR(r.sc[b], (size_t)L * S); m.res2[b].forward(r.r1[b], r.sc[b + 1], L, 1);
-  }
-  r.sb[2] = ARENA.get((size_t)L * S); reluK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(r.sb[2], r.sc[2], (size_t)L * S);
-  r.un = ARENA.get((size_t)L * 14); m.angles.forward(r.sb[2], r.un, L);
-  r.angles = ARENA.get((size_t)L * 14); r.pos14 = ARENA.get((size_t)L * 42); r.pos37 = ARENA.get((size_t)L * 111);
-  sidechainK<<<blocks(L, 128), 128, 0, STREAM>>>(r.un, r.rigs[N], m.positionScale, T, mask, r.angles, r.pos14, r.pos37, L);
+  r.un = r.unAll + (size_t)(N - 1) * L * 14; r.angles = r.anglesAll + (size_t)(N - 1) * L * 14;
+  r.pos14 = ARENA.get((size_t)L * 42); r.pos37 = ARENA.get((size_t)L * 111); r.frames = ARENA.get((size_t)L * 96);
+  sidechainK<<<blocks(L, 128), 128, 0, STREAM>>>(r.un, r.rigs[N], m.positionScale, T, mask, r.angles, r.pos14, r.pos37, r.frames, L);
 }
-// cotangents (any null): dtraj [N, L, 12], dact [L, C] (the last act), dun [L, 14] (unnormalised angles),
-// dangles [L, 14], dpos14 [L, 14, 3], dpos37 [L, 37, 3] -> every parameter; dsingle, dpair (added; may be null)
+// cotangents (any null): dtraj [N, L, 12], dact [L, C] (the last act), dunAll and danglesAll [N, L, 14] (every
+// iteration's angles, unnormalised and normalised), dpos14 [L, 14, 3], dpos37 [L, 37, 3] and dframes [L, 8, 12] (the
+// last iteration's) -> every parameter; dsingle, dpair (added; may be null)
 inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const ResidueTables& T, const real* dtraj,
-                       const real* dactLast, const real* dunIn, const real* dangles, const real* dpos14, const real* dpos37,
-                       real* dsingle, real* dpair) {
+                       const real* dactLast, const real* dunAll, const real* danglesAll, const real* dpos14, const real* dpos37,
+                       const real* dframes, real* dsingle, real* dpair) {
   Scratch scratch;
-  const int L = r.L, C = m.C, N = m.iterations, S = m.Csc; const size_t pairs = (size_t)L * L;
+  const int L = r.L, C = m.C, N = m.iterations; const size_t pairs = (size_t)L * L;
   real* dact = dactLast ? cloneR(dactLast, (size_t)L * C) : ARENA.zeros((size_t)L * C);
   real* drig = ARENA.zeros((size_t)L * 12);
   real* dinitial = ARENA.zeros((size_t)L * C);
-  // the side chain
-  {
-    real* dun = ARENA.get((size_t)L * 14);
-    sidechainBwdK<<<blocks(L, 128), 128, 0, STREAM>>>(r.un, r.rigs[N], m.positionScale, T, mask, dangles, dpos14, dpos37, dun, drig, L);
-    if (dunIn) add(dun, dunIn, (size_t)L * 14);
-    real* dsc = ARENA.get((size_t)L * S); m.angles.backward(r.sb[2], dun, dsc, L);
-    reluBwdK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(dsc, r.sc[2], (size_t)L * S);
-    for (int b = 1; b >= 0; --b) {
-      real* dr1 = ARENA.get((size_t)L * S); m.res2[b].backward(r.r1[b], dsc, dr1, L);
-      real* h = ARENA.get((size_t)L * S); m.res1[b].forward(r.sb[b], h, L);
-      reluBwdK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(dr1, h, (size_t)L * S);
-      real* dsb = ARENA.get((size_t)L * S); m.res1[b].backward(r.sb[b], dr1, dsb, L);
-      reluBwdK<<<blocks((size_t)L * S), 256, 0, STREAM>>>(dsb, r.sc[b], (size_t)L * S);
-      add(dsc, dsb, (size_t)L * S);            // sc[b + 1] = sc[b] + ...
-    }
-    real* dra = ARENA.get((size_t)L * C); m.scIn.backward(r.ra, dsc, dra, L);
-    reluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dra, r.acts[N], (size_t)L * C); add(dact, dra, (size_t)L * C);
-    real* dri = ARENA.get((size_t)L * C); m.scIn1.backward(r.ri, dsc, dri, L);
-    reluBwdK<<<blocks((size_t)L * C), 256, 0, STREAM>>>(dri, r.initial, (size_t)L * C); add(dinitial, dri, (size_t)L * C);
-  }
   real *dact2d = ARENA.zeros(pairs * m.C2), *db2d = ARENA.zeros(pairs * m.H), *dw = ARENA.zeros(m.H);
   real *dactPrev = ARENA.get((size_t)L * C), *drigPrev = ARENA.get((size_t)L * 12);
   for (int k = N; k-- > 0;) {
     Scratch sc;
+    // iteration k's side chain, on its output act and its affine before the stop (the last's atoms and frames too)
+    const size_t o = (size_t)k * L * 14;
+    const bool last = k == N - 1;
+    if (last || dunAll || danglesAll) {
+      real* dun = ARENA.get((size_t)L * 14);
+      if (last)
+        sidechainBwdK<<<blocks(L, 128), 128, 0, STREAM>>>(r.unAll + o, r.rigs[k + 1], m.positionScale, T, mask,
+                                                          danglesAll ? danglesAll + o : nullptr, dpos14, dpos37, dframes, dun, drig, L);
+      else normAnglesBwdK<<<blocks((size_t)L * 7), 256, 0, STREAM>>>(r.unAll + o, danglesAll ? danglesAll + o : nullptr, dun, L * 7);
+      if (dunAll) add(dun, dunAll + o, (size_t)L * 14);
+      real* un = ARENA.get((size_t)L * 14);
+      ScSave ss = scForward(m, r.acts[k + 1], r.ri, un, L);
+      scBackward(m, ss, r.acts[k + 1], r.initial, r.ri, dun, dact, dinitial, L);
+    }
     if (dtraj) scaleRigidK<<<blocks((size_t)L * 12), 256, 0, STREAM>>>(dtraj + (size_t)k * L * 12, drig, L, m.positionScale, true);
-    IterSave s = iterForward(m, r, r.acts[k], r.rigs[k], mask, L);
-    iterBackward(m, r, s, r.acts[k], r.rigs[k], dact, drig, dactPrev, drigPrev, dact2d, db2d, dw, L);
+    IterSave s = iterForward(m, r, r.acts[k], r.rigs[k], mask, L, k);
+    iterBackward(m, r, s, r.acts[k], r.rigs[k], dact, drig, dactPrev, drigPrev, dact2d, db2d, dw, L, k);
     GK(cudaMemcpyAsync(dact, dactPrev, (size_t)L * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     GK(cudaMemcpyAsync(drig, drigPrev, (size_t)L * 12 * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
     if (m.stopRotGradient) zeroRotationK<<<blocks((size_t)L * 12), 256, 0, STREAM>>>(drig, L);
