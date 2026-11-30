@@ -772,13 +772,14 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 // 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of them (16 / SETS rows a warp), then set k takes the
 // weight's steps k, k + SETS, ... through stages of its own, so a warp's chain is 20 / SETS steps where it was 20.
 // triIn256K's weight tiles, outputs and arithmetic (C 128, the whole plane; bias: AF2's, or none).
-// (the a/b and t2 staging take the rows' memory, once the rows are fragments, where they fit it)
+// its shared memory: each set's first stage, then a region that is the rows until they are fragments and after that
+// each set's second stage and the a/b and t2 staging
 template <int C, int RW, int SETS, class TA> __host__ __device__ constexpr size_t triInSTail() {
   return (size_t)SETS * 2 * 8 * (16 * RW + 8) * sizeof(TA) + (size_t)RW * SETS * 16 * 32 * 2;
 }
-template <int C, int RW, int SETS, class TA> constexpr size_t triInSSmem() {
-  const size_t rows = (size_t)16 * RW * (C + 8) * 2, tail = triInSTail<C, RW, SETS, TA>();
-  return rows + (size_t)SETS * 2 * (2 * C * 16 * 2) + (tail <= rows ? 0 : tail);
+template <int C, int RW, int SETS, class TA> __host__ __device__ constexpr size_t triInSSmem() {
+  const size_t rows = (size_t)16 * RW * (C + 8) * 2, stage = (size_t)2 * C * 16 * 2, late = SETS * stage + triInSTail<C, RW, SETS, TA>();
+  return SETS * stage + (rows > late ? rows : late);
 }
 template <int C, int RW, int SETS, class TA, class PT>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
@@ -801,10 +802,10 @@ triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
   extern __shared__ __align__(16) unsigned char smem[];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
   const int rw = warp % RW, set = warp / RW, tix = (int)threadIdx.x - set * NTS;
-  half* Xs = (half*)smem;
-  auto W0 = [&](int s) { return (half*)(smem + XB + (set * 2 + s) * STAGE); };
+  half* Xs = (half*)(smem + SETS * STAGE);
+  auto W0 = [&](int s) { return (half*)(smem + (s * SETS + set) * STAGE); };
   auto W1 = [&](int s) { return W0(s) + C * LDW; };
-  unsigned char* tail = triInSTail<C, RW, SETS, TA>() <= XB ? smem : smem + XB + SETS * 2 * STAGE;
+  unsigned char* tail = smem + 2 * SETS * STAGE;
   TA* Ta = (TA*)(tail + set * TB);
   TA* Tb = Ta + CH * LDT;
   half* Ys = (half*)(tail + SETS * TB) + warp * 16 * 32;

@@ -610,3 +610,13 @@ On an A100, warm, `ef2-fast-600m`:
 | sampler, 11 steps | 28 ms | 48 ms |
 | confidence | 4 ms | 18 ms |
 | sequence to PDB, cold process | 0.64 s | 0.99 s |
+
+**The triangle's input kernel in warp sets at a small pair** (2026-11-30; dev/af2.md has the reasoning). From 80
+tokens the trunk ran `triIn256K` at about one 4-warp block an SM (96 tokens: 72 blocks, 65.6 us a call, each warp two
+row tiles and all 40 weight steps). `triInSK` at 256 channels: 64-row blocks of two 4-warp sets while each has an SM
+to itself (to 83 tokens), else 128-row blocks of two 8-warp sets while those do (to 117 tokens). The trunk, warm
+(`~/af2bench/e2b.py`, ef2-fast-600m): 80 / 96 / 112 tokens 33.1 -> 27.4, 36.3 -> 34.3, 38.7 -> 36.9 ms. Two 64-row
+blocks an SM lose to the 128-row form (96 / 112: 36.8 / 39.3). With it the fused trunk beats the unfused one from
+about 64 tokens, so `FUSED256_MIN_TOKENS` is 66 where it was 80: at 40 / 56 / 68 / 76 tokens fused 23.9 / 24.5 / 26.4 /
+27.2 ms against unfused 13.3 / 18.7 / 27.8 / 30.8. Not done: the same for `transitionUpK` (90 us a call at 96 tokens)
+and `triangleOutK` at 256 channels (43 us), both at one block an SM there.

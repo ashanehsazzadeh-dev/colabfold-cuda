@@ -5,7 +5,9 @@
 #include "../../af3/src/fused256.cuh"
 
 // ---------------------------------------------------------------- launchers
-constexpr int FUSED256_MIN_TOKENS = 80;
+// (66 since the triangle's input kernel runs in warp sets at a small pair, triIn256Form: the fused trunk against the
+// unfused one, warm, at 40 / 56 / 68 / 76 tokens 23.9 / 24.5 / 26.4 / 27.2 ms against 13.3 / 18.7 / 27.8 / 30.8; it was 80)
+constexpr int FUSED256_MIN_TOKENS = 66;
 // their shared memory: 66-80 KB a block, beyond a T4's 64 KB - which takes the T4 forms below instead
 constexpr size_t TRI_IN256_SMEM = (size_t)128 * (256 + 8) * 2, TRI_OUT256_SMEM = (size_t)256 * 65 * 4 + 2 * 64 * 4,
                  TRANS_UP256_SMEM = transitionUpSmem<256, 8>();
@@ -50,6 +52,30 @@ void triIn256Form(const float* pair, const float* mask, const std::string& Tn, T
   } else {
     wt = scratch<half>("ftri.wt", triInTileHalves(C));
     tileTriIn(Wh(pg), Fh(Tn + "gatingLinear"), C, 16, wt);
+  }
+  // a small pair, every block an SM to itself: the kernel in two warp sets (triInSK, af3's fused256.cuh) - 128-row
+  // blocks of 16 warps, each warp one row tile and half the weight's steps where it had two tiles and all of them
+  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<T2, half>) {
+    static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+    const size_t s8 = triInSSmem<256, 8, 2, TA>(), s4 = triInSSmem<256, 4, 2, TA>();
+    if (ccMajor() >= 8 && !rm.J && !rm.T && rm.ab0 == 0 && rm.ab1 < 0 && a && b && t2) {
+      if ((pp + 63) / 64 <= (size_t)sms && fitsSmem(s4)) {
+        WITH_PAIR_T(
+          static bool attr4 = false;
+          if (!attr4) { smemAttr((triInSK<256, 4, 2, TA, PT>), (int)s4); attr4 = true; }
+          triInSK<256, 4, 2, TA, PT><<<(unsigned)((pp + 63) / 64), 256, s4, STREAM>>>(
+            pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr));
+        return;
+      }
+      if ((pp + 127) / 128 <= (size_t)sms && fitsSmem(s8)) {
+        WITH_PAIR_T(
+          static bool attr8 = false;
+          if (!attr8) { smemAttr((triInSK<256, 8, 2, TA, PT>), (int)s8); attr8 = true; }
+          triInSK<256, 8, 2, TA, PT><<<(unsigned)((pp + 127) / 128), 512, s8, STREAM>>>(
+            pair, mask, F(Tn + "leftNormInputScale"), F(Tn + "leftNormInputOffset"), wt, a, b, t2, n, np, cs, nullptr));
+        return;
+      }
+    }
   }
   WITH_PAIR_T(                    // (the pair f32, or bf16 under PAIR16: see trunk.cuh's EF2_P16)
     static bool attr = false;
