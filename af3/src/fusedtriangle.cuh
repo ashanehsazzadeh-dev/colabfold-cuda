@@ -665,6 +665,137 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
   }
 }
 
+// triOutK for a SMALL pair, in warp sets (triInSK's reason, fused256.cuh): a block is RW row tiles of 16 and SETS sets
+// of RW warps - the product tile centre-normed once by all of them, then set k makes output columns k C / SETS .. and
+// their epilogue (gate, bias, residual) alone, a warp's chain of MMAs 1 / SETS as long. One tile a block (C 128, biased).
+template <int C, int RW, int SETS, class TP> constexpr size_t triOutSSmem() {
+  return (size_t)C * (C + 8) * 2 + (size_t)16 * RW * (C + 8) * 2 + (size_t)C * (16 * RW + 16 / sizeof(TP)) * sizeof(TP)
+         + (size_t)2 * C * 4 + (size_t)RW * SETS * 16 * (C / SETS + 4) * 4;
+}
+template <int C, int RW, int SETS, class TP, class PT>
+__global__ void __launch_bounds__(RW * SETS * 32, 1) triOutSK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
+    const float* __restrict__ cnOffset, const half* __restrict__ Wout, const half* __restrict__ t2,
+    float* __restrict__ pair, int n, int np, size_t cs, const float* __restrict__ bias) {
+  const size_t pp = (size_t)np * np;
+  constexpr int PV = 16 / sizeof(TP), WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, LDP = R + PV, LDX = C + 8, LDW = C + 8, KS = C / 16;
+  constexpr int CS = C / SETS, NTC = CS / 8, LDY = CS + 4, TPR = NTH / R, CPT = C / TPR;
+  static_assert(C == 128 && NTC % 2 == 0 && CPT % 8 == 0 && (C * (C / 8)) % NTH == 0 && (C * (R / PV)) % NTH == 0, "whole pieces a thread");
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* Ws = (half*)smem;                                           // [C][LDW]
+  half* Xs = Ws + C * LDW;                                          // [R][LDX]
+  TP* Ps = (TP*)(Xs + R * LDX);                                     // [C][LDP]
+  float* Ns = (float*)(Ps + C * LDP);                               // [2][C]
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW;
+  float* Ys = Ns + 2 * C + warp * 16 * LDY;
+  for (int c = threadIdx.x; c < C; c += NTH) { Ns[c] = cnScale[c]; Ns[C + c] = cnOffset[c]; }
+  const size_t tile = blockIdx.x;
+  {
+    const int k0 = (int)threadIdx.x / (C / 8), c0 = ((int)threadIdx.x % (C / 8)) * 8;
+#pragma unroll
+    for (int it = 0; it < (C * (C / 8)) / NTH; ++it) {
+      const int k = k0 + it * (NTH / (C / 8));
+      cpAsync16(Ws + k * LDW + c0, Wout + (size_t)k * C + c0, true);
+    }
+    const int c0_p = (int)threadIdx.x / (R / PV), r0_p = ((int)threadIdx.x % (R / PV)) * PV;
+    const size_t row = tile * R + r0_p;
+    const bool ok = row < cs;
+    const TP* srcBase = prod + (ok ? row : 0);
+#pragma unroll
+    for (int it = 0; it < (C * (R / PV)) / NTH; ++it) {
+      const int c = c0_p + it * (NTH / (R / PV));
+      cpAsync16(Ps + c * LDP + r0_p, srcBase + (size_t)c * cs, ok);
+    }
+    cpCommit();
+  }
+  auto pairOf = [&](size_t q) -> size_t {
+    if (q >= pp) return SIZE_MAX;
+    unsigned u = (unsigned)q, i = u / (unsigned)np, j = u - i * (unsigned)np;
+    return i < (unsigned)n && j < (unsigned)n ? (size_t)i * n + j : SIZE_MAX;
+  };
+  // the set's columns of the warp's 16 rows, as the epilogue takes them: piece i - rows i * RPI + lane / LR, four columns
+  constexpr int LR = CS / 4, RPI = 32 / LR, EP = 16 / RPI;
+  const int ec = set * CS + (lane % LR) * 4;
+  size_t pe[EP]; float4 pv[EP]; uint2 gv[EP];
+#pragma unroll
+  for (int i = 0; i < EP; ++i) {
+    const size_t rr = tile * R + rw * 16 + i * RPI + lane / LR;
+    pe[i] = pairOf(rr);
+    if (pe[i] != SIZE_MAX) { pv[i] = pairLd4<PT>(pair, pe[i] * C + ec); gv[i] = *reinterpret_cast<const uint2*>(t2 + rr * C + ec); }
+  }
+  cpWait<0>();
+  __syncthreads();
+  {
+    // the centre norm, TPR adjacent lanes a row, each over C / TPR channels
+    const int r = threadIdx.x / TPR, cb = ((int)threadIdx.x % TPR) * CPT;
+    float s = 0.f;
+#pragma unroll 8
+    for (int c = cb; c < cb + CPT; ++c) { s += (float)Ps[c * LDP + r]; }
+#pragma unroll
+    for (int o = 1; o < TPR; o <<= 1) { s += __shfl_xor_sync(~0u, s, o); }
+    const float mean = s / C;
+    float q = 0.f;
+#pragma unroll 8
+    for (int c = cb; c < cb + CPT; ++c) { const float d = (float)Ps[c * LDP + r] - mean; q += d * d; }
+#pragma unroll
+    for (int o = 1; o < TPR; o <<= 1) { q += __shfl_xor_sync(~0u, q, o); }
+    const float inv = rsqrtf(q / C + 1e-5f);
+#pragma unroll
+    for (int c0 = cb; c0 < cb + CPT; c0 += 8) {
+      uint32_t w[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int c = c0 + 2 * e;
+        w[e] = pack2(((float)Ps[c * LDP + r] - mean) * inv * Ns[c] + Ns[C + c],
+                     ((float)Ps[(c + 1) * LDP + r] - mean) * inv * Ns[c + 1] + Ns[C + c + 1]);
+      }
+      *reinterpret_cast<uint4*>(Xs + r * LDX + c0) = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+  }
+  __syncthreads();
+  float acc[NTC][4] = {};
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8, wc = set * CS + cl;
+  {
+    uint32_t xa[2][4], f[2][4];
+    ldsm4(xa[0], Xs + (rw * 16 + (lane & 15)) * LDX + cl);
+    ldsm4t(f[0], Ws + kl * LDW + wc);
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      const int xcur = ks & 1;
+#pragma unroll
+      for (int et = 0; et < NTC; et += 2) {
+        const int cur = (et >> 1) & 1;
+        if (et + 2 < NTC) { ldsm4t(f[cur ^ 1], Ws + (ks * 16 + kl) * LDW + (et + 2) * 8 + wc); }
+        else if (ks + 1 < KS) {
+          ldsm4(xa[xcur ^ 1], Xs + (rw * 16 + (lane & 15)) * LDX + (ks + 1) * 16 + cl);
+          ldsm4t(f[cur ^ 1], Ws + ((ks + 1) * 16 + kl) * LDW + wc);
+        }
+        mma16816(acc[et], xa[xcur], f[cur][0], f[cur][1]);
+        mma16816(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]);
+      }
+    }
+  }
+#pragma unroll
+  for (int e8 = 0; e8 < NTC; ++e8) {
+    const int c = e8 * 8 + tig * 2;
+    *reinterpret_cast<float2*>(Ys + g * LDY + c) = make_float2(acc[e8][0], acc[e8][1]);
+    *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[e8][2], acc[e8][3]);
+  }
+  __syncwarp();
+  const float4 b4 = *reinterpret_cast<const float4*>(bias + ec);
+#pragma unroll
+  for (int i = 0; i < EP; ++i) {
+    if (pe[i] == SIZE_MAX) continue;
+    const int rl = i * RPI + lane / LR;
+    float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + (lane % LR) * 4), v = pv[i];
+    const float2 g01 = __half22float2(*reinterpret_cast<const half2*>(&gv[i].x));
+    const float2 g23 = __half22float2(*reinterpret_cast<const half2*>(&gv[i].y));
+    a4.x += b4.x; a4.y += b4.y; a4.z += b4.z; a4.w += b4.w;
+    v.x += a4.x * sigmH(g01.x); v.y += a4.y * sigmH(g01.y);
+    v.z += a4.z * sigmH(g23.x); v.w += a4.w * sigmH(g23.y);
+    pairSt4<PT>(pair, pe[i] * C + ec, v);
+  }
+}
 constexpr int TI_WARPS = 8, TO_WARPS = 8;    // triInK: 8 warps fit two blocks an SM (1044 tokens: 828 -> 748 ms against 16)
 // rows a block, by size: a small input in the large tiles left most of the device idle (68 tokens:
 // 36 blocks of 256 rows on 108 SMs); the warps are the largest that still give two blocks an SM
@@ -1600,6 +1731,103 @@ gridInSK(const float* __restrict__ pair, const float* __restrict__ lnScale, cons
     for (int h = lane >> 4; h < heads; h += 2) { bias[h * hStep + base] = Ys[h * 20 + r]; }
   }
 }
+// gridOutK for a SMALL pair in two warp sets (triOutSK's form): the gathered rows staged once, set k the output columns
+// k C / 2 .. and their residual. One 64-row tile a block.
+template <int C, int RW, int SETS> constexpr size_t gridOutSSmem() {
+  return (size_t)C * (C + 8) * 2 + (size_t)16 * RW * (C + 8) * 2 + (size_t)RW * SETS * 16 * (C / SETS + 4) * 4;
+}
+template <int C, int RW, int SETS, class PT>
+__global__ void __launch_bounds__(RW * SETS * 32, 1)
+gridOutSK(const half* __restrict__ gathered, const half* __restrict__ Wout, float* __restrict__ pair, int n, size_t rows,
+          bool tr, const float* __restrict__ ob) {
+  constexpr int WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, LDX = C + 8, LDW = C + 8, KS = C / 16;
+  constexpr int CS = C / SETS, NTC = CS / 8, LDY = CS + 4;
+  static_assert(C == 128 && NTC % 2 == 0 && (C * (C / 8)) % NTH == 0 && (R * (C / 8)) % NTH == 0, "whole pieces a thread");
+  extern __shared__ __align__(16) unsigned char smem[];
+  half* Ws = (half*)smem; half* Xs = Ws + C * LDW;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+  const int rw = warp % RW, set = warp / RW;
+  float* Ys = (float*)(Xs + R * LDX) + warp * 16 * LDY;
+  const size_t row0 = (size_t)blockIdx.x * R;
+  {
+    const int k0 = (int)threadIdx.x / (C / 8), c0 = ((int)threadIdx.x % (C / 8)) * 8;
+#pragma unroll
+    for (int it = 0; it < C * (C / 8) / NTH; ++it) {
+      const int k = k0 + it * (NTH / (C / 8));
+      cpAsync16(Ws + k * LDW + c0, Wout + (size_t)k * C + c0, true);
+    }
+#pragma unroll
+    for (int it = 0; it < R * (C / 8) / NTH; ++it) {
+      const int r = k0 + it * (NTH / (C / 8));
+      const size_t q = row0 + r;
+      cpAsync16(Xs + r * LDX + c0, gathered + (q < rows ? q : 0) * C + c0, q < rows);
+    }
+    cpCommit();
+  }
+  constexpr int LR = CS / 4, RPI = 32 / LR, EP = 16 / RPI;
+  constexpr bool PF = std::is_same_v<PT, float>;
+  using PV = std::conditional_t<PF, float4, uint2>;
+  const int ec = set * CS + (lane % LR) * 4;
+  unsigned pe[EP]; PV pv[EP];
+#pragma unroll
+  for (int i = 0; i < EP; ++i) {
+    const size_t q = row0 + rw * 16 + i * RPI + lane / LR;
+    if (q < rows) {
+      const unsigned Q = (unsigned)q, a = Q / (unsigned)n;
+      pe[i] = tr ? (Q - a * (unsigned)n) * (unsigned)n + a : Q;
+      if constexpr (PF) { pv[i] = pairLd4<PT>(pair, (size_t)pe[i] * C + ec); }
+      else { pv[i] = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + (size_t)pe[i] * C + ec); }
+    } else { pe[i] = ~0u; }
+  }
+  cpWait<0>();
+  __syncthreads();
+  float acc[NTC][4] = {};
+  const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8, wc = set * CS + cl;
+  {
+    uint32_t xa[2][4], f[2][4];
+    ldsm4(xa[0], Xs + (rw * 16 + (lane & 15)) * LDX + cl);
+    ldsm4t(f[0], Ws + kl * LDW + wc);
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      const int xcur = ks & 1;
+#pragma unroll
+      for (int et = 0; et < NTC; et += 2) {
+        const int cur = (et >> 1) & 1;
+        if (et + 2 < NTC) { ldsm4t(f[cur ^ 1], Ws + (ks * 16 + kl) * LDW + (et + 2) * 8 + wc); }
+        else if (ks + 1 < KS) {
+          ldsm4(xa[xcur ^ 1], Xs + (rw * 16 + (lane & 15)) * LDX + (ks + 1) * 16 + cl);
+          ldsm4t(f[cur ^ 1], Ws + ((ks + 1) * 16 + kl) * LDW + wc);
+        }
+        mma16816(acc[et], xa[xcur], f[cur][0], f[cur][1]);
+        mma16816(acc[et + 1], xa[xcur], f[cur][2], f[cur][3]);
+      }
+    }
+  }
+#pragma unroll
+  for (int e8 = 0; e8 < NTC; ++e8) {
+    const int c = e8 * 8 + tig * 2;
+    *reinterpret_cast<float2*>(Ys + g * LDY + c) = make_float2(acc[e8][0], acc[e8][1]);
+    *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[e8][2], acc[e8][3]);
+  }
+  __syncwarp();
+#pragma unroll
+  for (int i = 0; i < EP; ++i) {
+    if (pe[i] == ~0u) continue;
+    const int rl = i * RPI + lane / LR;
+    float4 a4 = *reinterpret_cast<const float4*>(Ys + rl * LDY + (lane % LR) * 4), v;
+    if constexpr (PF) { v = pv[i]; }
+    else {
+      const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[i].x)), hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pv[i].y));
+      v = make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+    if (ob) {
+      const float4 b4 = *reinterpret_cast<const float4*>(ob + ec);
+      a4.x += b4.x; a4.y += b4.y; a4.z += b4.z; a4.w += b4.w;
+    }
+    v.x += a4.x; v.y += a4.y; v.z += a4.z; v.w += a4.w;
+    pairSt4<PT>(pair, (size_t)pe[i] * C + ec, v);
+  }
+}
 #ifndef GI_T4_NC
 #define GI_T4_NC 32
 #endif
@@ -1673,6 +1901,18 @@ void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* p
 // (4 warps at three blocks an SM 44.5 at 256, 4 warps with the next tile's rows in flight 43.6, 2 warps 47.3)
 template <int C = 128>
 inline bool gridOutPersist(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+  // a small pair, a 64-row block an SM: two warp sets (gridOutSK)
+  static const int smsS = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  if constexpr (C == 128) {
+    const size_t smemS = gridOutSSmem<128, 4, 2>();
+    if (ccMajor() >= 8 && q0 == 0 && (rows + 63) / 64 <= (size_t)smsS && fitsSmem(smemS)) {
+      WITH_PAIR_T(
+        static LF_TLS bool attrS = false;
+        if (!attrS) { smemAttr((gridOutSK<128, 4, 2, PT>), (int)smemS); attrS = true; }
+        gridOutSK<128, 4, 2, PT><<<(unsigned)((rows + 63) / 64), 256, smemS, STREAM>>>(gathered, Wout, pair, n, rows, tr, ob));
+      return true;
+    }
+  }
   constexpr int WARPS = 8, R = 16 * WARPS, SEAT = 2;
   const size_t smem = gridOutSmem(WARPS, C), tiles = (rows + R - 1) / R;
   static const int seats = [] {

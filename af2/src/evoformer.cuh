@@ -1654,6 +1654,20 @@ inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, co
 #undef GRID_IN_SETS
   return false;
 }
+// The triangle's output kernel where every 64-row block has an SM to itself (triOutSK, two warp sets - a set a half of
+// the output columns: a call at 68 residues 12.9 -> 12.0 us, the fold 50.2 -> 49.7 ms; four sets 50.6). false: not taken.
+inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float* cnO, const half* Wout, const float* bias,
+                       const half* t2, float* pair, int L, int Lp, size_t plane) {
+  using B = __nv_bfloat16;
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  const size_t nb = (plane + 63) / 64, smem = triOutSSmem<128, 4, 2, B>();
+  if (ccMajor() < 8 || nb > (size_t)sms || !fitsSmem(smem)) return false;
+  WITH_PAIR_T(
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((triOutSK<128, 4, 2, B, PT>), (int)smem); attr = true; }
+    triOutSK<128, 4, 2, B, PT><<<(unsigned)nb, 32 * 4 * 2, smem, STREAM>>>(prod, cnS, cnO, Wout, t2, pair, L, Lp, plane, bias));
+  return true;
+}
 // The triangle's input kernel while its 64-row blocks fit the card in ONE wave (triInSK, a bf16 pair's a and b at 128
 // channels): four warp sets a block where every block has an SM to itself (to 83 residues on an A100), two sets where
 // an SM holds three (to 144). false: not taken - past that the streaming kernels. A100, the fold: 68 residues
@@ -1787,9 +1801,11 @@ inline void triangleMultiplication(float* pair, const float* pairMask, int L, in
                                     w.wpg, PH(T + "/gating_linear/weights", blk), w.bias, a, b, t2, L, Lp, plane);
     __nv_bfloat16* prod = scratch<__nv_bfloat16>("ftri.pbf", plane * C);
     triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod);
-    triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
-                                   PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp,
-                                   plane);
+    if (!triOutSets(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                    PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp, plane))
+      triOutRaw<__nv_bfloat16, true>(prod, P(T + "/center_norm/scale", blk), P(T + "/center_norm/offset", blk),
+                                     PH(T + "/output_projection/weights", blk), P(T + "/output_projection/bias", blk), t2, pair, L, Lp,
+                                     plane);
     return;
   }
   // a T4, where neither fused form above fits (the output kernel holds the whole 128 x 128 weight, 71 KB):

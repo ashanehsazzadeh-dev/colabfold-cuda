@@ -967,3 +967,9 @@ chunks, into f16 accumulators of their own, the sets' sums added in f32 with the
 block has an SM to itself (to 83 residues): a call at 68 residues 23.9 -> 18.6 us, the fold 51.2 -> 50.5 ms (6MRR
 1.898 -> 1.899 A: a set's f16 running sum is a quarter as long). Two sets at two or three blocks an SM lose: 96 / 112
 / 128 / 144 residues 65.3 -> 66.5, 71.1 -> 71.9, 87.2 -> 89.9, 100.9 -> 103.1 ms.
+
+**...and the two output kernels** (`triOutSK`, `gridOutSK`, the same day), where a 64-row block has an SM to itself:
+two warp sets, a set a half of the output columns and its own epilogue (the triangle's centre norm four lanes a row
+where it was two). The triangle's output kernel 12.9 -> 12.0 us a call at 68 residues (four sets 50.6 ms a fold against
+two's 49.7), the attention's output projection 7.2 -> 6.8; the fold 50.2 -> 49.5 ms, 80 residues 52.3 -> 51.8.
+With all five kernels in sets a 68-residue pass is 12.7 ms of kernels where it was 14.3 (Pallas 12.8).
