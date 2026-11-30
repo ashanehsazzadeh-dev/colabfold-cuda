@@ -19,17 +19,16 @@ notebook fold through them. This repository also stands alone.
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
 | `./cf-rfd4p` | RFD4-Proteina, a design model | [`rfd4p/`](rfd4p/README.md) |
 | `./cf-msap` | MSA Pairformer: residue contacts from an alignment | [`msap/`](msap/README.md) |
-| `grad/train-of3` | Training: the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | [`grad/`](grad/README.md) |
-| `grad/train-boltz2` | Boltz-2's own training recipe, its structure and confidence stages, on Boltz-2's own parameters | [`grad/`](grad/README.md) |
-| `grad/train-protenix` | Protenix's own training recipe (its losses held to Protenix's, its crop) for protenix2 | [`grad/`](grad/README.md) |
-| | omm: OpenMM's nonbonded forces (ESP electrostatics) on CUDA, open - in progress, the numpy reference so far | [`omm/`](omm/README.md) |
+| `grad/train-of3` | Training (experimental): the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | [`grad/`](grad/README.md) |
+| `grad/train-boltz2` | Training (experimental): Boltz-2's own recipe, its structure and confidence stages | [`grad/`](grad/README.md) |
+| `grad/train-protenix` | Training (experimental): Protenix's own recipe for Protenix-2 | [`grad/`](grad/README.md) |
+| `cf-af2 --relax` | AlphaFold 2's amber relax on the GPU; also an OpenMM plugin for molecular dynamics (omm) | [`omm/`](omm/README.md) |
 | | ESM-C and ESM2, the language models ESMFold2 and Chai-1 read (a library) | [`plm/`](plm/README.md) |
 | | The featurisers (a job JSON in, each port's input out), the weight fetcher, and the C++ shared with [colabfold-metal](https://github.com/sokrypton/colabfold-metal) | `cpp/` |
-| | The development notes of each port: what was measured, tried and not taken, and what is open | [`dev/`](dev/README.md) |
 
-The commands are built into the top of the checkout. Each folder holds a port's source, its gate (`gate.py`) and
-its README, which is the user reference: every option, what each model takes, its outputs, and how it was checked.
-The development notes - what was measured, tried and not taken - are in `dev/<port>.md`.
+The commands are built into the top of the checkout. Each folder holds a method's source, its gate (`gate.py`) and
+its README: every option, what each model takes, its outputs, its accuracy and its speed. Development notes are in
+[`dev/`](dev/README.md).
 
 ## What you need
 
@@ -44,7 +43,7 @@ The development notes - what was measured, tried and not taken - are in `dev/<po
 git clone https://github.com/sokrypton/colabfold-cuda
 cd colabfold-cuda
 bash build.sh                 # ./cf-af3, ./cf-af2 and ./cf-ef2, for the GPU in this machine (a few minutes)
-bash build.sh bioemu2 rfd4p   # any others, by name: ./cf-bioemu2, ./cf-rfd4p
+bash build.sh bioemu2 rfd4p msap   # any others, by name: ./cf-bioemu2, ./cf-rfd4p, ./cf-msap
 ```
 
 `build.sh` compiles for the card `nvidia-smi` reports and rebuilds only what changed. It builds the featurisers
@@ -69,6 +68,25 @@ first, and those need no GPU at all (`bash build.sh featurise`).
 - Many AF3 folds: `./cf-af3 --batch=<file>` folds every line (`<out.pdb> <input flags>`) in one process, and
   `./cf-af3 --serve=<dir>` keeps a model loaded so each `./cf-af3 --server=<dir> --job=...` is a warm fold (about
   0.5 s for a small protein).
+
+## Speed
+
+On an A100-SXM4-40GB, warm, against each model's own released code at matched settings; the ranges cover the lengths
+in each README's table (68 to about 1,000 residues):
+
+| Command | Reference | Speed-up |
+|---|---|---:|
+| `cf-af2` | ColabFold 1.6.3, plain JAX | 7.8-12x |
+| `cf-af2` | ColabFold 1.6.3 with its fast kernels (colabfold-kernels 0.10) | 1.2-2.1x |
+| `cf-af3 --model=af3` | AlphaFold 3 (JAX) | 4.1-4.5x |
+| `cf-af3`, the other eight models | each model's PyTorch code (Boltz-2, Protenix-2, Chai-1, ...) | 3.1-91x |
+| `cf-ef2` | biohub's `esm` package (PyTorch) | 1.9-11x |
+| `cf-bioemu2` | BioEmu2 (PyTorch) | 4.3-8.9x |
+| `cf-rfd4p` | RFD4-Proteina (PyTorch, compiled) | 5.6x |
+| `cf-msap` | MSA Pairformer (PyTorch, bf16 with cuEquivariance) | 2.4-2.7x |
+
+The per-length tables, settings and reference versions are in each README's Speed section. This repository's
+binaries were last timed on 2026-11-30; the references in November 2026.
 
 ## Weights and their terms
 

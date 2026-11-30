@@ -10,9 +10,9 @@ tests on Colab.**
 |---|---|---|
 | FP8 pair transition | `main`, `53e1958` | validated on GB10: gate, timing, designability |
 | FP8 triangle projections | tag `archive/rfd4p-fp8-tri`, `df06747` (on top of `53e1958`) | **builds; not validated at all** |
-| `bench/designability.py` | `rfd4p/bench/` | design → refold with cf-ef2 → scRMSD, switch on against off |
-| `bench/ab.sh` | `rfd4p/bench/` | sampling time, switch on against off, interleaved |
-| `bench/fp8check.cu` | `rfd4p/bench/` | standalone check of the cuBLASLt FP8 epilogue semantics the code relies on |
+| `designability.py` | `dev/tools/rfd4p/` | design → refold with cf-ef2 → scRMSD, switch on against off |
+| `ab.sh` | `dev/tools/rfd4p/` | sampling time, switch on against off, interleaved |
+| `fp8check.cu` | `dev/tools/rfd4p/` | standalone check of the cuBLASLt FP8 epilogue semantics the code relies on |
 
 The code is in `rfd4p/src/fp8.cuh`, with call sites in `trunk.cuh` (`pairReprUpdate`, `triangleT`) and `rfd4p.cu`
 (`PAIRS_ALL_LIVE`, which is set from the token mask once per design).
@@ -80,7 +80,7 @@ Write each result into the report section at the bottom.
 
 1. **The library does what the code assumes.**
    ```
-   nvcc -arch=sm_89 -o /tmp/fp8check rfd4p/bench/fp8check.cu -lcublasLt && /tmp/fp8check
+   nvcc -arch=sm_89 -o /tmp/fp8check dev/tools/rfd4p/fp8check.cu -lcublasLt && /tmp/fp8check
    ```
    (Use `-arch=sm_90` or `sm_120` on the other cards.)
    - `store4 bytes decode` must print `1 2 3 4`.
@@ -98,7 +98,7 @@ Write each result into the report section at the bottom.
    2026-11-16: cuBLASLt's amax of the up projection, printed a call), run a 512-token design and record the largest
    max|h| in the output. It must stay far below 28, which is 448 / 16. If it gets anywhere near, `H_SCALE` in `fp8.cuh` is wrong for
    this card's numerics.
-4. **Speed.** Run `bash rfd4p/bench/ab.sh` with the default switch and lengths 128, 256 and 512. Report the on and
+4. **Speed.** Run `bash dev/tools/rfd4p/ab.sh` with the default switch and lengths 128, 256 and 512. Report the on and
    off times per length.
    - If the card is busy, `nvidia-smi` first: no other processes.
    - FP8 was a win at every length on the GB10. Report a loss on this card even if it is small, because the
@@ -106,7 +106,7 @@ Write each result into the report section at the bottom.
 5. **Designability of the transition.**
    ```
    cpp/featurise/fetch-weights ef2-fast          # ESMFold2-Fast and ESM-C 6B, af3-any-model's blobs (~6.2 GB)
-   python3 rfd4p/bench/designability.py /tmp/dsg 256:24,128:16
+   python3 dev/tools/rfd4p/designability.py /tmp/dsg 256:24,128:16
    ```
    - The Spark used ESMFold2-Fast on ESM-C 6B, which `fetch-weights ef2-fast` now downloads as published.
    - The 600M refolder is fine here (`--ef2-trunk=<fold dir> --ef2-tower=<esmc dir>` from `fetch-weights ef2-fast-600m`). The comparison is on against off **with the same refolder**, not against the
@@ -121,9 +121,9 @@ Write each result into the report section at the bottom.
        sure at least one gate case of each size passes.
      - The masked-pair path (`PAIRS_ALL_LIVE` false: binders, motifs, multi-chain) is the riskiest. Note which gate
        cases take it.
-   - **(b)** Time the triangle with the transition on in both arms: that branch's `rfd4p/bench/ab.sh` takes the
-       variable's name (`bash rfd4p/bench/ab.sh LOCALFOLD_RFD4_TRI_FP8`); on `main` the script takes the off arm's flag.
-   - **(c)** Likewise that branch's `ARMVAR=LOCALFOLD_RFD4_TRI_FP8 python3 rfd4p/bench/designability.py /tmp/dsgt
+   - **(b)** Time the triangle with the transition on in both arms: that branch's `dev/tools/rfd4p/ab.sh` takes the
+       variable's name (`bash dev/tools/rfd4p/ab.sh LOCALFOLD_RFD4_TRI_FP8`); on `main` the script takes the off arm's flag.
+   - **(c)** Likewise that branch's `ARMVAR=LOCALFOLD_RFD4_TRI_FP8 python3 dev/tools/rfd4p/designability.py /tmp/dsgt
        256:24,128:16` (on `main`, `--arm-flag=<flag>` names a flag), with the same pass rule as B5. Run two seeds if the first
        is not clear-cut.
    - **(d)** Report one of two outcomes:

@@ -993,3 +993,30 @@ buffers, which `gridInSets` refuses). The T4 build (all three ports at sm_75) co
   card (an RTX PRO 6000's 16-warp forms, an L4's, a B200's) with nothing measured. ESMFold2's threshold is 60 there and
   80 elsewhere. The A100 unchanged (68 / 128 residues 49.5 / 87.2 ms, ESMFold2's trunk at 68 / 80 tokens 23.0 / 24.8,
   AF3 6MRR's 68.0); every gate green.
+
+
+## Moved from the README (2026-11-30)
+
+From the introduction:
+
+It is held stage by stage to a JAX AlphaFold 2 reference on exactly the same input, and its features are byte for byte
+the ones the LocalFold website builds.
+
+The section "On Colab and the website":
+
+## On Colab and the website
+
+LocalFold's Colab backend folds with this binary: its worker (`python/localfold/worker.py` in the LocalFold
+repository) keeps the model resident (`cf-af2 - --serve=<dir>`) and streams every pass to the page.
+
+The section "Gate" (the README keeps it without the reference-dump clause):
+
+`python3 af2/gate.py` folds six cases (6MRR from its sequence; 5CAJ from its sequence, with its alignment and with its
+crystal as a template; 1BRS A:D from its sequences and with its crystal), scores them against the deposited structures and holds them to `gate-baseline.json`; it also
+checks every local reference dump it finds against its bounds. `python3 af2/gate.py --write` re-records the baseline
+after a deliberate change. The baseline is the machine's own.
+
+The closing pointer:
+
+Development notes - what was measured, tried, taken and not taken, the kernels, memory, exactness tables and the
+traps: [dev/af2.md](../dev/af2.md).

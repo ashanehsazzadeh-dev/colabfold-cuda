@@ -630,3 +630,33 @@ Their 128-row forms lose (output 96 / 112 tokens 34.9 / 39.7 against 34.3 / 36.6
 64 tokens 19.9 / 20.2 / 20.5 / 21.5 against 13.4 / 15.9 / 19.1 / 22.7). The trunk now, warm, against the start of the
 day: 68 / 76 / 80 tokens 27.8 -> 23.1, 30.8 -> 24.3, 33.1 -> 24.9 ms; 96 / 112 36.3 -> 34.3, 38.7 -> 36.8; 128 unchanged
 (57). A step is left at 84 tokens (24.9 -> 33.5 ms), where the 64-row blocks stop fitting one an SM.
+
+## Moved from the README (2026-11-30)
+
+From the introduction (the README keeps a one-sentence summary of what the references are):
+
+It runs ESM-C and ESMFold2's language-model shim, the inputs embedder (a sliding-window atom transformer), the
+24-block pair trunk over four passes, the diffusion module with its EDM sampler, and a confidence head. It is held
+stage by stage to the references on exactly the same input: the trunk and sampler to biohub's own forward (the `esm`
+package), the confidence head to Synthyra's `ConfidenceHead` (biohub ships the checkpoint without a head; Synthyra
+trained one on the same frozen trunk). Its features are byte for byte the ones the LocalFold website builds.
+
+The section "On Colab and the website":
+
+## On Colab and the website
+
+LocalFold's Colab backend folds with this binary: its worker (`python/localfold/worker.py` in the LocalFold
+repository) keeps the model resident (`cf-ef2 - --serve=<dir>`) and streams the trunk's contacts and every sampler
+frame to the page.
+
+The section "Gate" (the README keeps it without the reference-dump clause):
+
+`python3 ef2/gate.py` folds eight cases on the published weights - proteins, a complex, a ligand with a modified
+residue, a DNA duplex, an RNA hairpin and AlphaFold 3's KRAS/sotorasib job - scores them against the deposited
+structures and CCD bond ideals, and holds them to `gate-baseline.json`; it also checks every local reference dump it
+finds against its bounds. `python3 ef2/gate.py --write` re-records the baseline after a deliberate change.
+
+The closing pointer:
+
+Development notes - what was measured, tried, taken and not taken, the kernels, start-up, memory, exactness tables,
+the released models' internals and the traps: [dev/ef2.md](../dev/ef2.md).

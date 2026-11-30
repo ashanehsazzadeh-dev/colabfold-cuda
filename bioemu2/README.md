@@ -1,93 +1,95 @@
 # BioEmu2 in CUDA
 
-A native CUDA/cuBLAS BioEmu2 (microsoft/bioemu2, checkpoint `bioemu2-preview`, MIT), held stage by stage to
-af3-any-model's port (`network/bioemu2.py` on its colab branch, itself held to the vendor at 0.000 A) on the same
-input. It reads af3-any-model's own blob (`diffuser/~/bioemu2`: the vendor's PyTorch names and `(out, in)`
-layouts), and its input comes from the native featuriser (`cpp/featurise`, `bioemu2-featurise`; LocalFold's page featuriser,
-`shared/bioemu2/featurise.js`, byte for byte). Steering runs here too: `--sampler=edm_gd|edm_fk|edm_fkc`.
+`cf-bioemu2` runs BioEmu2 (microsoft/bioemu2, checkpoint `bioemu2-preview`, MIT) natively on an NVIDIA GPU. Given a
+sequence or an AlphaFold 3 job, it samples an ensemble of structures: either several likely structures, or samples of
+the equilibrium ensemble, or short trajectories from a starting structure. It also writes the contact map from its
+distogram. Its numbers are held stage by stage to af3-any-model's port of BioEmu2 on the same input.
 
-It runs:
-- the input embedder: per-atom features and the windowed atom pair, three sliding-window conditioned layers
-  (32 queries, 128 centred keys), the mean over each token's atoms -> `s_inputs` (455);
-- `z_init` (method conditioning, relative position, token bonds, contact conditioning) and four trunk passes, each
-  4 MSA layers (pair-weighted averaging, outer product mean over valid rows, the two Boltz triangle
-  multiplications, transitions) then 48 PairMixer blocks (triangle out, triangle in, transition);
-- the distogram (Boltz's 64 bins over 2-22 A), whose P(d < 8 A) is the contact map;
-- the dual-stream denoiser: 16 layers of a windowed atom transformer and a full 768-wide token transformer, both
-  adaLN-Zero on the single conditioning, coupled through every token's centre atom; EDM preconditioning, sigma_data 16;
-- Boltz's realigning EDM sampler (gamma 0.8 above sigma 1, noise 1.0, step 1.5 structure / 1.0 equilibrium,
-  rho 7, sigma 4e-4..160, 200 steps, a 0 appended), every sample centred on its real atoms.
+The model has a trunk (four passes of 4 MSA layers and 48 PairMixer blocks) and a dual-stream denoiser (16 layers of
+a windowed atom transformer and a 768-wide token transformer), sampled with Boltz's realigning EDM sampler, 200 steps
+by default. There is **no confidence head** in this checkpoint: the PDB's B-factors are zero and the confidence files
+carry `null` pLDDT, PAE and pTM (and say why) beside the contact probabilities.
 
-There is **no confidence head** in this checkpoint: the PDB's B-factors are zero and the confidence files carry
-`null` pLDDT, PAE and pTM (and say why) beside the contact probabilities.
-
-The development notes - how it is made fast, the int8 blob's check, what is not done - are in
-[`dev/bioemu2.md`](../dev/bioemu2.md).
-
-## Use
+## Quick start
 
 ```
-bash build.sh bioemu2                     # the binary for this GPU
-./cf-bioemu2 --out=out.pdb --job=fixtures/bioemu2/6mrr.json
-./cf-bioemu2 --out=out.pdb --sequence=GWSTELEKHREEL... --samples=8 --steps=200 --seed=3
+bash build.sh bioemu2                     # builds ./cf-bioemu2 for this GPU
+./cf-bioemu2 --job=fixtures/bioemu2/6mrr.json --out=out.pdb
+./cf-bioemu2 --sequence=GWSTELEKHREELKKEFLKKEGITNVEIRIDNGRLEVRVEGGTEERLKRFLEELRQKLEKKGYTVDDIKIE \
+             --samples=8 --seed=3 --out=out.pdb
+./cf-bioemu2 --job=fixtures/bioemu2/6mrr.json --mode=equilibrium --samples=10 --out=ens.pdb
+./cf-bioemu2 --job=fixtures/bioemu2/6mrr.json --propagate-from=ens.pdb --lag-ns=1 --propagation-steps=5 \
+             --samples=2 --out=traj.pdb
 ```
 
-It featurises in the same process and folds (on the fast path unless `--exact`); the int8 weights (490 MB) are
-fetched once into `~/.cache/localfold/af3am-bioemu2` (`cpp/featurise/fetch-weights bioemu2`, pinned in fetch.h), or
-under `--weights-dir=<dir>`. `./cf-bioemu2 --help` lists every flag.
+The input is featurised in the same process while the GPU starts. The int8 weights (490 MB) are downloaded the first
+time into `~/.cache/localfold/af3am-bioemu2`, or under `--weights-dir=<dir>`. `./cf-bioemu2 --help` lists every flag.
 
-| input flag (the native featuriser's) | |
+## Input
+
+| flag | |
 |---|---|
-| `--job=<json>` / `--sequence=A:B` | an AlphaFold 3 job (protein, RNA, DNA, CCD and SMILES ligands, modified residues, declared bonds, inline MSAs) |
+| `--job=<json>` / `--sequence=A:B` | an AlphaFold 3 job (protein, RNA, DNA, CCD and SMILES ligands, modified residues, declared bonds, inline MSAs), or protein chains joined by `:` |
 | `--a3m=<a.a3m>[,<b.a3m>]`, `--paired-a3m=<...>` | an alignment, merged over the protein chains or one a chain, and the paired rows of a complex |
 | `--ccd=<components.cif>`, `--ccd-dir=<dir>` | read CCD components from a local dictionary; where components fetched from the RCSB are cached |
-| `--mode=equilibrium` | sample the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
-| `--contacts=<json>` | contact conditioning, BioEmu2's `Contact` form (`[{"token1": {"asym_id", "res_id"[, "atom_name"]}, "token2": ..., "max_distance"}]`; a named atom must be a token's centre) |
-| `--propagate-from=<pdb\|cif> --lag-ns=1 --propagation-steps=N` | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |
 
-| binary flag | default | |
+There are no templates and no alignment search: bring an alignment with `--a3m` or inside the job.
+
+## Options
+
+| flag | default | |
 |---|---|---|
-| `--samples=N` | 5 | samples (all through each denoiser call together) |
+| `--out=<path>` | `fold.pdb` | sample 0 goes here, sample k > 0 to `<stem>_sample-<k>.pdb` |
+| `--samples=N` | 5 | samples (all through each denoiser call together); with a propagation, the number of trajectories |
 | `--steps=N` | 200 | sampler steps (at least 2) |
-| `--seed=N` | 0 | this port's own draws (a seeded mt19937 per sample): a different sample from the reference's |
-| `--step-scale=S` | the mode's | |
+| `--seed=N` | 0 | the sampler's noise. This port draws its own noise, so a seed gives a different sample from the reference's |
 | `--passes=N` | 4 | trunk passes |
-| `--exact` | off | float32 throughout - the oracle's arm; the default is the fast path (f16/bf16 tensor cores; `--fast` is still accepted) |
-| `--no-fp8` | off | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
-| `--mem` | off | device memory in use at each phase, and the largest scratch buffers |
-| `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers; the steered three read the input's steering tables, which the featuriser writes when one is chosen (not with a propagation) |
-| `--potentials=<yaml>` | the vendor's | steering potentials, as the vendor's flag |
+| `--mode=structure\|equilibrium` | structure | `equilibrium` samples the equilibrium ensemble (method token 4, step scale 1.0) instead of a structure (7, 1.5) |
+| `--contacts=<json>` | none | contact conditioning, BioEmu2's `Contact` form (`[{"token1": {"asym_id", "res_id"[, "atom_name"]}, "token2": ..., "max_distance"}]`; a named atom must be a token's centre). Example: `fixtures/bioemu2/contacts.json` |
+| `--propagate-from=<pdb\|cif> --lag-ns=1 --propagation-steps=N` | none | propagation: each sample a trajectory of N lag-time steps from that structure (equilibrium sampling, the frame as `coords_cond`, the endpoint superposed on the previous frame); sample `i * N + k` is trajectory i, step k + 1 |
+| `--sampler=edm\|edm_gd\|edm_fk\|edm_fkc` | edm | the vendor's samplers. `edm_gd` steers each denoised estimate with physicality potentials (bond lengths and angles, clashes, chirality, planarity); `edm_fk` adds Feynman-Kac resampling across the samples; `edm_fkc` is the Feynman-Kac corrector (slower). Not with a propagation |
+| `--potentials=<yaml>` | the vendor's | steering potentials, in the vendor's `--potentials` format. Examples in `fixtures/bioemu2/potentials/` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 
-The binary also folds an already featurised directory, `./cf-bioemu2 <input dir> --weights=<dir>`, where `--weights=`
-names a directory holding a `bioemu2*.bin.zst` (the float32 blob for the oracle) and:
+Advanced options:
 
-| | |
+| flag | |
 |---|---|
-| `--serve=<dir>` | stay resident (common.cuh's serveJobs), each `<id>.job` an input dir and flags |
-| `--oracle=<dir>` | `oracle_input.py`'s conversion of a reference dump: every stage's relRMS |
+| `--exact` | float32 throughout, slower. The default is the fast path (f16/bf16 on the tensor cores, float32 accumulation) |
+| `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
+| `--step-scale=S` | the sampler's step scale (default: the mode's) |
+| `--mem` | device memory in use at each phase, and the largest scratch buffers |
+| `<input dir> --weights=<dir>` | fold an already featurised directory, with the weights in `<dir>` |
+| `--serve=<dir>` | stay resident and fold each `<id>.job` that appears in `<dir>` |
 
-Outputs for `--out=fold.pdb`: `fold.pdb` (sample 0), `fold_sample-<k>.pdb`, `fold_confidences.json` (contact
-probabilities, token chain/residue ids, null confidences), `fold_summary_confidences.json`.
+## Output
 
-## Held to the reference
+For `--out=fold.pdb`:
 
-`python3 bioemu2/gate.py` (and `--only=oracles` / `--only=folds`, `--write` to re-record). The oracle arm runs
-every fixture in `fixtures/bioemu2` that has a dump in `oracle-dumps/`, the denoiser fed a REAL sample
-re-noised at sigma 160 / 16 / 1 / 0.05 plus a propagation call at a 1 ns lag, from our trunk and from the
-reference's own. Worst stage relRMS on the float32 blob:
+| file | |
+|---|---|
+| `fold.pdb` | sample 0 |
+| `fold_sample-<k>.pdb` | sample k |
+| `fold_confidences.json` | the contact probabilities (P(d < 8 A) from the distogram), token chain and residue ids, null confidences |
+| `fold_summary_confidences.json` | the summary's fields, null: BioEmu2 has no confidence head |
 
-| target | float32 | `--fast` |
-|---|---:|---:|
-| 6MRR (71 tokens, single sequence) | 2.1e-6 | 2.2e-3 |
-| 6MRR + SEP@3 + GOL | 1.6e-6 | 2.9e-3 |
-| RNA + DNA | 3.6e-6 | 3.1e-3 |
-| 6MRR + a SMILES glycerol | 2.5e-6 | 2.0e-3 |
-| 6MRR equilibrium, two contacts | 2.1e-6 | 3.2e-3 |
-| heteromer (156 tokens, 41 paired MSA rows; one pass) | 1.6e-6 | 1.7e-3 |
+## Weights and licence
 
-The int8 blob decodes to af3-any-model's own dequantised values, so the int8 fold's residual - trunk 5e-3 to 7e-3,
+The weights are Microsoft's `bioemu2-preview` checkpoint (microsoft/bioemu2, MIT), read from af3-any-model's int8 blob
+and downloaded on first use. The bond-geometry tables the steered samplers use are fetched from BioEmu2's repository
+the first time one is chosen.
+
+## Accuracy
+
+Against af3-any-model's port on six targets (proteins, a modified residue, ligands, RNA and DNA, contacts, a
+heteromer), the worst stage relative RMS is 1.6e-6 to 3.6e-6 in float32 and 1.7e-3 to 3.2e-3 on the fast path. The
+int8 blob decodes to af3-any-model's own dequantised values, so the int8 fold's residual - trunk 5e-3 to 7e-3,
 distogram 2.7e-2, denoiser 2.4e-2 at sigma 160 - is the quantisation, not this port.
+
+Fold accuracy, 6MRR from its sequence alone (its crystal, CA RMSD, 5 samples): this port 2.78-3.04 A (mean 2.875,
+int8; 2.80-3.04 / 2.88 on the float32 blob), af3-any-model's own `run_alphafold.py --model bioemu2` 2.88-3.20 A
+(mean 3.06). Bond geometry against the CCD's ideals on the same targets, this port against the reference's samples: ligand + SEP 0.084
+against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 0.052 on both.
 
 ## Timings
 
@@ -96,10 +98,28 @@ sides. Seconds, `cf-bioemu2` / the reference:
 
 | | 68 residues | 256 | 384 | 512 | 5CAJ (261) with its alignment |
 |---|---:|---:|---:|---:|---:|
-| 5 samples | 1.30 / 11.71 · 9.0x | 3.93 / 17.89 · 4.6x | 5.89 / 27.12 · 4.6x | 8.11 / 37.80 · 4.7x | 4.68 / 20.26 · 4.3x |
+| 5 samples | 1.32 / 11.71 · 8.9x | 3.93 / 17.89 · 4.6x | 5.89 / 27.12 · 4.6x | 8.13 / 37.80 · 4.6x | 4.71 / 20.26 · 4.3x |
 
-Fold accuracy, 6MRR from its sequence alone (its crystal, CA RMSD, 5 samples): this port 2.78-3.04 A (mean 2.875,
-int8; 2.80-3.04 / 2.88 on the float32 blob), af3-any-model's own `run_alphafold.py --model bioemu2` 2.88-3.20 A
-(mean 3.06). Bond geometry against the CCD's ideals on the same targets as colab's own samples: ligand + SEP 0.084
-against 0.077 A, RNA + DNA 0.037 against 0.036, mainchain 0.034 and side chains 0.052 on both.
+`cf-bioemu2` measured on 2026-11-30, the reference in November 2026.
 
+## Limits and errors
+
+- No confidence head: no pLDDT, PAE or pTM.
+- At least 2 sampler steps.
+- A propagation runs only with the plain `edm` sampler.
+- `--fast` and `--exact` together are refused.
+- A refusal is one line, `Error: ...`, and a nonzero exit.
+
+## Checking it
+
+```
+python3 bioemu2/gate.py                   # every arm against the baseline
+python3 bioemu2/gate.py --only=folds      # one arm: oracles, folds or served
+```
+
+The folds arm folds real targets and holds them to `bioemu2/gate-baseline.json`: 6MRR's CA RMSD to its crystal, the
+bond geometry of a ligand, a phosphoserine and two nucleic chains, the equilibrium mode and a propagation. The served
+arm folds the same cases again on one resident server. The oracles arm needs reference dumps, which are not shipped;
+without them it is skipped. A baseline is one machine's: a fold does not reproduce to the digit on another GPU.
+
+Development notes: [dev/bioemu2.md](../dev/bioemu2.md).

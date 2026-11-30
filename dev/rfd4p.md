@@ -1649,3 +1649,74 @@ forced the long form at any size - as `af3`'s big-input paths were forced - and 
 every oracle case both ways for exactly that reason, until 6809482 removed the flag (under --fast the long form is
 the only form now, `longForm` in rfd4p/src/trunk.cuh). An untested branch that fires only on inputs
 nobody gates is how a port grows a second, wrong implementation.
+
+## Moved from the README (2026-11-30)
+
+From the opening section (the pointer to these notes):
+
+The development notes - how each stage is held to its reference, the speed work, what was measured and not taken -
+are in [`dev/rfd4p.md`](../dev/rfd4p.md).
+
+From "Quick start" - the example-jobs paragraph and task table, kept here for the preset names the rewritten
+README dropped:
+
+Example jobs, each a working file, are in `cpp/rfd4p/featurise/` (`gate-*.json`, and `gate-examples.yaml` in
+upstream's YAML shape). The structures the presets design against are in `fixtures/examples/`, and raw PDB entries
+in `fixtures/rcsb/`. An input path in a job is relative to the job file.
+
+| task | example job | what it does |
+|---|---|---|
+| unconditional | `gate-fold.json`, `gate-pair.json` (two chains), `gate-oracle-uncond.json` | contig segments only, no input |
+| fold-conditioned | `gate-metrics.json`, `gate-conditions-interactions.json` | secondary structure (`C_SEC`) and CATH (`C_CATH`) conditions |
+| motif scaffolding, indexed | `gate-oracle-motif.json` (`motif_idx_1prw`) | a motif kept at fixed positions in a new scaffold |
+| motif scaffolding, unindexed | `gate-unindexed.json` (`motif_unidx_1prw`) | the motif placed wherever the model puts it |
+| internal coordinate groups | `gate-oracle-groups.json`, `gate-crdgroups.json` | motifs that keep their shape but not their frame (`C_CRDGRP`) |
+| protein-protein interface | `gate-oracle-ppi.json` (`ppi_pdl1`), `gate-oracle-binder.json`, `gate-examples.yaml` (`--example=binder`) | a binder against a target chain, with hotspots (`C_HOT`) |
+| DNA binding | `gate-oracle-dna.json` (`dna_7m5w`), `gate-raw-bcif.json` | a protein against a DNA duplex |
+| small-molecule binding | `gate-oracle-sm.json` (`sm_sam`), `gate-oracle-disco.json` | a binder around a ligand, chirality kept |
+| a raw PDB entry as input | `gate-raw-6mrr.json`, `gate-raw-1brs.json`, `gate-structure-contig.json` | a contig and conditions over a deposited structure |
+| mixed polymers | `gate-mixed.json` | protein, DNA and RNA segments generated together |
+| partial diffusion | `gate-partial-1brs.json`, `gate-partial.json`, `gate-partial-t.json`, `gate-partial-couple.json` | a known structure noised part-way and denoised: a diversified scaffold |
+| inverse folding | `gate-inverse.json` | the backbone held, the sequence and side chains redesigned |
+| sampler settings | `gate-sampling.json` | upstream's `sampling` block (below) |
+
+From "The job file" - the opening sentences as they were written:
+
+A job is RFD4-Proteina's condition spec, as JSON or YAML. YAML may hold several named examples with `global_args`
+folded into each; `--example=<name>` picks one (a file with several and no `--example=` is refused).
+
+From "Flags" - the featurised-directory, oracle-arm and standalone-featuriser paragraph:
+
+`./cf-rfd4p <input dir> (--int8=<bundle> | --weights=<dir>) ...` folds an already featurised directory, and
+`--oracle=`, `--gen-oracle=`, `--enc-oracle=`, `--generate=`, `--encoder=` and `--dump-sample=` compare the port with
+its references stage by stage; they are described in [`dev/rfd4p.md`](../dev/rfd4p.md). The featuriser alone is
+`cpp/rfd4p/featurise/rfd4p-featurise <out dir> --spec=<job> --generate --int8=<bundle>` (`--ccd=<file>` reads a
+local CCD there).
+
+From "The gate" - the last sentence:
+
+The byte-for-byte gate against RFD4-Proteina's JavaScript reference is LocalFold's.
+
+From the opening section - the task list, now folded into one sentence pointing at the example table:
+
+It runs every task RFD4-Proteina's shipped presets cover: unconditional design, fold-conditioned design (CATH and
+secondary structure), motif scaffolding (indexed and unindexed), protein-protein interface (binder) design, DNA
+binding, small-molecule binding, partial diffusion and inverse folding.
+
+From "Outputs" - the metrics and refolding bullets in full, with the key names the rewritten README left out:
+
+- `--metrics=<file.json>`: upstream's inline design metrics for each design, keyed as upstream keys them
+  (`clash_metrics.frac_atoms_clashing_1p5A`, `sse_accuracy.overall_accuracy`, ...) - amino-acid composition, bond
+  lengths, clashes, hotspot obedience, sequence and sequence-probability adherence, P-SEA secondary structure and its
+  accuracy against `C_SEC`, the unindexed insertion mapping, sequence identity to the input, the motif RMSDs
+  (`design_motif_allatom_rmsd`, its unindexed twin, `ca_rmsd_to_input`) - and the pre-oracle verdict, filter by
+  filter. Which are computed follows the job's `metrics_tags`: an untagged job gets the composition and the
+  unknown-residue filter alone.
+- `--refold`: each design that passes the filters is refolded from its sequence with `./cf-af3` (or `./cf-af2` with
+  `--refold=af2`, protein-only designs), which must be built beside `cf-rfd4p`, as upstream's evaluation refolds with
+  AlphaFold 3 or 2. It writes `<design>.refold.json` - the oracle's confidences (`oracle.overall_plddt`,
+  `oracle_ppi.min_ipae_coi`, ...), the design-against-refold RMSDs (`refolded_backbone_rmsd`, ...) and the pass
+  criteria (`ppi.pass`, `motif_scaffold.pass`, `disco`, ...) under the job's refolding tags
+  (`unconditional_refolding`, `ppi_refolding`, `dna_refolding`, `sm_binder_refolding`, `motif_scaffold_refolding`,
+  `disco_refolding`, `apo_refolding`) - and, under `<design>_refold/`, the refold's job, files and structure.
+

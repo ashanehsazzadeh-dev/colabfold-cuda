@@ -3,7 +3,7 @@ process, --designs=N, the same seeds), every design's own sequence is refolded b
 ESM-C 6B, 200 scheduled steps), and the design is scored against its refold - CA RMSD after superposition (scRMSD),
 designable at < 2 A - with the refold's pLDDT.
 
-    python3 rfd4p/bench/designability.py <out dir> <L:N,L:N,...> [seed] [--arm-flag=<flag>] [--int8=<dir>]
+    python3 dev/tools/rfd4p/designability.py <out dir> <L:N,L:N,...> [seed] [--arm-flag=<flag>] [--int8=<dir>]
                                          [--ef2-trunk=<dir>] [--ef2-tower=<dir>]
 
 The arms: --arm-flag= names the flag the "off" arm adds (default --no-fp8, every FP8 form off: the pair transition and
@@ -15,7 +15,7 @@ Written on the DGX Spark (2026-11-13); see dev/rfd4p-fp8-handoff.md.
 import argparse, glob, os, re, subprocess, sys, time
 import numpy as np
 
-REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 CACHE = os.path.expanduser("~/.cache/localfold")
 parser = argparse.ArgumentParser(description="cf-rfd4p's designability, one switch on against off",
                                  allow_abbrev=False)

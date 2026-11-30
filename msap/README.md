@@ -1,10 +1,12 @@
 # MSA Pairformer in CUDA
 
-A native CUDA/cuBLAS port of MSA Pairformer (Akiyama et al.; [yoakiyama/MSA_Pairformer](https://github.com/yoakiyama/MSA_Pairformer),
-weights [yakiyama/MSA-Pairformer](https://huggingface.co/yakiyama/MSA-Pairformer)). It takes an alignment and returns:
+`cf-msap` runs MSA Pairformer (Akiyama et al.; [yoakiyama/MSA_Pairformer](https://github.com/yoakiyama/MSA_Pairformer),
+weights [yakiyama/MSA-Pairformer](https://huggingface.co/yakiyama/MSA-Pairformer)) natively on an NVIDIA GPU. It
+takes a multiple sequence alignment of a protein and predicts which residues are in contact. It returns:
 - residue contacts: Cβ, after layer 15, and ConFind, after layer 18;
 - the query's 26-token language-model logits;
-- optionally, the embeddings.
+- optionally, the embeddings;
+- optionally, per-position conservation and contacts from the categorical Jacobian (both below).
 
 The model is 22 layers, 111.4 M parameters:
 - a 464-wide MSA track and a 256-wide pair track;
@@ -12,37 +14,70 @@ The model is 22 layers, 111.4 M parameters:
 - the pair is updated by a query-biased outer product (sequences weighted by a differential attention against the query row), then the two triangle multiplications and a transition;
 - there is no triangle attention.
 
-Every module but the outer product, the input embeddings and the heads is one ESMFold2's MSA encoder already has. This port runs ef2's kernels unchanged. `dev/tools/export_msap.py` writes the checkpoint in ESMFold2's names and layouts:
-- linears input-major;
-- each SwiGLU's halves swapped (MSA Pairformer gates the second half);
-- the triangle projections interleaved;
-- the incoming triangle's a and b swapped, because its contraction is Σₖ a[k,i] b[k,j] where ESMFold2's is Σₖ a[k,j] b[k,i].
-
-The development notes - the cheaper Jacobians measured and not taken, and what the fast path does - are in
-[`dev/msap.md`](../dev/msap.md).
-
-## Use
+## Quick start
 
 ```
-bash build.sh msap                                  # ./cf-msap
-./cf-msap --a3m=x.a3m --out=x/                      # x/cb_contacts.npy, confind_contacts.npy [L][L],
-                                                    #   logits.npy [L][26], subsample.a3m
+bash build.sh msap                              # builds ./cf-msap
+python3 dev/tools/export_msap.py weights        # once: export the weights to ./weights (needs torch; see "Weights")
+./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/
+./cf-msap --a3m=fixtures/5caj-a.a3m --out=5caj/ --conservation --jacobian=CERN
 ```
 
-The weights are not fetched: export them from the authors' release with `dev/tools/export_msap.py` (it needs
-torch; the checkpoint is fetched by `MSAPairformer.from_pretrained`), and name the directory with `--weights=<dir>`
-(by default `weights/` beside the binary). `./cf-msap` with no arguments prints every option.
+The first run writes `5caj/cb_contacts.npy`, `5caj/confind_contacts.npy`, `5caj/logits.npy` and `5caj/subsample.a3m`.
+`./cf-msap` with no arguments prints every option.
 
-Options:
-- `--chain-breaks=i,j` gives the residue each chain after the first starts at. A ColabFold `#len1,len2` header gives them too. The token index is shifted by 100 from each break on, as the reference does.
-- `--embeddings` adds `query.npy` [L][464] (the final MSA's query row) and `pair.npy` [L][L][256].
-- `--contacts-only` stops after layer 18: the same contacts, about 15% faster (no logits, no embeddings).
-- `--depth=N` sets the subsample's depth (default 512, the reference's).
-- `--cov=70 --qid=15` set the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P.
-- `--no-query-bias` uses uniform sequence weights in the outer product (the reference's `turn_off_query_biasing`).
-- `seq_weights.npy` [layers][S] holds the outer product's sequence weights, rows in `subsample.a3m`'s order.
-- `--exact` runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - called `--fast` below, and `--fast` is accepted as every port accepts it.
-- `--no-fp8` keeps the fast path off FP8 on a card with FP8 tensor instructions (compute capability 8.9 on); `--mem` prints the device memory in use at each phase and `--stages` each stage's time.
+## Input
+
+An alignment in A3M format (`--a3m=<file>`), the query first. For a complex, the chains are concatenated in the query
+and the chain breaks given with `--chain-breaks=i,j` or a ColabFold `#len1,len2` header. From the alignment the port
+draws a subsample of 512 rows (see "The subsample" below).
+
+## Options
+
+| flag | default | |
+|---|---|---|
+| `--a3m=<file>` | required | the alignment |
+| `--out=<dir>` | required | the output directory |
+| `--weights=<dir>` | `weights/` beside the binary | the exported weights |
+| `--depth=N` | 512 | the subsample's depth (the reference's default) |
+| `--cov=N --qid=N` | 70, 15 | the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P |
+| `--chain-breaks=i,j` | none | the residue each chain after the first starts at. A ColabFold `#len1,len2` header gives them too. The token index is shifted by 100 from each break on, as the reference does |
+| `--embeddings` | off | also write `query.npy` and `pair.npy` |
+| `--contacts-only` | off | stop after layer 18: the same contacts, about 15% faster (no logits, no embeddings) |
+| `--no-query-bias` | off | uniform sequence weights in the outer product (the reference's `turn_off_query_biasing`) |
+| `--conservation` | off | per-position conservation (below) |
+| `--jacobian[=AAs]` | off | the categorical Jacobian, over all 20 amino acids or those named (below) |
+| `--jacobian-full` | off | with `--jacobian`, also write the whole Jacobian |
+| `--batch=N` | what fits, up to 16 | variants a pass for `--conservation` and `--jacobian` |
+
+Advanced options:
+
+| flag | |
+|---|---|
+| `--exact` | every activation float32, ~4x slower. The default is the fast path: f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 (`--fast` is accepted and is the default) |
+| `--no-fp8` | on a card with FP8 tensor instructions (compute capability 8.9 on), the fast path without them |
+| `--mem` | device memory in use at each phase, and the largest scratch buffers |
+| `--stages` | each stage's time |
+| `--oracle=<dump dir> --check` | compare every stage against a reference dump (see "Checking it") |
+
+`--conservation` and `--jacobian` need the fast path and a whole pass: they do not run with `--exact`,
+`--contacts-only` or `--check`. `--contacts-only` does not run with `--embeddings` or `--check`.
+
+## Output
+
+| file | |
+|---|---|
+| `cb_contacts.npy` [L][L] | Cβ contact probabilities (after layer 15) |
+| `confind_contacts.npy` [L][L] | ConFind contact probabilities (after layer 18) |
+| `logits.npy` [L][26] | the query's language-model logits over 26 tokens, `ARNDCEQGHILKMFPSTWYVXBZUO-` |
+| `subsample.a3m` | the rows the model read |
+| `seq_weights.npy` [layers][S] | the outer product's sequence weights, rows in `subsample.a3m`'s order |
+| `query.npy` [L][464], `pair.npy` [L][L][256] | with `--embeddings`: the final MSA's query row, and the pair after the last layer |
+| `conservation.npy` [L][20] | with `--conservation` |
+| `jacobian_contacts.npy` [L][L] | with `--jacobian` |
+| `jacobian.npy` [L][K][L][20] | with `--jacobian-full` (base minus mutant) |
+
+L is the query's length and S the subsample's depth.
 
 ## Conservation and the categorical Jacobian
 
@@ -52,13 +87,10 @@ Options:
 
 Outputs are `conservation.npy` [L][20], `jacobian_contacts.npy` [L][L] (the notebook's `jac_to_con`), and with `--jacobian-full` `jacobian.npy` [L][K][L][20].
 
-The variants run up to 16 a pass (`--batch=N`; by default as many as the free memory takes):
-- the rows' modules run over every variant at once;
-- the outer product skips the query scores and the k projection;
-- the pair side runs a variant at a time;
-- the final MSA update touches only the query rows.
+The variants run up to 16 a pass (`--batch=N`; by default as many as the free memory takes).
 
-Against `dev/tools/oracle/dump_msap_variants.py` (the reference on the same `subsample.a3m`, the notebook's procedure):
+
+Against the reference on the same `subsample.a3m` (the notebook's procedure):
 
 | 5K9P, 512 × 75, all 20 amino acids (1,501 variants) | this port | reference float32 | reference bf16 (the notebook's) |
 |---|---|---|---|
@@ -89,26 +121,25 @@ hhfilter's `-id 90 -diff` is left out. The table is the reference model's top-L 
 
 The greedy stage does the selecting. A redundancy cut before it is quadratic in the depth.
 
+## Weights
+
+The weights are not fetched. Export them once from the authors' release with `dev/tools/export_msap.py` (it needs
+torch; the checkpoint is fetched by `MSAPairformer.from_pretrained`). The script reads the checkpoint from
+`~/msap/weights` (`--weights=<dir>` to name another) and writes to the directory given as its first argument.
+`cf-msap` reads `weights/` beside the binary by default, so `python3 dev/tools/export_msap.py weights` from the
+repository root puts them where it looks; otherwise name the directory with `cf-msap --weights=<dir>`.
+
+## License
+
+The weights are under the authors' modified MIT license ("coffee edition", pip `msa-pairformer` 1.0.2; the Hugging Face card names a "pizza-ware" license). They are not redistributed here: export them from the authors' own release.
+
 ## Accuracy
 
-`dev/tools/oracle/dump_msap.py` runs the reference in float32 (TF32 off, the plain PyTorch triangle) and writes:
-- the subsample's tokens;
-- every module of layer 0 and the pair and MSA after chosen layers;
-- the heads.
-
-`cf-msap --oracle=<dump> --check` reads the same tokens and compares every stage. The numbers below are relative RMS:
-
-| 5CAJ, 512 × 261 | float32 | `--fast` |
-|---|---|---|
-| layer 0, each module | ≤ 9e-7 | ≤ 3e-4 |
-| pair after layer 21 | 1.2e-6 | 8.3e-4 |
-| Cβ contacts | 4.9e-7 | 7.8e-4 |
-| ConFind contacts | 5.7e-7 | 7.7e-4 |
-| logits | 2.1e-7 | 1.4e-4 |
-
-For comparison, the reference's own bfloat16 is 5.3e-3 from its float32 on contacts (1B70). With the pair in bf16, as the fast path keeps it, contacts on 5CAJ are 3.2e-3 from the float32 reference.
-
-1BRS A:D, which has two chains with a break, matches as closely: pair init exact, contacts 4.9e-7.
+Against the reference run in float32 on 5CAJ (512 × 261), every stage of this port's float32 path agrees to a
+relative RMS of 1.2e-6 or better. On the fast path, which keeps the pair in bf16, contacts on 5CAJ are 3.2e-3 from the
+float32 reference; for comparison, the reference's own bfloat16 is 5.3e-3 from its float32 on contacts (1B70). 1BRS
+A:D, which has two chains with a break, matches as closely. Contact precision against crystal structures is in the
+subsample table above.
 
 ## Speed and size (A100 40 GB, warm, the same rows both sides)
 
@@ -131,10 +162,21 @@ The reference is run in bf16 with cuEquivariance, its README's settings. The tim
 | 512 × 4,092 | 21.1 s, 27.6 GB | out of memory | |
 | 512 × 5,115 | 36.0 s, 38.1 GB | out of memory | |
 
+Measured in November 2026.
+
 With all but 15 GiB of the card held by another process (a T4's room, though a T4 itself keeps the pair f32), 512 × 3,069 runs in 16.1 s.
 
 The pair block (two triangle multiplications and a transition) is ef2's, unchanged. It is 21% of a 261-residue pass and 44% at 1,023.
 
-## License
+## Limits and errors
 
-The weights are under the authors' modified MIT license ("coffee edition", pip `msa-pairformer` 1.0.2; the Hugging Face card names a "pizza-ware" license). They are not redistributed here: export them from the authors' own release.
+The weights must be exported first. Conservation and the Jacobian cost one pass a variant, up to 20·L for the full
+Jacobian. An unsupported combination of flags is refused with a message and a nonzero exit.
+
+## Checking it
+
+`./cf-msap --oracle=<dump dir> --check` reads a reference dump's subsample and compares every stage of the model with
+it, printing each stage's relative RMS. The dumps are made with the reference model (`dev/tools/oracle/dump_msap.py`,
+which needs torch); they are not shipped.
+
+Development notes: [dev/msap.md](../dev/msap.md).

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The same folds on any GPU, to hold one machine's native ports against another's:
 #
-#   crosscheck.sh <out dir>
+#   dev/tools/crosscheck.sh <out dir>
 #
 # Each input is featurised here by the native featurisers (cpp/featurise, deterministic and byte for byte the
 # page's), each port built for this GPU (build.sh), and every fold's log line and PDB kept in <out>: compare two machines' <out> dirs with
 # af3/score.py (CA RMSD between the two PDBs of a case) and the pLDDT/pTM lines. Every port reads
 # the page's published bundles as they are; a port whose bundle is not on disk is skipped.
 set -uo pipefail
-repo="$(cd "$(dirname "$0")" && pwd)"; N="$repo"; F="$N/cpp/featurise"
+repo="$(cd "$(dirname "$0")/../.." && pwd)"; N="$repo"; F="$N/cpp/featurise"
 bash "$N/build.sh" featurise || exit 1
 out="$1"; shift; mkdir -p "$out"
 arch="sm_$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '. ')"

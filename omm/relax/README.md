@@ -4,14 +4,40 @@ AlphaFold 2's amber relax - the step that fixes a prediction's clashes and bond 
 natively on the GPU, the same procedure as `alphafold.relax.AmberRelaxation` with `run_alphafold.py`'s settings, with
 no Python, OpenMM or PDBFixer at run time.
 
-```
-cf-af2 --sequence=... --out=fold.pdb --relax                     # fold, then relax: fold_relaxed.pdb
-omm/omm-relax --pdb=fold.pdb --out=fold_relaxed.pdb [--max-outer=3] [--max-iterations=0] [--tolerance=9.99976] [--seed=0]
-```
+It works today, in two ways: `cf-af2 --relax` relaxes the fold it has just made, and `omm/omm-relax` relaxes any
+predicted protein PDB.
+
+## Quick start
+
+`cf-af2` links the relax in when it is built (`./build.sh` at the top of the checkout). `omm-relax` is built by hand
+(`-arch=sm_80` is an A100; give your card's compute capability):
 
 ```
 C=/usr/local/cuda; $C/bin/nvcc -O3 -std=c++17 -arch=sm_80 -Iomm/relax -o omm/omm-relax omm/relax/relax_main.cu omm/relax/lbfgs/lbfgs.cpp
 ```
+
+```
+./cf-af2 --sequence=... --out=fold.pdb --relax                   # fold, then relax: fold_relaxed.pdb
+omm/omm-relax --pdb=fold.pdb --out=fold_relaxed.pdb
+```
+
+## Input and output
+
+In: a predicted protein structure as PDB. Out: the relaxed PDB, hydrogens included, each atom's B-factor its residue's
+CA B-factor in the prediction (with `cf-af2`, the residue's pLDDT).
+
+## Options (`omm-relax`)
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--pdb=<in.pdb>` | required | the prediction |
+| `--out=<out.pdb>` | required | the relaxed structure |
+| `--max-outer=N` | 3 | relax passes at most; each releases the residues still violating from their restraints |
+| `--max-iterations=N` | 0 | L-BFGS iterations a pass; 0 is no limit (AlphaFold's `run_alphafold.py`; ColabFold uses 2000) |
+| `--tolerance=<kJ/mol/nm>` | 9.99976 | the minimizer's stopping tolerance: AlphaFold's 2.39 kcal/mol/nm. ColabFold's fork is 99.9976 |
+| `--seed=N` | 0 | seeds the random tilt of each added hydrogen |
+
+`cf-af2 --relax` runs it with the defaults.
 
 ## What it does, step for step as AlphaFold's
 
@@ -43,57 +69,32 @@ hydrogen tilt is unseeded - so the bar is its own spread. On cf-af2 predictions:
 | time, `omm-relax` (CUDA start-up included) | 0.18 s | 0.25 s | 0.26 s | 0.35 s | 0.17 s |
 | AlphaFold's time (CPU) | 6.4 s | 10.2 s | 11.5 s | 15.2 s | 6.0 s |
 
-(5CAJ's minimizations spread on both sides. Eight runs each of one prediction: here -6083 kcal/mol at 0.022-0.024 A
-from AlphaFold's relaxed (five) or -6048 at 0.061-0.062 (three); AlphaFold's own eight -6059 to -6092, 0.046-0.076 A
-from that same relaxed structure.)
+The force field is exact: every term count matches OpenMM's `createSystem` and the forces agree to 2e-9. The
+violation check gives the same residues as AlphaFold's on every structure tried.
 
-At ColabFold's looser tolerance the same holds against its fork (heavy atoms 0.057-0.11 A where its runs differ by
-0.08-0.14). An 816-residue prediction that does not relax clean takes all three passes on both sides (violations left:
-9 here, 14 AlphaFold's; 11 s against 77 s, measured with the host minimizer and hydrogen placement this one replaced). With the minimizer capped (`--max-iterations=20`) the outer loop runs as
-AlphaFold's (2-3 passes, 6-13 residues released) and both land in the same wide spread.
+## Limits
 
-The force field is exact: on AlphaFold's own cleaned structures every term count matches `createSystem`'s and the
-forces agree to 2e-9 (4e-10 with disulfides; `test_ff.cpp` against `af2_terms.py`). The violation check gives the same
-residues as AlphaFold's on every structure tried, raw predictions with violations included.
+- AlphaFold run with `use_gpu=True` minimizes with OpenMM's GPU minimizer, a different implementation; this one
+  follows OpenMM's CPU platform.
+- The run is not bit-reproducible: forces are summed by atomics, and the hydrogens' capped minimization amplifies the
+  last bits (three runs of one input, one seed: heavy atoms 0.001-0.006 A apart, inside AlphaFold's own spread).
+- Proteins only, as AlphaFold 2's relax.
 
-Not the same: AlphaFold run with `use_gpu=True` minimizes with OpenMM's GPU minimizer (CommonMinimizeKernel), a
-different implementation; this one follows the CPU platform's. A system with an exception further than 128 atoms
-apart in order (a disulfide) is handled exactly but outside the mask.
+## Checking it
 
-## On the GPU
+`af2_reference.py` runs AlphaFold's own relax on the same prediction (it needs `alphafold`, OpenMM and PDBFixer):
 
-Everything per evaluation and per iteration is on the device; the host keeps liblbfgs's control flow and a few
-scalars.
+```
+python omm/relax/af2_reference.py --pdb=fold.pdb --out=fold-af2-relaxed.pdb [--cpu]
+```
 
-- **The energy** (`relax_gpu.cuh`): every nonbonded pair once, over tiles of 32 x 32 atoms, a warp a row of up to
-  three tiles - positions in float relative to each 32-atom block's first (as exact as a double difference rounded to
-  float), the j forces passed lane to lane by shuffle, a row's i forces added once. The bonded terms, the far
-  exceptions, the restraints and the constraint springs in one kernel on a second branch of the evaluation's graph,
-  beside the pairs. On an A100 the pair kernel is 15 us at 1,170 atoms and 123 us at 7,516 (28 M pairs); the forces
-  agree with the host's double to 2e-6 relative.
-- **L-BFGS** (`lbfgs_gpu.cuh`): liblbfgs's algorithm - its line search, tests and constants - with every vector on the
-  device. A trial (x = xp + step d, the energy, g, g.d) is one graph; an iteration's update (s, y, the norms, the
-  two-loop recursion in its compact form: one pass for every dot product it takes, the recursion on scalars, one pass
-  for the direction; a cooperative kernel) is another, with the next line search's first trial at step 1 in the same
-  graph, taken back if the tests stop the run. The kernels read and write their scalars in pinned host memory.
-  Against host liblbfgs on the same energy: the same evaluations and energies to the printed digit, the same
-  positions to 1e-4 A (the dot products sum in another order).
-- **The hydrogens** (`cleanup.h`): Modeller's force field over every pair with a hydrogen within 1 nm (tiles beyond
-  the cutoff skipped by their bounding boxes) and its 50 L-BFGS iterations, on the same two kernels and minimizer.
-- **The violation check**: the clash test (every atom pair of every residue pair, in double) a thread a residue pair;
-  the same residues as the host's on every structure tried.
+Compare its heavy atoms with `omm-relax`'s; AlphaFold's own runs differ from each other by a few hundredths of an
+angstrom (table above). `test_ff.cpp` holds the force field to OpenMM's energies (`af2_terms.py`).
 
-Left on the host: PDB text, the bookkeeping that builds the system and places the hydrogens' starts (strings
-interned, ~1-14 ms), the OXT's soft minimization (a few atoms), the final SHAKE (under 0.3 ms), the outer loop. An
-evaluation inside the minimizer costs 82 us at 1,170 atoms and 206 us at 7,516, everything included; the
-stiffening passes of OpenMM's constraint scheme set how many there are (250-1,600 a relax on the targets above).
-The run is not bit-reproducible: forces are summed by atomics, and the hydrogens' capped minimization amplifies the
-last bits (three runs of one input, one seed: heavy atoms 0.001-0.006 A apart, inside AlphaFold's own spread).
+## Credits
 
-## Files
+The procedure and its settings are AlphaFold 2's (google-deepmind/alphafold, `alphafold/relax`); the force field is
+amber99sb as OpenMM parameterises it. `lbfgs/` is liblbfgs (Copyright (c) 1990 Jorge Nocedal, 2007-2010 Naoaki
+Okazaki), under the permission notice in its files.
 
-- `gen_amber99sb.py` -> `amber99sb.inc`; `gen_af2_violations.py` -> `af2_violations.inc` (generated, not edited)
-- `relax.h` (structure, force field, host energy), `cleanup.h`, `relax_gpu.cuh`, `lbfgs_gpu.cuh`, `minimize.h`, `violations.h`, `pipeline.h`
-- `relax_main.cu` (`omm-relax`), `relax_lib.cu` (what cf-af2 links)
-- `af2_reference.py` (AlphaFold's relax, the reference), `af2_terms.py` (its cleaned structure and OpenMM's energies),
-  `test_ff.cpp`, `test_clean.cu`, `test_gpu.cu`, `test_relax.cu`
+Development notes: [dev/omm.md](../../dev/omm.md).

@@ -1,7 +1,7 @@
 # Development notes
 
 Each port's `README.md` is its user reference: what it runs, its flags, its outputs, its accuracy and speed. The
-files here are the development half - what was measured, tried and not taken, the traps each port paid for, and what
+files here are the development half (each ends with what was moved out of its README on 2026-11-30) - what was measured, tried and not taken, the traps each port paid for, and what
 is open - kept as measurement logs.
 
 | file | |
@@ -13,6 +13,8 @@ is open - kept as measurement logs.
 | [`rfd4p-fp8-handoff.md`](rfd4p-fp8-handoff.md) | RFD4-Proteina on FP8: the transition and triangle forms, and what to test |
 | [`bioemu2.md`](bioemu2.md) | BioEmu2 (`bioemu2/`): how it is made fast, and what is not done |
 | [`msap.md`](msap.md) | MSA Pairformer (`msap/`): the fast path, and the Jacobian shortcuts that did not hold |
+| [`grad.md`](grad.md) | the training graph (`grad/`): its status log, every recipe's audit, the gates and costs (moved from its README) |
+| [`plm.md`](plm.md) | the language-model towers (`plm/`) |
 | [`omm.md`](omm.md) | omm (`omm/`): OpenMM's nonbonded forces on CUDA - the cuPotential reference, its environment here, the ESP reference |
 | [`cuda-to-metal.md`](cuda-to-metal.md) | what the CUDA ports learned that the Metal ports may want (2026-10-15, from LocalFold's docs) |
 | [`pallas-handoff.md`](pallas-handoff.md) | the brief for bringing ColabFold's Pallas/JAX AF2 kernels up to the CUDA AF2 (from LocalFold's docs) |
@@ -27,6 +29,10 @@ and the traps that repeat across ports, are in [`CLAUDE.md`](../CLAUDE.md).
 
 | script | |
 |---|---|
+| `dev/tools/crosscheck.sh` | the same folds on any GPU, to hold one machine's ports against another's |
+| `dev/tools/af2/export_weights.py` | AlphaFold 2's float32 weights from DeepMind's parameters, for `cf-af2 --weights=` (the oracle arm) |
+| `dev/tools/af3/scores_oracle.py` | `has_clash`, `fraction_disordered` and the ranking score against AlphaFold 3's own functions (af3-any-model's environment) |
+| `dev/tools/rfd4p/ab.sh`, `designability.py`, `fp8check.cu` | RFD4-Proteina's A/B timing, designability and FP8-epilogue checks (`rfd4p-fp8-handoff.md`) |
 | `dev/tools/check-multigpu.py` | one AF3 fold across several GPUs (`cf-af3 --gpus=N`): correctness against the one-GPU fold, then scaling |
 | `dev/tools/export_chai1_structure_pair.py`, `dev/tools/add_chai1_structure_to_blob.py` | chai-1's structure token-pair weights out of chai-lab, and into af3-any-model's chai1 blobs (`dev/af3.md`) |
 | `dev/tools/export_msap.py` | MSA Pairformer's weights in ESMFold2's names and layouts (`msap/README.md`) |

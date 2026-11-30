@@ -3,28 +3,26 @@
 A native CUDA/cuBLAS ESMFold2 in one binary, `cf-ef2`. It folds from the sequence alone - its language model (ESM-C)
 stands in for the alignment - so there is no search to wait for and nothing leaves the machine. It takes proteins,
 DNA, RNA, ligands (by CCD code or SMILES), ions, modified residues and declared bonds, and writes the structure with
-its confidences (pLDDT, PAE, pTM, ipTM).
+its confidences: pLDDT (the per-residue confidence), PAE (the predicted aligned error between residues), pTM and, for
+a complex, ipTM.
 
-It runs ESM-C and ESMFold2's language-model shim, the inputs embedder (a sliding-window atom transformer), the
-24-block pair trunk over four passes, the diffusion module with its EDM sampler, and a confidence head. It is held
-stage by stage to the references on exactly the same input: the trunk and sampler to biohub's own forward (the `esm`
-package), the confidence head to Synthyra's `ConfidenceHead` (biohub ships the checkpoint without a head; Synthyra
-trained one on the same frozen trunk). Its features are byte for byte the ones the LocalFold website builds.
+It is checked stage by stage against the references on the same input: the trunk and sampler against biohub's own
+forward (the `esm` package), the confidence head against Synthyra's `ConfidenceHead` (biohub ships the checkpoint
+without a head; Synthyra trained one on the same frozen trunk).
 
 ## Quick start
 
 ```
-bash build.sh ef2                          # once: the binary for this GPU (and the featuriser it links)
+bash build.sh ef2                          # once: builds the binary for this GPU
 ./cf-ef2 --sequence=GWSTELEKHREEL... --out=6mrr.pdb
 ./cf-ef2 --job=fixtures/af3-jobs/calmodulin_4calcium.json --out=cam.pdb
 ```
 
-One command runs the whole protocol in one process: the weights are downloaded the first time, the input is
-featurised and the fold writes the structure and its confidences. Nothing else is installed or started - no Python,
-no Node.
+One command does everything in one process: the weights are downloaded the first time, the input is prepared, and
+the fold writes the structure and its confidences. Nothing else is installed or started - no Python, no Node.
 
-Needs an NVIDIA GPU (T4 and newer), the CUDA toolkit to build (`nvcc`, cuBLAS) and `g++`, and `curl` for the first
-download. `--help` prints every option; with no arguments the binary prints a short usage.
+Requirements: an NVIDIA GPU (T4 or newer); to build, the CUDA toolkit (`nvcc`, cuBLAS) and `g++`; `curl` for the
+first download. `--help` prints every option; with no arguments the binary prints a short usage.
 
 More examples:
 
@@ -40,11 +38,9 @@ More examples:
 
 | `--model=` | | download |
 |---|---|---:|
-| `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head - the website's ESMFold2 | 129 MB + 224 MB (ESM-C) |
-| `ef2-fast-300m` | its 300M sibling, the website's other ESMFold2 row | 129 MB + 130 MB |
+| `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head | 129 MB + 224 MB (ESM-C) |
+| `ef2-fast-300m` | its 300M sibling | 129 MB + 130 MB |
 | `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B (below) | 698 MB / 868 MB + 5.5 GB (ESM-C 6B) |
-
-The weights carry their authors' licences; check them before use beyond research.
 
 ### The released models: ESMFold2-Fast and ESMFold2
 
@@ -70,7 +66,7 @@ and mean deletion as input. ESMFold2 also has 48 trunk blocks (against 24) and a
   modified residues and bases, declared bonds and `userCCD`. All nine of AlphaFold 3's loadable example jobs fold.
 - or `--sequence=<A>:<B>:...` with
   - `--kinds=protein,dna,rna` - each chain's kind, in order (protein when absent),
-  - `--ligands=GOL,ATP` - by CCD code; `--smiles='CCO|c1ccccc1'` - by SMILES, `|`-separated,
+  - `--ligands=GOL,ATP` - ligands by CCD code; `--smiles='CCO|c1ccccc1'` - ligands by SMILES, `|`-separated,
   - `--modify=SEP@3[@<chain>]` - modified residues and bases, `CODE@position` (1-based), comma-separated.
 
 **No templates**, and **no alignment for the two fast models**: `ef2-fast-600m` and `-300m` read none, so a
@@ -80,33 +76,38 @@ and mean deletion as input. ESMFold2 also has 48 trunk blocks (against 24) and a
 
 A ligand, ion or modified residue named by its CCD code is read from wwPDB's chemical component dictionary. By
 default each component is fetched from the RCSB the first time it is used and cached in `~/.cache/localfold/ccd`
-(`--ccd-dir=<dir>` names another), so a new component needs the network once. To fold with none:
-- `cpp/featurise/fetch-weights ccd` (`cf-fetch ccd` from the wheel) downloads the whole dictionary once into
+(`--ccd-dir=<dir>` names another), so a new component needs the network once. To fold with no network:
+- `cpp/featurise/fetch-weights ccd` downloads the whole dictionary once into
   the weights directory as `ccd/components.cif` (519 MB uncompressed, ~6 s), and every fold then reads it - no
   `--ccd` needed;
 - or `--ccd=<components.cif>` names a dictionary you already have (AlphaFold 3 installs carry one; `.gz` works,
   plain is ~30x faster to read).
 
-A run that reads a dictionary reads that alone: a code it lacks is refused (`Error: XYZ is not in the CCD ...`),
+A run that reads a dictionary reads only that: a code it lacks is refused (`Error: XYZ is not in the CCD ...`),
 never fetched from the network behind it. Folds are the same either way.
 
-## Fold options
+## Options
 
 | flag | default | |
 |---|---|---|
-| `--out=<path>` | `fold.pdb` | |
+| `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
 | `--seed=N` | 0 | the sampler's noise (a job's `modelSeeds` are not read) |
 | `--steps=N` | 15, or 64 (see right) | scheduled sampler steps (15 runs 11). Per-atom tokens - a ligand, an ion, a modified residue - are torn apart at the checkpoint's 15 and whole at 64, so a job carrying one is raised to 64 unless you set `--steps`; so is an input past 2,048 residues |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
-| `--inputs-window=N` | 128 | the atom inputs' attention window, in atoms (biohub's reading); `0` attends densely, as the website does |
-| `--update=exponential`, `--schedule=geometric`, `--no-churn` | Euler, Karras, churn | alternative sampler discretisations; no default changes |
-| `--frames=<dir>` | | intermediate results as they land (below) |
+| `--frames=<dir>` | | write intermediate results as they land (see "Watching a fold") |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--frames` |
-| `--exact` | | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
-| `--no-fp8` | | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
-| `--mem` | | the device memory in use at each phase, and the largest scratch buffers |
-| `--profile` | | the trunk's busiest kernels and the start-up's times (needs CUPTI) |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
+
+Advanced options:
+
+| flag | |
+|---|---|
+| `--inputs-window=N` | the atom inputs' attention window, in atoms (default 128, biohub's reading); `0` attends densely |
+| `--update=exponential`, `--schedule=geometric`, `--no-churn` | alternative sampler discretisations (the defaults are Euler, Karras and churn); no default changes |
+| `--exact` | float32 throughout - the path held to the reference at ~1e-6; slower. The default is the fast path: f16/bf16 storage on the tensor cores |
+| `--no-fp8` | no FP8 form on a card that has them (compute capability 8.9 on: an L4, an RTX, a Blackwell): FP8 is an approximation, and without it the fold is the one an A100 makes. A card without FP8 takes it and changes nothing |
+| `--mem` | prints the device memory in use at each phase, and the largest scratch buffers |
+| `--profile` | prints the trunk's busiest kernels and the start-up's times (needs CUPTI) |
 
 ## Output
 
@@ -114,35 +115,29 @@ For `--out=fold.pdb`:
 
 | file | |
 |---|---|
-| `fold.pdb` | the structure, B-factors are pLDDT |
+| `fold.pdb` | the structure; B-factors are pLDDT |
 | `fold_confidences.json` | per-atom pLDDT, the PAE matrix, contact probabilities, token chain/residue ids - AlphaFold 3's layout |
 | `fold_summary_confidences.json` | pTM, ipTM (complexes), mean pLDDT |
 
-## Watching a fold
+### Watching a fold
 
-`--frames=<dir>` writes intermediate results while it runs: `contacts-00-of-01.u8` once the trunk is done (an n x n
-byte map of contact probability x 255) and `frame-SSSS-NNNN.pdb` for every sampler step (step SSSS of NNNN). Files
-land complete, so a viewer can poll the directory.
+`--frames=<dir>` writes intermediate results while the fold runs: `contacts-00-of-01.u8` once the trunk is done (an
+n x n byte map of contact probability x 255) and `frame-SSSS-NNNN.pdb` for every sampler step (step SSSS of NNNN).
+Each file appears complete, so a viewer can poll the directory.
 
-## Weights
+## Weights and licence
 
-Downloaded once into `model-esmfold2-int5/` and `model-esmc-600m-int3/` (300M: `model-ef2-fast-300m-int5/`,
+The weights carry their authors' licences; check them before use beyond research.
+
+They are downloaded once into `model-esmfold2-int5/` and `model-esmc-600m-int3/` (300M: `model-ef2-fast-300m-int5/`,
 `model-esmc-300m-int3/`) in `~/.cache/localfold`, or in the directory `--weights-dir=<dir>` names.
-`cpp/featurise/fetch-weights ef2-fast-600m` fetches without folding (it takes `--weights-dir` too).
-
-## Limits and errors
-
-- ESMFold2 keeps two 256-channel pairs, so per token it needs more memory than af3 or af2: large inputs take
-  memory-saving paths on their own. From a single sequence the default model folds up to about 3,000 residues on a
-  T4 (15 GB; 3,200 does not) and 6,000 on a 40 GB A100 (7,000 does not). Across 8 x 40 GB (`--gpus=8`) 16,549
-  tokens fold (measured on one simulated GPU of the eight). Past its limit a fold ends in "out of device memory" rather than being refused up front.
-- A refusal is one sentence, `Error: ...`, and a nonzero exit.
+`cpp/featurise/fetch-weights ef2-fast-600m` downloads them without folding (it takes `--weights-dir` too).
 
 ## Accuracy
 
 With `--exact`, every stage agrees with biohub's float32 forward to about 1e-6 (relative), and the confidence head
-with Synthyra's; the default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
-0.750974). The website's int5 weights cost some accuracy against float32: 6MRR 0.84 -> 1.42 Å (pLDDT 78.3 -> 77.2),
+with Synthyra's. The default fast path moves the trunk by 8.2e-4 and pTM in the fourth decimal (6MRR 0.751067 against
+0.750974). The published int5 weights cost some accuracy against float32: 6MRR 0.84 -> 1.42 Å (pLDDT 78.3 -> 77.2),
 1BRS 0.53 -> 0.92 Å. Against deposited structures (the gate's cases, on the published weights):
 
 | case | CA RMSD | pLDDT | pTM |
@@ -165,22 +160,26 @@ sample, the checkpoint's own step count, the same targets on both sides. Seconds
 
 | | 6MRR (68 residues) | 5CAJ (261) | 1TIM (494) | 1TIM x 4 (988) |
 |---|---:|---:|---:|---:|
-| fold | 0.049 / 0.486 · 9.9x | 0.220 / 0.644 · 2.9x | 0.644 / 1.418 · 2.2x | 2.61 / 4.98 · 1.9x |
+| fold | 0.044 / 0.486 · 11x | 0.220 / 0.644 · 2.9x | 0.645 / 1.418 · 2.2x | 2.62 / 4.98 · 1.9x |
 
-## On Colab and the website
+`cf-ef2` measured on 2026-11-30, `esm` in November 2026.
 
-LocalFold's Colab backend folds with this binary: its worker (`python/localfold/worker.py` in the LocalFold
-repository) keeps the model resident (`cf-ef2 - --serve=<dir>`) and streams the trunk's contacts and every sampler
-frame to the page.
+## Limits and errors
 
-## Gate
+- ESMFold2 keeps two 256-channel pair representations, so per token it needs more memory than af3 or af2; large
+  inputs take memory-saving paths on their own. From a single sequence the default model folds up to about 3,000
+  residues on a T4 (15 GB; 3,200 does not) and 6,000 on a 40 GB A100 (7,000 does not). Across 8 x 40 GB
+  (`--gpus=8`) 16,549 tokens fit (checked on one of the eight GPUs' share). Past its limit a fold ends in "out
+  of device memory" rather than being refused up front.
+- A refusal is one sentence, `Error: ...`, and a nonzero exit.
+
+## Checking it
 
 `python3 ef2/gate.py` folds eight cases on the published weights - proteins, a complex, a ligand with a modified
 residue, a DNA duplex, an RNA hairpin and AlphaFold 3's KRAS/sotorasib job - scores them against the deposited
-structures and CCD bond ideals, and holds them to `gate-baseline.json`; it also checks every local reference dump it
-finds against its bounds. `python3 ef2/gate.py --write` re-records the baseline after a deliberate change.
+structures and CCD bond ideals, and holds them to `gate-baseline.json`. `python3 ef2/gate.py --write` re-records the
+baseline after a deliberate change.
 
 ---
 
-Development notes - what was measured, tried, taken and not taken, the kernels, start-up, memory, exactness tables,
-the released models' internals and the traps: [dev/ef2.md](../dev/ef2.md).
+Development notes: [dev/ef2.md](../dev/ef2.md).

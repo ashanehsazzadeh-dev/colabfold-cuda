@@ -33,3 +33,68 @@ What the `--fast` path does (each step's numbers are in its commit message):
 - **Tried and not taken:** the transition in chunks small enough to stay in L2 (the GEMMs lose more than the cache gains).
 
 The pair block (two triangle multiplications and a transition) is ef2's, unchanged. It is 21% of a 261-residue pass and 44% at 1,023.
+
+## Moved from the README (2026-11-30)
+
+Blocks taken out of `msap/README.md` when it was rewritten as a user guide, verbatim, each under the README section it came from.
+
+### From the introduction
+
+Every module but the outer product, the input embeddings and the heads is one ESMFold2's MSA encoder already has. This port runs ef2's kernels unchanged. `dev/tools/export_msap.py` writes the checkpoint in ESMFold2's names and layouts:
+- linears input-major;
+- each SwiGLU's halves swapped (MSA Pairformer gates the second half);
+- the triangle projections interleaved;
+- the incoming triangle's a and b swapped, because its contraction is Σₖ a[k,i] b[k,j] where ESMFold2's is Σₖ a[k,j] b[k,i].
+
+The development notes - the cheaper Jacobians measured and not taken, and what the fast path does - are in
+[`dev/msap.md`](../dev/msap.md).
+
+### From "Use"
+
+The weights are not fetched: export them from the authors' release with `dev/tools/export_msap.py` (it needs
+torch; the checkpoint is fetched by `MSAPairformer.from_pretrained`), and name the directory with `--weights=<dir>`
+(by default `weights/` beside the binary). `./cf-msap` with no arguments prints every option.
+
+Options:
+- `--chain-breaks=i,j` gives the residue each chain after the first starts at. A ColabFold `#len1,len2` header gives them too. The token index is shifted by 100 from each break on, as the reference does.
+- `--embeddings` adds `query.npy` [L][464] (the final MSA's query row) and `pair.npy` [L][L][256].
+- `--contacts-only` stops after layer 18: the same contacts, about 15% faster (no logits, no embeddings).
+- `--depth=N` sets the subsample's depth (default 512, the reference's).
+- `--cov=70 --qid=15` set the rows kept before the greedy subsample: % coverage of the query and % identity to it, counted as hhfilter counts them. The defaults are the authors' notebook's; its README example uses qid 30, which reads the same on 5CAJ, 1TIM and 5K9P.
+- `--no-query-bias` uses uniform sequence weights in the outer product (the reference's `turn_off_query_biasing`).
+- `seq_weights.npy` [layers][S] holds the outer product's sequence weights, rows in `subsample.a3m`'s order.
+- `--exact` runs every activation float32: the reference arm the oracle checks the port with, ~4x slower. The default is the fast path - f16 activations into tensor-core GEMMs with f32 accumulation, the pair bf16 - called `--fast` below, and `--fast` is accepted as every port accepts it.
+- `--no-fp8` keeps the fast path off FP8 on a card with FP8 tensor instructions (compute capability 8.9 on); `--mem` prints the device memory in use at each phase and `--stages` each stage's time.
+
+### From "Conservation and the categorical Jacobian" (the sentence above its table)
+
+Against `dev/tools/oracle/dump_msap_variants.py` (the reference on the same `subsample.a3m`, the notebook's procedure):
+
+### From "Accuracy"
+
+`dev/tools/oracle/dump_msap.py` runs the reference in float32 (TF32 off, the plain PyTorch triangle) and writes:
+- the subsample's tokens;
+- every module of layer 0 and the pair and MSA after chosen layers;
+- the heads.
+
+`cf-msap --oracle=<dump> --check` reads the same tokens and compares every stage. The numbers below are relative RMS:
+
+| 5CAJ, 512 × 261 | float32 | `--fast` |
+|---|---|---|
+| layer 0, each module | ≤ 9e-7 | ≤ 3e-4 |
+| pair after layer 21 | 1.2e-6 | 8.3e-4 |
+| Cβ contacts | 4.9e-7 | 7.8e-4 |
+| ConFind contacts | 5.7e-7 | 7.7e-4 |
+| logits | 2.1e-7 | 1.4e-4 |
+
+For comparison, the reference's own bfloat16 is 5.3e-3 from its float32 on contacts (1B70). With the pair in bf16, as the fast path keeps it, contacts on 5CAJ are 3.2e-3 from the float32 reference.
+
+1BRS A:D, which has two chains with a break, matches as closely: pair init exact, contacts 4.9e-7.
+
+### From "Conservation and the categorical Jacobian" (how the variants are batched)
+
+The variants run up to 16 a pass (`--batch=N`; by default as many as the free memory takes):
+- the rows' modules run over every variant at once;
+- the outer product skips the query scores and the k projection;
+- the pair side runs a variant at a time;
+- the final MSA update touches only the query rows.

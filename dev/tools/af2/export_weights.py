@@ -1,6 +1,6 @@
 """AlphaFold 2's weights for the native CUDA port, as af3-any-model's JAX AF2 loads them.
 
-    <python with af3-any-model> af2/export_weights.py --model model_1_ptm \
+    <python with af3-any-model> dev/tools/af2/export_weights.py --model model_1_ptm \
         --params <params dir> --reference <af3-any-model checkout> --out af2/weights-model_1_ptm
 
 ONE GRAPH: the reference runs every AF2 checkpoint on the MULTIMER network, converting a monomer's

@@ -2112,3 +2112,270 @@ omm's join where stock runs it first - the same work in another order.
   omm's. The threshold stands; the cutoff kernel already skips tile pairs whose boxes are past the cutoff.
 - The forces against stock's after 200 steps read 1.8e-4 relative with positions 4e-7 nm apart - at HEAD before these
   arms too, so not theirs.
+
+## Moved from the README (2026-11-30)
+
+From omm/README.md, section "The OpenMM plugin" (everything after the build line and the first code block; the README now summarises it):
+
+`omm_openmm.NonbondedForce(nb, skin=, skin_h=, overflow=)` takes omm's list settings; left out they are chosen from the
+system's size and the integrator's step - and under omm's integrator by timing (below). The force is OpenMM's own Force
+class in the plugin, made from the NonbondedForce in place and saved and loaded by OpenMM's XmlSerializer, so there is
+no wrapper to build (making it: 0.08 s for STMV's million atoms). It takes everything a
+NonbondedForce can be set to:
+
+- every nonbonded method: PME and Ewald (omm's mesh); LJPME (the dispersion's long range on a second mesh: DHFR 1105
+  ns/day against stock's 475, forces 3.2e-4 from stock's converged against stock's own 6.3e-4 at the same tolerance);
+  CutoffPeriodic (OpenMM's reaction field: the same pair list and kernels with its polynomial where the split's is);
+  CutoffNonPeriodic (the same, in an internal box no image comes within the cutoff of - rebuilt bigger when the atoms
+  spread toward its edge, and an evaluation that finds them past it takes every pair within the cutoff directly);
+  NoCutoff (every pair, 32x32 tiles, exclusions masked in the tile; CutoffNonPeriodic below 5,000 atoms too, with the
+  cutoff in the tile - whole DHFR NoCutoff 156 ns/day against stock's 154). The exact methods match stock's forces and
+  energy to stock's own mixed-precision error;
+- any box OpenMM takes, triclinic too (Modeller's rhombic dodecahedron and truncated octahedron: DHFR at 1479 and 1420
+  ns/day against stock's 697 and 665, PME 3.1-3.2e-4 from stock's in double);
+- the Ewald error tolerance (below), or given PME parameters (setPMEParameters: omm's split is its own, so it takes the
+  accuracy they imply by OpenMM's own rules, alpha = sqrt(-ln(2 tol)) / rc and a grid of 2 alpha L / (3 tol^(1/5)), and
+  past its reach hands the force to OpenMM's own kernel); given LJPME parameters (the alpha, as given);
+- the LJ switching function, the dispersion correction, the reaction field dielectric, exceptions at the atoms' own
+  positions or (setExceptionsUsePeriodicBoundaryConditions) the nearest image;
+- global parameters and parameter offsets, updateParametersInContext (below), a reciprocal-space force group and
+  setIncludeDirectSpace (below);
+- any number of contexts a process and of omm forces a context (two in one context share its device constants, each
+  putting its own back at the start of its evaluation), and a context over several GPUs (DeviceIndex "0,1": omm's force
+  on the first, which OpenMM sums the others' forces into; omm's integrator hands such a context to OpenMM's step kernel);
+- every platform: on CUDA omm's kernels, elsewhere (Reference, CPU, OpenCL) OpenMM's own NonbondedForce kernel;
+- boxes from twice the cutoff across (the list's skins cut to fit a small one) of any shape up to
+  ~67 million atoms at water's density (65,536 columns, widened as a box widens, of at most 1,024 atoms at the start)
+  (DHFR tiled to 850k atoms, and to 149 nm tall: 3.5e-4 - past ~130 nm the mesh's spread goes without its tiles), a barostat squeezing a small box to twice the cutoff (the
+  skins cut to fit as it goes); an error - a limit passed - is an OpenMMException, never the process ended;
+- nothing an evaluation finds past its room makes it wrong: a group's list past its room has its pairs computed
+  directly (and the list grown at the next check), a spread tile past its room is spread straight into the mesh, a
+  re-sort whose layout does not fit is not taken (the old layout relisted) and the engine is built again for it.
+
+Double precision: a double-precision context, or an accuracy float cannot reach (a tolerance under 1e-4), takes omm's
+double kernels - positions, pairs, exceptions and the mesh in double, the list in float - and its accuracy tiers to
+1e-7 (DHFR against stock's classical Ewald in double: 3.4e-6 at 1e-5, 5.9e-7 at 1e-6, 7.9e-8 at 1e-7; the exact methods
+6e-8 from stock's double, where stock's mixed precision is 2e-5). DHFR in a double context: 561 ns/day with OpenMM's
+integrator and 650 with omm's, stock's 316. Under 1e-7 (or given PME parameters implying it), past omm's reach, OpenMM's
+own NonbondedForce kernel computes the force, saying so - stock's numbers, whatever they are (DHFR's PME energy at
+1e-8 in mixed precision is 1.1e16 kJ/mol from stock's kernel; classical Ewald or double precision is the way there).
+
+```python
+integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # K, 1/ps, ps; graph_steps=50, seed=, constraint_tolerance=, tune_list=True, constraint_kernel='auto', barostat='device', native_loop=True
+```
+
+`native_loop`: where the System is what omm-md runs - one omm force, HarmonicBond, HarmonicAngle, PeriodicTorsion,
+RBTorsion and CMAPTorsion forces, CustomBond, CustomAngle, CustomTorsion, CustomCompoundBond, CustomCentroidBond,
+CustomExternal, CustomCV and CustomNonbonded forces (below), a CMMotionRemover or none, any constraints (HBonds, AllBonds, HAngles), virtual sites, a
+Langevin, Verlet or Nose-Hoover step, no barostat or one whose moves are made on the device (below), mixed or double precision - the graphs are omm-md's own loop: positions and velocities in its own arrays, the bonded terms and the exceptions omm's, its step kernel.
+OpenMM's arrays are read at a call's start and written at its end (and around a step taken directly), so everything
+between calls - states, checkpoints, setPositions, energies, a force's updateParametersInContext - is as before; the
+scheme and the noise are the same, and the positions those of the step on OpenMM's arrays to the forces' rounding
+(`test_integrator.py`'s native). `omm_openmm.native_loop(context)` says whether the graphs run it, or why not; any other
+System, or `native_loop=False`, is stepped on OpenMM's arrays. The loop's bonded kernel takes every term by the nearest
+image: a bonded term without periodic boundary conditions that comes to 0.4 of the box wide (checked at each call's
+ends) ends the loop for that context, said once. A custom force - CustomBondForce, CustomAngleForce, CustomTorsionForce
+(CHARMM's impropers, a distance restraint), CustomCompoundBondForce, CustomCentroidBondForce (a restraint between
+centres of mass; their tabulated functions too), CustomExternalForce (a restraint to a place) - is a kernel of the loop's own,
+its expression compiled as OpenMM compiles it (OpenMM's geometry and arithmetic; periodic or not as the force says;
+per-term and global parameters), reading the box from the device: so a periodic restraint beside a barostat stays in
+the graphs, and the device's barostat takes a CustomExternalForce's energy at each trial (`test_integrator.py`'s
+external and custom). Outside the loop OpenMM's kernels evaluate them, a CustomExternalForce's barostat moves are
+OpenMM's own, and a periodic one beside a barostat, or a CustomCentroidBondForce, RMSDForce or CustomCVForce, is stepped one step at
+a time. An RMSDForce is the loop's too (its superposition solved on the device), and a CustomCVForce whose collective
+variables are these custom forces, RMSDForces or harmonic bonds, angles and periodic torsions (metadynamics, umbrella
+sampling) as well: each variable's value from its force's kernel, the expression's derivatives - its tabulated bias in
+them - in one thread on the device (OpenMM evaluates it on the host), the variables' forces scaled by them; beside the
+device's barostat its energy is taken at the trial and its forces after the choice. A force's
+updateParametersInContext (a bias table changed every few hundred steps) writes into the arrays the graphs hold - no
+capture again: DHFR with a two-variable bias updated every 500 steps 1477 ns/day (1581 with none; 797 on OpenMM's
+arrays), 1333 under NPT. Virtual
+sites (an average of two or three atoms, out of their plane, local coordinates of up to four atoms, a symmetry copy:
+TIP4P, OPC, TIP5P)
+are the loop's too - a site's force moved to its atoms, the site placed from them after the step - and the constraint
+components past a water or an X-H star run their kernels on the loop's arrays. A force outside the integration's force
+groups is no part of the loop's step. A CustomNonbondedForce beside the omm force (CHARMM's NBFIX, a soft-core alchemical term) is
+a pair kernel of the loop's, compiled from its expression and run over the engine's own list after the engine's pairs -
+per-particle and global parameters, computed values, tabulated functions, the switching function, up to 64
+interaction groups, the long-range correction in a barostat's move - where it is periodic with a cutoff within the omm force's and its exclusions are the
+omm force's exceptions. One whose every pair energy is A / r^12 - B / r^6 (CHARMM's NBFIX: a table by type), with the
+omm force's cutoff and switch and no interaction groups, is not a second kernel at all: its table goes into omm's own
+pair kernel with the omm force's Lennard-Jones term (up to 200 classes of atoms) - DHFR with every Lennard-Jones term
+in such a table 1676 ns/day (544 stepped by OpenMM's own; 1665 the plain system), ApoA1 560 (202; 580), NPT 1501.
+Any other: DHFR with a switched Lennard-Jones term over every pair 1063 (312 by OpenMM's own), ApoA1 347 (173); a few
+atoms against the rest (an interaction group: at most 128 such atoms, a pass of their own beside the engine's pairs,
+no list) 1686, ApoA1 562 (433). An Ewald tolerance under 1e-4 (the omm force's engine in
+double inside a mixed-precision context) is the loop's too: it takes the engine's forces and gives it its positions in
+double (DHFR at 2e-5: 407 ns/day against 404 - the engine's pairs in double are the step). A double-precision context is the loop's too -
+every force sum, the bonded terms and the custom kernels in double (the bonded and custom forces' parameters the
+single-precision values OpenMM's own kernels hold in any context): its step is the step on OpenMM's arrays to
+rounding (1e-14 nm in 12 steps; 1e-12 with centroid, CV and pair forces - `test_integrator.py`'s double). What stays on
+OpenMM's arrays: more than one omm force,
+a SymmetrySite beside a barostat (OpenMM's moves) - and what OpenMM evaluates with the host in every step (a CustomCVForce over other kinds of force,
+OpenMM's NonbondedForce, CustomGBForce, CustomHbondForce or CustomManyParticleForce, a CustomNonbondedForce without a
+periodic cutoff, another plugin's force) is stepped one
+step at a time.
+
+`omm_openmm.VerletIntegrator(0.002)` is the same kernel with no thermostat - OpenMM's VerletIntegrator's positions step
+for step (DHFR 1549 ns/day against 1242 with OpenMM's VerletIntegrator over omm's force, stock 698); its kinetic energy
+is the half-step velocities', ~1% from OpenMM's Verlet's.
+
+`omm_openmm.NoseHooverIntegrator(300, 1, 0.002)` (K, collision frequency 1/ps, ps; chain_length=3, num_mts=3,
+num_yoshida_suzuki=7) is OpenMM's NoseHooverIntegrator - one chain over every atom, its scheme and its chain's
+arithmetic - in the same kernel: the positions OpenMM's gives from the same state, step for step, at 1337 ns/day on DHFR
+against 671 with OpenMM's own over omm's force (stock 472). The chain's state is not kept in a checkpoint.
+
+`tune_list`: when the force's skin, skin_h and overflow were all left out (and there is no barostat), the run's first
+graphs are timed under list settings around the force's own choice - its skins scaled by 0.8 and 1.25, the overflow
+caps, then again around a best that moved - and the fastest kept: a few seconds of the run's own steps (a setting
+changes the list, not the forces), said once on stderr. A system still settling moves its atoms at another pace:
+`omm_openmm.tune_list(context)` after an equilibration times them again. The settings, and with
+them the forces' last digits, can then differ from run to run: `tune_list=False`, or settings given to the force, for
+runs that must repeat.
+
+OpenMM's LangevinMiddle scheme with its update fused into one kernel a constraint cluster (SETTLE for waters, SHAKE
+for the X-H stars HBonds makes), and runs of 50 steps - every force's evaluation included - replayed as one CUDA
+graph. Under it omm's force leaves out the exceptions between constrained atoms (the constraints take them) and runs
+beside OpenMM's bonded terms. The graph is used when every force in the System is one it knows to be safe in one (the
+bonded forces, the custom bonded and external ones, omm's) - it removes a CMMotionRemover's momentum itself; with
+one of OpenMM's four Monte Carlo barostats (isotropic, anisotropic, membrane, flexible) its moves are made on the GPU
+inside the graphs (`barostat='device'`, below); with `barostat='openmm'` the step that
+moves the box is taken directly (OpenMM's barostat as ever) and the steps between are one graph; anything else
+(another plugin's force) and it steps one at a time OpenMM's way, the forces' updates included.
+
+The barostat on the device: OpenMM's barostats' move - an axis chosen (the anisotropic and membrane ones'), a volume
+change drawn, each molecule moved rigidly by its centre, accepted on dE + P dV - tension dA - N kT ln(V'/V), the
+largest change adapted an axis to accept a quarter to three quarters, each barostat's own rules - with no host in it. The trial's energy and forces come from omm's pairs and mesh alone, on the list as it
+stands (rebuilt just before, and a trial whose change the list's skins do not cover is not taken): the bonded terms
+are inside molecules, which do not change. An accepted move's step integrates from the trial's forces; a rejected
+one's from the forces it had. The System's barostat object is read for its pressure, temperature (the context's
+parameters, as they are at each `step()` call), frequency and seed, and its own moves are never called;
+`omm_openmm.barostat_state(context)` gives the moves tried and accepted and the last move. Taken when the System
+has one omm force (whole in the integration's force groups), a CustomExternalForce only in omm-md's loop, and every angle,
+torsion and compound bond inside one of OpenMM's molecules (a move keeps a molecule rigid and evaluates no bonded term
+again) - virtual sites move with their
+molecules (a TIP4P-Ew box: 1179 ns/day against 966, NVT 1270) - otherwise the moves are OpenMM's own, said once. NPT on DHFR: 1402 ns/day against 1133 with OpenMM's moves (NVT 1496;
+cuPotential with its own barostat 1312); ApoA1 498 against 435 (465), Cellulose 128.8 against 117.1 (131.6), STMV
+53.4 against 48.3 (51.1); DHFR under the anisotropic, membrane and flexible barostats 1397, 1398 and 1427 against
+1142, 1145 and 1009 (the flexible one moving molecules rigidly, its default; a trial that shears the box past what the
+list's skins cover, or out of reduced form, is not taken). The same move as made from the host: its energy difference within 0.04 kJ/mol of a second
+context's at the two states (exact in double precision), and the positions 42 steps on - through an accepted move or a
+rejected one - to rounding (test_integrator.py's barostat-move, which also holds each barostat's scales, area change
+and choice to OpenMM's rule); the density over 400 ps of DHFR 1023.2 kg/m^3 +- 0.3 against 1022.6-1023.2 with OpenMM's
+moves (anisotropic 1023.9 +- 0.4 against 1023.5 +- 0.7, membrane 1022.5 +- 0.7 against 1023.2 +- 0.5). Under OpenMM's own integrators, or `barostat='openmm'`, a move scales
+the molecules on the GPU in parallel (OmmBarostat.cuh: OpenMM's kernel walks each molecule's atoms on one thread - a
+protein's chain).
+Positions, velocities, the box or parameters set between `step()` calls are seen; virtual sites are placed after each
+step. Mixed or double precision; seed 0 is a fresh seed, as OpenMM's.
+
+Constraints: waters (SETTLE) and X-H stars (SHAKE) in the unit kernel; anything else - AllBonds' chains, HAngles'
+triangles - a block a connected component, its constraints solved inside the kernel (CCMA's approximate inverse,
+computed once on the host, at the first step - from the structure's angles where a ring's are not the force field's; every pass and its convergence test on the GPU, where OpenMM's reads back each iteration).
+OpenMM's positions step for step under Verlet, the constraints to the tolerance (down to 1e-10), and on DHFR
+
+| ns/day, LangevinMiddle | omm's integrator | OpenMM's, over omm's force |
+|---|---:|---:|
+| AllBonds, 2 fs | 649 | 371 |
+| HAngles, 2 fs | 597 | 343 |
+| AllBonds, 4 fs, hydrogens 1.5 amu | 1035 | 697 |
+| HAngles, 4 fs, hydrogens 1.5 amu | 892 | 583 |
+
+(ApoA1 AllBonds 307 against 217, Cellulose AllBonds 123 against 77, STMV AllBonds 48 against 31.) A component that
+fits one block's shared memory (about 5,800 atoms under AllBonds on an A100) is solved in that block; a larger one - a
+chain past ~370 residues, STMV's 30,327-atom RNA - by the same passes as kernels over the whole GPU
+(`constraint_kernel='auto'`; `'block'` or `'grid'` for one of them). (The seconds a Context with HAngles takes to make
+are OpenMM's own constraint setup, with any integrator.)
+
+What its step kernel does not take - single precision, a context over
+several GPUs, a platform other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead, the
+same scheme and settings, with the reason printed once (test_integrator.py's not-native: the same dynamics as
+OpenMM's integrator to the forces' summation order). The NoseHooverIntegrator takes the same constraints (DHFR
+AllBonds 596-662 ns/day against 303 with OpenMM's NoseHooverIntegrator over omm's force, HAngles 549-624 against 286).
+
+On a platform other than CUDA (OpenMM's minimizer moves to Reference when a clashing start's forces are too large for
+mixed precision) `OmmNonbondedForce` is computed by OpenMM's own NonbondedForce for the same parameters. The
+NonbondedForce's Ewald error tolerance is taken as a bound on the forces' relative error, and omm chooses its split and
+window to stay under it (DHFR against PME in double, ns/day with omm's integrator; stock OpenMM at the same tolerance
+beside):
+
+| tolerance | omm error | omm | stock error | stock |
+|---|---:|---:|---:|---:|
+| 5e-4 (OpenMM's default) | 3.1e-4 | 1506 | 6.3e-4 | 661 |
+| 3e-4 | 2.0e-4 | 1505 | 3.8e-4 | 657 |
+| 2e-4 | 1.2e-4 | 1467 | 2.6e-4 | 636 |
+| 1.2e-4 | 7.2e-5 | 1462 | 1.6e-4 | 623 |
+
+Under 1e-4 it is double precision's (below), and under 1e-7 OpenMM's own kernel's. A reciprocal-space force group of its own
+(multiple-time-step integrators) and `setIncludeDirectSpace(false)` are taken as OpenMM takes them, with one difference
+to know: omm's two parts are its own split, not OpenMM's erfc one, so each group's forces and energy are omm's (its
+reciprocal part is 4% of DHFR's force where OpenMM's is 9%) and only their sum matches OpenMM's. The self and
+background energies go with the reciprocal group and the dispersion correction with the direct one, as in OpenMM. OpenMM's LJ switching function is taken as OpenMM computes it (and its dispersion correction through
+the switch). So are global parameters and parameter offsets (alchemical regions: Context.setParameter between steps,
+under omm's integrator too), with OpenMM's own rule for the dispersion correction - kept at the parameters the context
+was made with through setParameter, recomputed on an update - and NonbondedForce's updateParametersInContext: in
+Python, change the NonbondedForce omm's was made from and call `omm_openmm.updateParametersInContext(force, context)`.
+Past OpenMM's own, it takes exceptions added, removed or moved to other particles, the engine built again for them at
+the next evaluation; OpenMM's kernel refuses those, and so does omm wherever OpenMM's kernel computes the force (other
+platforms, accuracy past omm's reach).
+`openmm/test_parity.py` holds each NonbondedForce setting omm takes to stock OpenMM's PME in double.
+
+From omm/relax/README.md, section "Against AlphaFold's own" (the notes under the table):
+
+(5CAJ's minimizations spread on both sides. Eight runs each of one prediction: here -6083 kcal/mol at 0.022-0.024 A
+from AlphaFold's relaxed (five) or -6048 at 0.061-0.062 (three); AlphaFold's own eight -6059 to -6092, 0.046-0.076 A
+from that same relaxed structure.)
+
+At ColabFold's looser tolerance the same holds against its fork (heavy atoms 0.057-0.11 A where its runs differ by
+0.08-0.14). An 816-residue prediction that does not relax clean takes all three passes on both sides (violations left:
+9 here, 14 AlphaFold's; 11 s against 77 s, measured with the host minimizer and hydrogen placement this one replaced). With the minimizer capped (`--max-iterations=20`) the outer loop runs as
+AlphaFold's (2-3 passes, 6-13 residues released) and both land in the same wide spread.
+
+The force field is exact: on AlphaFold's own cleaned structures every term count matches `createSystem`'s and the
+forces agree to 2e-9 (4e-10 with disulfides; `test_ff.cpp` against `af2_terms.py`). The violation check gives the same
+residues as AlphaFold's on every structure tried, raw predictions with violations included.
+
+Not the same: AlphaFold run with `use_gpu=True` minimizes with OpenMM's GPU minimizer (CommonMinimizeKernel), a
+different implementation; this one follows the CPU platform's. A system with an exception further than 128 atoms
+apart in order (a disulfide) is handled exactly but outside the mask.
+
+From omm/relax/README.md, section "On the GPU":
+
+## On the GPU
+
+Everything per evaluation and per iteration is on the device; the host keeps liblbfgs's control flow and a few
+scalars.
+
+- **The energy** (`relax_gpu.cuh`): every nonbonded pair once, over tiles of 32 x 32 atoms, a warp a row of up to
+  three tiles - positions in float relative to each 32-atom block's first (as exact as a double difference rounded to
+  float), the j forces passed lane to lane by shuffle, a row's i forces added once. The bonded terms, the far
+  exceptions, the restraints and the constraint springs in one kernel on a second branch of the evaluation's graph,
+  beside the pairs. On an A100 the pair kernel is 15 us at 1,170 atoms and 123 us at 7,516 (28 M pairs); the forces
+  agree with the host's double to 2e-6 relative.
+- **L-BFGS** (`lbfgs_gpu.cuh`): liblbfgs's algorithm - its line search, tests and constants - with every vector on the
+  device. A trial (x = xp + step d, the energy, g, g.d) is one graph; an iteration's update (s, y, the norms, the
+  two-loop recursion in its compact form: one pass for every dot product it takes, the recursion on scalars, one pass
+  for the direction; a cooperative kernel) is another, with the next line search's first trial at step 1 in the same
+  graph, taken back if the tests stop the run. The kernels read and write their scalars in pinned host memory.
+  Against host liblbfgs on the same energy: the same evaluations and energies to the printed digit, the same
+  positions to 1e-4 A (the dot products sum in another order).
+- **The hydrogens** (`cleanup.h`): Modeller's force field over every pair with a hydrogen within 1 nm (tiles beyond
+  the cutoff skipped by their bounding boxes) and its 50 L-BFGS iterations, on the same two kernels and minimizer.
+- **The violation check**: the clash test (every atom pair of every residue pair, in double) a thread a residue pair;
+  the same residues as the host's on every structure tried.
+
+Left on the host: PDB text, the bookkeeping that builds the system and places the hydrogens' starts (strings
+interned, ~1-14 ms), the OXT's soft minimization (a few atoms), the final SHAKE (under 0.3 ms), the outer loop. An
+evaluation inside the minimizer costs 82 us at 1,170 atoms and 206 us at 7,516, everything included; the
+stiffening passes of OpenMM's constraint scheme set how many there are (250-1,600 a relax on the targets above).
+The run is not bit-reproducible: forces are summed by atomics, and the hydrogens' capped minimization amplifies the
+last bits (three runs of one input, one seed: heavy atoms 0.001-0.006 A apart, inside AlphaFold's own spread).
+
+From omm/relax/README.md, section "Files":
+
+## Files
+
+- `gen_amber99sb.py` -> `amber99sb.inc`; `gen_af2_violations.py` -> `af2_violations.inc` (generated, not edited)
+- `relax.h` (structure, force field, host energy), `cleanup.h`, `relax_gpu.cuh`, `lbfgs_gpu.cuh`, `minimize.h`, `violations.h`, `pipeline.h`
+- `relax_main.cu` (`omm-relax`), `relax_lib.cu` (what cf-af2 links)
+- `af2_reference.py` (AlphaFold's relax, the reference), `af2_terms.py` (its cleaned structure and OpenMM's energies),
+  `test_ff.cpp`, `test_clean.cu`, `test_gpu.cu`, `test_relax.cu`

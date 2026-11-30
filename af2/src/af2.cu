@@ -1,6 +1,6 @@
 // AlphaFold 2 in CUDA: af3-any-model's AF2 multimer graph (one graph for monomer and multimer
 // checkpoints, as the reference runs them), from af2/export_input.mjs's features and
-// af2/export_weights.py's weights.
+// dev/tools/af2/export_weights.py's weights.
 //
 //   af2 <input dir> --bundle=<page bundle dir> [--delta=<dir>] [--out=fold.pdb] [--recycles=N]
 //   af2 <input dir> --weights=<dir> [--oracle=<dir>] ...      (export_weights.py's: DeepMind's float32)

@@ -2,7 +2,7 @@
 two terms af3 adds to its ranking score (src/scores.cuh). Run it with af3-any-model's environment,
 which carries AF3's compiled mkdssp:
 
-    ~/.venv-lfjax/bin/python af3/scores_oracle.py out.pdb [more.pdb ...]
+    ~/.venv-lfjax/bin/python dev/tools/af3/scores_oracle.py out.pdb [more.pdb ...]
 
 Prints, per file: fraction_disordered, has_clash, the per-residue windowed rASA (--rasa) and DSSP's
 raw accessibility (--acc).
