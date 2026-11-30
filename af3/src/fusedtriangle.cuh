@@ -782,7 +782,7 @@ __global__ void __launch_bounds__(RW * SETS * 32, 1) triOutSK(const TP* __restri
     *reinterpret_cast<float2*>(Ys + (g + 8) * LDY + c) = make_float2(acc[e8][2], acc[e8][3]);
   }
   __syncwarp();
-  const float4 b4 = *reinterpret_cast<const float4*>(bias + ec);
+  const float4 b4 = bias ? *reinterpret_cast<const float4*>(bias + ec) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
   for (int i = 0; i < EP; ++i) {
     if (pe[i] == SIZE_MAX) continue;
@@ -1609,7 +1609,7 @@ template <int C, int NQ, int RW, int SETS, class PT>
 __global__ void __launch_bounds__(RW * SETS * 32, 1)
 gridInSK(const float* __restrict__ pair, const float* __restrict__ lnScale, const float* __restrict__ lnOffset,
     const half* __restrict__ Wq, half* __restrict__ out, int n, size_t rows, bool tr, const half* __restrict__ Wb,
-    half* __restrict__ bias, int heads, int stride, const float* __restrict__ qb) {
+    half* __restrict__ bias, int heads, int stride, const float* __restrict__ qb, bool swap) {
   constexpr int NC = 32, WARPS = RW * SETS, R = 16 * RW, NTH = 32 * WARPS, NTS = 32 * RW, LDX = C + 8, LDY = NC + 8, KS = C / 16;
   constexpr size_t STAGE = (size_t)C * NC * 2, XB = (size_t)R * LDX * 2;
   constexpr int chunks = NQ / NC, steps = chunks / SETS;
@@ -1717,18 +1717,35 @@ gridInSK(const float* __restrict__ pair, const float* __restrict__ lnScale, cons
       mma16816(acc, xa[ks], f[cur][0], f[cur][1]);
     }
   }
-  const int h0 = tig * 2;
-  Ys[h0 * 20 + g] = __float2half(LOG2E * acc[0]);
-  Ys[(h0 + 1) * 20 + g] = __float2half(LOG2E * acc[1]);
-  Ys[h0 * 20 + g + 8] = __float2half(LOG2E * acc[2]);
-  Ys[(h0 + 1) * 20 + g + 8] = __float2half(LOG2E * acc[3]);
-  __syncwarp();
-  const int r = lane & 15;
-  const size_t q = row0 + rw * 16 + r;
-  if (q < rows) {
-    const unsigned Q = (unsigned)q, qa = Q / (unsigned)n, qc = Q - qa * (unsigned)n;
-    const size_t base = (size_t)qa * stride + qc, hStep = (size_t)n * stride;
-    for (int h = lane >> 4; h < heads; h += 2) { bias[h * hStep + base] = Ys[h * 20 + r]; }
+  if (swap == tr) {
+    const int h0 = tig * 2;
+    Ys[h0 * 20 + g] = __float2half(LOG2E * acc[0]);
+    Ys[(h0 + 1) * 20 + g] = __float2half(LOG2E * acc[1]);
+    Ys[h0 * 20 + g + 8] = __float2half(LOG2E * acc[2]);
+    Ys[(h0 + 1) * 20 + g + 8] = __float2half(LOG2E * acc[3]);
+    __syncwarp();
+    const int r = lane & 15;
+    const size_t q = row0 + rw * 16 + r;
+    if (q < rows) {
+      const unsigned Q = (unsigned)q, qa = Q / (unsigned)n, qc = Q - qa * (unsigned)n;
+      const size_t base = (size_t)qa * stride + qc, hStep = (size_t)n * stride;
+      for (int h = lane >> 4; h < heads; h += 2) { bias[h * hStep + base] = Ys[h * 20 + r]; }
+    }
+  } else {
+    // (the bias in the other order of the pair than the rows read: element by element, as gridInK)
+#pragma unroll
+    for (int half8 = 0; half8 < 2; ++half8) {
+      const size_t q = row0 + rw * 16 + g + half8 * 8;
+      if (q >= rows) continue;
+      const unsigned Q = (unsigned)q, qa = Q / (unsigned)n, qc = Q - qa * (unsigned)n;
+      const unsigned a = tr ? qc : qa, b = tr ? qa : qc;
+      const size_t i = swap ? b : a, jj = swap ? a : b;
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int h = tig * 2 + e;
+        if (h < heads) { bias[((size_t)h * n + i) * stride + jj] = __float2half(LOG2E * acc[half8 * 2 + e]); }
+      }
+    }
   }
 }
 // gridOutK for a SMALL pair in two warp sets (triOutSK's form): the gathered rows staged once, set k the output columns
@@ -1895,13 +1912,9 @@ void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* p
     if (!attr) { smemAttr((gridOutK<C, WD, WARPS, PT, WQ>), (int)smem); attr = true; }
     gridOutK<C, WD, WARPS, PT, WQ><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(gathered, Wout, pair, n, q0, rows, tr, ob));
 }
-// gridOutPK launched: 8 warps a block (128-row tiles), two blocks an SM, where the rows are more tiles than the card
-// seats and an SM's shared memory holds two (an A100's 164 KB; 70 KB a block). AF2 on the A100, a warm pass's
-// calls: 192 residues 29.5 -> 26.6 us, 256 46.5 -> 42.8, 320 68.5 -> 67.4, 448 126.1 -> 121.7, 522 169.8 -> 163.6.
-// (4 warps at three blocks an SM 44.5 at 256, 4 warps with the next tile's rows in flight 43.6, 2 warps 47.3)
+// a small pair, a 64-row block an SM: two warp sets (gridOutSK). false: not taken
 template <int C = 128>
-inline bool gridOutPersist(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
-  // a small pair, a 64-row block an SM: two warp sets (gridOutSK)
+inline bool gridOutSets(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
   static const int smsS = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   if constexpr (C == 128) {
     const size_t smemS = gridOutSSmem<128, 4, 2>();
@@ -1913,6 +1926,15 @@ inline bool gridOutPersist(const half* gathered, const half* Wout, const float* 
       return true;
     }
   }
+  return false;
+}
+// gridOutPK launched: 8 warps a block (128-row tiles), two blocks an SM, where the rows are more tiles than the card
+// seats and an SM's shared memory holds two (an A100's 164 KB; 70 KB a block). AF2 on the A100, a warm pass's
+// calls: 192 residues 29.5 -> 26.6 us, 256 46.5 -> 42.8, 320 68.5 -> 67.4, 448 126.1 -> 121.7, 522 169.8 -> 163.6.
+// (4 warps at three blocks an SM 44.5 at 256, 4 warps with the next tile's rows in flight 43.6, 2 warps 47.3)
+template <int C = 128>
+inline bool gridOutPersist(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+  if (gridOutSets<C>(gathered, Wout, ob, pair, n, q0, rows, tr)) return true;
   constexpr int WARPS = 8, R = 16 * WARPS, SEAT = 2;
   const size_t smem = gridOutSmem(WARPS, C), tiles = (rows + R - 1) / R;
   static const int seats = [] {

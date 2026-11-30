@@ -825,22 +825,6 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   gemm(gated, P(A + "/attention/output_w", blk), out, rows, Wd, C);
   addBiasSwapInto(msa, out, P(A + "/attention/output_b", blk), rowsN, L, C, true);
 }
-// The pair transition where every 64-row block has an SM to itself (fusedTransitionSK, four warp sets: to 83 residues
-// on an A100): a call at 68 residues 23.9 -> 18.6 us, the fold 51.2 -> 50.5 ms. false: not taken. (Two sets where an
-// SM holds two or three blocks lose: 96 / 112 / 128 / 144 residues 65.3 -> 66.5, 71.1 -> 71.9, 87.2 -> 89.9,
-// 100.9 -> 103.1 ms.)
-inline bool transitionSets(float* x, size_t rows, int C, int I, const float* lnS, const float* lnO, const half* W1,
-                           const half* W2, const float* b1, const float* b2) {
-  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
-  const size_t nb = (rows + 63) / 64, smem = ftSSmem<128, 4, 4>();
-  if (ccMajor() < 8 || C != 128 || I != 512 || !LF_ACC16 || nb > (size_t)sms || !fitsSmem(smem)) return false;
-  const half* w1t = transitionW1Tiles<true>(W1, C, I, 16);
-  WITH_PAIR_T(
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((fusedTransitionSK<128, 4, 4, PT>), (int)smem); attr = true; }
-    fusedTransitionSK<128, 4, 4, PT><<<(unsigned)nb, 32 * 4 * 4, smem, STREAM>>>(x, lnS, lnO, w1t, W2, rows, I, b1, b2));
-  return true;
-}
 
 inline void transition(float* x, size_t rows, int C, const std::string& T, int blk) {
   int I = (int)dimW(T + "/transition1/weights", blk < 0 ? 1 : 2);     // 4C in the stacks, 2C in the template's
@@ -851,7 +835,7 @@ inline void transition(float* x, size_t rows, int C, const std::string& T, int b
                                            PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                                            P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
-  if (FAST && transitionSets(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
+  if (FAST && transitionSets<true>(x, rows, C, I, P(T + "/input_layer_norm/scale", blk), P(T + "/input_layer_norm/offset", blk),
                              PH(T + "/transition1/weights", blk), PH(T + "/transition2/weights", blk),
                              P(T + "/transition1/bias", blk), P(T + "/transition2/bias", blk)))
     return;
@@ -1632,66 +1616,6 @@ inline void triangleBlockedFused2(float* pair, const float* mask, int L, int C, 
   );
   releaseScratch({ "trib." });
 }
-// The triangle attention's input projection while its 64-row blocks fit the card in ONE wave (gridInSK), as
-// triInSets below: four warp sets a block where every block has an SM to itself, two to 2.5 blocks an SM (128 residues;
-// at 144 the two-set form is 101.3 ms against 100.8). A call at 68 residues 16.3 -> 12.0 us; the fold 68 / 96 / 112 /
-// 128 residues 52.7 -> 51.2, 65.7 -> 65.3, 71.4 -> 71.1, 88.3 -> 87.2 ms.
-inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, const half* Wq, const float* qb, half* out,
-                       int L, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, const uint8_t* kv8,
-                       int C, int NQ) {
-  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
-  static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
-  if (ccMajor() < 8 || C != 128 || NQ != 512 || kv8 || heads > 8) return false;
-  const size_t nb = (rows + 63) / 64, s4 = gridInSSmem<128, 512, 4, 4>(), s2 = gridInSSmem<128, 512, 4, 2>();
-  const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
-#define GRID_IN_SETS(SETS, smem) \
-  WITH_PAIR_T( \
-    static LF_TLS bool attr = false; \
-    if (!attr) { smemAttr((gridInSK<128, 512, 4, SETS, PT>), (int)(smem)); attr = true; } \
-    gridInSK<128, 512, 4, SETS, PT><<<(unsigned)nb, 32 * 4 * SETS, smem, STREAM>>>(pair, lnS, lnO, Wq, out, L, rows, tr, Wb, bias, heads, stride, qb))
-  if (nb <= (size_t)sms && fitsSmem(s4)) { GRID_IN_SETS(4, s4); return true; }
-  if (nb <= std::min(seats(s2), (size_t)5 * sms / 2)) { GRID_IN_SETS(2, s2); return true; }
-#undef GRID_IN_SETS
-  return false;
-}
-// The triangle's output kernel where every 64-row block has an SM to itself (triOutSK, two warp sets - a set a half of
-// the output columns: a call at 68 residues 12.9 -> 12.0 us, the fold 50.2 -> 49.7 ms; four sets 50.6). false: not taken.
-inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float* cnO, const half* Wout, const float* bias,
-                       const half* t2, float* pair, int L, int Lp, size_t plane) {
-  using B = __nv_bfloat16;
-  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
-  const size_t nb = (plane + 63) / 64, smem = triOutSSmem<128, 4, 2, B>();
-  if (ccMajor() < 8 || nb > (size_t)sms || !fitsSmem(smem)) return false;
-  WITH_PAIR_T(
-    static LF_TLS bool attr = false;
-    if (!attr) { smemAttr((triOutSK<128, 4, 2, B, PT>), (int)smem); attr = true; }
-    triOutSK<128, 4, 2, B, PT><<<(unsigned)nb, 32 * 4 * 2, smem, STREAM>>>(prod, cnS, cnO, Wout, t2, pair, L, Lp, plane, bias));
-  return true;
-}
-// The triangle's input kernel while its 64-row blocks fit the card in ONE wave (triInSK, a bf16 pair's a and b at 128
-// channels): four warp sets a block where every block has an SM to itself (to 83 residues on an A100), two sets where
-// an SM holds three (to 144). false: not taken - past that the streaming kernels. A100, the fold: 68 residues
-// 55.0 -> 52.8 ms, 88 70.2 -> 63.7, 112 77.7 -> 71.4, 128 92.3 -> 88.3, 144 104.1 -> 100.8. (128-row blocks of two
-// sets lose to both: 128 residues 94.2, 160 118.8 against the streaming kernel's 116.8.)
-inline bool triInSets(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt,
-                      __nv_bfloat16* a, __nv_bfloat16* b, half* t2, int L, int Lp, size_t plane, const float* bias) {
-  using B = __nv_bfloat16;
-  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
-  static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
-  if (ccMajor() < 8) return false;
-  const size_t nb64 = (plane + 63) / 64;
-  const size_t s44 = triInSSmem<128, 4, 4, B>(), s42 = triInSSmem<128, 4, 2, B>();
-  const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
-#define TRI_IN_SETS(RW, SETS, smem, nb) \
-  WITH_PAIR_T( \
-    static LF_TLS bool attr = false; \
-    if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT>), (int)(smem)); attr = true; } \
-    triInSK<128, RW, SETS, B, PT><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias))
-  if (nb64 <= (size_t)sms && fitsSmem(s44)) { TRI_IN_SETS(4, 4, s44, nb64); return true; }
-  if (nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
-#undef TRI_IN_SETS
-  return false;
-}
 // the triangle's whole-form buffers (both precisions'): what a pass already holds counts toward its room
 #define TRI_FAST_HELD { "ftri.a8", "ftri.b8", "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.og", "ftri.out", "ftri.abf", "ftri.bbf", "ftri.pbf" }
 inline void triangleMultiplication(float* pair, const float* pairMask, int L, int C, const std::string& S, int blk,
@@ -2025,7 +1949,7 @@ inline void triangleAttentionGrid(float* pair, const float* pairMask, int L, con
     // (sm_12x: V written straight into flash8's transposed form, no fp8VtK pass - the same bytes)
     uint8_t* vt8 = f8 && ccMajor() == 12 ? scratch<uint8_t>("attn.vt8", (size_t)L * Wp * ((L + 63) / 64 * 64)) : nullptr;
     if (!f8p::gridIn8(A + "#" + std::to_string(blk), pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, vt8, C, 4 * Wp))
-      if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp))
+      if (!gridInSets(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, pairs, tr, Wb, bias, H, stride, kv8, C, 4 * Wp, tr))
         gridInRaw<C>(pair, lnS, lnO, w.qkvg, w.qkvgBias, qkvg, L, 0, pairs, tr, Wb, bias, H, stride, tr, kv8, ccMajor() == 12, vt8);
     half* o = scratch<half>("fatt.o", pairs * Wp);
     if (f8) flash8Run(qkvg, kv8, vt8 ? vt8 : kv8 + pairs * Wp, bias, stride, o, L, H, L, scale, nullptr, -1, vt8 != nullptr);

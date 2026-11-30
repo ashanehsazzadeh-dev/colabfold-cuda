@@ -1226,6 +1226,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+            if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
             wideWarps<CC>(C, [&](auto warps) {
               constexpr int WI = decltype(warps)::value;
               WITH_PAIR_T(
@@ -1267,9 +1268,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       __nv_bfloat16* ab = scratch<__nv_bfloat16>("tri.abf", cs * C);
       __nv_bfloat16* bb = scratch<__nv_bfloat16>("tri.bbf", cs * C);
       __nv_bfloat16* pb = scratch<__nv_bfloat16>("tri.pbf", cs * C);
-      triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
+      // (a small pair: the kernels in warp sets, fused256.cuh's triInSets)
+      if (!triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+                     triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16), ab, bb, t2, n, np, cs, nullptr))
+        triIn128(pair, mask, pre, pg, ab, bb, t2, n, np, cs);
       triContractBf16(outgoing, np, cs, C, alpha, ab, bb, pb);
-      triOut128(pb, pre, t2, into(pair), n, np, cs);
+      if (!triOutSets(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), Wh(pre + ".outputProjection"), nullptr, t2,
+                      into(pair), n, np, cs))
+        triOut128(pb, pre, t2, into(pair), n, np, cs);
       return;
     }
   }
@@ -1833,7 +1839,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         // RTX PRO 6000 it is the largest of the three e4m3 forms' deviations from the f16 trunk for the smallest gain,
         // dev/af3.md; `f8a::gridIn8(pre, qkvg, pair, qkvgOut, n, 0, pairs, tr, wb, bias, heads, stride, tr && swapBias, kv8,
         // gateBias ? gateBias - 3 * C : nullptr, r0 * n, r0 * n + prs, C, 4 * Wd)` before each gridIn128 is the arm)
-        if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
+        const bool whole = !lean && r0 == 0 && prs == pairs && C == 128 && Wd == 128;
+        if (whole &&     // (a small pair, every row in this chunk: the projection in warp sets)
+            gridInSets(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg), gateBias ? gateBias - 3 * C : nullptr,
+                       qkvgOut, n, pairs, tr, Wh(wb), bias, heads, stride, kv8, C, 4 * Wd, tr && swapBias)) {}
+        else if (!lean && r0 == (size_t)glo)     // (every pair's LN and bias, this chunk's q, k, v and gate)
           gridIn128(pair, pre, qkvg, qkvgOut, n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias, kv8, gateBias,
                     false, nullptr, r0 * n, r0 * n + prs);
         else gridIn128(pair, pre, qkvg, qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, 0, 0, false, kv8, gateBias);
@@ -1841,6 +1851,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (f8) flash8Run(qkvgOut, kv8, kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr);
         else flashGrid<half>(qkvgOut, bias, stride, MASK_ALL_ONES ? nullptr : mask, gathered, n, heads, D, r0, rows, tr, scale);
         if (!tr && !PAIR16 && !outBias) linear<half, float>(gathered, into(pair) + r0 * n * C, prs, Wd, C, pre + ".outputProjection", false, 1.f);
+        else if (r0 == 0 && prs == pairs && C == 128 && Wd == 128 &&
+                 gridOutSets<128>(gathered, Wh(pre + ".outputProjection"), outBias, into(pair), n, 0, prs, tr)) {}
         else gridOut128(gathered, pre + ".outputProjection", into(pair), n, r0 * n, prs, tr, outBias);
       }
       // (on a card short of room given back: the next triangle's blocks size themselves by what is free)

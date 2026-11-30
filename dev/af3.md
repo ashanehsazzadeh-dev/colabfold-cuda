@@ -1943,3 +1943,13 @@ weights) at matched settings, steady-state:
 | 5CAJ x 4, 1044 tokens, no MSA, 1 pass | 11.1 s | **3.42 s** | 3.2x |
 
 JAX's first call carries ~60 s of compilation, where a first native fold is within 15% of a warm one.
+
+**A small pair's kernels in warp sets** (2026-11-30, from AF2's port - dev/af2.md has the reasoning and Nsight
+Compute's reading). At a small pair the card is idle and a call is one warp's chain of MMAs, so a block is four row
+tiles times sets of warps, the rows LayerNorm'd once and each set a share of the weight's columns: `triInSK`,
+`gridInSK` (four sets while a 64-row block has an SM to itself, two to 2.5-3 blocks an SM), `triOutSK`, `gridOutSK`
+(two sets, a block an SM), `fusedTransitionSK` in its SwiGLU form (two sets, f32 accumulators handed over f16: four
+sets at 512 threads were no faster, 24.2 against 23.4 us). `gridInSK` writes the pair bias in either order of the
+pair. 6MRR (68 tokens), a call: triangle input 16.9 -> 14.2 us, attention input projection 16.5 -> 12.4, triangle
+output 12.9 -> 12.0, attention output 7.4 -> 6.9, transition 23.4 -> 21.9; the trunk's four passes AlphaFold 3
+72.8 -> 68.7 ms, Boltz-2 108 -> 104. Every gate case within its band, served folds exact.

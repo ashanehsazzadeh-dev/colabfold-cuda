@@ -771,7 +771,7 @@ triIn256K(const float* __restrict__ pair, const float* __restrict__ mask,
 // 81 blocks on 108 SMs, each warp stalled three cycles in four on its own chain of MMAs): a block is RW row tiles of
 // 16 and SETS sets of RW warps - the rows LayerNorm'd once by all of them (16 / SETS rows a warp), then set k takes the
 // weight's steps k, k + SETS, ... through stages of its own, so a warp's chain is 20 / SETS steps where it was 20.
-// triIn256K's weight tiles, outputs and arithmetic (C 128, biased, the whole plane).
+// triIn256K's weight tiles, outputs and arithmetic (C 128, the whole plane; bias: AF2's, or none).
 // (the a/b and t2 staging take the rows' memory, once the rows are fragments, where they fit it)
 template <int C, int RW, int SETS, class TA> __host__ __device__ constexpr size_t triInSTail() {
   return (size_t)SETS * 2 * 8 * (16 * RW + 8) * sizeof(TA) + (size_t)RW * SETS * 16 * 32 * 2;
@@ -856,10 +856,12 @@ triInSK(const float* __restrict__ pair, const float* __restrict__ mask,
     for (int nt = 0; nt < NC / 8; ++nt) {
       int col = gating ? 4 * C + 2 * (j - abSteps) * NC + nt * 8 + tig * 2 : j * NC + nt * 8 + tig * 2;
       int qcol = gating ? col + NC : 2 * C + col;
-      float2 bp = __ldg(reinterpret_cast<const float2*>(bias + col));
-      float2 bq = __ldg(reinterpret_cast<const float2*>(bias + qcol));
-      p[nt][0] += bp.x; p[nt][1] += bp.y; p[nt][2] += bp.x; p[nt][3] += bp.y;
-      q[nt][0] += bq.x; q[nt][1] += bq.y; q[nt][2] += bq.x; q[nt][3] += bq.y;
+      if (bias) {
+        float2 bp = __ldg(reinterpret_cast<const float2*>(bias + col));
+        float2 bq = __ldg(reinterpret_cast<const float2*>(bias + qcol));
+        p[nt][0] += bp.x; p[nt][1] += bp.y; p[nt][2] += bp.x; p[nt][3] += bp.y;
+        q[nt][0] += bq.x; q[nt][1] += bq.y; q[nt][2] += bq.x; q[nt][3] += bq.y;
+      }
     }
     if (gating) {
       int c0 = 2 * (j - abSteps) * NC;                         // p the first tile's columns, q the second's
@@ -979,3 +981,65 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   }
 }
 
+// The triangle's input kernel while its 64-row blocks fit the card in ONE wave (triInSK, a bf16 pair's a and b at 128
+// channels): four warp sets a block where every block has an SM to itself (to 83 residues on an A100), two sets where
+// an SM holds three (to 144). false: not taken - past that the streaming kernels. A100, the fold: 68 residues
+// 55.0 -> 52.8 ms, 88 70.2 -> 63.7, 112 77.7 -> 71.4, 128 92.3 -> 88.3, 144 104.1 -> 100.8. (128-row blocks of two
+// sets lose to both: 128 residues 94.2, 160 118.8 against the streaming kernel's 116.8.)
+inline bool triInSets(const float* pair, const float* mask, const float* lnS, const float* lnO, const half* wt,
+                      __nv_bfloat16* a, __nv_bfloat16* b, half* t2, int L, int Lp, size_t plane, const float* bias) {
+  using B = __nv_bfloat16;
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
+  if (ccMajor() < 8) return false;
+  const size_t nb64 = (plane + 63) / 64;
+  const size_t s44 = triInSSmem<128, 4, 4, B>(), s42 = triInSSmem<128, 4, 2, B>();
+  const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
+#define TRI_IN_SETS(RW, SETS, smem, nb) \
+  WITH_PAIR_T( \
+    static LF_TLS bool attr = false; \
+    if (!attr) { smemAttr((triInSK<128, RW, SETS, B, PT>), (int)(smem)); attr = true; } \
+    triInSK<128, RW, SETS, B, PT><<<(unsigned)(nb), 32 * RW * SETS, smem, STREAM>>>(pair, mask, lnS, lnO, wt, a, b, t2, L, Lp, plane, bias))
+  if (nb64 <= (size_t)sms && fitsSmem(s44)) { TRI_IN_SETS(4, 4, s44, nb64); return true; }
+  if (nb64 <= seats(s42)) { TRI_IN_SETS(4, 2, s42, nb64); return true; }
+#undef TRI_IN_SETS
+  return false;
+}
+
+// The triangle's output kernel where every 64-row block has an SM to itself (triOutSK, two warp sets - a set a half of
+// the output columns: a call at 68 residues 12.9 -> 12.0 us, the fold 50.2 -> 49.7 ms; four sets 50.6). false: not taken.
+inline bool triOutSets(const __nv_bfloat16* prod, const float* cnS, const float* cnO, const half* Wout, const float* bias,
+                       const half* t2, float* pair, int L, int Lp, size_t plane) {
+  using B = __nv_bfloat16;
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  const size_t nb = (plane + 63) / 64, smem = triOutSSmem<128, 4, 2, B>();
+  if (ccMajor() < 8 || nb > (size_t)sms || !fitsSmem(smem)) return false;   // (bias: AF2's, or none)
+  WITH_PAIR_T(
+    static LF_TLS bool attr = false;
+    if (!attr) { smemAttr((triOutSK<128, 4, 2, B, PT>), (int)smem); attr = true; }
+    triOutSK<128, 4, 2, B, PT><<<(unsigned)nb, 32 * 4 * 2, smem, STREAM>>>(prod, cnS, cnO, Wout, t2, pair, L, Lp, plane, bias));
+  return true;
+}
+
+// The triangle attention's input projection while its 64-row blocks fit the card in ONE wave (gridInSK), as
+// triInSets below: four warp sets a block where every block has an SM to itself, two to 2.5 blocks an SM (128 residues;
+// at 144 the two-set form is 101.3 ms against 100.8). A call at 68 residues 16.3 -> 12.0 us; the fold 68 / 96 / 112 /
+// 128 residues 52.7 -> 51.2, 65.7 -> 65.3, 71.4 -> 71.1, 88.3 -> 87.2 ms.
+inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, const half* Wq, const float* qb, half* out,
+                       int L, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, const uint8_t* kv8,
+                       int C, int NQ, bool swap) {
+  static const int sms = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
+  static const int perSm = [] { int dev, n; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return n; }();
+  if (ccMajor() < 8 || C != 128 || NQ != 512 || kv8 || heads > 8) return false;
+  const size_t nb = (rows + 63) / 64, s4 = gridInSSmem<128, 512, 4, 4>(), s2 = gridInSSmem<128, 512, 4, 2>();
+  const auto seats = [&](size_t smem) { return (size_t)sms * ((size_t)perSm / (smem + 1024)); };
+#define GRID_IN_SETS(SETS, smem) \
+  WITH_PAIR_T( \
+    static LF_TLS bool attr = false; \
+    if (!attr) { smemAttr((gridInSK<128, 512, 4, SETS, PT>), (int)(smem)); attr = true; } \
+    gridInSK<128, 512, 4, SETS, PT><<<(unsigned)nb, 32 * 4 * SETS, smem, STREAM>>>(pair, lnS, lnO, Wq, out, L, rows, tr, Wb, bias, heads, stride, qb, swap))
+  if (nb <= (size_t)sms && fitsSmem(s4)) { GRID_IN_SETS(4, s4); return true; }
+  if (nb <= std::min(seats(s2), (size_t)5 * sms / 2)) { GRID_IN_SETS(2, s2); return true; }
+#undef GRID_IN_SETS
+  return false;
+}
