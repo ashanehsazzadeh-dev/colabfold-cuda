@@ -1704,13 +1704,18 @@ inline int ccOf() {
   return cc;
 }
 inline int ccMajor() { return ccOf() / 10; }
-// FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on; an A100 has none). --no-fp8 keeps the 16-bit
+// FP8 tensor instructions (Ada and Blackwell: compute capability 8.9 on, Hopper's 9.0 aside, below; an A100 has none). --no-fp8 keeps the 16-bit
 // forms on such a card - FP8 is an approximation, and without it an L4's or an RTX's fold is an A100's. Every FP8 form
 // in every port asks this (af2's emulated one asks proc().noFp8 too)
 inline bool fp8Tensor() {
   static const bool on = [] {
     if (proc().noFp8) return false;
-    return ccOf() >= 89;
+    // 🔴 NOT ON HOPPER (9.0): its FP8 throughput is wgmma's, and these forms are mma.sync (written for Ada and
+    // Blackwell, 8.9 and 10/12). On a GH200 every port was slower with them (2026-12-01, a random 1,024-residue
+    // chain, two rounds each, --no-fp8 the other arm): AF3-lineage OpenBind-0 5.95 -> 5.27 s a fold (flash8 1,024 ms
+    // against flashGrid2R's 714, the e4m3 pair transition and triangle input 117 ms more, the e4m3 contraction's 43 ms
+    // gain not enough), AF2 3.39 -> 2.77 s, ESMFold2's trunk 1.44 -> 1.41 s
+    return ccOf() >= 89 && ccOf() != 90;
   }();
   return on;
 }
