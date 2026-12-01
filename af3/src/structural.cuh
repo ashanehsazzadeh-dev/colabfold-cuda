@@ -13,6 +13,15 @@ constexpr int DDE_ROLES = 7;
 // The structural batch replaces the residue batch for everything after the trunk: every
 // batch.<x> the structural batch carries is swapped with sbatch.<x> (and back, to write the
 // structure on residues). The device copies of the swapped fields are dropped with them.
+// A structural stage short of room for its own pair - ~4x the trunk's - runs the blocked triangle outright, as the
+// template stack does on a trunk short of room (TIGHT_STACK): the whole form's answer (lever "tri.whole") was given
+// for the trunk's smaller pair, and OpenDDE at 512 tokens under a T4's 15 GB took its confidence triangle's whole
+// planes on it and ran out in the fifth (2026-12-01). With the room kept beside a whole form raised to its pair's
+struct StructuralRoom {
+  FloorFor floor; bool was;
+  StructuralRoom(size_t pairs, int C) : floor(pairs, C), was(TIGHT_STACK) { TIGHT_STACK = TIGHT_STACK || shortPair(pairs, C); }
+  ~StructuralRoom() { TIGHT_STACK = was; }
+};
 inline void swapBatch() {
   std::vector<std::string> keys;
   for (auto& [name, e] : M.index) if (name.rfind("sbatch.", 0) == 0) keys.push_back(name.substr(7));
@@ -128,6 +137,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   int F = (int)M.meta(E + "singleInputChannels"), Cs = (int)M.meta(E + "singleChannels"), C = (int)M.meta(E + "pairChannels");
   if ((int)M.meta(E + "roles") != DDE_ROLES) { fprintf(stderr, "the expander has %d roles, not 7\n", (int)M.meta(E + "roles")); exit(1); }
   size_t pairs = (size_t)n * n;
+  StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   const int* parent = Idev("structural.parent"); const int* role = Idev("structural.role");
   // s_inputs and the single
   s.targetFeat = dalloc((size_t)n * F);
@@ -271,6 +281,7 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   int slots = (int)M.meta(P + "denseSlots"), PB = (int)M.meta(P + "plddtBins");
   if (slots != dense) { fprintf(stderr, "plddt_weight has %d slots, the batch %d\n", slots, dense); exit(1); }
   size_t pairs = (size_t)n * n;
+  StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   float* single = scratch<float>("dc.single", (size_t)n * Cs);
   CK(cudaMemcpyAsync(single, refinedSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
   clampK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(single, 512.f, (size_t)n * Cs);

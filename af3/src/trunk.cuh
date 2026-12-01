@@ -477,6 +477,24 @@ constexpr double CONF_FIT_TIMES = 1.19;
 // error before stage single": the scratch pages had taken the card's last free memory, not this line - common.cuh,
 // CARD_FREE_KEPT - and it folds since, in 558 s at OpenFold3's settings)
 constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_TIMES = 1.53, MOL1_FIT_TIMES = 1.97;
+// 🔴 ...AND THE WEIGHT CACHES THE FOLD MAKES AFTER IT IS ASKED: the modules build their half, bf16 and fused copies of
+// the weights on first use, so they are not yet held when the check measures free memory - the same bytes at every
+// length, by family. Measured on a 40 GB A100, from the trunk built to the fold's end at 512 and 1,024 tokens alike
+// (IntelliFold-2 1.29 / 1.31 GB, Boltz-2 0.67 / 0.67; OpenDDE's trunk 0.60 / 0.58, its structural stage being its own
+// check's): AlphaFold 3, OpenBind-0 and RoseTTAFold3 0.37 GB, Boltz-2 0.67, Chai-1 0.44, Protenix-2 0.54, Mol-1 0.49,
+// IntelliFold-2 1.31, OpenDDE 0.60, each kept back with a quarter more. On a 40 GB card they hid in the spare; under a
+// T4's 15 GB, Boltz-2, Chai-1 and IntelliFold-2 ran out at 97% of the line in the trunk's triangle by 0.07-0.18 GB, and
+// OpenDDE at 512 tokens took the ordinary paths it then had no room for (2026-12-01). (An FP8 card's caches are smaller)
+inline size_t familyCacheBytes() {
+  double gb = 0.37;
+  if (M.flag("trunk.dialect.groupedOuterProduct")) gb = 0.44;
+  else if (M.flag("trunk.dialect.msaDoubleAddPair")) gb = 0.67;
+  else if (M.flag("trunk.dialect.pairMixer")) gb = 0.49;
+  else if (M.flag("trunk.dialect.protenixScores")) gb = 0.54;
+  else if (M.flag("trunk.dialect.if2ProfileMsa")) gb = 1.31;
+  else if (M.flag("trunk.dialect.structuralTokens")) gb = 0.60;
+  return (size_t)(gb * 1.25 * 1e9);
+}
 inline double familyFitTimes() {
   if (M.flag("trunk.dialect.groupedOuterProduct")) return CHAI1_FIT_TIMES;
   if (M.flag("trunk.dialect.msaDoubleAddPair")) return BOLTZ2_FIT_TIMES;
@@ -492,7 +510,7 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
                                           M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
   const double perToken = fam * MSA_FIT_BYTES * (M.has("batch.numMsa") ? M.meta("batch.numMsa") : 1);
-  const size_t keep = spareKept(t, 20);
+  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
   // (the longest n with perPair n^2 + perToken n within what is free)
@@ -1852,7 +1870,13 @@ void msaBlock(Trunk& t, int k) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
     groupedOuterProduct(t, B + ".outerProductMean"); stage("msa.opm");
+    // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
+    // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
+    // under a T4's 15 GB, 97% of its line - 2026-12-01)
+    const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
+    if (shortHere) releaseScratch({ "gopm." });
     msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition");
+    if (shortHere) releaseScratch({ "msaatt." });
     PAIR16 = t.p16;
     parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
                            { PairUpdate::TriOut, PairUpdate::TriIn, PairUpdate::Transition });
@@ -2588,7 +2612,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     releaseScratch({ "trunk.zBack" });
   });
   memReport("  trunk: MSA stack");
-  if (tight) releaseScratch({ "msaatt.", "opm.", "trunk.zBeforeMsa", "trib." });
+  if (tight) releaseScratch({ "msaatt.", "opm.", "gopm.", "trunk.zBeforeMsa", "trib." });
   onSeam("z_after_msa", t.pair, pairs * t.C);
   int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
   int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;

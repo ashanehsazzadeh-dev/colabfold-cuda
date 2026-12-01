@@ -1546,6 +1546,14 @@ inline LF_TLS double SHORT_PAIR_TIMES = 0;
 // rank that alone takes the short-of-room paths (the trunk not captured, its exchange buffers given back - collective)
 // leaves the others waiting at a meeting it never comes to
 inline LF_TLS size_t SHORT_PAIR_ROOM = 0;
+// ...and what the fold will make of its weights once it runs (the caches modules build on first use - af3's trunk.cuh,
+// familyCacheBytes): not yet held when the room is measured, so taken off it here and kept back by the fit check
+inline LF_TLS size_t FOLD_CACHE_BYTES = 0;
+// ...and on the short-of-room paths, room kept beside an optional whole form for what the block must still allocate:
+// its blocked triangle's b, a bf16 pair (set with SCRATCH_DIRECT, af3.cu). Granted against the spare alone, chai-1 at
+// 1,408 tokens under a T4's 15 GB took its pair transition whole (1.48 GB) and the triangle's b then found 1.33 GB free
+// for its 1.02 with the transition's still held - it ran out at 87% of the fit check's line (2026-12-01)
+inline LF_TLS size_t LEVER_FLOOR = 0;
 // ...and the share of the pair a rank holds (af3.cu: the GPU count while the pair is sharded, 1 otherwise): a rank's
 // working set is its share's, so asked of the whole pair a 2,964-token fold on 4 x 48 GB took every short-of-room path
 // (the triangle in rounds, the stacks' buffers given back each pass, no graph): 43.0 against 40.5 s
@@ -1553,7 +1561,7 @@ inline LF_TLS int SHORT_PAIR_SHARE = 1;
 inline size_t shortPairRoomHere() {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
-  const size_t keep = spareKept(t, 20);
+  const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
   return f > keep ? f - keep : 0;
 }
 // (the memory levers' record: see lever, below)
@@ -1579,6 +1587,12 @@ inline bool shortPair(size_t pairs, int C) {
   static const size_t card = [] { size_t f, t; deviceMemInfo(&f, &t); return t; }();   // (a --memory budget's card)
   return pairs * C * 4 > card / 64;
 }
+// ...raised for a stage on a larger pair than the trunk's (OpenDDE's structural tokens), and put back after it
+struct FloorFor {
+  size_t was;
+  FloorFor(size_t pairs, int C) : was(LEVER_FLOOR) { if (shortPair(pairs, C)) LEVER_FLOOR = std::max(LEVER_FLOOR, pairs * (size_t)C * 2); }
+  ~FloorFor() { LEVER_FLOOR = was; }
+};
 // the scratch buffers named, given back (the next use allocates afresh): a name ending in '.' is a
 // prefix ("tmpl."), any other is exact ("tri.a", which must not take "tri.abf" with it)
 // (a buffer aliased to a shared slot - SHARED_SLOT, below - is held as "slot.<k>", and naming it frees its slot; but a
@@ -1648,7 +1662,7 @@ inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) 
   static LF_TLS size_t f = 0, t = 0;
   static LF_TLS uint64_t gen = 0;
   if (gen != MEM_GEN) { deviceMemInfo(&f, &t); gen = MEM_GEN; }
-  return ROOM_ANSWERED[asked] = f > bytes + spareKept(t, 8);
+  return ROOM_ANSWERED[asked] = f > bytes + spareKept(t, 8) + LEVER_FLOOR;
 }
 // ---------------------------------------------------------------- the fold's memory levers
 // Every memory-for-speed choice a fold makes, by name: a whole form or its chunks (lever: roomFor's answer), a block or
@@ -1690,7 +1704,7 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<const ch
 // how many rows of `perRow` bytes (up to `most`) what is free allows, `keep` of the card left spare
 inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t keep) {
   size_t f, t; deviceMemInfo(&f, &t);
-  const size_t taken = keep + othersReserved(name);
+  const size_t taken = keep + othersReserved(name) + LEVER_FLOOR;     // (a chunk sized to the room leaves the block's b room: LEVER_FLOOR)
   const size_t spare = f > taken ? f - taken : 0;
   return std::min(spare / std::max<size_t>(perRow, 1), most);
 }
