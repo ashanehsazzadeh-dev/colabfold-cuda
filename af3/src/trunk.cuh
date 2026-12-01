@@ -461,13 +461,37 @@ constexpr double MSA_FIT_BYTES = 480;
 // on a GH200 in the head, 4,224 under --memory=16 in the head and 5,504 under --memory=24 in cuBLAS's workspace
 // beside the trunk's triangle (2026-12-01)
 constexpr double CONF_FIT_TIMES = 1.19;
+// 🔴 ...AND FOUR FAMILIES HOLD MORE THAN THAT RULE, EACH IN A MODULE OF ITS OWN: measured by folding each at fractions of
+// the line the rule above draws (whole 40 GB A100, OpenFold3's settings: 1,024 rows, 4 passes, 5 x 200), the line
+// moved to the largest that folded. AlphaFold 3, OpenBind-0, RoseTTAFold3 and IntelliFold-2 fold at 97% of it and take
+// no factor (2026-12-01):
+//   Boltz-2 (msaDoubleAddPair)       its pre-MSA pair beside the MSA stack's outer-product and transition rows,
+//                                    the copy parked in host memory where they do not fit beside it
+//   Chai-1 (groupedOuterProduct)     the same copy and its parallel block's par.base, a second pair
+//   Protenix-2 (protenixScores)      its template stack's 108 f32 features a pair over every slot, empty ones too
+//                                    (templateMeanOverAllSlots), with the stack's 64-channel f32 rows beside them
+//   Mol-1 (pairMixer)                its confidence head's pair, wider than the trunk's
+// Each factor multiplies everything the check counts that grows with the input: (stated line / largest folded)^2.
+// (40 GB A100, stated -> largest folded: Boltz-2 7,476 -> 6,464 with its copy parked, Chai-1 5,233 -> 3,712 parked,
+// Protenix-2 5,385 -> 4,352, Mol-1 3,326 -> 2,368). Protenix-2 then ran out at 4,160 - 96% of the 4,317 the 1.53 gave -
+// at the card's last megabytes inside a launch (reported "unknown error" or "out of memory before stage single", and
+// not where every stage synchronises): its line moved to 4,000, under the 4,096 that folded
+constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_TIMES = 1.80, MOL1_FIT_TIMES = 1.97;
+inline double familyFitTimes() {
+  if (M.flag("trunk.dialect.groupedOuterProduct")) return CHAI1_FIT_TIMES;
+  if (M.flag("trunk.dialect.msaDoubleAddPair")) return BOLTZ2_FIT_TIMES;
+  if (M.flag("trunk.dialect.pairMixer")) return MOL1_FIT_TIMES;
+  if (M.flag("trunk.dialect.protenixScores")) return PROTENIX2_FIT_TIMES;
+  return 1.0;
+}
 inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   const bool fusedTri = blockedFused(n, C) && !(C <= 256 && fp8Tensor());
-  double perPair = C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
-                                    M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
-  const double perToken = MSA_FIT_BYTES * (M.has("batch.numMsa") ? M.meta("batch.numMsa") : 1);
+  const double fam = familyFitTimes();
+  double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
+                                          M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
+  const double perToken = fam * MSA_FIT_BYTES * (M.has("batch.numMsa") ? M.meta("batch.numMsa") : 1);
   const size_t keep = spareKept(t, 20);
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
@@ -2530,8 +2554,13 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     // ...and on one GPU, beside the triangle's whole b (bf16) and a parallel block's copy of the pair (chai-1's MSA
     // blocks): asked of the copy alone, chai-1 at 4,080 tokens kept its 8.5 GB here and the MSA stack's triangle then
     // found 6.7 GB free beside it and par.base
+    // ...and beside the MSA stack's own working scratch, which the blocks hold while their triangle makes b: the outer
+    // product's and the pair transition's rows, 2.25 bytes a channel a pair for boltz2 (10.6 GB at 6,080 tokens) and
+    // 4.4 with chai-1's grouped outer product (7.8 GB at 3,712). Asked without them, boltz2 kept its 9.5 GB copy on a
+    // 40 GB A100 at 6,080 tokens and the triangle found 6.6 GB free beside it (2026-12-01)
+    const bool grouped = M.flag("trunk.dialect.groupedOuterProduct");
     const size_t beside = sharded(t) ? sh::wholeFormBytes(t.n, t.C, t.p16 ? 2 : 4)
-      : (size_t)t.n * t.n * t.C * 2 + (M.flag("trunk.dialect.groupedOuterProduct") ? zBytes : 0);
+      : (size_t)((double)t.n * t.n * t.C * (2 + (grouped ? 4.5 : 2.3))) + (grouped ? zBytes : 0);
     zHost = !lever("msa.prePairOnCard", zBytes + beside);
     if (zHost) {
       static LF_TLS void* host = nullptr; static LF_TLS size_t have = 0;

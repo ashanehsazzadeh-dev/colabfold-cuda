@@ -58,6 +58,34 @@ static void pairOntoRank0(Trunk& t) {
   t.pair = whole; t.shardLo = -1; t.shardRows = 0; t.zS = t.zTS = nullptr; t.msa = nullptr; t.inPlaceRecycle = true;
   sh::DLO = -1; sh::DROWS = 0;
 }
+
+// OpenDDE folds past its trunk on its structural tokens, ~2 a residue, and that is the fold's peak, so it is asked
+// too, before the trunk runs: the structural f32 pair and the refiner triangle's bf16 b (6 bytes a channel a
+// structural pair) beside the trunk's f32 pair and its recycled bf16 one (6 a residue pair). Measured on a 40 GB A100:
+// 1,836 residues (3,510 structural tokens) passed the trunk's own check and ran out in the refiner's triangle with
+// 29.6 GB held outside the scratch - the structural pair 18.9, the trunk's two 7.8
+// (asked twice: before the atom encoder, where a probe far past the card must be refused rather than run out, and
+// before the trunk, with what the encoder left free)
+static bool openddeFits(int tokens) {
+  if (M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens")) {
+    const int ns = (int)M.meta("sbatch.tokens");
+    const double C = M.meta("trunk.embedder.pairChannels");
+    size_t f, t; deviceMemInfo(&f, &t);
+    for (auto& [name, slot] : SCRATCH) f += slot.second;
+    // (and its confidence head, which makes an f32 copy of the structural pair beside the refined one and what the
+    // diffusion leaves: ~10.7 bytes a channel a structural pair, measured - 1,728 residues, 3,359 structural tokens,
+    // ran out there on a 40 GB A100 with 28.8 GB held and dc.pair wanting 17.3, under the refiner-only 6, 2026-12-01)
+    const double pairs = 10.7 * C * (double)ns * ns + 6 * C * (double)tokens * tokens, spare = (double)spareKept(t, 20);
+    if (pairs + spare > (double)f) {
+      const int most = (double)f > spare ? (int)(tokens * std::sqrt(((double)f - spare) / pairs)) : 0;
+      fprintf(stderr, "%d tokens do not fit this card: OpenDDE folds them on %d structural tokens, which needs ~%.1f GB "
+              "and %.1f GB is free - it folds up to ~%d tokens\n", tokens, ns, (pairs + spare) / 1e9, f / 1e9, most);
+      return false;
+    }
+  }
+  return true;
+}
+
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
@@ -354,6 +382,9 @@ static int foldMain(int argc, char** argv) {
   int tokens = (int)M.meta("batch.tokens");
   // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
+  // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
+  // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
+  if (mg::WORLD == 1 && !openddeFits(tokens)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                   pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
@@ -385,24 +416,7 @@ static int foldMain(int argc, char** argv) {
   if (repl) sh::ON = false;
   if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                 pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
-  // OpenDDE folds past its trunk on its structural tokens, ~2 a residue, and that is the fold's peak, so it is asked
-  // too, before the trunk runs: the structural f32 pair and the refiner triangle's bf16 b (6 bytes a channel a
-  // structural pair) beside the trunk's f32 pair and its recycled bf16 one (6 a residue pair). Measured on a 40 GB A100:
-  // 1,836 residues (3,510 structural tokens) passed the trunk's own check and ran out in the refiner's triangle with
-  // 29.6 GB held outside the scratch - the structural pair 18.9, the trunk's two 7.8
-  if (M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens")) {
-    const int ns = (int)M.meta("sbatch.tokens");
-    const double C = M.meta("trunk.embedder.pairChannels");
-    size_t f, t; deviceMemInfo(&f, &t);
-    for (auto& [name, slot] : SCRATCH) f += slot.second;
-    const double pairs = 6 * C * ((double)ns * ns + (double)tokens * tokens), spare = (double)spareKept(t, 20);
-    if (pairs + spare > (double)f) {
-      const int most = (double)f > spare ? (int)(tokens * std::sqrt(((double)f - spare) / pairs)) : 0;
-      fprintf(stderr, "%d tokens do not fit this card: OpenDDE folds them on %d structural tokens, which needs ~%.1f GB "
-              "and %.1f GB is free - it folds up to ~%d tokens\n", tokens, ns, (pairs + spare) / 1e9, f / 1e9, most);
-      return 1;
-    }
-  }
+  if (!openddeFits(tokens)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one
   // of them (asked before anything is allocated, so every rank answers alike) AND it is short or batches several
   // samples; else sharded - its tokens split over the ranks with one sample (diffusionTransformer), which on fences
