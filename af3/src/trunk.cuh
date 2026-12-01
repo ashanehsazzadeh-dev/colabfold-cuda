@@ -473,10 +473,10 @@ constexpr double CONF_FIT_TIMES = 1.19;
 //   Mol-1 (pairMixer)                its confidence head's pair, wider than the trunk's
 // Each factor multiplies everything the check counts that grows with the input: (stated line / largest folded)^2.
 // (40 GB A100, stated -> largest folded: Boltz-2 7,476 -> 6,464 with its copy parked, Chai-1 5,233 -> 3,712 parked,
-// Protenix-2 5,385 -> 4,352, Mol-1 3,326 -> 2,368). Protenix-2 then ran out at 4,160 - 96% of the 4,317 the 1.53 gave -
-// at the card's last megabytes inside a launch (reported "unknown error" or "out of memory before stage single", and
-// not where every stage synchronises): its line moved to 4,000, under the 4,096 that folded
-constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_TIMES = 1.80, MOL1_FIT_TIMES = 1.97;
+// Protenix-2 5,385 -> 4,352, Mol-1 3,326 -> 2,368). (Protenix-2 at 4,160, 96% of its 4,317, once failed "CUDA unknown
+// error before stage single": the scratch pages had taken the card's last free memory, not this line - common.cuh,
+// CARD_FREE_KEPT - and it folds since, in 558 s at OpenFold3's settings)
+constexpr double BOLTZ2_FIT_TIMES = 1.34, CHAI1_FIT_TIMES = 1.99, PROTENIX2_FIT_TIMES = 1.53, MOL1_FIT_TIMES = 1.97;
 inline double familyFitTimes() {
   if (M.flag("trunk.dialect.groupedOuterProduct")) return CHAI1_FIT_TIMES;
   if (M.flag("trunk.dialect.msaDoubleAddPair")) return BOLTZ2_FIT_TIMES;

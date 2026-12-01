@@ -180,6 +180,23 @@ inline void trim() {     // (every kept buffer unmapped, and the idle pieces bac
   for (auto h : IDLE) calls().release(h);
   IDLE.clear();
 }
+// 🔴 ...AND THE CARD ITSELF KEPT FREE BESIDE THEM: idle and kept pieces count as free memory (deviceMemInfo), so every
+// size the fold chose saw them as room - but some of what a fold needs comes from the driver alone, never from these
+// pieces: a kernel's code loaded on its first launch (CUDA loads modules lazily), and the runtime's own allocations.
+// Protenix-2 at 4,160 tokens on a 40 GB A100 held 25.9 GB of idle pieces with 0.21 GB of the card free, and the first
+// launch of its single track's kernels failed - "CUDA unknown error before stage single" (or "out of memory"), and
+// only where the host ran ahead of the device: with every stage synchronised it folded (2026-12-01). So the card keeps
+// CARD_FREE_KEPT free of them: given back to it after each synchronised release, and asked of it before a new piece
+static constexpr size_t CARD_FREE_KEPT = (size_t)1 << 30;
+inline size_t cardFree() { size_t f, t; CK(cudaMemGetInfo(&f, &t)); return f; }
+inline void releaseIdle(size_t want) {     // (idle pieces back to the card until it has `want` free)
+  while (!IDLE.empty() && cardFree() < want) { calls().release(IDLE.back()); IDLE.pop_back(); ++MEM_GEN; }
+}
+inline void keepCardFree() {     // (the caller has waited for the device: nothing reads a kept buffer)
+  if (cardFree() >= CARD_FREE_KEPT) return;
+  releaseIdle(CARD_FREE_KEPT);
+  while (cardFree() < CARD_FREE_KEPT && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); releaseIdle(CARD_FREE_KEPT); }
+}
 inline void giveBack(void* p) {    // (the caller has waited for the device: nothing reads it)
   Buf& b = BUFS[p];
   b.kept = true; KEPT.emplace(b.span, p); ++MEM_GEN;
@@ -199,6 +216,8 @@ inline cudaError_t take(void** p, size_t bytes) {
   Buf b{span, {}};
   while (b.held.size() < n) {
     if (!IDLE.empty()) { b.held.push_back(IDLE.back()); IDLE.pop_back(); continue; }
+    // (a new piece would leave the card short: a kept buffer's pieces first - nothing reads one, its caller waited)
+    if (!KEPT.empty() && cardFree() < PAGE + CARD_FREE_KEPT) { unmapKept(std::prev(KEPT.end())); continue; }
     CUmemGenericAllocationHandle h;
     CUresult r = c.create(&h, PAGE, &prop, 0);
     if (r == CUDA_ERROR_OUT_OF_MEMORY && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); continue; }   // (the largest kept one's)
@@ -1487,6 +1506,7 @@ inline void releaseScratch() {
   ++SCRATCH_RELEASES; ++MEM_GEN;
   CK(lfDeviceSynchronize());
   for (auto& [name, slot] : SCRATCH) { if (slot.first) scratchFree(slot.first); slot = {nullptr, 0}; }
+  pages::keepCardFree();
 }
 // Each phase gets the card to itself: a stage's own scratch is given back when the stage is done, at every size. (It
 // was only where the pair was over 128 MB - 512 tokens at 128 channels - so a 512-token fold held its trunk's scratch
@@ -1575,6 +1595,7 @@ inline void releaseScratch(std::initializer_list<const char*> names) {
     if (!synced) { CK(lfDeviceSynchronize()); synced = true; ++SCRATCH_RELEASES; ++MEM_GEN; }
     scratchFree(slot.first); slot = {nullptr, 0};
   }
+  if (synced) pages::keepCardFree();
 }
 // Whether `bytes` more would fit on the card now with an eighth of it to spare - for the memory levers that
 // cost time (blocked contractions, recomputed biases), which only a short card should pay. Scratch held
