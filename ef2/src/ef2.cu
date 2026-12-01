@@ -140,6 +140,24 @@ static int foldInput(const Opts& o, bool warm) {
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
     SHORT_PAIR_SHARE = mg::WORLD;
   }
+  // 🔴 on one GPU, whether the fold fits, asked before the trunk allocates anything: its floor is the bf16 pair beside
+  // its triangle's whole bf16 b, 4 bytes a channel a residue pair (2026-11-14: 6,000 residues folded on a 40 GB A100
+  // at 39.2 GB, 7,000 did not). Without the question a fold past it ran out partway - 6,144 residues "slot.1
+  // (atom.mod trib.bbf) wants 19.33 GB" with 19.48 free (2026-12-01) - where cf-af3 refuses at once with the longest
+  // the card takes
+  if (mg::WORLD == 1 && !check && !warm) {
+    size_t f, tt; deviceMemInfo(&f, &tt);
+    for (auto& [name, slot] : SCRATCH) f += slot.second;
+    const double perPair = 4.0 * e.pair;
+    const size_t keep = spareKept(tt, 20);
+    const double need = perPair * T * T + keep;
+    if (need > (double)f) {
+      const int most = f > keep ? (int)std::sqrt((double)(f - keep) / perPair) : 0;
+      fprintf(stderr, "%d tokens do not fit this card: the fold needs ~%.1f GB of it and %.1f GB is free - it folds up to "
+              "~%d tokens\n", T, need / 1e9, f / 1e9, most);
+      return 1;
+    }
+  }
   // (several GPUs: streamed for every model - the released models' recycle makes the language model's pair a block of
   // rows at a time there too)
   const bool streamZ = !check && (mg::WORLD > 1 || (!parcae && shortPair((size_t)T * T, e.pair)));
