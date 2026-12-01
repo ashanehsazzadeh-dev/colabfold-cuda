@@ -352,6 +352,10 @@ static int foldMain(int argc, char** argv) {
 
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
+  // (on one GPU the fit check comes first, before the atom encoder and a language model's tower: asked after them, an
+  // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
+  if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
+                                  pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   float* tfDev = buildTargetFeat();
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
@@ -1052,12 +1056,16 @@ static int foldMain(int argc, char** argv) {
         const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
         const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
         ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere,
-                            [&] {     // (only where what the head still makes - its triangle's b, half a pair - would not fit beside it:
-                                      // parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
+                            [&] {     // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
+                                      // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
                               if (last || !shortHere) return;
                               size_t f, tt; deviceMemInfo(&f, &tt);
-                              if (f < trunkPairB / 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
+                              if (f < (size_t)t.n * t.n * t.C * 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
                             });
+        // ...and short of room, the head's own pair goes once its sample is scored, or the next sample's call holds it
+        // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
+        // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
+        if (shortHere) releaseScratch({ "conf.pair" });
         releaseConcatCopies(); memReport("confidence");
         }
       }

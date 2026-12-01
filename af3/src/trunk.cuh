@@ -448,15 +448,32 @@ constexpr double PAIR16_FIT_TIMES = 1.15;
 // measured on a 40 GB A100 (8,600 tokens ran out there by 50 MB). b cannot be made in bands of k: a block's output is
 // added into the pair before the next block's b is read from it (4632f67 did, and folded the wrong model)
 constexpr double PAIR16_FUSED_FIT_TIMES = 1.06;
+// 🔴 ...AND BESIDE THE PAIR, WHAT GROWS WITH THE ALIGNMENT: the MSA stack's rows and their features, ~460 bytes a token a
+// row read a pass, measured. The rule above was the pair's alone, so with OpenFold3's 1,024 rows the check promised
+// ~8,415 tokens on a 40 GB A100 and 8,128 ran out in the trunk's triangle by 20 MB (the trunk built at 22.68 GB with a
+// 16.9 GB pair; 47.21 with 39.5 at 12,416 tokens on a GH200: ~2 GB of weights, already held when this is asked, and
+// 0.47 MB a token at 1,024 rows - 2026-12-01). The per-row figure is rounded up
+constexpr double MSA_FIT_BYTES = 480;
+// 🔴 ...AND THE CONFIDENCE HEAD, NOT THE TRUNK, IS THE FOLD'S FLOOR: its own bf16 pair and its triangle's whole bf16 b
+// (one f32 pair's bytes together, the trunk's pair parked meanwhile) and its smaller pair-sized tensors (conf.ln,
+// .ln2, .own, .symT, .logits and the TM terms, ~96 bytes a pair): 1.19 of the f32 pair against the trunk's 1.06. The
+// check was the trunk's alone, and three folds just under its line ran out - 7,936 tokens on a 40 GB A100 and 12,416
+// on a GH200 in the head, 4,224 under --memory=16 in the head and 5,504 under --memory=24 in cuBLAS's workspace
+// beside the trunk's triangle (2026-12-01)
+constexpr double CONF_FIT_TIMES = 1.19;
 inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
   const bool fusedTri = blockedFused(n, C) && !(C <= 256 && fp8Tensor());
-  double perPair = C * 4 * (stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8);
+  double perPair = C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
+                                    M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
+  const double perToken = MSA_FIT_BYTES * (M.has("batch.numMsa") ? M.meta("batch.numMsa") : 1);
   const size_t keep = spareKept(t, 20);
-  size_t need = (size_t)((double)n * n * perPair) + keep;
+  size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
-  int most = f > keep ? (int)std::sqrt((double)(f - keep) / perPair) : 0;
+  // (the longest n with perPair n^2 + perToken n within what is free)
+  const double room = f > keep ? (double)(f - keep) : 0;
+  int most = (int)((std::sqrt(perToken * perToken + 4 * perPair * room) - perToken) / (2 * perPair));
   if (quiet) return false;
   fprintf(stderr, "%d tokens do not fit this card: the fold needs ~%.1f GB of it and %.1f GB is free - it folds up to "
           "~%d tokens\n", n, need / 1e9, f / 1e9, most);
