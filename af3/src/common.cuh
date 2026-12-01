@@ -105,16 +105,35 @@ inline cudaMemPool_t scratchPool() {
   }();
   return pool;
 }
+// ...and a pool of its own for what outlives a stage (poolAllocT: the modules' weight caches made on first use, the
+// recycled pair): cut from the scratch pool, each such buffer pinned the chunk it landed in among a stage's scratch, so
+// that chunk could never be given back however much of it fell idle
+inline cudaMemPool_t heldPool() {
+  static LF_TLS cudaMemPool_t pool = [] {
+    cudaMemPoolProps props = {};
+    props.allocType = cudaMemAllocationTypePinned;
+    props.location.type = cudaMemLocationTypeDevice;
+    CK(cudaGetDevice(&props.location.id));
+    cudaMemPool_t p; CK(cudaMemPoolCreate(&p, &props));
+    uint64_t never = ~0ull; CK(cudaMemPoolSetAttribute(p, cudaMemPoolAttrReleaseThreshold, &never));
+    return p;
+  }();
+  return pool;
+}
 inline size_t poolIdle() {
   // (a pool may not be asked while a stream captures - a recycle pass asks roomFor as it is captured - so there the
   // last answer, which the eager pass it repeats was given)
   static LF_TLS size_t last = 0;
   cudaStreamCaptureStatus capturing; CK(cudaStreamIsCapturing(STREAM, &capturing));
   if (capturing != cudaStreamCaptureStatusNone) return last;
-  uint64_t reserved = 0, used = 0;
-  CK(cudaMemPoolGetAttribute(scratchPool(), cudaMemPoolAttrReservedMemCurrent, &reserved));
-  CK(cudaMemPoolGetAttribute(scratchPool(), cudaMemPoolAttrUsedMemCurrent, &used));
-  return last = reserved > used ? reserved - used : 0;
+  size_t idle = 0;
+  for (cudaMemPool_t p : {scratchPool(), heldPool()}) {
+    uint64_t reserved = 0, used = 0;
+    CK(cudaMemPoolGetAttribute(p, cudaMemPoolAttrReservedMemCurrent, &reserved));
+    CK(cudaMemPoolGetAttribute(p, cudaMemPoolAttrUsedMemCurrent, &used));
+    idle += reserved > used ? reserved - used : 0;
+  }
+  return last = idle;
 }
 inline LF_TLS uint64_t MEM_GEN = 1;
 // ---------------------------------------------------------------- scratch pages
@@ -221,7 +240,7 @@ inline cudaError_t take(void** p, size_t bytes) {
     CUmemGenericAllocationHandle h;
     CUresult r = c.create(&h, PAGE, &prop, 0);
     if (r == CUDA_ERROR_OUT_OF_MEMORY && !KEPT.empty()) { unmapKept(std::prev(KEPT.end())); continue; }   // (the largest kept one's)
-    if (r == CUDA_ERROR_OUT_OF_MEMORY) { CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); r = c.create(&h, PAGE, &prop, 0); }
+    if (r == CUDA_ERROR_OUT_OF_MEMORY) { CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0)); r = c.create(&h, PAGE, &prop, 0); }
     if (r != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
     b.held.push_back(h);
   }
@@ -303,7 +322,7 @@ inline void memBudget(size_t bytes) {
   MEM_BALLAST = f - bytes; ++MEM_GEN;
   fprintf(stderr, "--memory: %.2f GB of the card's %.2f GB free set aside, %.2f GB left for the fold\n", MEM_BALLAST / 1e9, f / 1e9, bytes / 1e9);
 }
-inline void trimPool() { ++MEM_GEN; CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); }
+inline void trimPool() { ++MEM_GEN; CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); CK(cudaMemPoolTrimTo(heldPool(), 0)); }
 template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
   ++MEM_GEN;
   cudaError_t e = lfMalloc((void**)p, bytes);
@@ -1486,8 +1505,8 @@ inline float* dalloc(size_t n) { return dallocT<float>(n); }
 template <class T> T* poolAllocT(size_t n) {
   ++MEM_GEN;
   T* p; size_t bytes = std::max<size_t>(n, 1) * sizeof(T);
-  cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, scratchPool(), STREAM);
-  if (e != cudaSuccess) { cudaGetLastError(); trimPool(); e = cudaMallocFromPoolAsync(&p, bytes, scratchPool(), STREAM); }
+  cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
+  if (e != cudaSuccess) { cudaGetLastError(); trimPool(); e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM); }
   if (e != cudaSuccess) { cudaGetLastError(); e = devMalloc(&p, bytes); }     // (a pool's refusal is not the card's: scratchNamed)
   if (e != cudaSuccess) { scratchReportOOM("a pool allocation", bytes); exit(1); }
   return p;
