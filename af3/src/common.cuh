@@ -224,10 +224,8 @@ inline void scratchFree(void* p) {
 // cudaMemGetInfo is the CARD's free memory, which another process moves between the two - a chunk sized larger in
 // the capture than in the pass that sized its scratch killed the fold ("scratch slot.0 grows inside a graph
 // capture", rosettafold3 beside three other folding processes, 2026-10-31; alone the same fold is clean)
-// The memory a fold may use (AF3's --memory=GB, memBudget): every question of free memory is asked of it - what this
-// process holds counted from the card's free memory when the budget was set - so a fold on a large card decides as it
-// would on a card of that size. 0: the card's
-inline LF_TLS size_t MEM_BUDGET = 0, MEM_FREE0 = 0;
+// A --memory budget's reservation: the card's free memory beyond the budget, held as one allocation (memBudget)
+inline LF_TLS size_t MEM_BALLAST = 0;
 // ...and what is kept spare beside a whole form: a fixed amount where a port sets one (AF3), the card's fractions where
 // it does not (AF2, ESMFold2) - an eighth of the card kept 5 GB spare on a 40 GB A100 and 12 on a 96 GB card, which at
 // 256 tokens declined three whole forms of under 1 GB together with 4 GB free (1.03x that fold)
@@ -265,17 +263,26 @@ inline void deviceMemInfo(size_t* f, size_t* t) {
   if (lastT != 0 && lastGen == MEM_GEN) { *f = lastF; *t = lastT; return; }
   CK(cudaMemGetInfo(f, t));
   const size_t idle = poolIdle() + pages::idle();
-  const size_t driverFree = *f;
   if (const size_t available = unifiedAvailable(); available > *f) *f = std::min(available, *t);
-  if (MEM_BUDGET) {     // (what this process holds, its pool's idle pages among it - on the driver's figure, which
-                        // memBudget's MEM_FREE0 is)
-    const size_t held = MEM_FREE0 > driverFree ? MEM_FREE0 - driverFree : 0;
-    *f = std::min(*f, MEM_BUDGET > held ? MEM_BUDGET - held : 0);
-  }
+  if (MEM_BALLAST) *t -= MEM_BALLAST;     // (a --memory budget: the card is the size it leaves, memBudget)
   *f += idle;
   lastF = *f; lastT = *t; lastGen = MEM_GEN;
 }
-inline void memBudget(size_t bytes) { size_t f, t; CK(cudaMemGetInfo(&f, &t)); MEM_FREE0 = f; MEM_BUDGET = bytes; }
+// 🔴 A BUDGET IS A SMALLER CARD, NOT A SMALLER ANSWER TO "HOW MUCH IS FREE". It was that answer: free memory capped at
+// what the budget had left, which steered every choice the fold makes by asking, and limited nothing else - an
+// allocation past the budget simply succeeded, so the pool never met the refusal that, on a real card, makes it give
+// back its idle pages and retry. On a 97.8 GB GH200, 4,096 tokens under --memory=40 held 62.7 GB where a 40 GB A100
+// folds them in 39.3, and the A100 itself under --memory=30 held 40.2 (2026-12-01); and with more held than budgeted,
+// "free" (the pool's idle pages) outgrew the budgeted total and --mem printed 18446744073 GB in use. Now the memory
+// beyond the budget is taken from the card at once, as one allocation nothing touches: the driver refuses past the
+// budget, the fold takes the paths and the retries of a card that size, and the total it reports is that card's.
+inline void memBudget(size_t bytes) {
+  size_t f, t; CK(cudaMemGetInfo(&f, &t));
+  if (f <= bytes) return;     // (the card already has no more free than the budget)
+  void* p = nullptr;
+  if (lfMalloc(&p, f - bytes) != cudaSuccess) { fprintf(stderr, "--memory: could not set aside %.2f GB beyond the budget\n", (f - bytes) / 1e9); exit(1); }
+  MEM_BALLAST = f - bytes; ++MEM_GEN;
+}
 inline void trimPool() { ++MEM_GEN; CK(lfDeviceSynchronize()); CK(cudaMemPoolTrimTo(scratchPool(), 0)); }
 template <class P> cudaError_t devMalloc(P** p, size_t bytes) {
   ++MEM_GEN;
@@ -1529,7 +1536,7 @@ inline bool shortPair(size_t pairs, int C) {
     const size_t room = SHORT_PAIR_ROOM ? SHORT_PAIR_ROOM : own;
     return (double)pairs / SHORT_PAIR_SHARE * C * 4 * SHORT_PAIR_TIMES > (double)room;
   }
-  static const size_t card = [] { size_t f, t; CK(cudaMemGetInfo(&f, &t)); return t; }();
+  static const size_t card = [] { size_t f, t; deviceMemInfo(&f, &t); return t; }();   // (a --memory budget's card)
   return pairs * C * 4 > card / 64;
 }
 // the scratch buffers named, given back (the next use allocates afresh): a name ending in '.' is a
