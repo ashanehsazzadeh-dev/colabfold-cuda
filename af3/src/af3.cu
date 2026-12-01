@@ -1043,10 +1043,21 @@ static int foldMain(int argc, char** argv) {
         if (!shardedConf.empty()) { ck = std::move(shardedConf[k]); }      // (made on every GPU above)
         else {
         if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
-        // the last confidence call of a fold short of room works in the trunk's pair (nothing reads it after)
+        // the last confidence call of a fold short of room works in the trunk's pair (nothing reads it after); 🔴 and
+        // every one before it, short of room, parks the trunk's pair in host memory once the head has copied it (the
+        // next sample's call unparks it, above): the head's own pair beside the trunk's, and its triangle's b, did not
+        // fit - 12,416 tokens on a 97.8 GB GH200 passed the fit check, folded its trunk in 50 minutes, and ran out in
+        // the first sample's confidence head (two 39.5 GB pairs and a 19.7 GB b, 2026-12-01)
         bool last = c0 + k + 1 == runs.size();
-        ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n,
-                            last && shortPair((size_t)t.n * t.n, t.C));
+        const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
+        const size_t trunkPairB = (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4);
+        ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, last && shortHere,
+                            [&] {     // (only where what the head still makes - its triangle's b, half a pair - would not fit beside it:
+                                      // parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
+                              if (last || !shortHere) return;
+                              size_t f, tt; deviceMemInfo(&f, &tt);
+                              if (f < trunkPairB / 2 + spareKept(tt, 20)) parkToHost(t.pair, trunkPairB);
+                            });
         releaseConcatCopies(); memReport("confidence");
         }
       }

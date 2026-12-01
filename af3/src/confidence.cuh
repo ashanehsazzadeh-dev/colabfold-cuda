@@ -603,7 +603,9 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
 }
 inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSingle, const float* targetFeat,
                                     const float* pseudoBeta, const float* seqMask, const float* pairMask, int n,
-                                    bool consumeTrunkPair = false) {
+                                    bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {}) {
+  // trunkPairRead: called once the trunk's pair has been read for the last time here (copied, or re-embedded), so a
+  // caller short of room can move it off the card for the rest of the head (af3.cu parks it in host memory)
   const std::string P = "confidence";
   int C = (int)M.meta(P + ".pairChannels"), Cs = (int)M.meta(P + ".singleChannels"), F = (int)M.meta(P + ".targetFeatWidth");
   int dense = (int)M.meta("batch.dense");
@@ -621,8 +623,10 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   float* single = scratch<float>("conf.single", (size_t)n * Cs);
   if (reembed) {
     boltz2Reembed(pair, single, trunkPair, trunkSingle, targetFeat, pseudoBeta, pairMask, n, C, Cs, F, p16);
+    if (!inPlace && trunkPairRead) trunkPairRead();
   } else {
   if (!inPlace) CK(cudaMemcpyAsync(pair, trunkPair, pairBytes, cudaMemcpyDeviceToDevice, STREAM));
+  if (!inPlace && trunkPairRead) trunkPairRead();
   CK(cudaMemcpyAsync(single, trunkSingle, (size_t)n * Cs * 4, cudaMemcpyDeviceToDevice, STREAM));
   if (M.flag("trunk.dialect.confidenceGlobalNorm")) {
     // rf3 normalises every detached trunk input over the whole tensor first (target_feat over the
