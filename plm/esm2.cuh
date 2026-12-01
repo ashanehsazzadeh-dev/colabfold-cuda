@@ -260,7 +260,18 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
   float* qkv = scratch<float>("esm2.qkv", (size_t)R * 3 * C);
   float* ctx = scratch<float>("esm2.ctx", (size_t)R * C);
   float* h = scratch<float>("esm2.h", (size_t)R * t.ffn);
-  float* S = scratch<float>("esm2.scores", (size_t)t.heads * R * R);
+  // 🔴 the attention scores a GROUP of heads at a time, as many as fit what is free (each head's arithmetic is the same
+  // either way): all forty at once are 160 bytes a residue pair, 64 GB for one 20,000-residue chain, and chai-1's fold
+  // ran out there before the fit check could refuse it - a 4,000-residue chain is 2.6 GB of them (2026-12-01)
+  int group = t.heads;
+  {
+    size_t f, tt; deviceMemInfo(&f, &tt);
+    for (auto& [name, slot] : SCRATCH) if (name == "esm2.scores") f += slot.second;
+    const size_t perHead = (size_t)R * R * 4, keep = spareKept(tt, 20);
+    const size_t room = f > keep ? f - keep : 0;
+    group = (int)std::max<size_t>(1, std::min<size_t>(t.heads, room / 2 / perHead));
+  }
+  float* S = scratch<float>("esm2.scores", (size_t)group * R * R);
   float2* cosSin = reinterpret_cast<float2*>(scratch<float>("esm2.rope", (size_t)R * 64));
   esm2RopeTableK<<<blocks((size_t)R * 32), 256, 0, STREAM>>>(cosSin, R);
   embedK<<<blocks((size_t)R * C), 256, 0, STREAM>>>(idsDevWrapped, Wf("esm2/embed/weights"), x, R, C, t.embedScale);
@@ -275,11 +286,14 @@ inline void embedChain(const Tower& t, const int* idsDevWrapped, int n, float* o
     biasK<<<blocks(r3cVec), 256, 0, STREAM>>>(qkv, qkvBias(l, C), R, 3 * C);
     ropeK<<<blocks((size_t)R * t.heads * 32), 256, 0, STREAM>>>(qkv, cosSin, R, t.heads, C);
     // per head: S = K^T Q (col-major [keys, queries]), softmax over keys, ctx = V S
-    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, R, R, 64, &one, qkv + C, 3 * C, 64, qkv, 3 * C, 64, &zero,
-                                 S, R, (long long)R * R, t.heads));
-    softmaxK<<<(unsigned)(t.heads * R), 256, 0, STREAM>>>(S, R, 0.125f);
-    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, R, R, &one, qkv + 2 * C, 3 * C, 64, S, R,
-                                 (long long)R * R, &zero, ctx, C, 64, t.heads));
+    for (int h0 = 0; h0 < t.heads; h0 += group) {
+      const int g = std::min(group, t.heads - h0), o = h0 * 64;
+      CB(cublasSgemmStridedBatched(H, CUBLAS_OP_T, CUBLAS_OP_N, R, R, 64, &one, qkv + C + o, 3 * C, 64, qkv + o, 3 * C, 64, &zero,
+                                   S, R, (long long)R * R, g));
+      softmaxK<<<(unsigned)(g * R), 256, 0, STREAM>>>(S, R, 0.125f);
+      CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, 64, R, R, &one, qkv + 2 * C + o, 3 * C, 64, S, R,
+                                   (long long)R * R, &zero, ctx + o, C, 64, g));
+    }
     gemm(ctx, { N("attn_out", "weights") }, x, R, C, C, 1.f);
     biasK<<<blocks(rcVec), 256, 0, STREAM>>>(x, Wf(N("attn_out", "bias")), R, C);
     layerNormK<<<(R + 7) / 8, 256, 0, STREAM>>>(x, xn, R, C, Wf(N("ffn_norm", "scale")), Wf(N("ffn_norm", "offset")));
