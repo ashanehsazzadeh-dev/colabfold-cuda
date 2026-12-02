@@ -136,7 +136,9 @@ inline std::vector<ScoreChain> scoreChains(const std::vector<ScoreAtom>& atoms) 
     if (c.residues.empty() || c.residues.back().key != key) {
       auto it = aminoAcids().find(a.res);
       c.residues.push_back({ {}, it == aminoAcids().end() ? 'X' : it->second, key });
-      if (it != aminoAcids().end() && !a.het) c.protein = c.polymer = true;
+      // (UNK, a protein chain's unknown residue - an X in its sequence - is protein as AlphaFold 3 has it: a chain of them
+      // was written a non-polymer entity of several residues, which a reader refuses)
+      if ((it != aminoAcids().end() || a.res == "UNK") && !a.het) c.protein = c.polymer = true;
       if (isNucleotide(a.res) && !a.het) c.polymer = true;
     }
     c.residues.back().atoms.push_back(i);
