@@ -100,6 +100,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--frames=<dir>` | | write intermediate results as they land (see "Watching a fold") |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
+| `--batch=<file>` | | every line of `<file>` (`<out> <input flags>`, quoted as a shell would) in one process: the weights load once, every fold after the first is warm, and each line is featurised while the ones before it fold. A line may set its own `--seed`, `--steps`, `--passes` and sampler flags (`fold_s1.cif --job=x.json --seed=1`); the command's input flags apply to every line, its `--seed`/`--steps` to every line that does not set its own. Each output is byte-identical to folding that line alone. A line that cannot be featurised is reported and skipped, and the batch exits 1 |
 
 Advanced options:
 

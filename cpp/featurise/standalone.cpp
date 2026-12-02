@@ -257,6 +257,13 @@ OUTPUT (for --out=fold.pdb)
   fold_confidences.json           per-atom pLDDT, PAE, contact probabilities (AlphaFold 3's layout)
   fold_summary_confidences.json   pTM, ipTM, mean pLDDT
 
+MANY FOLDS
+  --batch=<file>           every line "<out> <input flags>" in this one process: the weights uploaded once, each
+                           fold after the first warm, each line featurised while the ones before it fold. A line
+                           may also set its own --seed, --steps, --passes and sampler flags:
+                             fold_s1.cif --job=calmodulin.json --seed=1
+                             fold_s2.cif --job=calmodulin.json --seed=2
+
 GPUS AND DIAGNOSTICS
   --gpus=N|all             the trunk across several GPUs (one process a GPU) - not with --frames
   --mem                    device memory in use at each phase, and the largest scratch buffers
@@ -573,6 +580,129 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   return featuriseAndFold(run, [args](const std::string& dir) { featuriseAf2Into(args(dir), dir); }, foldArgs, fold, argv0);
 }
 
+// 🔴 THE PAGE'S FLOOR FOR PER-ATOM TOKENS: a ligand or a modified residue is torn at the checkpoint's 15 scheduled
+// steps (11 run) and whole at 64 (web/esmfold2-model.js ESMFOLD2_ATOMISED_STEPS; python/localfold/worker.py applies it too)
+// - and for a long input, past 2,048 residues, whose backbone 11 steps leave short (ESMFOLD2_LONG_RESIDUES)
+static bool ef2WantsMoreSteps(const Args& args) {
+  bool atomised = !args.option("ligands").empty() || !args.option("smiles").empty() || !args.option("modify").empty();
+  size_t residues = 0;
+  for (auto& c : splitNonEmpty(args.option("sequence"), ':')) residues += c.size();
+  if (!args.option("job").empty()) {
+    Expanded request = expandEntities(jobFromJson(readFile(args.option("job"))).entities);
+    atomised = atomised || !request.ligands.empty() || !request.modifications.empty();
+    for (auto& c : request.chains) residues += c.size();
+  }
+  return atomised || residues > 2048;
+}
+
+// --batch=<file> for ESMFold2: every line "<out> <input flags> [--seed= --steps= --passes= and the sampler's]" in ONE
+// process - the weights uploaded once, every fold after the first warm, each line featurised on a thread while the
+// ones before it fold. The fold is the port's own resident server (--serve, which both backends' ESMFold2 has): each
+// featurised line is handed to it as a job, its output printed as it finishes, and a last job stops it. A line whose
+// featurisation fails is reported and skipped; the batch then exits 1 when every other line has folded.
+static const std::set<std::string> EF2_JOB_FLAGS = {"seed", "steps", "passes", "update", "schedule", "no-churn"};
+static std::atomic<int> EF2_BATCH_FAILED{0};
+static std::atomic<bool> EF2_BATCH_REPORTED{false};
+static int ef2Batch(Run& run, const std::vector<std::string>& serverArgs, const std::vector<std::string>& extra,
+                    int (*fold)(int, char**), const char* argv0) {
+  std::ifstream file(run.args.option("batch"));
+  if (!file) throw std::runtime_error("cannot read " + run.args.option("batch"));
+  struct Line { std::string out; std::vector<std::string> input, job; };
+  std::vector<Line> lines;
+  // (the command's own: its input flags apply to every line, after the line's own; its --seed, --steps... to every
+  // job, before the line's own - which then win)
+  std::vector<std::string> commandInput, commandJob;
+  for (auto& f : run.list) {
+    if (inputFlags().count(flagName(f))) commandInput.push_back(f);
+    else if (EF2_JOB_FLAGS.count(flagName(f))) commandJob.push_back(f);
+  }
+  int number = 0;
+  for (std::string text; std::getline(file, text);) {
+    ++number;
+    std::vector<std::string> w = shellWords(text);
+    if (w.empty() || w[0][0] == '#') continue;
+    Line l; l.out = absolute(w[0]); l.job = commandJob;
+    for (size_t i = 1; i < w.size(); ++i) {
+      const std::string n = flagName(w[i]);
+      if (inputFlags().count(n)) l.input.push_back(w[i]);
+      else if (EF2_JOB_FLAGS.count(n)) l.job.push_back(w[i]);
+      else throw std::runtime_error("--batch line " + std::to_string(number) + ": " + w[i] + " is not a flag a line takes "
+                                    "(its input's, and --seed, --steps, --passes, --update, --schedule, --no-churn)");
+    }
+    for (auto& f : commandInput) l.input.push_back(f);
+    lines.push_back(l);
+  }
+  if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
+  const std::string serve = tempDir();
+  fetch::makeDirs(serve);
+  for (size_t k = 0; k < lines.size(); ++k) BATCH_DIRS.push_back(tempDir());
+  BATCH_DIRS.push_back(serve);
+  // (the server sends each job's output to the job's log, through file descriptor 1: the logs are printed through a
+  // copy of it taken now)
+  FILE* console = fdopen(dup(1), "w");
+  // (the server ends at the last job, every line reported by then; ending sooner it failed - starting up, say - and the
+  // featuriser's thread may still be writing, so its directories stay, as a single fold's do)
+  std::atexit([] {
+    if (!EF2_BATCH_REPORTED) {
+      fprintf(stderr, "Error: the fold stopped before every line of the batch was folded\n");
+      fflush(stdout); fflush(stderr); _exit(1);
+    }
+    for (auto& d : BATCH_DIRS) if (system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
+    if (EF2_BATCH_FAILED) { fflush(stdout); fflush(stderr); _exit(1); }
+  });
+  std::thread([lines, extra, serve, console] {
+    std::vector<std::string> handed;               // (each job's id, in order)
+    std::thread reporter;
+    std::atomic<bool> allHanded{false};
+    auto jobPath = [&serve](size_t k) { char id[16]; snprintf(id, sizeof id, "%06zu", k); return serve + "/" + id; };
+    reporter = std::thread([&] {
+      for (size_t k = 0; k < lines.size(); ++k) {
+        const std::string base = jobPath(k);
+        // (a line never handed - its featurisation failed - has no job: the next one is waited for instead)
+        while (!fetch::exists(base + ".done")) {
+          if (fetch::exists(base + ".skipped")) break;
+          usleep(2000);
+        }
+        if (fetch::exists(base + ".skipped")) { unlink((base + ".skipped").c_str()); continue; }
+        if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), console);
+        const int code = atoi(readFile(base + ".done").c_str());
+        if (code != 0) { fprintf(console, "Error (line %zu, %s): the fold exited %d\n", k + 1, lines[k].out.c_str(), code); ++EF2_BATCH_FAILED; }
+        fflush(console);
+        unlink((base + ".log").c_str()); unlink((base + ".done").c_str());
+      }
+    });
+    for (size_t k = 0; k < lines.size(); ++k) {
+      const std::string dir = BATCH_DIRS[k], base = jobPath(k);
+      std::vector<std::string> job = lines[k].job;
+      try {
+        Args a = withAll(lines[k].input, extra)(dir);
+        bool steps = false;
+        for (auto& f : job) steps |= flagName(f) == "steps";
+        if (!steps && ef2WantsMoreSteps(a)) job.insert(job.begin(), "--steps=64");
+        featuriseEsmfold2Into(a, dir);
+      } catch (const std::exception& e) {
+        fprintf(console, "Error (line %zu, %s): %s\n", k + 1, lines[k].out.c_str(), e.what()); fflush(console);
+        ++EF2_BATCH_FAILED;
+        writeText(base + ".skipped", "");
+        continue;
+      }
+      std::string text = dir + "\n--out=" + lines[k].out + "\n";
+      for (auto& f : job) text += f + "\n";
+      writeText(base + ".tmp", text);
+      rename((base + ".tmp").c_str(), (base + ".job").c_str());
+    }
+    reporter.join();
+    FEATURISED = true;
+    EF2_BATCH_REPORTED = true;
+    writeText(serve + "/zzzzzz.tmp", "quit\n");     // (after every job's: the server takes jobs in name order)
+    rename((serve + "/zzzzzz.tmp").c_str(), (serve + "/zzzzzz.job").c_str());
+  }).detach();
+  std::vector<std::string> a = {argv0, "-"};
+  for (auto& f : serverArgs) a.push_back(f);
+  a.push_back("--serve=" + serve);
+  return runFold(fold, a);
+}
+
 static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("a3m").empty() && (run.model == "ef2-fast-600m" || run.model == "ef2-fast-300m"))    // (before fetching)
     throw std::runtime_error(run.model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
@@ -582,23 +712,17 @@ static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
   // nothing, so it was refused above rather than dropped; the released ef2-fast reads its profile, ef2 also encodes it)
   std::vector<std::string> foldArgs = {"--fold-bundle=" + trunk, "--esmc-bundle=" + tower};
   for (auto& f : precisionFlag(run)) foldArgs.push_back(f);
+  if (!run.args.option("batch").empty()) {          // (--batch: the server's flags only - a line's own go to its job)
+    if (!run.args.option("out").empty()) throw std::runtime_error("--batch names each fold's output on its line: no --out");
+    for (auto& f : run.foldFlags()) if (flagName(f) != "batch" && !EF2_JOB_FLAGS.count(flagName(f))) foldArgs.push_back(f);
+    std::vector<std::string> extra = {"--fold-bundle=" + trunk};
+    for (auto& f : ccdFlag(run)) extra.push_back(f);
+    return ef2Batch(run, foldArgs, extra, fold, argv0);
+  }
   std::string warm = ef2WarmShape(run.args);
   if (!warm.empty()) foldArgs.push_back("--warm=" + warm);
   for (auto& f : run.foldFlags()) foldArgs.push_back(f);
-  // 🔴 THE PAGE'S FLOOR FOR PER-ATOM TOKENS: a ligand or a modified residue is torn at the checkpoint's 15 scheduled
-  // steps (11 run) and whole at 64 (web/esmfold2-model.js ESMFOLD2_ATOMISED_STEPS; python/localfold/worker.py applies it too)
-  // - and for a long input, past 2,048 residues, whose backbone 11 steps leave short (ESMFOLD2_LONG_RESIDUES)
-  if (run.args.option("steps").empty()) {
-    bool atomised = !run.args.option("ligands").empty() || !run.args.option("smiles").empty() || !run.args.option("modify").empty();
-    size_t residues = 0;
-    for (auto& c : splitNonEmpty(run.args.option("sequence"), ':')) residues += c.size();
-    if (!run.args.option("job").empty()) {
-      Expanded request = expandEntities(jobFromJson(readFile(run.args.option("job"))).entities);
-      atomised = atomised || !request.ligands.empty() || !request.modifications.empty();
-      for (auto& c : request.chains) residues += c.size();
-    }
-    if (atomised || residues > 2048) foldArgs.push_back("--steps=64");
-  }
+  if (run.args.option("steps").empty() && ef2WantsMoreSteps(run.args)) foldArgs.push_back("--steps=64");
   std::vector<std::string> extra = {"--fold-bundle=" + trunk};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
   auto args = withAll(run.list, extra);
