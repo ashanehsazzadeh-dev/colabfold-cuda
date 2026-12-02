@@ -91,6 +91,11 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
   for (int b = 0; b < bins; ++b) { float w = expf(l[b] - mx); total += w; if (b < contactBins[ij]) near += w; }
   out[ij] = near / fmaxf(total, 1e-30f);
 }
+// --defaults: the run settings biohub's own ESMFold2Processor.fold (esm 3.5.0) folds with, whichever checkpoint it loads:
+// num_loops 20 - 21 trunk passes, where the bundle's meta/loops gives 4 - and 200 sampler steps, which is already the
+// default here (sampler.cuh). Its MSA depth 1024 and 10% column mask are already this port's (msa.cuh); its lm_dropout
+// 0.3 is not taken - the bundle's 0.25 is kept
+constexpr int RUN_DEFAULT_PASSES = 21;
 static int foldInput(const Opts& o, bool warm) {
   const std::string& oracle = o.oracle; const std::string& out = o.out; uint64_t seed = o.seed;
   // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled with its
@@ -453,7 +458,7 @@ static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: ef2 <input dir> --weights=<dir> [--oracle=<dir>] [--out=fold.pdb] [--fast]\n"); return 1; }
   // the big-input paths when SHORT_PAIR_TIMES x the f32 pair does not fit the room (af3's common.cuh, shortPair)
   SHORT_PAIR_TIMES = 18;
-  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0;
+  std::string weights, foldBundle, esmcBundle, oracle, out = "fold.pdb"; uint64_t seed = 0; SamplerSettings sampler; bool waitInput = false, waitForever = false, profile = false, stepsGiven = false; std::string warmShape, serveDir; int passes = 0; bool defaults = false;
   // the fast path is the default; --exact is the float32 path the oracles hold to 1e-6 (--fast is still accepted)
   { bool ex = false, fa = false;
     for (int i = 2; i < argc; ++i) { ex |= !strcmp(argv[i], "--exact"); fa |= !strcmp(argv[i], "--fast"); }
@@ -474,6 +479,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
       passes = atoi(argv[i] + 9);
       if (passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
@@ -514,6 +520,7 @@ static int foldMain(int argc, char** argv) {
   CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
   { void* ws; CK(cudaMalloc(&ws, 64 << 20)); CB(cublasSetWorkspace(H, ws, 64 << 20)); }   // graph capture needs it
   auto tCtx = std::chrono::steady_clock::now();
+  if (defaults && passes == 0) passes = RUN_DEFAULT_PASSES;
   Opts o{argv[1], oracle, out, seed, sampler, profile, stepsGiven, passes};
   // The warm-up runs WHILE the weights go up (0.24 s for 2.9 GB, the GPU otherwise idle): its kernels
   // read a copy still arriving, so its answers are garbage, and everything derived from the weights
@@ -578,11 +585,14 @@ static int foldMain(int argc, char** argv) {
     const int window0 = INPUTS_HALF_WINDOW;
     serveJobs(serveDir, "ef2", [&](const std::string& input, const std::vector<std::string>& flags) {
       Opts j = o; j.dir = input; j.out = "fold.pdb"; FRAMES_DIR.clear(); INPUTS_HALF_WINDOW = window0;
+      bool jobDefaults = false, jobPasses = false;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) j.seed = strtoull(f.c_str() + 7, nullptr, 10);
         else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 9, "--passes=")) {
+          jobPasses = true;
           j.passes = atoi(f.c_str() + 9);
           if (j.passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
         }
@@ -599,11 +609,12 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
-                          "--passes, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
+                          "--passes, --defaults, the sampler's, --frames, --inputs-window, --profile); the rest are the server's, given "
                           "when it starts\n", f.c_str());
           return 1;
         }
       }
+      if (jobDefaults && !jobPasses) j.passes = RUN_DEFAULT_PASSES;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
       M.load(input);

@@ -97,6 +97,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--seed=N` | 0 | the sampler's noise (a job's `modelSeeds` are not read) |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
+| `--defaults` | | biohub's own `ESMFold2Processor.fold` settings where unset: 21 passes (its `num_loops` 20); its 200 steps are already the default. On the CASP17 12er (5 seeds) 21 passes did not help: mean lDDT 0.82 against 0.84 at 4 |
 | `--frames=<dir>` | | write intermediate results as they land (see "Watching a fold") |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |

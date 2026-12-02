@@ -90,6 +90,9 @@ FOLD
                            reaches 200 Euler steps' geometry at 25; --no-churn drops the noise
                            injection
   --af3-defaults           AlphaFold 3's own run settings: 10 recycles, 5 samples
+  --defaults               the model's own package's run settings where unset: AlphaFold 3 10 recycles and 5
+                           samples, Boltz-2 3 and 1, Chai-1 3 passes and 5, Protenix-2 and OpenDDE 10 passes
+                           (--recycles=9) and 5, all 200 steps; ESMFold2 21 passes and 200 steps
   --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk
                            pass, frame-SSSS.pdb every diffusion step
   --save-embeddings  --save-distogram
@@ -242,11 +245,12 @@ INPUT
 FOLD
   --out=<path>             fold.pdb by default
   --seed=N                 the sampler's noise (0)
-  --steps=N                scheduled sampler steps: 15 (11 run), raised to 64 when the input has a ligand,
-                           ion or modified residue (which fewer steps tear apart) or past 2,048 residues
+  --steps=N                scheduled sampler steps: 200 (134 run, the levels above sigma 256 dropped) - what
+                           biohub's own fold() runs
   --passes=N               the trunk's passes (the checkpoint's: its recycles + 1, else 4)
+  --defaults               biohub's own fold() settings where unset: 21 passes (its num_loops 20)
   --update=exponential     the sampler's step x = r^S x + (1 - r^S) d (Blitz's) rather than Euler's;
-                           --schedule=geometric spaces the levels evenly in log sigma (15 scheduled then run 13);
+                           --schedule=geometric spaces the levels evenly in log sigma;
                            --no-churn drops the noise injection (alternatives to the default sampler)
   --frames=<dir>           intermediate results as they land: contacts-00-of-01.u8 after the trunk,
                            frame-SSSS-NNNN.pdb every sampler step
@@ -585,7 +589,7 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
 // ones before it fold. The fold is the port's own resident server (--serve, which both backends' ESMFold2 has): each
 // featurised line is handed to it as a job, its output printed as it finishes, and a last job stops it. A line whose
 // featurisation fails is reported and skipped; the batch then exits 1 when every other line has folded.
-static const std::set<std::string> EF2_JOB_FLAGS = {"seed", "steps", "passes", "update", "schedule", "no-churn"};
+static const std::set<std::string> EF2_JOB_FLAGS = {"seed", "steps", "passes", "defaults", "update", "schedule", "no-churn"};
 static std::atomic<int> EF2_BATCH_FAILED{0};
 static std::atomic<bool> EF2_BATCH_REPORTED{false};
 static int ef2Batch(Run& run, const std::vector<std::string>& serverArgs, const std::vector<std::string>& extra,

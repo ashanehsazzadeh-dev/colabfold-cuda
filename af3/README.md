@@ -137,6 +137,7 @@ than fetched. Folds are byte-identical either way.
 | `--steps=N` | 200 | diffusion steps |
 | `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
+| `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5, Protenix-2 and OpenDDE 10 passes (`--recycles=9`) / 5, all 200 steps. Any other model is refused by name |
 | `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
@@ -167,7 +168,7 @@ than fetched. Folds are byte-identical either way.
 - `--serve=<dir> [--model=<model>]` stays up with that model's weights on the device (stop it with Ctrl-C). Each
   `./cf-af3 --server=<dir> --job=... --out=...` then hands its input to the server, waits, and exits with the
   server's status - 6MRR in 0.46-0.52 s a command, against ~1.5 s starting both each time. A served job may set
-  `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--af3-defaults`, `--recycle-tolerance`,
+  `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--defaults`, `--af3-defaults`, `--recycle-tolerance`,
   `--save-*`, `--chai-second-order`, `--motif` and `--frames`; any other flag, another model or precision, or a
   server that is not running is refused. The outputs are byte-identical either way.
 

@@ -5,6 +5,7 @@
 // Reads <data-dir>/model.{idx,bin} (cpp/featurise/af3-featurise) and folds it: the fast path by default, --exact the
 // float32 one; a seam the input carries an oracle for is checked on the way.
 #include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/featurise/run_defaults.h"
 #include <dirent.h>
 #include <future>
 // lnRowsToShared's vector loads down to 2-wide rows (AF3's 128-channel pair: K = 4) only where an SM's shared memory seats
@@ -86,6 +87,21 @@ static bool openddeFits(int tokens) {
   return true;
 }
 
+// --defaults: cpp/featurise/run_defaults.h - each model's own package's recycles, samples and steps where unset
+static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bool setSteps, int& recycles, int& samples, int& steps) {
+  lf::RunDefaults d;
+  const std::string name = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+  if (!lf::nativeRunSettings(name, d)) {
+    fprintf(stderr, "--defaults: no run settings recorded for %s (%s) - set --recycles, --samples and --steps\n",
+            name.empty() ? "a fold with no --family" : name.c_str(), lf::nativeRunFamilies());
+    return false;
+  }
+  if (!setR) recycles = d.recycles;
+  if (!setS) samples = d.samples;
+  if (!setSteps) steps = d.steps;
+  return true;
+}
+
 static int foldMain(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: af3 <data-dir> --bundle=<dir> --family=<model> [--exact] [--out=fold.pdb]\n"); return 1; }
   // the big-input paths when 18x the f32 pair does not fit the room (common.cuh, shortPair)
@@ -108,7 +124,7 @@ static int foldMain(int argc, char** argv) {
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
   // 5 diffusion samples - where the command does not set them; the plain defaults are the page's
-  bool af3Defaults = false, saveEmbeddings = false, saveDistogram = false;
+  bool af3Defaults = false, modelDefaults = false, saveEmbeddings = false, saveDistogram = false;
   uint64_t seed = 42; std::string out = "fold.pdb", bundleDir, family, seedsArg, framesDir, esmBundle;
   bool waitInput = false;   // start up (CUDA, the weights on the device) while the input is still being exported
   bool waitForever = false; // ...for as long as it takes: --wait-input=0, which the standalone mode passes - its featuriser
@@ -133,6 +149,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) recycleTolerance = atof(argv[i] + 20);   // angstroms; 0 off
     else if (!strncmp(argv[i], "--samples=", 10)) samples = atoi(argv[i] + 10);
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
+    else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
@@ -196,14 +213,16 @@ static int foldMain(int argc, char** argv) {
   bool seedGiven = false;
   for (int i = 2; i < argc; ++i) if (!strncmp(argv[i], "--seed=", 7)) seedGiven = true;
   const bool keep16 = fast && ptc::ready();   // (pairStays16)
-  if (af3Defaults) {
-    bool setR = false, setS = false;
+  if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
+  if (af3Defaults || modelDefaults) {
+    bool setR = false, setS = false, setSteps = false;
     for (int i = 2; i < argc; ++i) {
       setR |= !strncmp(argv[i], "--recycles=", 11);
       setS |= !strncmp(argv[i], "--samples=", 10);
+      setSteps |= !strncmp(argv[i], "--steps=", 8);
     }
-    if (!setR) recycles = 10;
-    if (!setS) samples = 5;
+    if (modelDefaults) { if (!applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1; }
+    else { if (!setR) recycles = 10; if (!setS) samples = 5; }
   }
   const uint64_t seedArg = seed;
   // 🔴 THE SEED A FOLD RUNS WITH, which a served job sets: runInput read `seedArg` - the server's own start-up
@@ -1211,11 +1230,11 @@ static int foldMain(int argc, char** argv) {
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear();
-      bool jobSeed = false, jobDefaults = false, setR = false, setS = false; seed = seedArg; seedsArg = seedsArg0;
+      bool jobSeed = false, jobDefaults = false, jobModelDefaults = false, setR = false, setS = false, setSteps = false; seed = seedArg; seedsArg = seedsArg0;
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { samples = atoi(f.c_str() + 10); setS = true; }
-        else if (!f.compare(0, 8, "--steps=")) steps = atoi(f.c_str() + 8);
+        else if (!f.compare(0, 8, "--steps=")) { steps = atoi(f.c_str() + 8); setSteps = true; }
         else if (int r = diffusionFlag(f.c_str(), diffusion)) { if (r < 0) return 1; }
         else if (!f.compare(0, 12, "--sigma-max=")) SAMPLER_SIGMA_MAX = atof(f.c_str() + 12);
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
@@ -1223,6 +1242,7 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 7, "--seed=")) { seed = strtoull(f.c_str() + 7, nullptr, 10); jobSeed = true; }
         else if (!f.compare(0, 8, "--seeds=")) seedsArg = f.substr(8);
         else if (f == "--af3-defaults") jobDefaults = true;
+        else if (f == "--defaults") jobModelDefaults = true;
         else if (!f.compare(0, 20, "--recycle-tolerance=")) recycleTolerance = atof(f.c_str() + 20);
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
@@ -1237,12 +1257,14 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
-                          "--recycles, --seed(s), the sampler's, --frames, --af3-defaults, --recycle-tolerance, --save-*, "
+                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --recycle-tolerance, --save-*, "
                           "--chai-second-order); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
       }
+      if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!setR) recycles = 10; if (!setS) samples = 5; }     // (as --af3-defaults does a cold fold)
+      if (jobModelDefaults && !applyRunDefaults(family, setR, setS, setSteps, recycles, samples, steps)) return 1;
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       seedGiven = jobSeed; seedNow = jobSeed ? seed : seedArg;
       inputs = {input}; outs = {out};
