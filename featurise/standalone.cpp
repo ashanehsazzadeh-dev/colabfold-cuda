@@ -90,6 +90,9 @@ FOLD
                            reaches 200 Euler steps' geometry at 25; --no-churn drops the noise
                            injection
   --af3-defaults           AlphaFold 3's own run settings: 10 recycles, 5 samples
+  --msa-draw=slot|pass     the alignment rows a trunk pass reads: slot (default) - AlphaFold 3's draw, each
+                           chain's gaps in a drawn row then filled from its own unused rows - or pass, AlphaFold
+                           3's own, which leaves a chain with few homologs beside deep ones out of most passes
   --defaults               the model's own package's run settings where unset: AlphaFold 3 10 recycles and 5
                            samples, Boltz-2 3 and 1, Chai-1 3 passes and 5, Protenix-2 and OpenDDE 10 passes
                            (--recycles=9) and 5, all 200 steps; ESMFold2 21 passes and 200 steps
