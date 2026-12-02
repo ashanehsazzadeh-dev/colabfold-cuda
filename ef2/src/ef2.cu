@@ -93,11 +93,11 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
 }
 static int foldInput(const Opts& o, bool warm) {
   const std::string& oracle = o.oracle; const std::string& out = o.out; uint64_t seed = o.seed;
-  // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled so - the
-  // command's or the job's --steps still wins
+  // a bundle that states its sampler (the released models: tools/export_esmfold2_trunk.py) is sampled with its
+  // levels and churn - but not its meta/samplerSteps, the checkpoint's inference_num_steps (14), which is only
+  // model.forward's default: biohub's fold() runs 200 (sampler.cuh), and so does this port unless --steps says
   SamplerSettings sampler = o.sampler;
   if (M.has("meta/samplerSteps")) {
-    if (!o.stepsGiven && !warm) sampler.steps = (int)M.meta("meta/samplerSteps");
     sampler.gamma0 = M.meta("meta/samplerGamma0"); sampler.gammaMin = M.meta("meta/samplerGammaMin");
     sampler.noiseScale = M.meta("meta/samplerNoiseScale"); sampler.stepScale = M.meta("meta/samplerStepScale");
     sampler.p = M.meta("meta/samplerRho"); sampler.sMin = M.meta("meta/samplerSigmaMin");

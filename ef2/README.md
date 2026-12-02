@@ -95,7 +95,7 @@ never fetched from the network behind it. Folds are the same either way.
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
 | `--seed=N` | 0 | the sampler's noise (a job's `modelSeeds` are not read) |
-| `--steps=N` | 15, or 64 (see right) | scheduled sampler steps (15 runs 11). Per-atom tokens - a ligand, an ion, a modified residue - are torn apart at the checkpoint's 15 and whole at 64, so a job carrying one is raised to 64 unless you set `--steps`; so is an input past 2,048 residues |
+| `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
 | `--frames=<dir>` | | write intermediate results as they land (see "Watching a fold") |
 | `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--frames` |

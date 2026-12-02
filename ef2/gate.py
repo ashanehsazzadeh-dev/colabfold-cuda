@@ -158,12 +158,8 @@ def served_arm():
     for case in fold_cases():
         name, inputs = case[0], case[1]
         featurise, fold = split(inputs)
-        # the standalone's (and the worker's) floor for per-atom tokens: 64 steps (standalone.cpp, ef2)
-        atomised = any(f.startswith(("--ligands=", "--smiles=", "--modify=")) for f in inputs) or any(
-            f.startswith("--job=") and any(k in open(f[6:]).read() for k in ('"ligand"', '"modifications"'))
-            for f in inputs)
         jobs.append((name, [os.path.join(REPO, "cpp", "featurise", "ef2-featurise"), "{dir}", f"--fold-bundle={trunk}",
-                            *featurise], fold + (["--steps=64"] if atomised else []), os.path.join(TMP, name + ".pdb")))
+                            *featurise], fold, os.path.join(TMP, name + ".pdb")))
     print("served on one ef2-fast-600m server:", flush=True)
     problems = served("ef2", server, jobs, TMP)
     for p in problems:

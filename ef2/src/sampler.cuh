@@ -1,6 +1,7 @@
 // ESMFold2's EDM sampler (biohub's DiffusionStructureHead.sample, cpu/esmfold2/sampler.js):
 //   schedule: sigma_data (sMax^(1/p) + k/(n-1) (sMin^(1/p) - sMax^(1/p)))^p, k < n, then 0; the levels
-//             above max_sigma dropped and max_sigma prepended (15 scheduled -> 11 steps at 256)
+//             above max_sigma dropped and max_sigma prepended (the released checkpoint, rho 7: 200 scheduled -> 134
+//             steps run, 14 -> 10)
 //   x = schedule[0] N(0, 1)
 //   each step (sigma -> sigma'): centre, rotate at random, translate by N(0, 1);
 //     t = sigma (1 + gamma), gamma = gamma0 where the NEXT level exceeds gammaMin;
@@ -15,8 +16,10 @@
 // geometric, exponential, churn: the discretisation options af3/src/sampler.cuh's DiffusionOptions has (after
 // Blitz) - the levels evenly spaced in log sigma (the zero and max_sigma's cap kept), the step
 // x = r^S x_noisy + (1 - r^S) d with r = sigma' / t in place of Euler's, and the noise injection off. The defaults
-// are biohub's own sampler
-struct SamplerSettings { int steps = 15; double sMax = 160, sMin = 4e-4, p = 8, maxSigma = 256, gamma0 = 0.605,
+// are biohub's own sampler. 200 scheduled steps is what biohub's own fold() runs (esm 3.5.0's
+// ESMFold2Processor.fold: num_sampling_steps=200, the 256 cap kept - 134 run); the checkpoint's
+// inference_num_steps (14, 10 run) is only model.forward's default when called bare
+struct SamplerSettings { int steps = 200; double sMax = 160, sMin = 4e-4, p = 8, maxSigma = 256, gamma0 = 0.605,
                          gammaMin = 1.107, noiseScale = 0.901, stepScale = 1.638;
                          bool geometric = false, exponential = false, churn = true; };
 // a discretisation flag read into s (--schedule=karras|geometric, --update=euler|exponential, --no-churn): 1 taken, 0
