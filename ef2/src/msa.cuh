@@ -375,15 +375,18 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
       if (u(rng) < rate) for (int s = 1; s < S; ++s) mask[(size_t)s * T + t] = 0.f;
   }
   size_t R = (size_t)S * T, P = (size_t)T * T;
-  int* rowsD = scratch<int>("msa.rows", R); float* delD = scratch<float>("msa.del", R); float* maskD = scratch<float>("msa.mask", R);
+  // 🔴 msak.: the encoder's state, live around every block's trunkBlock - so never in a shared family ("msa." is one,
+  // and its slots are the trunk's too: with msa.m there, ftr./ftri. wrote over the MSA between blocks, and at 1,211
+  // tokens ftri.t2 grew the slot from under it - an illegal address. Only msa.'s per-stage temporaries share)
+  int* rowsD = scratch<int>("msak.rows", R); float* delD = scratch<float>("msak.del", R); float* maskD = scratch<float>("msak.mask", R);
   CK(cudaMemcpyAsync(rowsD, rows.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(delD, del.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(maskD, mask.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
-  float* fromInputs = scratch<float>("msa.fromInputs", (size_t)T * Cm);
+  float* fromInputs = scratch<float>("msak.fromInputs", (size_t)T * Cm);
   gemm(sInputs, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
-  float* m = scratch<float>("msa.m", R * Cm);
+  float* m = scratch<float>("msak.m", R * Cm);
   msaEmbedEf2K<<<blocks(R * Cm), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m, R, T, Cm);
-  float* pmask = scratch<float>("msa.pmask", P);
+  float* pmask = scratch<float>("msak.pmask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(pmask, 1.f, P);
   const int blocksN = (int)M.meta("meta/msaBlocks");
   for (int b = 0; b < blocksN; ++b) {
@@ -395,5 +398,5 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
     }
     trunkBlock(zi, pmask, T, C, "msaEncoder/blocks", b);
   }
-  releaseScratch({ "msa." });
+  releaseScratch({ "msa.", "msak." });
 }
