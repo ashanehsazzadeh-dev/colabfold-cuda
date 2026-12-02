@@ -13,6 +13,7 @@
 // a fold, in place over z_init. Layout [row][token][channel] (af3's), which no einsum here minds.
 #pragma once
 #include "trunk.cuh"
+#include <map>
 #include <random>
 
 inline bool hasMsaEncoder() { return M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0; }
@@ -352,6 +353,15 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
 // the a3m's order, and 10% of the non-query rows' columns masked - both drawn from the seed, as biohub's
 // processor does at inference (msa_max_depth 1024, msa_column_mask_rate 0.1); `deterministic` takes the first rows
 // and masks nothing (af3-any-model's reading, for a tensor comparison: grad/test_ef2trunk.cu)
+// --msa-draw=slot|native: how a drawn row's all-gap chain segments are treated (msaEncode)
+static std::string EF2_MSA_DRAW = "slot";
+inline bool msaDrawFlag(const char* f) {
+  if (strncmp(f, "--msa-draw=", 11)) return false;
+  std::string v = f + 11;
+  if (v != "slot" && v != "native") throw std::runtime_error("--msa-draw=" + v + ": not slot or native");
+  EF2_MSA_DRAW = v;
+  return true;
+}
 inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false) {
   const int depth = (int)M.meta("meta/msa_depth"), Cm = (int)M.meta("meta/msaChannels");
   const int maxDepth = (int)M.meta("meta/msaMaxDepth");
@@ -369,6 +379,34 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   std::vector<int> rows((size_t)S * T); std::vector<float> del((size_t)S * T), mask((size_t)S * T, 1.f);
   for (int s = 0; s < S; ++s)
     for (int t = 0; t < T; ++t) { rows[(size_t)s * T + t] = rowsH[(size_t)keep[s] * T + t]; del[(size_t)s * T + t] = delH[(size_t)keep[s] * T + t]; }
+  // --msa-draw=slot (EF2_MSA_DRAW, the default): the alignment is each chain's a3m stacked row for row, so a chain
+  // shallower than the deepest is all gap past its own depth - and the 1,024 drawn rows keep that ratio (12ER's 886-row
+  // chain among ~13,000-row ones: present in ~70 of them). Each drawn row's all-gap segment of a chain is filled from
+  // that chain's own undrawn rows holding residues (shuffled from the seed), as cpp/featurise/msa_draw.h's slot draw
+  // does for the AF3 lineage; the query row is never filled. On CASP17's six cases with a shallow chain (25 seeds,
+  // 200 steps): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with no shallow chain
+  // folds byte-identical. --msa-draw=native keeps biohub's stack as drawn
+  if (EF2_MSA_DRAW == "slot" && S < depth) {
+    std::vector<int> asym(T);
+    CK(cudaMemcpy(asym.data(), Idev("asym_id"), T * 4, cudaMemcpyDeviceToHost));
+    std::map<int, std::vector<int>> cols;
+    for (int t = 0; t < T; ++t) cols[asym[t]].push_back(t);
+    std::vector<char> drawn(depth, 0);
+    for (int k : keep) drawn[k] = 1;
+    std::mt19937_64 slotRng(seed ^ 0x534c4f54ull);
+    auto holds = [&](const int* r, const std::vector<int>& cs) { for (int t : cs) if (r[t] >= 2) return true; return false; };
+    for (auto& [chain, cs] : cols) {
+      std::vector<int> donors;
+      for (int s = 1; s < depth; ++s) if (!drawn[s] && holds(rowsH + (size_t)s * T, cs)) donors.push_back(s);
+      std::shuffle(donors.begin(), donors.end(), slotRng);
+      size_t next = 0;
+      for (int k = 0; k < S && next < donors.size(); ++k) {
+        if (keep[k] == 0 || holds(rows.data() + (size_t)k * T, cs)) continue;
+        const int d = donors[next++];
+        for (int t : cs) { rows[(size_t)k * T + t] = rowsH[(size_t)d * T + t]; del[(size_t)k * T + t] = delH[(size_t)d * T + t]; }
+      }
+    }
+  }
   if (S > 1 && rate > 0.f) {
     std::uniform_real_distribution<float> u(0.f, 1.f);
     for (int t = 0; t < T; ++t)

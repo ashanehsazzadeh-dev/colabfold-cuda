@@ -252,6 +252,8 @@ FOLD
                            biohub's own fold() runs
   --passes=N               the trunk's passes (the checkpoint's: its recycles + 1, else 4)
   --defaults               biohub's own fold() settings where unset: 21 passes (its num_loops 20)
+  --msa-draw=slot|native   slot (default): a drawn alignment row's all-gap chain segment filled from that chain's
+                           own undrawn rows; native: biohub's row-for-row stack as drawn
   --update=exponential     the sampler's step x = r^S x + (1 - r^S) d (Blitz's) rather than Euler's;
                            --schedule=geometric spaces the levels evenly in log sigma;
                            --no-churn drops the noise injection (alternatives to the default sampler)
@@ -592,7 +594,7 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
 // ones before it fold. The fold is the port's own resident server (--serve, which both backends' ESMFold2 has): each
 // featurised line is handed to it as a job, its output printed as it finishes, and a last job stops it. A line whose
 // featurisation fails is reported and skipped; the batch then exits 1 when every other line has folded.
-static const std::set<std::string> EF2_JOB_FLAGS = {"seed", "steps", "passes", "defaults", "update", "schedule", "no-churn"};
+static const std::set<std::string> EF2_JOB_FLAGS = {"seed", "steps", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn"};
 static std::atomic<int> EF2_BATCH_FAILED{0};
 static std::atomic<bool> EF2_BATCH_REPORTED{false};
 static int ef2Batch(Run& run, const std::vector<std::string>& serverArgs, const std::vector<std::string>& extra,
