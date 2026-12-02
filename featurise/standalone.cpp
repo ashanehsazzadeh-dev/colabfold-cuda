@@ -580,21 +580,6 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   return featuriseAndFold(run, [args](const std::string& dir) { featuriseAf2Into(args(dir), dir); }, foldArgs, fold, argv0);
 }
 
-// 🔴 THE PAGE'S FLOOR FOR PER-ATOM TOKENS: a ligand or a modified residue is torn at the checkpoint's 15 scheduled
-// steps (11 run) and whole at 64 (web/esmfold2-model.js ESMFOLD2_ATOMISED_STEPS; python/localfold/worker.py applies it too)
-// - and for a long input, past 2,048 residues, whose backbone 11 steps leave short (ESMFOLD2_LONG_RESIDUES)
-static bool ef2WantsMoreSteps(const Args& args) {
-  bool atomised = !args.option("ligands").empty() || !args.option("smiles").empty() || !args.option("modify").empty();
-  size_t residues = 0;
-  for (auto& c : splitNonEmpty(args.option("sequence"), ':')) residues += c.size();
-  if (!args.option("job").empty()) {
-    Expanded request = expandEntities(jobFromJson(readFile(args.option("job"))).entities);
-    atomised = atomised || !request.ligands.empty() || !request.modifications.empty();
-    for (auto& c : request.chains) residues += c.size();
-  }
-  return atomised || residues > 2048;
-}
-
 // --batch=<file> for ESMFold2: every line "<out> <input flags> [--seed= --steps= --passes= and the sampler's]" in ONE
 // process - the weights uploaded once, every fold after the first warm, each line featurised on a thread while the
 // ones before it fold. The fold is the port's own resident server (--serve, which both backends' ESMFold2 has): each
@@ -676,9 +661,6 @@ static int ef2Batch(Run& run, const std::vector<std::string>& serverArgs, const 
       std::vector<std::string> job = lines[k].job;
       try {
         Args a = withAll(lines[k].input, extra)(dir);
-        bool steps = false;
-        for (auto& f : job) steps |= flagName(f) == "steps";
-        if (!steps && ef2WantsMoreSteps(a)) job.insert(job.begin(), "--steps=64");
         featuriseEsmfold2Into(a, dir);
       } catch (const std::exception& e) {
         fprintf(console, "Error (line %zu, %s): %s\n", k + 1, lines[k].out.c_str(), e.what()); fflush(console);
@@ -722,7 +704,6 @@ static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
   std::string warm = ef2WarmShape(run.args);
   if (!warm.empty()) foldArgs.push_back("--warm=" + warm);
   for (auto& f : run.foldFlags()) foldArgs.push_back(f);
-  if (run.args.option("steps").empty() && ef2WantsMoreSteps(run.args)) foldArgs.push_back("--steps=64");
   std::vector<std::string> extra = {"--fold-bundle=" + trunk};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
   auto args = withAll(run.list, extra);
