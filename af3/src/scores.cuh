@@ -24,6 +24,7 @@
 struct ScoreAtom {
   size_t slot;                 // the atom's dense slot (its coordinates: x[3 * slot ..])
   std::string chain, res, name, element;
+  std::string comp;            // the residue's whole CCD code (res is the PDB's three columns of it)
   int seq; char icode; bool het;
 };
 
@@ -46,7 +47,7 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
       a.slot = (size_t)std::lround(std::stod(line.substr(30, 8)));
     }
     a.het = !line.compare(0, 6, "HETATM");
-    a.name = trim(line.substr(12, 4)); a.res = trim(line.substr(17, 3)); a.chain = line.substr(21, 1);
+    a.name = trim(line.substr(12, 4)); a.res = trim(line.substr(17, 3)); a.comp = a.res; a.chain = line.substr(21, 1);
     a.seq = std::stoi(line.substr(22, 4)); a.icode = line[26];
     a.element = line.size() >= 78 ? trim(line.substr(76, 2)) : std::string();
     out.push_back(a);
@@ -68,6 +69,15 @@ inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
     out = pdbAtoms(tf, nullptr);
     const int* asym = M.i("batch.asymId"); int dense = (int)M.meta("batch.dense");
     for (auto& a : out) a.chain = chainLabel(asym[a.slot / dense]);
+    // ...and each ligand's and modified residue's whole code from the featuriser's components.txt (A1J91, which the
+    // PDB's three columns keep as A1J); absent from an older featuriser's directory, the three columns stand
+    std::ifstream cf(dataDir + "/components.txt");
+    std::map<int, std::string> codeOf;
+    for (int from, count; cf >> from >> count;) { std::string code; cf >> code; for (int k = 0; k < count; ++k) codeOf[from + k] = code; }
+    for (auto& a : out) {
+      auto c = codeOf.find((int)(a.slot / dense));
+      if (c != codeOf.end() && c->second.compare(0, a.res.size(), a.res) == 0) a.comp = c->second;
+    }
     return out;
   }
   static const char* RES[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
@@ -82,7 +92,7 @@ inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
     ScoreAtom a;
     a.slot = i; a.het = false; a.icode = ' ';
     for (int c = 0; c < 4; ++c) { int ch = names[i * 4 + c]; if (ch > 0) a.name += (char)(ch + 32); }
-    a.res = aatype[t] >= 0 && aatype[t] < 20 ? RES[aatype[t]] : "UNK";
+    a.res = aatype[t] >= 0 && aatype[t] < 20 ? RES[aatype[t]] : "UNK"; a.comp = a.res;
     a.chain = chainLabel(chain[t]); a.seq = resIdx[t];
     a.element = elem[i] == 1 ? "H" : "C";
     out.push_back(a);
@@ -398,7 +408,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
     std::map<std::string, int> byContent;
     for (size_t c = 0; c < chains.size(); ++c) {
       std::string key = chains[c].polymer ? "P" : "L";
-      for (auto& r : chains[c].residues) key += " " + atoms[r.atoms[0]].res;
+      for (auto& r : chains[c].residues) key += " " + atoms[r.atoms[0]].comp;
       auto it = byContent.find(key);
       if (it == byContent.end()) { it = byContent.emplace(key, (int)firstOfEntity.size() + 1).first; firstOfEntity.push_back(c); }
       entityOf[c] = it->second;
@@ -426,7 +436,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
     if (!chain.polymer) continue;
     for (auto& r : chain.residues) {
       const ScoreAtom& a = atoms[r.atoms[0]];
-      fprintf(f, "%zu %d %s n\n", e + 1, a.seq, a.res.c_str());
+      fprintf(f, "%zu %d %s n\n", e + 1, a.seq, a.comp.c_str());
     }
   }
   fprintf(f, "#\nloop_\n_struct_asym.id\n_struct_asym.entity_id\n");
@@ -446,7 +456,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
         std::string atomId = a.name.find('\'') != std::string::npos ? "\"" + a.name + "\"" : a.name;
         std::string seq = chains[c].polymer ? std::to_string(a.seq) : ".";
         fprintf(f, "%s %zu %s %s . %s %s %d %s %s %.3f %.3f %.3f 1.00 %.2f %d %s 1\n", a.het ? "HETATM" : "ATOM", serial++,
-                el.c_str(), atomId.c_str(), a.res.c_str(), a.chain.c_str(), entityOf[c], seq.c_str(),
+                el.c_str(), atomId.c_str(), a.comp.c_str(), a.chain.c_str(), entityOf[c], seq.c_str(),
                 a.icode == ' ' ? "?" : std::string(1, a.icode).c_str(), x[a.slot * 3], x[a.slot * 3 + 1], x[a.slot * 3 + 2],
                 bfactors ? bfactors[a.slot] : 0.0, a.seq, a.chain.c_str());
       }
