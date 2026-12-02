@@ -1687,6 +1687,7 @@ struct DiffusionFold {
   int n;
   EncoderOut enc; DecoderCache dec;
   cudaGraphExec_t graph = nullptr; const float* graphInput = nullptr; int calls = 0, graphNs = 0;
+  const float* eagerInput = nullptr; int eagerNs = 0;   // the shape the last eager (allocating) call ran at
   // every step's single conditioning and its embedding projection, computed in one batch before
   // sampling (precomputeConditioning) - a step only copies its slices in
   std::vector<float> preLevels; float *preSingle = nullptr, *preSnProj = nullptr; bool usePre = false;
@@ -1973,7 +1974,14 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
     if (!noiseParams) setNoise(noiseLevel);
     CK(cudaMemcpyAsync(noiseParams, deviceLevel, 4, cudaMemcpyDeviceToDevice, STREAM));
   } else setNoise(noiseLevel);
-  if (!GRAPHS || STAGES || f.calls++ == 0) return denoiseCore(f, positionsNoisy, noiseLevel);
+  // A shape's first call runs eagerly and allocates; only a shape that has run so is captured, since a capture can
+  // neither grow a buffer nor make one (12 samples over three seeds came as batches of two sizes, and the second
+  // size's capture died asking for dn.scaled)
+  const bool newShape = positionsNoisy != f.eagerInput || NS != f.eagerNs;
+  if (!GRAPHS || STAGES || f.calls++ == 0 || (newShape && (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs))) {
+    f.eagerInput = positionsNoisy; f.eagerNs = NS;
+    return denoiseCore(f, positionsNoisy, noiseLevel);
+  }
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) CK(cudaGraphExecDestroy(f.graph));
     cudaGraph_t g;
