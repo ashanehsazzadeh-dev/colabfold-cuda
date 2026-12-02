@@ -52,6 +52,7 @@ inline void featuriseAf3Into(const Args& args, const std::string& dir) {
   for (auto& line : out.said) printf("%s\n", line.c_str());
   fetch::makeDirs(dir);
   if (!out.pdb.empty()) writeText(dir + "/template.pdb", out.pdb);
+  writeText(dir + "/components.txt", out.components);   // (always: a served job's directory is reused)
   if (!out.searchA3m.empty()) writeText(dir + "/search.a3m", out.searchA3m);
   if (out.searchBlocks) {
     if (out.searchHasPaired) writeText(dir + "/search.paired.a3m", out.searchPaired);
