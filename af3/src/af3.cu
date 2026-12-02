@@ -1035,26 +1035,39 @@ static int foldMain(int argc, char** argv) {
       CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
       ConfidenceOut ck;
       if (structural) {
-        // OpenDDE's own head on the structural tokens, mapped back: atoms through residueAtomGather,
-        // pairs through each residue's representative (backbone) subtoken
-        const bool lastHead = c0 + cn == runs.size() && k + 1 == (int)cn;   // (no later sample or batch reads st.pair)
-        DdeConfidence dc = ddeConfidence(st.pair, st.single, st.targetFeat, dBeta, st.seqMask, st.pairMask, st.bias,
-                                         nD, dense, t.n, lastHead);
-        const int* gather = M.i("structural.residueAtomGather"); const int* rep = M.i("structural.residueRepToken");
+        // OpenDDE's head on the RESIDUES (native OpenDDE v1's pair_output_space "residue": select_pair_output_branch hands
+        // the confidence head the trunk's residue single and pair from before the structural expansion, the residue
+        // s_inputs, each residue's distogram representative atom - its pseudo-beta - and no structural attention bias;
+        // its PAE comes out residue by residue). It ran on the structural sub-tokens here, as af3-any-model's
+        // opendde_confidence does: on a 60-residue chain pLDDT 88.2 against native's 75.8-78.0, and a confidence that
+        // barely moved between samples (9yw4: pTM 0.65 for samples at TM 0.47 and 0.86, native 0.65-0.82), so the
+        // ranking picked by the disorder term alone. The sample's atoms first, onto the residues' dense slots
+        const int* gather = M.i("structural.residueAtomGather");
         std::vector<float> xr((size_t)t.n * dense * 3, 0.f);
-        ck.plddt.assign((size_t)t.n * dense, 0.f);
         for (size_t a = 0; a < (size_t)t.n * dense; ++a) {
           if (gather[a] < 0) continue;
           for (int d = 0; d < 3; ++d) xr[a * 3 + d] = xk[(size_t)gather[a] * 3 + d];
-          ck.plddt[a] = dc.plddt[gather[a]];
         }
         xk = std::move(xr);
-        ck.pae.resize((size_t)t.n * t.n); ck.pde.resize((size_t)t.n * t.n);
-        std::vector<float> term((size_t)t.n * t.n), chainTerm((size_t)t.n * t.n);
-        for (int i = 0; i < t.n; ++i) for (int j = 0; j < t.n; ++j) {
-          size_t from = (size_t)rep[i] * nD + rep[j], to = (size_t)i * t.n + j;
-          ck.pae[to] = dc.pae[from]; ck.pde[to] = dc.pde[from]; term[to] = dc.tmTerm[from]; chainTerm[to] = dc.tmChain[from];
+        const int* rpb = M.i("batch.tokenAtomsToPseudoBeta.indices"); const float* rpm = M.f("batch.tokenAtomsToPseudoBeta.mask");
+        std::vector<float> rbeta((size_t)t.n * 3, 0.f);
+        for (int r = 0; r < t.n; ++r) if (rpm[r]) for (int d = 0; d < 3; ++d) rbeta[r * 3 + d] = xk[(size_t)rpb[r] * 3 + d];
+        float* dRBeta = scratch<float>("conf.rbeta", rbeta.size());
+        CK(cudaMemcpyAsync(dRBeta, rbeta.data(), rbeta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+        if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));    // (parked for the sampler)
+        const float* resPair = t.pair; float* widened = nullptr;
+        if (TRUNK_PAIR16) {          // (the head reads an f32 pair)
+          const size_t pc = (size_t)t.n * t.n * t.C;
+          widened = dalloc(pc);
+          fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), widened, pc);
+          resPair = widened;
         }
+        DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
+                                         t.n, dense, t.n, false, true);
+        if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
+        ck.plddt = std::move(dc.plddt);
+        ck.pae = std::move(dc.pae); ck.pde = std::move(dc.pde);
+        std::vector<float> term = std::move(dc.tmTerm), chainTerm = std::move(dc.tmChain);
         const std::vector<char> frame = tokenFrameMask(t.n);   // (pTM's anchors: AF3's pae_single_mask)
         auto reduce = [&](bool interOnly) {
           double bestTm = -1e30; bool any = false;

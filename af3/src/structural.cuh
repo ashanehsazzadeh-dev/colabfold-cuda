@@ -274,7 +274,7 @@ __global__ void slotMajorK(const float* w, float* out, int slots, int C, int bin
 struct DdeConfidence { std::vector<float> plddt, pae, pde, tmTerm, tmChain; };
 inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refinedSingle, const float* sInputs,
                                    const float* coords, const float* seqMask, const float* pairMask, const float* bias,
-                                   int n, int dense, int tmTokens, bool consume = false) {
+                                   int n, int dense, int tmTokens, bool consume = false, bool residueTokens = false) {
   const std::string P = "ddeConfidence.";
   int C = (int)M.meta(P + "pairChannels"), Cs = (int)M.meta(P + "singleChannels"), F = (int)M.meta(P + "singleInputChannels");
   int bins = (int)M.meta(P + "distanceBins"), paeBins = (int)M.meta(P + "paeBins"), pdeBins = (int)M.meta(P + "pdeBins");
@@ -349,7 +349,7 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
     std::vector<int> resOf(nRes, -1);
     CK(cudaMemcpy(resOf.data(), residues.chainOf, nRes * sizeof(int), cudaMemcpyDeviceToHost));
     std::vector<int> of(n);
-    for (int i = 0; i < n; ++i) of[i] = parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1;
+    for (int i = 0; i < n; ++i) of[i] = residueTokens ? resOf[i] : parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1;
     ct = residues;
     ct.chainOf = scratch<int>("dc.chainOf", n);
     CK(cudaMemcpy(ct.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice));
