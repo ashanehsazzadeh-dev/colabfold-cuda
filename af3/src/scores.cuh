@@ -317,7 +317,10 @@ inline const FoldAtoms& foldAtoms() {
 // The Protenix family's own summary scores (dialect protenixScores: protenix2, mol1 - protenix/model/sample_confidence.py,
 // af3-any-model 5d02965): a single chain's ipTM is 0 where AF3's is undefined, the ranking 0.8 ipTM + 0.2 pTM - 100
 // has_clash with no disorder term, and the clash test over polymer chain PAIRS below
-inline bool protenixScores() { return M.flag("trunk.dialect.protenixScores"); }
+// (OpenDDE too - structuralTokens: native OpenDDE v1 is built on Protenix and scores as it does, sample_confidence.py:
+// ranking_score = 0.8 iptm + 0.2 ptm + 0.5 * disorder(= 0) - 100 has_clash, calculate_iptm 0 for one chain, the same
+// af3_clash; with AF3's +0.5 x disorder its near-tied samples were ranked by disorder alone)
+inline bool protenixScores() { return M.flag("trunk.dialect.protenixScores") || M.flag("trunk.dialect.structuralTokens"); }
 inline double familyIptm(double iptm) { return protenixScores() && std::isnan(iptm) ? 0.0 : iptm; }
 // Protenix's clash test (af3-any-model has_clash_helixfold3, HelixFold3's get_has_clash): over polymer atoms only, a
 // pair of chains clashes when more than 100 atom PAIRS sit closer than 1.1 A, or more than half the smaller chain's
