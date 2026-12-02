@@ -6,9 +6,11 @@
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
 
-// which rows a trunk pass reads (shared/af3/msa-draw.js): "pass", a fresh draw every pass, is AF3's and every fold's;
-// "prefix", the first rows, is set by grad/'s template and embedder tests and its trainer, whose oracles keep them
-inline std::string MSA_DRAW = "pass";
+// which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
+// AF3's fresh draw every pass (chai-1: its prefix), each chain's gaps in a drawn row then filled from that chain's own
+// undrawn rows; "pass" is AlphaFold 3's own draw (--msa-draw=pass); "prefix", the first rows, is set by grad/'s
+// template and embedder tests and its trainer, whose oracles keep them. Protenix keeps its own (msaNativeRows)
+inline std::string MSA_DRAW = "slot";
 
 // acc += work - base (an update run on a copy of its input, added as a difference: chai-1's parallel blocks)
 template <class T>
@@ -385,6 +387,7 @@ struct Trunk {
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): the featuriser's whole pool (P rows) stays on the host and
   // each pass's S rows are widened into msaRows/deletion/msaMask, which the trunk owns
   int P = 0; bool drawn = false; std::string drawMode; uint64_t drawSeed = 0;
+  bool slot = false, slotShuffle = true; int slotChains = 0; std::vector<int> slotChain; std::vector<uint8_t> slotOcc;
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
   bool native = false, mcOn = false; uint32_t mcThreshold = 0; float mcScale = 1.f;
@@ -564,7 +567,7 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 }
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
-inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen);
+inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
 inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr) {
   Trunk t{};
   t.n = (int)M.meta("batch.tokens");
@@ -579,12 +582,25 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // 🔴 A FRESH DRAW OF THOSE S EVERY PASS (AF3's shuffle_msa in each pass, shared/af3/msa-draw.js) - but not for
   // chai-1, which does not shuffle, nor a batch read from an AF3 dump (no batch.numMsa), whose oracle was taken with
   // AF3_DETERMINISTIC_MSA's prefix: both keep the first S rows, as this port always did
+  // 🔴 AND THE SLOT DRAW OVER IT (msa_draw.h msaSlotSources), every fold's default: a deep pool's rows still drawn as
+  // above - chai-1's still its prefix, in file order - and each chain's gaps in them filled from that chain's own rows
   t.drawMode = MSA_DRAW;
-  t.drawn = t.P > t.S && M.has("batch.numMsa") && !M.flag("trunk.dialect.chaiMsaFeatures") && t.drawMode != "prefix";
+  const bool chaiRows = M.flag("trunk.dialect.chaiMsaFeatures");
+  t.slot = t.drawMode == "slot";
+  t.drawn = t.P > t.S && M.has("batch.numMsa") && (!chaiRows || t.slot) && t.drawMode != "prefix";
   // ...and protenix's own: a random COUNT of the whole pool every pass, with no num_msa cap (shared/af3/msa-draw.js) -
   // drawn however shallow the alignment, so its buffers are sized for every row
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
   if (t.native) { t.S = t.P; t.drawn = t.P > 1; }
+  t.slot = t.slot && t.drawn && !t.native;
+  if (t.slot) {
+    lf::MsaPoolView pool;
+    if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
+    else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
+    t.slotChains = lf::msaChainIndex(M.i("batch.asymId"), (size_t)t.n, t.slotChain);
+    t.slotOcc = lf::msaChainOccupancy(pool, t.P, (size_t)t.n, t.slotChain, t.slotChains);
+    t.slotShuffle = !chaiRows;
+  }
   if (M.meta("trunk.dialect.recycleMcDropout", 0) > 0) {
     const double rate = M.meta("trunk.dialect.recycleMcDropout");
     t.mcThreshold = lf::mcDropoutThreshold(rate); t.mcScale = (float)(1.0 / (1.0 - rate));
@@ -648,15 +664,23 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
 }
 
 // the trunk's S rows from these pool rows, through the pinned staging (refilled only once the last copies have run)
-inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen) {
+// (slotSrc: msaSlotSources' per-chain rows, the slot draw)
+inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc) {
   lf::MsaPoolView pool;
   if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
   else { pool.codes = M.i("batch.msa"); pool.deletion = M.f("batch.deletionMatrix"); pool.mask = M.f("batch.msaMask"); }
   CK(cudaEventSynchronize(t.drawDone));
   const size_t n = (size_t)t.n;
   t.S = (int)chosen.size();          // (protenix's count changes pass to pass; every other draw is S rows)
-  for (int k = 0; k < t.S; ++k)
-    lf::unpackMsaRow(pool, (size_t)chosen[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n);
+  if (slotSrc) {
+    std::vector<int> tc(n); std::vector<float> td(n), tm(n);
+    for (int k = 0; k < t.S; ++k)
+      lf::unpackSlotRow(pool, chosen[k], slotSrc->data() + (size_t)k * t.slotChains, t.slotChain, t.slotChains, n,
+                        t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n, tc.data(), td.data(), tm.data());
+  } else {
+    for (int k = 0; k < t.S; ++k)
+      lf::unpackMsaRow(pool, (size_t)chosen[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n);
+  }
   *t.hostQuery = chosen[0] == 0;
   const size_t bytes = (size_t)t.S * n * 4;
   CK(cudaMemcpyAsync(t.msaRows, t.hostRows, bytes, cudaMemcpyHostToDevice, STREAM));
@@ -671,6 +695,12 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen) {
 // rows for ever.
 inline void drawMsa(Trunk& t) {
   if (!t.drawn) return;
+  if (t.slot) {
+    const std::vector<int> chosen = lf::msaDrawRows(t.slotShuffle ? "pass" : "prefix", t.drawSeed, t.pass, t.P, t.S);
+    const std::vector<int> src = lf::msaSlotSources(chosen, t.slotOcc, t.P, t.slotChains, t.drawSeed, t.pass, t.slotShuffle);
+    fillMsaRows(t, chosen, &src);
+    return;
+  }
   fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P)
                           : lf::msaDrawRows(t.drawMode, t.drawSeed, t.pass, t.P, t.S));
 }

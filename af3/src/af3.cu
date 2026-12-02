@@ -87,6 +87,14 @@ static bool openddeFits(int tokens) {
   return true;
 }
 
+// --msa-draw=slot|pass: which alignment rows a trunk pass reads (trunk.cuh MSA_DRAW) - the slot draw, every fold's
+// default, or AlphaFold 3's own draw, which leaves a chain with few homologs beside deep ones out of most passes
+static bool msaDrawFlag(const std::string& v) {
+  if (v != "slot" && v != "pass") { fprintf(stderr, "--msa-draw=%s: slot (the default) or pass (AlphaFold 3's own)\n", v.c_str()); return false; }
+  MSA_DRAW = v;
+  return true;
+}
+
 // --defaults: cpp/featurise/run_defaults.h - each model's own package's recycles, samples and steps where unset
 static bool applyRunDefaults(const std::string& family, bool setR, bool setS, bool setSteps, int& recycles, int& samples, int& steps) {
   lf::RunDefaults d;
@@ -150,6 +158,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strncmp(argv[i], "--samples=", 10)) samples = atoi(argv[i] + 10);
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
+    else if (!strncmp(argv[i], "--msa-draw=", 11)) { if (!msaDrawFlag(argv[i] + 11)) return 1; }   // slot (default) | pass
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
@@ -1225,8 +1234,10 @@ static int foldMain(int argc, char** argv) {
     const int steps0 = steps, recycles0 = recycles, samples0 = samples;
     const double sigmaMax0 = SAMPLER_SIGMA_MAX, tolerance0 = recycleTolerance; const DiffusionOptions diffusion0 = diffusion;
     const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram, secondOrder0 = CHAI_SECOND_ORDER;
+    const std::string msaDraw0 = MSA_DRAW;
     serveJobs(serveDir, "af3", [&](const std::string& input, const std::vector<std::string>& flags) {
       steps = steps0; recycles = recycles0; samples = samples0; out = "fold.pdb"; SAMPLER_SIGMA_MAX = sigmaMax0;
+      MSA_DRAW = msaDraw0;
       diffusion = diffusion0; recycleTolerance = tolerance0;
       saveEmbeddings = embeddings0; saveDistogram = distogram0; CHAI_SECOND_ORDER = secondOrder0;
       framesDir.clear();
@@ -1243,6 +1254,7 @@ static int foldMain(int argc, char** argv) {
         else if (!f.compare(0, 8, "--seeds=")) seedsArg = f.substr(8);
         else if (f == "--af3-defaults") jobDefaults = true;
         else if (f == "--defaults") jobModelDefaults = true;
+        else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }
         else if (!f.compare(0, 20, "--recycle-tolerance=")) recycleTolerance = atof(f.c_str() + 20);
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
@@ -1257,7 +1269,7 @@ static int foldMain(int argc, char** argv) {
         }
         else {
           fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --samples, --steps, "
-                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --recycle-tolerance, --save-*, "
+                          "--recycles, --seed(s), the sampler's, --frames, --defaults, --af3-defaults, --msa-draw, --recycle-tolerance, --save-*, "
                           "--chai-second-order); the rest are the server's, given when it starts\n", f.c_str());
           return 1;
         }
