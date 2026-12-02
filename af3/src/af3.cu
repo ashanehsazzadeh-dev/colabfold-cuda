@@ -753,7 +753,13 @@ static int foldMain(int argc, char** argv) {
         parkShare(t); dP = nullptr;
       }
     }
-    DiffusionFold df = prepareDiffusion(dS, dP, dTf, dSeq, nD);
+    // the diffusion's preparation and what it gives back after - made again for every batch after the first, since the
+    // releaseScratch() before a batch's confidence head takes all of it (12+ seed x sample runs off one trunk came as
+    // batches of ten and two, and the second batch's steps read the first's freed encoder and conditioning: NaN)
+    DiffusionFold df;
+    const bool pairParked = !structural && dP == nullptr;
+    auto prepare = [&] {
+    df = prepareDiffusion(dS, dP, dTf, dSeq, nD);
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
@@ -778,6 +784,8 @@ static int foldMain(int argc, char** argv) {
         parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4)); df.trunkPair = nullptr;
       }
     }
+    };
+    prepare();
     releaseConcatCopies(); memReport("diffusion prepared");
     // --samples=N: N diffusion samples off one trunk (AF3 runs five) for every seed, each through the
     // confidence head and ranked by AF3's ranking score (src/scores.cuh). A seed's samples run as one
@@ -796,6 +804,15 @@ static int foldMain(int argc, char** argv) {
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);
     if (structural && c0 > 0) swapBatch();     // the structural tokens again, for this batch's diffusion
+    if (c0 > 0) {
+      if (keptLo >= 0) { fprintf(stderr, "several GPUs: ten seed x sample runs at most yet\n"); return 1; }
+      if (df.graph) CK(cudaGraphExecDestroy(df.graph));
+      if (!structural) {             // (the trunk's pair as the first batch's preparation read it: parked again where it was)
+        if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
+        dP = t.pair;
+      }
+      prepare();
+    }
     auto s0 = clock();
     NS = (int)cn;
     std::vector<uint64_t> seeds;
