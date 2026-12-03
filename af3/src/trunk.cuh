@@ -758,13 +758,19 @@ __global__ void bondEmbedK(float* pair, const float* bonds, const float* w, size
 
 // boltz2's two extra z-init terms: token_bonds_type_embed[bond order] (row 0 on an unbonded pair,
 // trained non-zero) plus the contact conditioning's unspecified-restraint constant
+// Boltz-2's bond-type embedding index from this port's bond code (1 single, 2 double, 3 triple, 4 aromatic, 5 covalent;
+// 0 none): genuine Boltz-2 feeds bond_type_ids + 1 (boltz/data/tokenize/boltz2.py: "bond['type'] + 1" over const.py's
+// OTHER, SINGLE, DOUBLE, TRIPLE, AROMATIC, COVALENT), so a single bond is 2 and an aromatic one 5. The code went in as
+// it is until 2026-12-03 - a single bond read as OTHER and an aromatic ring as TRIPLE: 9yv2's A1CZA placed in 4 of 25
+// samples against genuine Boltz-2's 23, its bonds stretched to 1.85 A
+__host__ __device__ inline int boltzBondType(int code) { return code > 0 && code < 6 ? code + 1 : 0; }
 template <class PT = float>
 __global__ void bondTypeEmbedK(float* pair, const float* orders, const float* table, const float* unspecified,
                                size_t pairs, int C, size_t t0 = 0) {
   if ((C & 3) == 0 && (t0 & 3) == 0) {
     size_t t4 = (t0 >> 2) + (size_t)blockIdx.x * blockDim.x + threadIdx.x, c4 = (size_t)(C >> 2);
     if (t4 >= pairs * c4) return;
-    int o = orders ? (int)orders[t4 / c4] : 0;
+    int o = orders ? boltzBondType((int)orders[t4 / c4]) : 0;
     if (o < 0 || o >= 7) o = 0;
     int c = (int)(t4 % c4) << 2;
     float4 tb = *(const float4*)(table + o * C + c), un = *(const float4*)(unspecified + c), p = pairLd4<PT>(pair, t4 << 2);
@@ -773,7 +779,7 @@ __global__ void bondTypeEmbedK(float* pair, const float* orders, const float* ta
   }
   size_t t = t0 + (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * C) return;
-  int o = orders ? (int)orders[t / C] : 0;
+  int o = orders ? boltzBondType((int)orders[t / C]) : 0;
   if (o < 0 || o >= 7) o = 0;
   pairSt<PT>(pair, t, pairLd<PT>(pair, t) + table[o * C + t % C] + unspecified[t % C]);
 }

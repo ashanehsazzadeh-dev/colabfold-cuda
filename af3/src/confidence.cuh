@@ -276,7 +276,7 @@ __global__ void reembedPairK(float* pair, const float* left, const float* right,
     size_t c4 = (size_t)(C >> 2), ij = t4 / c4;
     int c = (int)(t4 % c4) << 2, i = (int)(ij / n), j = (int)(ij % n);
     int bin = bins[ij];
-    int o = orders ? (int)orders[ij] : 0;
+    int o = orders ? boltzBondType((int)orders[ij]) : 0;
     if (o < 0 || o >= 7) o = 0;
     float pm = pairMask[ij], bnd = bonds ? bonds[ij] : 0.f;
     float4 r = *(const float4*)(right + (size_t)i * C + c), l = *(const float4*)(left + (size_t)j * C + c);
@@ -298,7 +298,7 @@ __global__ void reembedPairK(float* pair, const float* left, const float* right,
   if (t >= end) return;
   int c = (int)(t % C); size_t ij = t / C; int i = (int)(ij / n), j = (int)(ij % n);
   int bin = bins[ij];
-  int o = orders ? (int)orders[ij] : 0;
+  int o = orders ? boltzBondType((int)orders[ij]) : 0;
   if (o < 0 || o >= 7) o = 0;
   float v = right[(size_t)i * C + c] + left[(size_t)j * C + c] + Wd[(size_t)bin * C + c] * pairMask[ij]
           + (bonds ? bonds[ij] * wBond[c] : 0.f) + wBondType[(size_t)o * C + c] + unspecified[c];
