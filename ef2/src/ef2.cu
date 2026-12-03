@@ -93,8 +93,8 @@ __global__ void contactsK(const float* logits, const int* contactBins, float* ou
 }
 // --defaults: the run settings biohub's own ESMFold2Processor.fold (esm 3.5.0) folds with, whichever checkpoint it loads:
 // num_loops 20 - 21 trunk passes, where the bundle's meta/loops gives 4 - and 200 sampler steps, which is already the
-// default here (sampler.cuh). Its MSA depth 1024 and 10% column mask are already this port's (msa.cuh); its lm_dropout
-// 0.3 is not taken - the bundle's 0.25 is kept
+// default here (sampler.cuh). Its MSA depth 1024 and 10% column mask (msa.cuh, each pass its own row draw) and its
+// lm_dropout 0.3 (trunk.cuh, EF2_FOLD_LM_DROPOUT) are this port's defaults
 constexpr int RUN_DEFAULT_PASSES = 21;
 static int foldInput(const Opts& o, bool warm) {
   const std::string& oracle = o.oracle; const std::string& out = o.out; uint64_t seed = o.seed;
@@ -243,7 +243,14 @@ static int foldInput(const Opts& o, bool warm) {
     zInit(T, C, sInputs, Si, parcae ? nullptr : lmZ, zi, check);
     if (hasMsaEncoder()) {            // the full ESMFold2: the alignment's encoder over z_init, which it replaces
       auto m0 = std::chrono::steady_clock::now();
-      msaEncode(zi, sInputs, T, C, Si, seed);
+      msaEncode(zi, sInputs, T, C, Si, seed, check);     // (an oracle check: every row, no column mask - oracle_full.py's)
+      // biohub's encoder runs every pass on a fresh row draw: past msaMaxDepth rows each pass rebuilds z_init and
+      // encodes its own (msa.cuh, msaEncode's pass); within it every draw is the whole alignment and pass 0's serves all
+      if (!check && (int)M.meta("meta/msa_depth") > (int)M.meta("meta/msaMaxDepth"))
+        EF2_PASS_MSA = [=](float* z0, int pass) {
+          zInit(T, C, sInputs, Si, nullptr, z0, false);
+          msaEncode(z0, sInputs, T, C, Si, seed, false, pass);
+        };
       CK(cudaStreamSynchronize(STREAM));
       say("msa encoder %.1f ms (%d rows)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m0).count(),
           std::min((int)M.meta("meta/msa_depth"), (int)M.meta("meta/msaMaxDepth")));
@@ -278,7 +285,8 @@ static int foldInput(const Opts& o, bool warm) {
     mem("before the sharded trunk"); mg::segmentReport("before the sharded trunk");
     z = shardedTrunkEf2(T, C, passes, seed);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
     say("trunk across %d GPUs\n", world);
-  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost);
+  } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check);   // (an oracle check: zero start, no dropout)
+  EF2_PASS_MSA = nullptr;
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
   if (profile) { CK(cudaStreamSynchronize(STREAM)); prof::stop(25); }
   CK(cudaStreamSynchronize(STREAM));

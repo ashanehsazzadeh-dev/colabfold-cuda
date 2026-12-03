@@ -10,6 +10,7 @@
 // the transition's widening is [gate | value].
 #pragma once
 #include "fused256.cuh"
+#include <functional>
 
 // relative position bins (residue 66, token 66, same entity 1, chain 6 = 139), one-hot rows summed;
 // computed where it is read (z_init, the diffusion's conditioning, the confidence head), never stored
@@ -799,6 +800,13 @@ inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std:
   if (p16Out) ef2FromBf16K<<<blocks((n & 3) == 0 ? (n >> 2) : n), 256, 0, STREAM>>>(p16, pair, n);
 }
 
+// the language model's per-pass dropout: biohub's own ESMFold2Processor.fold (esm 3.4.1 and 3.5.0) sets lm_dropout 0.3
+// on every released model (processor.py _lm_dropout_context: lm_encoder.lm_dropout, a fresh mask each pass) over the
+// checkpoints' 0.25 (meta/lmDropout), which only a bare model.forward reads. This port folds as fold() does (2026-12-03)
+constexpr float EF2_FOLD_LM_DROPOUT = 0.3f;
+// a pass's own z_init where the full ESMFold2's MSA encoder draws a fresh subsample every pass (ef2.cu sets it when
+// the alignment is deeper than msaMaxDepth): (re)builds z_init into its argument and encodes that pass's rows over it
+static std::function<void(float*, int)> EF2_PASS_MSA;
 // deterministic: no random draw (grad/test_ef2trunk.cu's comparison against af3-any-model; a fold never sets it)
 inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops, bool check,
                          const float* lmZ = nullptr, uint64_t seed = 0, const float* lmHost = nullptr,
@@ -814,7 +822,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     if (!zInitP || (!lmZ && !lmHost)) { fprintf(stderr, "the parcae recycle needs z_init and the language model's pair whole\n"); exit(1); }
     // deterministic: no dropout and a zero initial state - af3-any-model's reading (its recycle starts from zeros),
     // and with its LM_PAIR_DROPOUT set to 0 a fold the two can compare tensor for tensor
-    const float p = deterministic ? 0.f : (float)M.meta("meta/lmDropout");
+    const float p = deterministic ? 0.f : EF2_FOLD_LM_DROPOUT;
     const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
               codaBlocks = (int)M.meta("meta/codaBlocks");
     if (deterministic) CK(cudaMemsetAsync(z, 0, P * C * 4, STREAM));
@@ -834,6 +842,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
     size_t chunk = std::min<size_t>(P, ((size_t)64 << 20) / (4 * (size_t)C));
     float* xn = scratch<float>("trunk.xn", chunk * C); float* y = scratch<float>("trunk.y", chunk * C);
     for (int loop = 0; loop < loops; ++loop) {
+      if (loop > 0 && EF2_PASS_MSA) EF2_PASS_MSA(const_cast<float*>(zInitP), loop);   // (pass 0's: before the trunk)
       if (p16Lm) {
         size_t n = P * C;
         if (p > 0.f) dropoutK<__nv_bfloat16><<<blocks(n), 256, 0, STREAM>>>(lmZ, lmBuf16, n, p, seed, 1000 + loop);
@@ -846,7 +855,13 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
         } else if (p > 0.f) dropoutK<<<blocks(P * C), 256, 0, STREAM>>>(lmZ, inject, P * C, p, seed, 1000 + loop);
         else CK(cudaMemcpyAsync(inject, lmZ, P * C * 4, cudaMemcpyDeviceToDevice, STREAM));
         trunkBlocks(inject, mask, T, C, "lmEncoder/blocks", 0, lmBlocks);
+        if (check) {                       // (the released model's seams: ef2/oracle_full.py, biohub's model.py)
+          const std::string k = "o/loop" + std::to_string(loop);
+          checkOracle(("pass " + std::to_string(loop) + " lm encoder").c_str(), inject, P * C, k + "/lmenc");
+          checkOracle(("pass " + std::to_string(loop) + " msa encoder").c_str(), zInitP, P * C, k + "/msa");
+        }
         addK<<<blocks(P * C), 256, 0, STREAM>>>(inject, zInitP, P * C);
+        if (check) checkOracle(("pass " + std::to_string(loop) + " inject").c_str(), inject, P * C, "o/loop" + std::to_string(loop) + "/inject");
       }
       for (size_t r0 = 0; r0 < P; r0 += chunk) {
         size_t r = std::min(chunk, P - r0);
@@ -868,7 +883,9 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
           decayUpdateK<<<blocks((C & 3) == 0 ? (rc >> 2) : rc), 256, 0, STREAM>>>(
               z + r0 * C, y, F("recycle/decay"), r, C, (p16 && blocksN > 0) ? p16Buf + r0 * C : nullptr);
       }
+      if (check) checkOracle(("pass " + std::to_string(loop) + " trunk in").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/in");
       trunkBlocks(z, mask, T, C, "blocks", 0, blocksN, p16 && blocksN > 0, !zLoop || loop == loops - 1);
+      if (check) checkOracle(("pass " + std::to_string(loop) + " trunk out").c_str(), z, P * C, "o/loop" + std::to_string(loop) + "/out");
     }
     const bool p16Coda = p16 && codaBlocks > 0;
     for (size_t r0 = 0; r0 < P; r0 += chunk) {          // the readout, a chunk of rows at a time, in place

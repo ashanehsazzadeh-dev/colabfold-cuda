@@ -56,7 +56,7 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
   const size_t held = (size_t)rows * T, off = (size_t)lo * T * C;
   const ZInitStream& zs = ZINIT_STREAM;
   if (zs.P != C) { fprintf(stderr, "the parcae recycle injects the language model's pair: %d channels, the trunk's %d\n", zs.P, C); exit(1); }
-  const float p = (float)M.meta("meta/lmDropout");
+  const float p = EF2_FOLD_LM_DROPOUT;          // (biohub fold()'s, trunk.cuh)
   const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
             codaBlocks = (int)M.meta("meta/codaBlocks");
   const size_t shareBytes = mg::sharedBuffers().at("sh.z").bytes, heldBytes = held * C * 2;

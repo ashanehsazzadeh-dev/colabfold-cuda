@@ -349,10 +349,6 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
   }
 }
 
-// z_init (in, out): the encoder's pair. The alignment's rows past 1024 are subsampled keeping the query and
-// the a3m's order, and 10% of the non-query rows' columns masked - both drawn from the seed, as biohub's
-// processor does at inference (msa_max_depth 1024, msa_column_mask_rate 0.1); `deterministic` takes the first rows
-// and masks nothing (af3-any-model's reading, for a tensor comparison: grad/test_ef2trunk.cu)
 // --msa-draw=slot|native: how a drawn row's all-gap chain segments are treated (msaEncode)
 static std::string EF2_MSA_DRAW = "slot";
 inline bool msaDrawFlag(const char* f) {
@@ -362,11 +358,22 @@ inline bool msaDrawFlag(const char* f) {
   EF2_MSA_DRAW = v;
   return true;
 }
-inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false) {
+// z_init (in, out): the encoder's pair. The alignment's rows past 1024 are subsampled keeping the query and
+// the a3m's order, and 10% of the non-query rows' columns masked - both drawn from the seed, as biohub's
+// model does at inference (msa_max_depth 1024, msa_column_mask_rate 0.1); `deterministic` takes the first rows
+// and masks nothing (af3-any-model's reading, for a tensor comparison: grad/test_ef2trunk.cu).
+// 🔴 pass: the trunk pass this encoding is for. biohub runs the encoder INSIDE every pass (esm 3.4.1 and 3.5.0,
+// model.py _run_one_loop: "Fresh row subsample each iteration (column mask was applied once in forward, before the
+// loop)"), so the row draw is the pass's own and the column mask the fold's - the same for every pass. This port
+// encoded once and reused that one draw for every pass until 2026-12-03 (ef2.cu, EF2_PASS_MSA)
+inline uint64_t msaPassSeed(uint64_t seed, int pass) { return seed ^ 0x4d5341ull ^ ((uint64_t)pass * 0x9e3779b97f4a7c15ull); }
+inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false,
+                      int pass = 0) {
   const int depth = (int)M.meta("meta/msa_depth"), Cm = (int)M.meta("meta/msaChannels");
   const int maxDepth = (int)M.meta("meta/msaMaxDepth");
   const float rate = deterministic ? 0.f : (float)M.meta("meta/msaColumnMaskRate");
-  std::mt19937_64 rng(seed ^ 0x4d5341ull);
+  std::mt19937_64 rng(msaPassSeed(seed, pass));          // the pass's row draw
+  std::mt19937_64 colRng(seed ^ 0x434f4cull);            // the fold's column mask: the same draw every pass
   std::vector<int> keep(depth);
   for (int s = 0; s < depth; ++s) keep[s] = s;
   if (depth > maxDepth) {
@@ -393,7 +400,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
     for (int t = 0; t < T; ++t) cols[asym[t]].push_back(t);
     std::vector<char> drawn(depth, 0);
     for (int k : keep) drawn[k] = 1;
-    std::mt19937_64 slotRng(seed ^ 0x534c4f54ull);
+    std::mt19937_64 slotRng(msaPassSeed(seed, pass) ^ 0x534c4f54ull);
     auto holds = [&](const int* r, const std::vector<int>& cs) { for (int t : cs) if (r[t] >= 2) return true; return false; };
     for (auto& [chain, cs] : cols) {
       std::vector<int> donors;
@@ -410,7 +417,7 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
   if (S > 1 && rate > 0.f) {
     std::uniform_real_distribution<float> u(0.f, 1.f);
     for (int t = 0; t < T; ++t)
-      if (u(rng) < rate) for (int s = 1; s < S; ++s) mask[(size_t)s * T + t] = 0.f;
+      if (u(colRng) < rate) for (int s = 1; s < S; ++s) mask[(size_t)s * T + t] = 0.f;
   }
   size_t R = (size_t)S * T, P = (size_t)T * T;
   // 🔴 msak.: the encoder's state, live around every block's trunkBlock - so never in a shared family ("msa." is one,
