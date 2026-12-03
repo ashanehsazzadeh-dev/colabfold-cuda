@@ -284,6 +284,7 @@ static int foldMain(int argc, char** argv) {
     }
   }
   M.load(inputs[which]); DATA_DIR = inputs[which];
+  SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
   // (the featuriser's --max-msa is the rows a pass reads, batch.numMsa: past msaCap it was capped there in silence)
   if (M.has("batch.numMsa") && M.meta("batch.numMsa") > msaCap) {
     fprintf(stderr, "--max-msa=%.0f: a trunk pass reads at most %d MSA rows (AlphaFold 3's num_msa, which every model of its "

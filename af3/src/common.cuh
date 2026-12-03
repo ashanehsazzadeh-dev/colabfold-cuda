@@ -1588,9 +1588,13 @@ struct LeverAsk {
 inline LF_TLS std::map<std::string, LeverAsk> LEVERS;
 inline LF_TLS const char* MEM_PHASE = "setup";
 // the ordinary paths, or every short-of-room one (every site asks the one rule, so the sites that must agree do)
+// (the room it measured, a fold's own: measured at the fold's first ask and forgotten at its start, never the process's -
+// held for a process, a resident server's first job set the paths of every job after it: Mol-1's 9oeg after 9yrb
+// measured 58.4 GB where 9oeg cold measures 73.3, took every short-of-room path, and folded pTM 0.5025 against 0.4711)
+inline LF_TLS size_t SHORT_PAIR_OWN = 0;
 inline bool shortPair(size_t pairs, int C) {
   if (SHORT_PAIR_TIMES > 0) {
-    static LF_TLS size_t own = 0;
+    size_t& own = SHORT_PAIR_OWN;
     if (!SHORT_PAIR_ROOM && !own) {
       own = shortPairRoomHere();
       if (proc().mem) fprintf(stderr, "  memory room for the ordinary paths %.2f GB (a pair up to %.2f GB)\n",
@@ -1677,7 +1681,10 @@ inline bool roomFor(size_t bytes, std::initializer_list<const char*> held = {}) 
   static LF_TLS size_t f = 0, t = 0;
   static LF_TLS uint64_t gen = 0;
   if (gen != MEM_GEN) { deviceMemInfo(&f, &t); gen = MEM_GEN; }
-  return ROOM_ANSWERED[asked] = f > bytes + spareKept(t, 8) + LEVER_FLOOR;
+  const bool yes = f > bytes + spareKept(t, 8) + LEVER_FLOOR;
+  if (proc().mem && !ROOM_ANSWERED.count(asked))
+    fprintf(stderr, "  memory room %s %.3f GB: %s (%.2f GB free)\n", asked.second.c_str(), bytes / 1e9, yes ? "yes" : "no", f / 1e9);
+  return ROOM_ANSWERED[asked] = yes;
 }
 // ---------------------------------------------------------------- the fold's memory levers
 // Every memory-for-speed choice a fold makes, by name: a whole form or its chunks (lever: roomFor's answer), a block or
@@ -1709,6 +1716,7 @@ inline bool lever(const char* name, size_t bytes, std::initializer_list<const ch
   LeverAsk& l = LEVERS[name];
   if (l.decided && (!l.taken || bytes <= l.reserved)) yes = l.taken;
   else yes = roomFor(bytes + othersReserved(name), held);
+  if (proc().mem && !l.decided) fprintf(stderr, "  memory lever %s %.3f GB: %s\n", name, bytes / 1e9, yes ? "whole" : "chunks");
   if (!l.decided || yes) {
     l.decided = true; l.taken = yes;
     if (yes) { l.reserved = std::max(l.reserved, bytes); for (const char* h : held) l.held.push_back(h); }
@@ -1721,7 +1729,9 @@ inline size_t leverRows(const char* name, size_t perRow, size_t most, size_t kee
   size_t f, t; deviceMemInfo(&f, &t);
   const size_t taken = keep + othersReserved(name) + LEVER_FLOOR;     // (a chunk sized to the room leaves the block's b room: LEVER_FLOOR)
   const size_t spare = f > taken ? f - taken : 0;
-  return std::min(spare / std::max<size_t>(perRow, 1), most);
+  const size_t rows = std::min(spare / std::max<size_t>(perRow, 1), most);
+  if (proc().mem) fprintf(stderr, "  memory rows %s: %zu of %zu\n", name, rows, most);
+  return rows;
 }
 inline size_t cardBytes() { size_t f, t; deviceMemInfo(&f, &t); return t; }
 // what holds the device when an allocation is refused: the largest scratch buffers, and the free memory
@@ -2020,6 +2030,7 @@ inline void serveJobs(const std::string& dir, const char* name,
     fflush(stdout); fflush(stderr);
     int code;
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
+    SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       lfio::log = fopen((base + ".log").c_str(), "w");
       code = fold(input, flags);
