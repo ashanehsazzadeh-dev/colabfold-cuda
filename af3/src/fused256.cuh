@@ -1153,8 +1153,8 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
   if constexpr (C == 128 && std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>)
     if (tc && !rm.J && !wtIn && ptc::triOutTcRun(PAIR16, prod, sc, of, Wout, t2, pair, L, Lp, ob)) return;
   if constexpr (!std::is_same_v<T2, half>)          // (an e4m3 gate: the bf16 tile's forms, below, alone take one)
-    if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); exit(1); }
-  if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); exit(1); }
+    if (sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 tile and product\n"); lfExit(1); }
+  if (rm.J && sizeof(TP) != 2) { fprintf(stderr, "triangleOutRun: a rectangle wants the bf16 product and tile\n"); lfExit(1); }
   constexpr int R = 16 * WARPS;
   size_t P = (size_t)L * L;
   const half* wt = wtIn ? wtIn : triangleOutTiles(Wout, C, ob && sizeof(TP) == 4 ? 32 : 16);
@@ -1162,7 +1162,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
     if (ob) {
       // AF2's output bias - and its f32 product kept f32 in the tile, as AF2's own kernels keep it (the bf16 tile
       // read the triangle's update 2e-3 off theirs; a float tile at 128 channels is ~34 KB, inside a T4)
-      if constexpr (sizeof(TP) == 4 && !std::is_same_v<T2, half>) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 product\n"); exit(1); }
+      if constexpr (sizeof(TP) == 4 && !std::is_same_v<T2, half>) { fprintf(stderr, "triangleOutRun: an e4m3 gate wants the bf16 product\n"); lfExit(1); }
       else if constexpr (sizeof(TP) == 4) {
         constexpr size_t smem = triangleOutSmem<C, WARPS, float, 32, TP>();
         WITH_PAIR_T(

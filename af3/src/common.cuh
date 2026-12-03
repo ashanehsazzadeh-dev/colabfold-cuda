@@ -42,9 +42,9 @@
 #include <vector>
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
-  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
+  fprintf(stderr, "CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); lfExit(1); } } while (0)
 #define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
-  fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, __FILE__, __LINE__); exit(1); } } while (0)
+  fprintf(stderr, "cuBLAS %d at %s:%d\n", (int)s_, __FILE__, __LINE__); lfExit(1); } } while (0)
 
 using half = __half;
 inline LF_TLS cublasHandle_t H;
@@ -64,6 +64,21 @@ inline cudaError_t lfFreeHost(void* p) { std::lock_guard<std::recursive_mutex> l
 #ifndef LF_LOG_DECLARED
 namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread = false; }
 #endif
+// 🔴 A FATAL ERROR ENDS THE PROCESS WITH _exit, AND A SERVED JOB'S .done SAYS SO FIRST. exit() runs the static
+// destructors and the CUDA runtime's teardown while other threads - a background weight upload, the frame tap, --multi's
+// folds - still run and hold their locks, and it can hang there: a Mol-1 server on a GH200 printed "out of device memory"
+// for its second job and then neither exited nor answered for two hours, its client waiting on a .done nobody wrote.
+// lfExit flushes the job's log, writes the job's .done with the code (serveJobs sets lfdone::path for the job it runs),
+// and _exits - so a client sees a failed job at once, and served.py the process gone.
+namespace lfdone { inline LF_TLS std::string path; }
+[[noreturn]] inline void lfExit(int code) {
+  fflush(stdout); fflush(stderr);
+  if (!lfdone::path.empty()) {
+    std::string tmp = lfdone::path + ".tmp";
+    if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "%d\n", code); fclose(f); rename(tmp.c_str(), lfdone::path.c_str()); }
+  }
+  _exit(code);
+}
 // ---------------------------------------------------------------- process settings
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
 // port's main - before --gpus forks the ranks (each inherits them) and before anything reads one - and read through
@@ -165,7 +180,7 @@ inline const Calls& calls() {
 #else
       CK(cudaGetDriverEntryPoint(name, fn, cudaEnableDefault, &q));
 #endif
-      if (q != cudaDriverEntryPointSuccess || !*fn) { fprintf(stderr, "the driver has no %s\n", name); exit(1); }
+      if (q != cudaDriverEntryPointSuccess || !*fn) { fprintf(stderr, "the driver has no %s\n", name); lfExit(1); }
     };
     get("cuMemAddressReserve", (void**)&v.reserve); get("cuMemAddressFree", (void**)&v.addrFree);
     get("cuMemCreate", (void**)&v.create); get("cuMemRelease", (void**)&v.release);
@@ -247,9 +262,9 @@ inline cudaError_t take(void** p, size_t bytes) {
   CUdeviceptr base = 0;
   if (c.reserve(&base, span, PAGE, 0, 0) != CUDA_SUCCESS) { for (auto k : b.held) IDLE.push_back(k); return cudaErrorMemoryAllocation; }
   for (size_t i = 0; i < n; ++i)
-    if (c.map(base + i * PAGE, PAGE, 0, b.held[i], 0) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: map failed\n"); exit(1); }
+    if (c.map(base + i * PAGE, PAGE, 0, b.held[i], 0) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: map failed\n"); lfExit(1); }
   CUmemAccessDesc a{}; a.location = prop.location; a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  if (c.access(base, span, &a, 1) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: access failed\n"); exit(1); }
+  if (c.access(base, span, &a, 1) != CUDA_SUCCESS) { fprintf(stderr, "scratch pages: access failed\n"); lfExit(1); }
   *p = (void*)base; BUFS[*p] = std::move(b); ++MEM_GEN;
   return cudaSuccess;
 }
@@ -318,7 +333,7 @@ inline void memBudget(size_t bytes) {
   size_t f, t; CK(cudaMemGetInfo(&f, &t));
   if (f <= bytes) return;     // (the card already has no more free than the budget)
   void* p = nullptr;
-  if (lfMalloc(&p, f - bytes) != cudaSuccess) { fprintf(stderr, "--memory: could not set aside %.2f GB beyond the budget\n", (f - bytes) / 1e9); exit(1); }
+  if (lfMalloc(&p, f - bytes) != cudaSuccess) { fprintf(stderr, "--memory: could not set aside %.2f GB beyond the budget\n", (f - bytes) / 1e9); lfExit(1); }
   MEM_BALLAST = f - bytes; ++MEM_GEN;
   fprintf(stderr, "--memory: %.2f GB of the card's %.2f GB free set aside, %.2f GB left for the fold\n", MEM_BALLAST / 1e9, f / 1e9, bytes / 1e9);
 }
@@ -407,7 +422,7 @@ struct Json {
   }
   static Json value(const std::string& s, size_t& i) {
     ws(s, i); Json v;
-    if (i >= s.size()) { fprintf(stderr, "manifest: unexpected end\n"); exit(1); }
+    if (i >= s.size()) { fprintf(stderr, "manifest: unexpected end\n"); lfExit(1); }
     char c = s[i];
     if (c == '{') {
       v.t = OBJ; ++i; ws(s, i);
@@ -528,7 +543,7 @@ inline void writeNpy(const std::string& path, const std::vector<float>& data, co
   size_t total = 10 + header.size() + 1;
   header += std::string((64 - total % 64) % 64, ' ') + "\n";
   FILE* f = fopen(path.c_str(), "wb");
-  if (!f) { fprintf(stderr, "cannot write %s\n", path.c_str()); exit(1); }
+  if (!f) { fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1); }
   const char magic[] = "\x93NUMPY\x01\x00";
   fwrite(magic, 1, 8, f);
   uint16_t len = (uint16_t)header.size(); fwrite(&len, 2, 1, f);
@@ -557,8 +572,8 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   if (auto have = listed(); !have.empty()) return have;
   void* lib = dlopen("libzstd.so.1", RTLD_NOW);
   if (!lib) lib = dlopen("libzstd.so", RTLD_NOW);
-  if (!lib) { fprintf(stderr, "reading %s needs libzstd (libzstd.so.1): %s\n", blob.c_str(), dlerror()); exit(1); }
-  auto sym = [&](const char* n) { void* f = dlsym(lib, n); if (!f) { fprintf(stderr, "libzstd has no %s\n", n); exit(1); } return f; };
+  if (!lib) { fprintf(stderr, "reading %s needs libzstd (libzstd.so.1): %s\n", blob.c_str(), dlerror()); lfExit(1); }
+  auto sym = [&](const char* n) { void* f = dlsym(lib, n); if (!f) { fprintf(stderr, "libzstd has no %s\n", n); lfExit(1); } return f; };
   auto create = (void* (*)())sym("ZSTD_createDStream");
   auto init = (size_t (*)(void*))sym("ZSTD_initDStream");
   auto step = (size_t (*)(void*, ZstdOut*, ZstdIn*))sym("ZSTD_decompressStream");
@@ -566,7 +581,7 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   auto errName = (const char* (*)(size_t))sym("ZSTD_getErrorName");
   auto release = (size_t (*)(void*))sym("ZSTD_freeDStream");
   FILE* in = fopen(blob.c_str(), "rb");
-  if (!in) { fprintf(stderr, "cannot read %s\n", blob.c_str()); exit(1); }
+  if (!in) { fprintf(stderr, "cannot read %s\n", blob.c_str()); lfExit(1); }
   std::string tmp = dir + ".part." + std::to_string(getpid());
   mkdir(tmp.c_str(), 0755);
   // the decompressed stream in order; whole records cut into shards as they complete
@@ -582,15 +597,15 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
       std::string nm(pending.data() + at + 20 + h[0], (size_t)h[1]);
       bool scale = nm.size() > 9 && !nm.compare(nm.size() - 9, 9, "__q_scale");
       if (!out || (inShard > 0 && inShard + len > BLOB_SHARD && !scale)) {
-        if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); exit(1); }
+        if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); lfExit(1); }
         char file[16]; snprintf(file, sizeof file, "%03zu", names.size()); names.push_back(file);
         out = fopen((tmp + "/" + file).c_str(), "wb"); inShard = 0;
-        if (!out) { fprintf(stderr, "cannot write %s/%s\n", tmp.c_str(), file); exit(1); }
+        if (!out) { fprintf(stderr, "cannot write %s/%s\n", tmp.c_str(), file); lfExit(1); }
       }
       fwrite(pending.data() + at, 1, len, out); inShard += len; at += len;
     }
     pending.erase(pending.begin(), pending.begin() + at);
-    if (flushAll && !pending.empty()) { fprintf(stderr, "%s: a truncated record\n", blob.c_str()); exit(1); }
+    if (flushAll && !pending.empty()) { fprintf(stderr, "%s: a truncated record\n", blob.c_str()); lfExit(1); }
   };
   void* ds = create(); init(ds);
   std::vector<char> ib(1 << 20), ob(1 << 22);
@@ -598,7 +613,7 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   auto take = [&](ZstdIn& zi) {
     ZstdOut zo{ ob.data(), ob.size(), 0 };
     last = step(ds, &zo, &zi);
-    if (isError(last)) { fprintf(stderr, "%s: %s\n", blob.c_str(), errName(last)); exit(1); }
+    if (isError(last)) { fprintf(stderr, "%s: %s\n", blob.c_str(), errName(last)); lfExit(1); }
     pending.insert(pending.end(), ob.data(), ob.data() + zo.pos);
     if (pending.size() > (64u << 20)) emit(false);
     return zo.pos;
@@ -606,11 +621,11 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   while ((got = fread(ib.data(), 1, ib.size(), in)) > 0) { ZstdIn zi{ ib.data(), got, 0 }; while (zi.pos < zi.size) take(zi); }
   while (last != 0) { ZstdIn zi{ nullptr, 0, 0 }; if (take(zi) == 0) break; }   // (0: the frame is done)
   release(ds); fclose(in);
-  if (last != 0) { fprintf(stderr, "%s: a truncated stream\n", blob.c_str()); exit(1); }
+  if (last != 0) { fprintf(stderr, "%s: a truncated stream\n", blob.c_str()); lfExit(1); }
   emit(true);
-  if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); exit(1); }
+  if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); lfExit(1); }
   { std::ofstream done(tmp + "/done"); for (auto& n : names) done << n << "\n"; }
-  if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); exit(1); }
+  if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); lfExit(1); }
   return listed();
 }
 // A blob's companion `<model>.lm.npz` (af3-any-model's ESMFold2: its language-model shim, published beside the blob):
@@ -625,7 +640,7 @@ inline std::vector<std::string> npzShards(const std::string& npz) {
   auto u16 = [&](size_t at) { return (uint32_t)(uint8_t)z[at] | (uint32_t)(uint8_t)z[at + 1] << 8; };
   auto u32 = [&](size_t at) { return u16(at) | u16(at + 2) << 16; };
   auto u64 = [&](size_t at) { return (uint64_t)u32(at) | (uint64_t)u32(at + 4) << 32; };
-  auto fail = [&](const std::string& why) { fprintf(stderr, "%s: %s\n", npz.c_str(), why.c_str()); exit(1); };
+  auto fail = [&](const std::string& why) { fprintf(stderr, "%s: %s\n", npz.c_str(), why.c_str()); lfExit(1); };
   size_t eocd = z.rfind(std::string("PK\x05\x06", 4));
   if (z.size() < 22 || eocd == std::string::npos) fail("not a zip");
   uint64_t entries = u16(eocd + 10), cd = u32(eocd + 16);
@@ -710,7 +725,7 @@ inline std::string findBlob(const std::string& dir) {
     while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n.size() > 8 && n.compare(n.size() - 8, 8, ".bin.zst") == 0) found.push_back(n); }
     closedir(d);
   }
-  if (found.size() != 1) { fprintf(stderr, "%s holds %s and no manifest.json\n", dir.c_str(), found.empty() ? "no *.bin.zst" : "more than one *.bin.zst"); exit(1); }
+  if (found.size() != 1) { fprintf(stderr, "%s holds %s and no manifest.json\n", dir.c_str(), found.empty() ? "no *.bin.zst" : "more than one *.bin.zst"); lfExit(1); }
   char* real = realpath((dir + "/" + found[0]).c_str(), nullptr);      // (absolute: its shards' paths are)
   std::string path = real ? real : dir + "/" + found[0];
   free(real);
@@ -722,7 +737,7 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
   std::map<std::string, Rec> recs;
   for (size_t fi = 0; fi < shards.size(); ++fi) {
     FILE* f = fopen(shards[fi].c_str(), "rb");
-    if (!f) { fprintf(stderr, "cannot read %s\n", shards[fi].c_str()); exit(1); }
+    if (!f) { fprintf(stderr, "cannot read %s\n", shards[fi].c_str()); lfExit(1); }
     size_t at = 0;
     for (;;) {
       int32_t h[5];
@@ -731,7 +746,7 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
       std::vector<int32_t> shape(h[3]);
       if (fread(scope.data(), 1, h[0], f) != (size_t)h[0] || fread(name.data(), 1, h[1], f) != (size_t)h[1] ||
           fread(dtype.data(), 1, h[2], f) != (size_t)h[2] || fread(shape.data(), 4, h[3], f) != (size_t)h[3]) {
-        fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); exit(1);
+        fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); lfExit(1);
       }
       at += 20 + h[0] + h[1] + h[2] + 4 * (size_t)h[3];
       recs[scope + "/" + name] = { dtype, std::vector<double>(shape.begin(), shape.end()), at, (size_t)(uint32_t)h[4], (int)fi };
@@ -753,15 +768,15 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
     else if (r.dtype == "int8") {
       auto sc = recs.find(name + "__q_scale");
       if (sc == recs.end() || sc->second.dtype != "float32" || r.shape.empty() || sc->second.file != r.file) {
-        fprintf(stderr, "%s: int8 with no float32 __q_scale\n", name.c_str()); exit(1);
+        fprintf(stderr, "%s: int8 with no float32 __q_scale\n", name.c_str()); lfExit(1);
       }
       b.kind = 6; b.scaleOffset = sc->second.offset; b.block = (int)r.shape.back(); b.rows = n / b.block;
       const auto& ss = sc->second.shape;
       b.rowBlocks = ss.size() == 1 ? 1 : (int)ss[0];
       if (ss.back() != r.shape.back() || (ss.size() != 1 && ss.size() != 2)) {
-        fprintf(stderr, "%s: a __q_scale of an unknown layout\n", name.c_str()); exit(1);
+        fprintf(stderr, "%s: a __q_scale of an unknown layout\n", name.c_str()); lfExit(1);
       }
-    } else { fprintf(stderr, "%s: unsupported blob dtype %s\n", name.c_str(), r.dtype.c_str()); exit(1); }
+    } else { fprintf(stderr, "%s: unsupported blob dtype %s\n", name.c_str(), r.dtype.c_str()); lfExit(1); }
     out.emplace_back(name, b, r.shape);
   }
   return out;
@@ -781,19 +796,19 @@ struct Model {
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
   void load(const std::string& dir) {
     std::ifstream idx(dir + "/model.idx");
-    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); exit(1); }
+    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); lfExit(1); }
     int seg = (int)segs.size();
     std::string line;
     while (std::getline(idx, line)) {
       std::istringstream in(line); char kind; std::string name; in >> kind >> name;
       Entry e{kind, 0, 0, 0, seg};
       if (kind == 'm') in >> e.value; else in >> e.offset >> e.length;
-      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); exit(1); }
+      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
       index[name] = e;
     }
     // neither read nor mapped yet (a 1.4 GB read into a host vector was 1.7 s of every run)
     int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); exit(1); }
+    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); lfExit(1); }
     struct stat st; fstat(fd, &st);
     size_t bytes = (size_t)st.st_size;
     Segment sg{nullptr, bytes, nullptr};
@@ -809,14 +824,14 @@ struct Model {
       if (!sg.runs.empty() && e->offset < end) {
         const Run& r = sg.runs.back();
         e->devOffset = (r.dst + (e->offset * 4 - r.src)) / 4;
-        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); exit(1); }
+        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); lfExit(1); }
         continue;
       }
       at = (at + 3) / 4 * 4;
       e->devOffset = at;
       sg.runs.push_back({e->offset * 4, at * 4, e->length * 4});
       at += e->length; end = e->offset + e->length;
-      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); exit(1); }
+      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); lfExit(1); }
     }
     sg.deviceBytes = at * 4;
     segs.push_back(sg);
@@ -833,7 +848,7 @@ struct Model {
   void loadBundle(const std::string& dir, const std::string& prefix, const WeightLines& lines = nullptr,
                   const std::string& delta = "", const std::string& residentPrefix = "") {
     const bool map = (bool)lines;
-    if (!delta.empty() && !map) { fprintf(stderr, "a delta bundle is read through a weight walk\n"); exit(1); }
+    if (!delta.empty() && !map) { fprintf(stderr, "a delta bundle is read through a weight walk\n"); lfExit(1); }
     std::string blob = findBlob(dir);       // (af3-any-model's: a directory holding one *.bin.zst)
     std::string text = "{\"tensors\": {}}";
     if (blob.empty()) {
@@ -846,7 +861,7 @@ struct Model {
     auto addMeta = [&](const std::string& name, double v) {
       auto it = index.find(name);
       if (it != index.end()) {
-        if (it->second.kind != 'm' || it->second.value != v) { fprintf(stderr, "%s is in two bundles, differently\n", name.c_str()); exit(1); }
+        if (it->second.kind != 'm' || it->second.value != v) { fprintf(stderr, "%s is in two bundles, differently\n", name.c_str()); lfExit(1); }
         return;
       }
       Entry e{'m', 0, 0, v, seg}; index[name] = e;
@@ -854,7 +869,7 @@ struct Model {
     for (const char* block : {"trunk", "languageModel"})
       if (const Json* b = m.get(block)) for (auto& [k, v] : b->obj) if (v.t == Json::NUM) addMeta("meta/" + k, v.num);
     const Json* tensors = m.get("tensors");
-    if (!tensors) { fprintf(stderr, "%s/manifest.json has no tensors\n", dir.c_str()); exit(1); }
+    if (!tensors) { fprintf(stderr, "%s/manifest.json has no tensors\n", dir.c_str()); lfExit(1); }
     std::map<std::string, int> fileIndex;
     std::map<std::string, BRec> byName;      // (walk mode) every bundle tensor, by its bundle name
     std::map<std::string, std::vector<long long>> shapeOf;   // ...and its shape, for the walk
@@ -875,17 +890,17 @@ struct Model {
       else if (dtype == "float16") b.kind = 1;
       else if (dtype == "int8") b.kind = 2;
       else if (dtype.size() == 4 && dtype.compare(0, 3, "int") == 0 && dtype[3] >= '1' && dtype[3] <= '7') { b.kind = 3; b.bits = dtype[3] - '0'; }
-      else { fprintf(stderr, "%s: unsupported dtype %s\n", name.c_str(), dtype.c_str()); exit(1); }
+      else { fprintf(stderr, "%s: unsupported dtype %s\n", name.c_str(), dtype.c_str()); lfExit(1); }
       if (b.kind >= 2) {
         b.block = (int)r.get("block")->num; b.scaleOffset = (size_t)r.get("scaleOffset")->num;
         if (b.kind == 3) {
-          if (!(j = r.get("zeroOffset"))) { fprintf(stderr, "%s: %s with no zero offset\n", name.c_str(), dtype.c_str()); exit(1); }
+          if (!(j = r.get("zeroOffset"))) { fprintf(stderr, "%s: %s with no zero offset\n", name.c_str(), dtype.c_str()); lfExit(1); }
           b.zeroOffset = (size_t)j->num;
-          if ((b.block * b.bits) % 8) { fprintf(stderr, "%s: %s at group %d is not whole bytes\n", name.c_str(), dtype.c_str(), b.block); exit(1); }
+          if ((b.block * b.bits) % 8) { fprintf(stderr, "%s: %s at group %d is not whole bytes\n", name.c_str(), dtype.c_str(), b.block); lfExit(1); }
         }
       }
       if ((b.kind == 0 && b.byteOffset % 4) || (b.kind == 1 && b.byteOffset % 2)) {
-        fprintf(stderr, "%s: unaligned in its shard\n", name.c_str()); exit(1);
+        fprintf(stderr, "%s: unaligned in its shard\n", name.c_str()); lfExit(1);
       }
       if (shapeOut) *shapeOut = shape;
       return b;
@@ -903,7 +918,7 @@ struct Model {
       size_t n = b.elements;
       if (map) { byName[name] = b; shapeOf[name] = std::vector<long long>(shape.begin(), shape.end()); continue; }
       std::string key = prefix + "/" + name;
-      if (index.count(key)) { fprintf(stderr, "%s is in two model directories\n", key.c_str()); exit(1); }
+      if (index.count(key)) { fprintf(stderr, "%s is in two model directories\n", key.c_str()); lfExit(1); }
       // (int8 under the prefix, a bundle's or a blob's; packed codes - ESM-C 600M's int3 - decode into the float32 copy
       // its tower reads)
       if (!residentPrefix.empty() && (b.kind == 2 || b.kind == 6) && !name.compare(0, residentPrefix.size(), residentPrefix)) {
@@ -931,11 +946,11 @@ struct Model {
     std::string deltaModel;
     if (!delta.empty()) {
       std::ifstream din(delta + "/manifest.json");
-      if (!din) { fprintf(stderr, "no %s/manifest.json\n", delta.c_str()); exit(1); }
+      if (!din) { fprintf(stderr, "no %s/manifest.json\n", delta.c_str()); lfExit(1); }
       Json dm = Json::parse(std::string((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>()));
       const Json* header = dm.get("delta");
       const Json* dt = dm.get("tensors");
-      if (!header || !dt) { fprintf(stderr, "%s carries no delta header - it is not a delta\n", delta.c_str()); exit(1); }
+      if (!header || !dt) { fprintf(stderr, "%s carries no delta header - it is not a delta\n", delta.c_str()); lfExit(1); }
       if (const Json* mname = header->get("model")) deltaModel = mname->str;
       std::string where = (delta[0] == '/' ? delta : std::string(realpath(delta.c_str(), nullptr))) + "/";
       auto names = [&](const char* key) {
@@ -946,15 +961,15 @@ struct Model {
       for (auto& name : names("absent")) { byName.erase(name); shapeOf.erase(name); }
       for (auto& name : names("whole")) {
         const Json* r = dt->get(name);
-        if (!r) { fprintf(stderr, "%s: the delta's header names %s whole and holds no such tensor\n", delta.c_str(), name.c_str()); exit(1); }
+        if (!r) { fprintf(stderr, "%s: the delta's header names %s whole and holds no such tensor\n", delta.c_str(), name.c_str()); lfExit(1); }
         byName[name] = record(name, *r, where, nullptr);
       }
       for (auto& name : names("addTo")) {
         const Json* r = dt->get(name);
         auto it = byName.find(name);
-        if (!r || it == byName.end()) { fprintf(stderr, "%s: %s is addTo but missing from the delta or the base\n", delta.c_str(), name.c_str()); exit(1); }
+        if (!r || it == byName.end()) { fprintf(stderr, "%s: %s is addTo but missing from the delta or the base\n", delta.c_str(), name.c_str()); lfExit(1); }
         BRec d = record(name, *r, where, nullptr);
-        if (d.elements != it->second.elements) { fprintf(stderr, "%s: %s is %zu in the delta, %zu in the base\n", delta.c_str(), name.c_str(), d.elements, it->second.elements); exit(1); }
+        if (d.elements != it->second.elements) { fprintf(stderr, "%s: %s is %zu in the delta, %zu in the base\n", delta.c_str(), name.c_str(), d.elements, it->second.elements); lfExit(1); }
         it->second.round16 = 1;
         d.accumulate = 1;
         deltaOf[name] = d;
@@ -972,7 +987,7 @@ struct Model {
     if (map) {
       std::vector<std::string> walked;
       try { walked = lines(shapeOf); }
-      catch (const std::exception& e) { fprintf(stderr, "%s: %s\n", dir.c_str(), e.what()); exit(1); }
+      catch (const std::exception& e) { fprintf(stderr, "%s: %s\n", dir.c_str(), e.what()); lfExit(1); }
       std::string joined;
       for (auto& l : walked) joined += l + "\n";
       std::istringstream mf(joined);
@@ -986,7 +1001,7 @@ struct Model {
           if (delta.empty() || name != deltaModel) {
             fprintf(stderr, "%s is for %s on a delta bundle; %s\n", mapName.c_str(), name.c_str(),
                     delta.empty() ? "no --delta was given" : ("the delta given is " + deltaModel).c_str());
-            exit(1);
+            lfExit(1);
           }
           mapDelta = true; continue;
         }
@@ -999,7 +1014,7 @@ struct Model {
           if (it == byName.end() || first + n > it->second.elements) {
             fprintf(stderr, "%s: %s does not hold [%zu, %zu) of %s (another export of the bundle?)\n", mapName.c_str(),
                     dir.c_str(), first, first + n, source.c_str());
-            exit(1);
+            lfExit(1);
           }
           b = it->second; b.first = first; b.addRec = -1;
           bSource = source;
@@ -1007,7 +1022,7 @@ struct Model {
         else if (kind == 'c') {
           in >> n; std::vector<float> v(n);
           for (size_t k = 0; k < n && in; ++k) in >> v[k];
-          if (in.fail()) { fprintf(stderr, "%s: a malformed c line for %s\n", mapName.c_str(), name.c_str()); exit(1); }
+          if (in.fail()) { fprintf(stderr, "%s: a malformed c line for %s\n", mapName.c_str(), name.c_str()); lfExit(1); }
           b.kind = 8; b.file = -1; b.byteOffset = sg.consts.size(); sg.consts.push_back(std::move(v));
         }
         else if (kind == 'p') {
@@ -1027,7 +1042,7 @@ struct Model {
             for (int k = 0; k < g.rank; ++k) { in >> g.srcStride[q][k]; (g.srcStride[q][k] < 0 ? slo : shi) += g.srcStride[q][k] * (long long)(g.dims[k] - 1); }
             if (it == byName.end() || (long long)g.srcOff[q] + slo < 0 || (long long)g.srcOff[q] + shi >= (long long)it->second.elements) {
               fprintf(stderr, "%s: %s does not hold that view of %s (another export of the bundle?)\n", mapName.c_str(), dir.c_str(), source.c_str());
-              exit(1);
+              lfExit(1);
             }
             if (!srcIndex.count(source)) {
               BRec r = it->second; sg.scratchElems = (sg.scratchElems + 3) / 4 * 4; r.dst = sg.scratchElems; sg.scratchElems += r.elements;
@@ -1037,18 +1052,18 @@ struct Model {
             }
             g.src[q] = srcIndex[source];
           }
-          if (!okLine || in.fail()) { fprintf(stderr, "%s: a malformed p line for %s\n", mapName.c_str(), name.c_str()); exit(1); }
+          if (!okLine || in.fail()) { fprintf(stderr, "%s: a malformed p line for %s\n", mapName.c_str(), name.c_str()); lfExit(1); }
           auto it = index.find(name);
           if (it != index.end()) {
             if (it->second.seg != seg || it->second.rec < 0 || sg.recs[it->second.rec].kind != 5 || it->second.length != n) {
-              fprintf(stderr, "%s: %s is a p tensor and something else\n", mapName.c_str(), name.c_str()); exit(1);
+              fprintf(stderr, "%s: %s is a p tensor and something else\n", mapName.c_str(), name.c_str()); lfExit(1);
             }
             g.rec = it->second.rec; sg.parts.push_back(g); continue;
           }
           b.kind = 5; b.file = -1; g.rec = (int)sg.recs.size(); sg.parts.push_back(g);
         }
-        else { fprintf(stderr, "%s: a line of kind %c\n", mapName.c_str(), kind); exit(1); }
-        if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); exit(1); }
+        else { fprintf(stderr, "%s: a line of kind %c\n", mapName.c_str(), kind); lfExit(1); }
+        if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
         b.elements = n;
         at = (at + 3) / 4 * 4;
         Entry e{'t', 0, n, 0, seg}; e.devOffset = at; e.rec = (int)sg.recs.size(); b.dst = at; at += n;
@@ -1056,22 +1071,22 @@ struct Model {
         if (!bSource.empty() && deltaOf.count(bSource)) withDelta(bSource, b, sg.recs);
         else sg.recs.push_back(b);
       }
-      if (!delta.empty() && !mapDelta) { fprintf(stderr, "%s is not a map for a delta model (no D line)\n", mapName.c_str()); exit(1); }
+      if (!delta.empty() && !mapDelta) { fprintf(stderr, "%s is not a map for a delta model (no D line)\n", mapName.c_str()); lfExit(1); }
     }
     sg.deviceBytes = at * 4;
-    for (auto& f : sg.files) { struct stat st; if (stat(shardPath(sg, f).c_str(), &st)) { fprintf(stderr, "no %s\n", shardPath(sg, f).c_str()); exit(1); } sg.bytes += (size_t)st.st_size; }
+    for (auto& f : sg.files) { struct stat st; if (stat(shardPath(sg, f).c_str(), &st)) { fprintf(stderr, "no %s\n", shardPath(sg, f).c_str()); lfExit(1); } sg.bytes += (size_t)st.st_size; }
     segs.push_back(sg);
   }
   // a shard's path: relative to the bundle's directory, or absolute (a delta's, in its own directory)
   static std::string shardPath(const Segment& s, const std::string& f) { return f[0] == '/' ? f : s.dir + "/" + f; }
   static std::vector<unsigned char> readFile(const std::string& path) {
     int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+    if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
     struct stat sb; fstat(fd, &sb);
     std::vector<unsigned char> v((size_t)sb.st_size + 2, 0);     // (+2: a packed code's second byte past the last group)
     for (size_t got = 0; got < (size_t)sb.st_size;) {
       ssize_t r = read(fd, v.data() + got, (size_t)sb.st_size - got);
-      if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+      if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
       got += (size_t)r;
     }
     close(fd);
@@ -1243,11 +1258,11 @@ struct Model {
       size_t es = b.kind == 0 ? 4 : 2, nb = b.elements * es, off = b.byteOffset + b.first * es;
       std::string path = shardPath(s, s.files[b.file]);
       int fd = open(path.c_str(), O_RDONLY);
-      if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+      if (fd < 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
       std::vector<unsigned char> raw(nb);
       for (size_t got = 0; got < nb;) {
         ssize_t r = pread(fd, raw.data() + got, nb - got, (off_t)(off + got));
-        if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+        if (r <= 0) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
         got += (size_t)r;
       }
       close(fd);
@@ -1306,13 +1321,13 @@ struct Model {
     Segment& s = segs[seg];
     if (s.device || pending.count(seg)) return;
     if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess) {
-      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1);
+      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
     }
     // ...and its resident codes HERE, on this thread, not in the upload's: a warm-up running meanwhile must neither see
     // them as parked (it would unpark them - a second allocation racing the upload's) nor measure free memory without
     // them (shortPair's room is measured once, and was 6.4 GB too high under ESM-C 6B's tower)
     if (s.residentBytes && !s.resident && devMalloc(&s.resident, s.residentBytes) != cudaSuccess) {
-      fprintf(stderr, "cannot put a model.bin's resident weights (%zu bytes) on the device\n", s.residentBytes); exit(1);
+      fprintf(stderr, "cannot put a model.bin's resident weights (%zu bytes) on the device\n", s.residentBytes); lfExit(1);
     }
     // (on this thread's device: a new thread's current device is device 0, so on a rank of several GPUs the decode
     // kernels ran on GPU 0 against another GPU's buffers - an illegal access on 4 and 8 real A100s, hidden on 2, where
@@ -1320,7 +1335,7 @@ struct Model {
     int device = 0; CK(cudaGetDevice(&device));
     pending[seg] = std::thread([&s, device] {
       CK(cudaSetDevice(device));
-      if (!copyUp(s)) { fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1); }
+      if (!copyUp(s)) { fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1); }
     });
   }
   void waitUploads() { for (auto& [seg, th] : pending) th.join(); pending.clear(); }
@@ -1329,7 +1344,7 @@ struct Model {
   static constexpr size_t DROPPED = ~(size_t)0;
   size_t compact(int seg, const std::function<bool(const std::string&)>& drop) {
     Segment& s = segs[seg];
-    if (!s.device) { fprintf(stderr, "compact: the file is not on the device\n"); exit(1); }
+    if (!s.device) { fprintf(stderr, "compact: the file is not on the device\n"); lfExit(1); }
     std::vector<std::pair<Entry*, std::string>> keep;
     for (auto& [name, e] : index) if (e.seg == seg && e.kind == 't' && e.devOffset != DROPPED) keep.push_back({&e, name});
     std::sort(keep.begin(), keep.end(), [](auto& a, auto& b) { return a.first->devOffset < b.first->devOffset; });
@@ -1354,7 +1369,7 @@ struct Model {
   static const float* mapped(Segment& s) {
     if (!s.data) {
       void* p = mmap(nullptr, std::max<size_t>(s.bytes, 1), PROT_READ, MAP_PRIVATE, s.fd, 0);
-      if (p == MAP_FAILED) { fprintf(stderr, "cannot map a model.bin (%zu bytes)\n", s.bytes); exit(1); }
+      if (p == MAP_FAILED) { fprintf(stderr, "cannot map a model.bin (%zu bytes)\n", s.bytes); lfExit(1); }
       s.data = (const float*)p;
     }
     return s.data;
@@ -1415,11 +1430,11 @@ struct Model {
     Segment& s = segs[e.seg];
     if (!s.device) {
       if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
-        fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1);
+        fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
       }
     }
-    if (e.devOffset == DROPPED) { fprintf(stderr, "%s: its f32 device copy was dropped (read its f16 mirror)\n", k.c_str()); exit(1); }
-    if (e.kind == 'q') { fprintf(stderr, "%s is resident int8: read it with residentInt8\n", k.c_str()); exit(1); }
+    if (e.devOffset == DROPPED) { fprintf(stderr, "%s: its f32 device copy was dropped (read its f16 mirror)\n", k.c_str()); lfExit(1); }
+    if (e.kind == 'q') { fprintf(stderr, "%s is resident int8: read it with residentInt8\n", k.c_str()); lfExit(1); }
     return s.device + e.devOffset;
   }
   // The resident codes off the device and back: a fold short of room parks a tower it has finished with (ESM-C 6B's
@@ -1445,7 +1460,7 @@ struct Model {
         auto readAt = [&](unsigned char* to, size_t n, size_t at) {
           for (size_t got = 0; got < n;) {
             ssize_t k = pread(fd, to + got, n - got, (off_t)(at + got));
-            if (k <= 0) { fprintf(stderr, "cannot read %s\n", s.files[file].c_str()); exit(1); }
+            if (k <= 0) { fprintf(stderr, "cannot read %s\n", s.files[file].c_str()); lfExit(1); }
             got += (size_t)k;
           }
         };
@@ -1460,10 +1475,10 @@ struct Model {
   bool isResident(const std::string& k) const { auto it = index.find(k); return it != index.end() && it->second.kind == 'q'; }
   ResidentInt8 residentInt8(const std::string& k) {
     const Entry& e = at(k);
-    if (e.kind != 'q') { fprintf(stderr, "%s is not resident int8\n", k.c_str()); exit(1); }
+    if (e.kind != 'q') { fprintf(stderr, "%s is not resident int8\n", k.c_str()); lfExit(1); }
     Segment& s = segs[e.seg];
     if (!s.device && (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s))) {
-      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); exit(1);
+      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
     }
     const auto& r = s.residentRecs[e.rec];
     if (r.b.kind == 6)
@@ -1474,7 +1489,7 @@ struct Model {
   bool has(const std::string& k) const { return index.count(k) > 0; }
   const Entry& at(const std::string& k) const {
     auto it = index.find(k);
-    if (it == index.end()) { fprintf(stderr, "model has no %s\n", k.c_str()); exit(1); }
+    if (it == index.end()) { fprintf(stderr, "model has no %s\n", k.c_str()); lfExit(1); }
     return it->second;
   }
   double meta(const std::string& k) const { return at(k).value; }
@@ -1498,7 +1513,7 @@ inline LF_TLS Model M;
 inline void scratchReportOOM(const char* what, size_t bytes);
 template <class T> T* dallocT(size_t n) {
   T* p;
-  if (devMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) != cudaSuccess) { scratchReportOOM("a direct allocation", n * sizeof(T)); exit(1); }
+  if (devMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) != cudaSuccess) { scratchReportOOM("a direct allocation", n * sizeof(T)); lfExit(1); }
   return p;
 }
 inline float* dalloc(size_t n) { return dallocT<float>(n); }
@@ -1508,7 +1523,7 @@ template <class T> T* poolAllocT(size_t n) {
   cudaError_t e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM);
   if (e != cudaSuccess) { cudaGetLastError(); trimPool(); e = cudaMallocFromPoolAsync(&p, bytes, heldPool(), STREAM); }
   if (e != cudaSuccess) { cudaGetLastError(); e = devMalloc(&p, bytes); }     // (a pool's refusal is not the card's: scratchNamed)
-  if (e != cudaSuccess) { scratchReportOOM("a pool allocation", bytes); exit(1); }
+  if (e != cudaSuccess) { scratchReportOOM("a pool allocation", bytes); lfExit(1); }
   return p;
 }
 inline float* poolAlloc(size_t n) { return poolAllocT<float>(n); }
@@ -1735,7 +1750,7 @@ inline void parkToHost(float*& dev, size_t bytes) {
     if (PARK_HOST) CK(lfFreeHost(PARK_HOST));
     if (lfMallocHost(&PARK_HOST, bytes) != cudaSuccess) {
       fprintf(stderr, "cannot pin %.2f GB of host memory to park the pair: this input needs more host RAM\n", bytes / 1e9);
-      exit(1);
+      lfExit(1);
     }
     PARK_HAVE = bytes;
   }
@@ -1829,7 +1844,7 @@ template <class T> T* scratchNamed(const std::string& name, size_t n, bool fatal
         for (auto& [buf, k] : SHARED_SLOT) if (big[i].second == "slot." + std::to_string(k)) who += (who.empty() ? "  (" : " ") + buf;
         fprintf(stderr, "  %8.2f GB  %s%s\n", big[i].first / 1e9, big[i].second.c_str(), who.empty() ? "" : (who + ")").c_str());
       }
-      exit(1);
+      lfExit(1);
     }
     have = n * sizeof(T);
     ++MEM_GEN;
@@ -2004,6 +2019,7 @@ inline void serveJobs(const std::string& dir, const char* name,
     if (input == "quit") { printf("%s: stopped\n", name); return; }
     fflush(stdout); fflush(stderr);
     int code;
+    lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       lfio::log = fopen((base + ".log").c_str(), "w");
       code = fold(input, flags);
@@ -2016,6 +2032,7 @@ inline void serveJobs(const std::string& dir, const char* name,
       fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       CK(lfDeviceSynchronize());
     }
+    lfdone::path.clear();
     FILE* df = fopen((base + ".done.tmp").c_str(), "w"); fprintf(df, "%d\n", code); fclose(df);
     rename((base + ".done.tmp").c_str(), (base + ".done").c_str());
   }
@@ -2303,7 +2320,7 @@ inline void buildConcat(const std::string& key) {
         spec.src[i] = nullptr;
       } else {
         if (lenW(p.name) != (size_t)C * p.width) {
-          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
         }
         spec.src[i] = W(p.name);
       }
@@ -2328,7 +2345,7 @@ inline void buildConcat(const std::string& key) {
       CK(cudaMemset2DAsync(d + off, total * 4, 0, p.width * 4, C, STREAM));
     } else {
       if (lenW(p.name) != (size_t)C * p.width) {
-        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
       }
       const float* wp = W(p.name);
       if (p.transposed) transposeIntoK<<<blocks((size_t)C * p.width), 256, 0, STREAM>>>(wp, d + off, C, p.width, total);
@@ -2366,7 +2383,7 @@ inline half* buildConcatHalf(const std::string& key) {
         spec.src[i] = nullptr;
       } else {
         if (lenW(p.name) != (size_t)C * p.width) {
-          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+          fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
         }
         spec.src[i] = Wh(p.name);
       }
@@ -2400,7 +2417,7 @@ inline half* buildConcatHalf(const std::string& key) {
       CK(cudaMemset2DAsync(d + off, total * 2, 0, p.width * 2, C, STREAM));
     } else {
       if (lenW(p.name) != (size_t)C * p.width) {
-        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); exit(1);
+        fprintf(stderr, "%s has %zu elements, not %d x %d\n", p.name.c_str(), lenW(p.name), C, p.width); lfExit(1);
       }
       const half* wp = Wh(p.name);
       if (p.transposed) transposeIntoHK<<<blocks((size_t)C * p.width), 256, 0, STREAM>>>(wp, d + off, C, p.width, total);
@@ -2482,7 +2499,7 @@ inline const half* segmentHalf(const std::string& k) {
     for (size_t i = 0; i < names.size(); ++i) WH_AT[names[i]] = (half*)mirror + nameTo[i];
   }
   auto it = WH_AT.find(k);
-  if (it == WH_AT.end()) { fprintf(stderr, "%s is not a float tensor of its file\n", k.c_str()); exit(1); }
+  if (it == WH_AT.end()) { fprintf(stderr, "%s is not a float tensor of its file\n", k.c_str()); lfExit(1); }
   return it->second;
 }
 inline void warmSegmentHalf(int seg) {
@@ -2652,7 +2669,7 @@ void linear(const T* X, TY* Y, size_t rows, int in, int out, const std::string& 
   else if constexpr (std::is_same_v<T, __nv_bfloat16>) Wp = Wbf(w);
   else Wp = Wh(w);
   if (lenW(w) != (size_t)in * out) {
-    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); exit(1);
+    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   bool tf32 = std::is_same_v<T, float> && F32_TF32;
   CB(cublasGemmEx(H, transposed ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, out, (int)rows, in, &one,
@@ -2669,7 +2686,7 @@ void linearStrided(const T* X, size_t ldx, size_t sx, TY* Y, size_t ldy, size_t 
   static_assert(!std::is_same_v<T, float>, "the f16 path's");
   const float one = 1.f;
   if (lenW(w) != (size_t)in * out) {
-    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); exit(1);
+    fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out); lfExit(1);
   }
   CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, out, rows, in, &one, Wh(w), cudaType<T>(), out, 0,
                                 X, cudaType<T>(), (long long)ldx, (long long)sx, &beta, Y, cudaType<TY>(), (long long)ldy,
@@ -2860,7 +2877,7 @@ inline void stage(const char* name) {
   // every stage boundary, which costs no synchronisation (IntelliFold-2's centre norm was silently
   // skipped this way)
   cudaError_t launch = cudaGetLastError();
-  if (launch != cudaSuccess) { fprintf(stderr, "CUDA %s before stage %s\n", cudaGetErrorString(launch), name ? name : "(start)"); exit(1); }
+  if (launch != cudaSuccess) { fprintf(stderr, "CUDA %s before stage %s\n", cudaGetErrorString(launch), name ? name : "(start)"); lfExit(1); }
   if (!STAGES) return;
   CK(cudaStreamSynchronize(STREAM));
   auto now = std::chrono::steady_clock::now();

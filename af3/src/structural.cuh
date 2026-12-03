@@ -135,7 +135,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   s.n = (int)M.meta("sbatch.tokens");
   int n = s.n;
   int F = (int)M.meta(E + "singleInputChannels"), Cs = (int)M.meta(E + "singleChannels"), C = (int)M.meta(E + "pairChannels");
-  if ((int)M.meta(E + "roles") != DDE_ROLES) { fprintf(stderr, "the expander has %d roles, not 7\n", (int)M.meta(E + "roles")); exit(1); }
+  if ((int)M.meta(E + "roles") != DDE_ROLES) { fprintf(stderr, "the expander has %d roles, not 7\n", (int)M.meta(E + "roles")); lfExit(1); }
   size_t pairs = (size_t)n * n;
   StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   const int* parent = Idev("structural.parent"); const int* role = Idev("structural.role");
@@ -167,7 +167,7 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   (void)hp;
   int* dOrder = scratch<int>("st.order", pairs);
   CK(cudaMemcpyAsync(dOrder, order.data(), pairs * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-  if (lenW(E + "pairBlockProj") != (size_t)DDE_ROLES * DDE_ROLES * C * C) { fprintf(stderr, "pairBlockProj is not 49 x C x C\n"); exit(1); }
+  if (lenW(E + "pairBlockProj") != (size_t)DDE_ROLES * DDE_ROLES * C * C) { fprintf(stderr, "pairBlockProj is not 49 x C x C\n"); lfExit(1); }
   s.pair = dalloc(pairs * C);
   const int *sp = Idev("structural.sameParent"), *tw = Idev("structural.twin"), *pv = Idev("structural.prevBackbone"),
             *nx = Idev("structural.nextBackbone"), *ty = Idev("structural.rolePairType");
@@ -279,7 +279,7 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   int C = (int)M.meta(P + "pairChannels"), Cs = (int)M.meta(P + "singleChannels"), F = (int)M.meta(P + "singleInputChannels");
   int bins = (int)M.meta(P + "distanceBins"), paeBins = (int)M.meta(P + "paeBins"), pdeBins = (int)M.meta(P + "pdeBins");
   int slots = (int)M.meta(P + "denseSlots"), PB = (int)M.meta(P + "plddtBins");
-  if (slots != dense) { fprintf(stderr, "plddt_weight has %d slots, the batch %d\n", slots, dense); exit(1); }
+  if (slots != dense) { fprintf(stderr, "plddt_weight has %d slots, the batch %d\n", slots, dense); lfExit(1); }
   size_t pairs = (size_t)n * n;
   StructuralRoom roomHere(pairs, C);     // (short of room for the structural pair: the blocked triangle - above)
   float* single = scratch<float>("dc.single", (size_t)n * Cs);

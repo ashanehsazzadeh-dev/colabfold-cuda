@@ -42,7 +42,7 @@ inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, h
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "rfd4p: no cuBLASLt f16 algorithm for %d x %d x %d, epilogue %d\n", m, n, k, (int)epi); exit(1); }
+    if (!got) { fprintf(stderr, "rfd4p: no cuBLASLt f16 algorithm for %d x %d x %d, epilogue %d\n", m, n, k, (int)epi); lfExit(1); }
     it = plans.emplace(key, pl).first;
   }
   Plan& pl = it->second;

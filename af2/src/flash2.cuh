@@ -66,5 +66,5 @@ inline void flashGridStrided(const half* qkvg, const half* bias, int stride, con
   };
   if (D == 32) go(std::integral_constant<int, 32>{});
   else if (D == 16) go(std::integral_constant<int, 16>{});
-  else { fprintf(stderr, "flashGridStrided: no kernel for head width %d\n", D); exit(1); }
+  else { fprintf(stderr, "flashGridStrided: no kernel for head width %d\n", D); lfExit(1); }
 }

@@ -189,7 +189,7 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
       }
       fprintf(stderr, "no cuBLASLt FP8 algorithm for the MSA GEMM %zu x %d x %d (output type %d, epilogue %d, beta %g)\n",
               rows, in, out, (int)yt, epi, beta);
-      exit(1);
+      lfExit(1);
     }
     it = plans.emplace(key, pl).first;
   }
@@ -208,7 +208,7 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
       return;
     }
     fprintf(stderr, "cuBLASLt FP8 %d: the MSA GEMM %zu x %d x %d (output type %d, epilogue %d, beta %g)\n", (int)st, rows, in, out, (int)yt, epi, beta);
-    exit(1);
+    lfExit(1);
   }
 }
 

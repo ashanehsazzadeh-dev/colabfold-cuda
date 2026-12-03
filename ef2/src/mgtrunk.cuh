@@ -19,7 +19,7 @@ inline void* shareHost(size_t bytes) {
   if (EF2_SHARE_HOST.have < bytes) {
     if (EF2_SHARE_HOST.p) CK(cudaFreeHost(EF2_SHARE_HOST.p));
     if (cudaMallocHost(&EF2_SHARE_HOST.p, std::max<size_t>(bytes, 1)) != cudaSuccess) {
-      fprintf(stderr, "cannot pin %.2f GB of host memory to park this GPU's share of the pair\n", bytes / 1e9); exit(1);
+      fprintf(stderr, "cannot pin %.2f GB of host memory to park this GPU's share of the pair\n", bytes / 1e9); lfExit(1);
     }
     EF2_SHARE_HOST.have = bytes;
   }
@@ -55,7 +55,7 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
   const int rows = sh::storedRows(T, mg::RANK);
   const size_t held = (size_t)rows * T, off = (size_t)lo * T * C;
   const ZInitStream& zs = ZINIT_STREAM;
-  if (zs.P != C) { fprintf(stderr, "the parcae recycle injects the language model's pair: %d channels, the trunk's %d\n", zs.P, C); exit(1); }
+  if (zs.P != C) { fprintf(stderr, "the parcae recycle injects the language model's pair: %d channels, the trunk's %d\n", zs.P, C); lfExit(1); }
   const float p = EF2_FOLD_LM_DROPOUT;          // (biohub fold()'s, trunk.cuh)
   const int blocksN = (int)M.meta("meta/blocks"), lmBlocks = (int)M.meta("meta/lmEncoderBlocks"),
             codaBlocks = (int)M.meta("meta/codaBlocks");

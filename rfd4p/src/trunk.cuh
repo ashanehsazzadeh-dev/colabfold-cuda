@@ -389,8 +389,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
                        : triIn(zNorm, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, prow, ps, cZ, cH, nullptr, gn, gnp);
     }
   }
-  if (gnp && !fusedIn) { fprintf(stderr, "rfd4p: the triangle's padded grid has no fused input\n"); exit(1); }
-  if (zStats && !fusedIn) { fprintf(stderr, "rfd4p: the triangle was handed norm statistics and has no fused input\n"); exit(1); }
+  if (gnp && !fusedIn) { fprintf(stderr, "rfd4p: the triangle's padded grid has no fused input\n"); lfExit(1); }
+  if (zStats && !fusedIn) { fprintf(stderr, "rfd4p: the triangle was handed norm statistics and has no fused input\n"); lfExit(1); }
   if (!fusedIn) {
     linearPlanes<TP>(zNorm, planes, ps, cZ, fusedOut, fused);
     gatePlanes<TP>(planes, pairMask, rows, cH, ps);
@@ -420,7 +420,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
                          gate, pairMask, z, nextNorm, nextW, nextB, nextStats, prow, ps, cZ, cH, gn, gnp)) {
         return;
       }
-      if (gnp) { fprintf(stderr, "rfd4p: the triangle's padded grid has no fused output\n"); exit(1); }
+      if (gnp) { fprintf(stderr, "rfd4p: the triangle's padded grid has no fused output\n"); lfExit(1); }
       const FoldedZ f = foldedZ(wn(pre + ".linear_z.weight"), W(wn(pre + ".layer_norm_out.weight")),
                                 optW(wn(pre + ".layer_norm_out.bias")), optW(wn(pre + ".linear_z.bias")), cZ, cH);
       float2* stats = scratch<float2>("rfd4p.tri.stats", rows);

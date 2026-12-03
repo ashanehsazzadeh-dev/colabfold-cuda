@@ -1913,7 +1913,7 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
   const int qn = FLASH_QHI ? FLASH_QHI - FLASH_QLO : n;
   dim3 grid((qn + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
   if (FLASH_QHI && (mask || (D == 32 && WARPS == 4 && BK == 48))) {
-    fprintf(stderr, "flashGridHalfRun: a query range takes the unmasked 16/48/64-wide kernel only\n"); exit(1);
+    fprintf(stderr, "flashGridHalfRun: a query range takes the unmasked 16/48/64-wide kernel only\n"); lfExit(1);
   }
   const int bytes = (REG ? 1 : 2) * faStage<D, WARPS, BK>();
   if (mask) {                    // a null mask: every key real (see MASKED)
@@ -1954,7 +1954,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
   // lacked, and the split loses at every size measured - 11.1 against 8.2 us at 68 tokens and five
   // rows, 27.0 against 13.4 at 150, 15.7 against 8.8 at 192 and two rows (a tie at 68 and two)
   if (FLASH_QHI && D == 32 && flashRegStaged()) {        // (flash2R1Strided below computes every query)
-    fprintf(stderr, "flashGridHalfLaunch: a query range does not take the register-staged 32-wide form\n"); exit(1);
+    fprintf(stderr, "flashGridHalfLaunch: a query range does not take the register-staged 32-wide form\n"); lfExit(1);
   }
   if (!FLASH_QHI && rows == 1 && n <= 192 && heads * ((n + 63) / 64) < 4 * 108 &&
       fitsSmem(4 * 2 * fsStage<D>() + 4 * 16 * 8)) {        // (the split's four warps' own buffers: 67 KB at D 48, past a T4's 64)
@@ -2009,7 +2009,7 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
         break;
       }
       fprintf(stderr, "flashGridHalfLaunch: %d-wide heads do not fit 4 warps' shared memory on this card\n", D);
-      exit(1);
+      lfExit(1);
   }
 }
 // an 8-wide head unpadded (AF2's extra stack): flashGrid2R's D 8 form, where it takes the call - unmasked, cp.async
@@ -2064,13 +2064,13 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
       flashGrid2RRun<8, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     }
     else if (D == 64) flashGridHalfLaunch<64>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
-    else { fprintf(stderr, "flashGrid: no f16 kernel for head width %d\n", D); exit(1); }
+    else { fprintf(stderr, "flashGrid: no f16 kernel for head width %d\n", D); lfExit(1); }
   } else {
     dim3 g((n + 63) / 64, (unsigned)(rows * heads));
     if (D == 32) flashGridF32<32><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 16) flashGridF32<16><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 24) flashGridF32<24><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 64) flashGridF32<64><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
-    else { fprintf(stderr, "flashGrid: no f32 kernel for head width %d\n", D); exit(1); }
+    else { fprintf(stderr, "flashGrid: no f32 kernel for head width %d\n", D); lfExit(1); }
   }
 }

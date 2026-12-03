@@ -76,7 +76,7 @@ inline ConstraintTable chai1ConstraintTable(const std::string& site, const std::
   if (M.has("batch.tokenDistanceRestraint") && !hasW(key)) {
     fprintf(stderr, "the job has pocket or contact constraints and these chai-1 weights carry no %s: delete the cached"
                     " blob to fetch the current one\n", key.c_str());
-    exit(1);
+    lfExit(1);
   }
   return constraintTableFor(site, "batch.tokenDistanceRestraint", [&] {
     const float* w = M.f(key) + (size_t)first * C;

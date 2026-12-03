@@ -598,7 +598,7 @@ inline std::vector<int> greedyRows(const std::vector<std::string>& rows, const s
 // The fused kernel against cuBLASLt's GEMM and the SwiGLU pass, 133,632 rows (5CAJ at 512): 2.61 ms against 3.61
 inline void msaTransitionFast(float* x, size_t P, int C, const std::string& Tn) {
   const int I = (int)dimOf("f/" + Tn + "transition2", 0);
-  if (I % SG_BN || C % 8) { fprintf(stderr, "the fused SwiGLU wants I a multiple of %d and C of 8 (%d, %d)\n", SG_BN, I, C); exit(1); }
+  if (I % SG_BN || C % 8) { fprintf(stderr, "the fused SwiGLU wants I a multiple of %d and C of 8 (%d, %d)\n", SG_BN, I, C); lfExit(1); }
   // (64 K rows a call: in a fold the fused kernel runs as fast at 64 K as whole - 2.49 ms a layer either way at 5CAJ -
   // where larger calls held 1.7 GB more at 512 x 1,023)
   const size_t chunk = std::min<size_t>(P, 65536);

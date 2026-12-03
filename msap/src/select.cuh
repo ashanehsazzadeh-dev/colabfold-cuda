@@ -26,13 +26,13 @@ inline int msapToken(char c) {
 }
 inline Alignment readA3m(const std::string& path) {
   std::ifstream in(path);
-  if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+  if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
   Alignment a; std::string line, cur; bool inRecord = false;
   auto flush = [&]() {
     if (!inRecord) return;
     if (!a.rows.empty() && cur.size() != a.rows[0].size()) {
       fprintf(stderr, "%s: row %zu is %zu columns against the query's %zu\n", path.c_str(), a.rows.size(), cur.size(), a.rows[0].size());
-      exit(1);
+      lfExit(1);
     }
     a.rows.push_back(cur); cur.clear();
   };
@@ -56,7 +56,7 @@ inline Alignment readA3m(const std::string& path) {
     for (char c : line) if (!(c >= 'a' && c <= 'z') && c != '.' && c != '*') cur.push_back((char)toupper(c));
   }
   flush();
-  if (a.rows.empty()) { fprintf(stderr, "%s holds no sequences\n", path.c_str()); exit(1); }
+  if (a.rows.empty()) { fprintf(stderr, "%s holds no sequences\n", path.c_str()); lfExit(1); }
   return a;
 }
 

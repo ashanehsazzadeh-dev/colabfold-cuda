@@ -720,7 +720,7 @@ inline void condLayer(const CondLayer& L, float* x, int R, int D, const float* c
                                              lw(L, a + "proj_g/weight"), (size_t)D * D);
   linear(h, wQkvg, qkvg, R, D, 4 * D);
   if (L.windowed) {
-    if (D / L.heads != 32) { fprintf(stderr, "BioEmu2: an atom head of %d (this port is written for 32)\n", D / L.heads); exit(1); }
+    if (D / L.heads != 32) { fprintf(stderr, "BioEmu2: an atom head of %d (this port is written for 32)\n", D / L.heads); lfExit(1); }
     windowAttention4K<32, float><<<dim3(R / WQ, L.heads), WQ * 4, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
                                                                                Idev("atom_pad_mask"), o, perSample, L.heads);
   } else {

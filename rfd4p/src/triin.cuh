@@ -123,7 +123,7 @@ inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw) {
   if (it != cache.end()) return it->second;
   auto host = [&](const std::string& name, size_t want) {
     const std::string k = "w/" + pre + name;      // (trunk.cuh's wn())
-    if (lenW(k) != want) { fprintf(stderr, "%s has %zu elements, not %zu\n", k.c_str(), lenW(k), want); exit(1); }
+    if (lenW(k) != want) { fprintf(stderr, "%s has %zu elements, not %zu\n", k.c_str(), lenW(k), want); lfExit(1); }
     std::vector<float> v(want);
     CK(cudaMemcpy(v.data(), W(k), want * sizeof(float), cudaMemcpyDeviceToHost));
     return v;

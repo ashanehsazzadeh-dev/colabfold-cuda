@@ -645,10 +645,10 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   // whole-pair path and ran out allocating the biases beside the 16 GB pair)
   const size_t biasBytes = (size_t)d.tokenBlocks * d.heads * (d.flashBias ? (size_t)T * d.stride : P) * (d.biasHalf ? 2 : 4);
   const bool shardedQ = EF2_QROWS > 0;
-  if (shardedQ && !d.flashBias) { fprintf(stderr, "several GPUs: the token attention wants the flash form (--fast)\n"); exit(1); }
+  if (shardedQ && !d.flashBias) { fprintf(stderr, "several GPUs: the token attention wants the flash form (--fast)\n"); lfExit(1); }
   const int biasRows = shardedQ ? EF2_QROWS : T;
   if (shardedQ || !roomFor(P * Cz * 4 + P * d.heads * 4 + biasBytes)) {
-    if (check) { fprintf(stderr, "the oracle check wants the whole conditioning pair\n"); exit(1); }
+    if (check) { fprintf(stderr, "the oracle check wants the whole conditioning pair\n"); lfExit(1); }
     for (int b = 0; b < d.tokenBlocks; ++b) {
       if (d.flashBias) {
         half* h = dallocT<half>((size_t)d.heads * biasRows * d.stride);

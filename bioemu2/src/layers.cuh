@@ -138,7 +138,7 @@ __global__ void pairTailK(float* __restrict__ pr, const float* __restrict__ cq, 
 }
 inline void pairTail(const std::string& p, float* pr, const float* c, int N) {
   const int C = dimP(p + "c_to_p_trans_q_1/weight", 1), CP = dimP(p + "c_to_p_trans_q_1/weight", 0);
-  if (CP != 16) { fprintf(stderr, "BioEmu2: an atom pair of %d channels (this port is written for 16)\n", CP); exit(1); }
+  if (CP != 16) { fprintf(stderr, "BioEmu2: an atom pair of %d channels (this port is written for 16)\n", CP); lfExit(1); }
   float* rc = scratch<float>("be2.pt.relu", (size_t)N * C);
   size_t nc = (((size_t)N * C & 3) == 0 && (((uintptr_t)c | (uintptr_t)rc) & 15) == 0) ? ((size_t)N * C) >> 2 : (size_t)N * C;
   reluK<<<blocks(nc), 256, 0, STREAM>>>(c, rc, (size_t)N * C);

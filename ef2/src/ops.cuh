@@ -98,10 +98,10 @@ inline void ltGemm(const half* X, const half* Wt, void* Y, bool yHalf, size_t ro
     cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got);
     if (hs != CUBLAS_STATUS_SUCCESS) {
       fprintf(stderr, "cuBLASLt heuristic %d for %zu x %d x %d, f16 out %d, epilogue %d\n", (int)hs, rows, in, out, yHalf, epi);
-      exit(1);
+      lfExit(1);
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d\n", rows, in, out); exit(1); }
+    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d\n", rows, in, out); lfExit(1); }
     p.algo = res[0].algo; p.ok = true;
     it = plans.emplace(key, p).first;
   }

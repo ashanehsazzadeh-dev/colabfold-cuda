@@ -118,11 +118,11 @@ inline int gpusArg(int& argc, char** argv) {
     char* end = nullptr;
     world = !strcmp(v, "all") ? visibleGpus() : (int)strtol(v, &end, 10);
     if (strcmp(v, "all") && (end == v || *end || world < 1)) {
-      fprintf(stderr, "--gpus=%s: a count of GPUs, or all\n", v); exit(1);
+      fprintf(stderr, "--gpus=%s: a count of GPUs, or all\n", v); lfExit(1);
     }
     const int visible = visibleGpus();
     if (world > 1 && world > visible) {
-      fprintf(stderr, "--gpus=%s: %d GPU%s visible to this process\n", v, visible, visible == 1 ? " is" : "s are"); exit(1);
+      fprintf(stderr, "--gpus=%s: %d GPU%s visible to this process\n", v, visible, visible == 1 ? " is" : "s are"); lfExit(1);
     }
     for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
     --argc; --i;
@@ -133,10 +133,10 @@ inline int gpusArg(int& argc, char** argv) {
 inline void launch(int world) {
   WORLD = world;
   if (world <= 1) return;
-  if (world > MAX_RANKS) { fprintf(stderr, "at most %d GPUs\n", MAX_RANKS); exit(1); }
+  if (world > MAX_RANKS) { fprintf(stderr, "at most %d GPUs\n", MAX_RANKS); lfExit(1); }
   std::string path = "/dev/shm/localfold-mg-" + std::to_string(getpid());
   int fd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
-  if (fd < 0 || ftruncate(fd, sizeof(Shm)) != 0) { perror("mg shared mapping"); exit(1); }
+  if (fd < 0 || ftruncate(fd, sizeof(Shm)) != 0) { perror("mg shared mapping"); lfExit(1); }
   SHM = (Shm*)mmap(nullptr, sizeof(Shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   close(fd); unlink(path.c_str());               // (the mapping outlives the name)
   new (SHM) Shm();
@@ -159,7 +159,7 @@ inline void launch(int world) {
   for (int r = 0; r < world; ++r) {
     int ok = 1;
     if (r != dev) CK(cudaDeviceCanAccessPeer(&ok, dev, r));
-    if (!ok) { fprintf(stderr, "GPU %d cannot reach GPU %d's memory (no peer-to-peer): one fold cannot span them\n", dev, r); exit(1); }
+    if (!ok) { fprintf(stderr, "GPU %d cannot reach GPU %d's memory (no peer-to-peer): one fold cannot span them\n", dev, r); lfExit(1); }
   }
   if (RANK != 0) { fflush(stdout); if (!freopen("/dev/null", "w", stdout)) {} }   // (rank 0 reports)
 }
@@ -213,15 +213,15 @@ inline HostSlots hostSlots(const std::string& tag, size_t bytes) {
   const std::string path = "/dev/shm/localfold-mg-" + std::to_string(SHM->pid[0]) + "-" + tag;
   if (RANK == 0) {
     int fd = open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
-    if (fd < 0 || ftruncate(fd, bytes) != 0) { perror("mg host slots"); exit(1); }
+    if (fd < 0 || ftruncate(fd, bytes) != 0) { perror("mg host slots"); lfExit(1); }
     close(fd);
   }
   barrier();
   int fd = open(path.c_str(), O_RDWR);
-  if (fd < 0) { perror("mg host slots"); exit(1); }
+  if (fd < 0) { perror("mg host slots"); lfExit(1); }
   h.base = (char*)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   close(fd);
-  if (h.base == MAP_FAILED) { perror("mg host slots"); exit(1); }
+  if (h.base == MAP_FAILED) { perror("mg host slots"); lfExit(1); }
   barrier();
   if (RANK == 0) unlink(path.c_str());           // (every rank has it mapped; the name goes)
   return h;
@@ -259,19 +259,19 @@ inline int openSegment(size_t bytes, const std::string& name) {
             name.c_str(), bytes / 1e9, f / 1e9, t / 1e9);
     for (auto& [k, v] : sharedBuffers()) fprintf(stderr, "  shared %-20s %8.2f GB\n", k.c_str(), v.bytes / 1e9);
     scratchReportOOM("the shared buffer", bytes);
-    exit(1);
+    lfExit(1);
   }
   int idx;
   if (RANK == 0) {
     idx = SHM ? SHM->slots.fetch_add(1) : 0;
-    if (idx >= MAX_SLOTS) { fprintf(stderr, "mg: more than %d shared segments\n", MAX_SLOTS); exit(1); }
+    if (idx >= MAX_SLOTS) { fprintf(stderr, "mg: more than %d shared segments\n", MAX_SLOTS); lfExit(1); }
     if (SHM) { snprintf(SHM->slot[idx].name, sizeof(SHM->slot[idx].name), "%s", name.c_str()); SHM->slot[idx].bytes = bytes; }
   }
   barrier();
   if (WORLD > 1) {
     idx = -1;
     for (int i = 0, k = SHM->slots.load(); i < k; ++i) if (name == SHM->slot[i].name) idx = i;
-    if (idx < 0 || SHM->slot[idx].bytes != bytes) { fprintf(stderr, "rank %d: shared buffer %s disagrees\n", RANK, name.c_str()); exit(1); }
+    if (idx < 0 || SHM->slot[idx].bytes != bytes) { fprintf(stderr, "rank %d: shared buffer %s disagrees\n", RANK, name.c_str()); lfExit(1); }
     CK(cudaIpcGetMemHandle(&SHM->slot[idx].handle[RANK], g.local));
   }
   barrier();
@@ -293,7 +293,7 @@ inline Shared& shared(const std::string& name, size_t bytes) {
     if (it->second.bytes < bytes) {
       fprintf(stderr, "mg: shared buffer %s grows %zu -> %zu bytes (size it for the largest use first)\n", name.c_str(),
               it->second.bytes, bytes);
-      exit(1);
+      lfExit(1);
     }
     return it->second;
   }
@@ -429,7 +429,7 @@ __global__ void pushPartK(PushPeers pp, size_t off16, size_t n16) {
   pp.p[(pp.rank + 1 + (int)(t / n16)) % pp.world][at] = pp.p[pp.rank][at];
 }
 inline void allGather(const Shared& s, size_t off, size_t bytes) {
-  if (off % 16 || bytes % 16) { fprintf(stderr, "mg::allGather: a part of %zu bytes at %zu, not on 16 bytes\n", bytes, off); exit(1); }
+  if (off % 16 || bytes % 16) { fprintf(stderr, "mg::allGather: a part of %zu bytes at %zu, not on 16 bytes\n", bytes, off); lfExit(1); }
   fence();
   PushPeers pp{}; pp.world = WORLD; pp.rank = RANK;
   for (int r = 0; r < WORLD; ++r) pp.p[r] = (uint4*)s.peer[r];

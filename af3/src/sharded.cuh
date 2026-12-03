@@ -275,7 +275,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   // tokens on 4, for one more read of the rows and the gating linear again)
   const int gateRows = rounds ? std::max(16, (rows + div - 1) / div) : std::max(rows, 1);
   half* t2 = scratch<half>("trib.t2", (size_t)gateRows * np * C);
-  if (F8 && incoming) { fprintf(stderr, "sharded triangle: the FP8 GEMM takes the outgoing (TN) form only\n"); exit(1); }
+  if (F8 && incoming) { fprintf(stderr, "sharded triangle: the FP8 GEMM takes the outgoing (TN) form only\n"); lfExit(1); }
   // every rank's channels (the plain form: a share of C each, a group at a time)
   int cLo[mg::MAX_RANKS], cHi[mg::MAX_RANKS], maxCg = 0;
   for (int r = 0; r < mg::WORLD; ++r) { mg::shareOf(C, 1, r, cLo[r], cHi[r]); maxCg = std::max(maxCg, cHi[r] - cLo[r]); }
@@ -425,7 +425,7 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
 template <class T>
 inline void triangleSharded(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divide,
                             bool incoming = false) {
-  if (C > 256) { fprintf(stderr, "sharded pair: the triangle takes 128 or 256 channels, not %d\n", C); exit(1); }
+  if (C > 256) { fprintf(stderr, "sharded pair: the triangle takes 128 or 256 channels, not %d\n", C); lfExit(1); }
   if (fp8Tensor()) triangleOn<__nv_fp8_e4m3>(z, mask, n, C, pre, divide, incoming);
   else triangleOn<__nv_bfloat16>(z, mask, n, C, pre, divide, incoming);
 }
@@ -441,7 +441,7 @@ inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, i
                          int transitionFactor = 0) {
   const int Wd = heads * D;
   if (!(C == 128 && Wd == 128 && heads <= 16 && D == 32) || hasW(pre + ".gatingQueryBias") || hasW(pre + ".outputProjectionBias")) {
-    fprintf(stderr, "sharded pair: the grid attention's fused 128-channel form only (%s)\n", pre.c_str()); exit(1);
+    fprintf(stderr, "sharded pair: the grid attention's fused 128-channel form only (%s)\n", pre.c_str()); lfExit(1);
   }
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
   const int rowsHere = storedRows(n, mg::RANK);

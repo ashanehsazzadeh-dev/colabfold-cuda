@@ -194,7 +194,7 @@ inline void smallGemm(const TI* x, size_t rows, const float* lnS, const float* l
                       int N, void* out) {
   constexpr int WARPS = 2, R = 16 * WARPS;
   constexpr size_t smem = smemOf<K, WARPS>();
-  if (N % NC != 0 || (lnS && K != C)) { fprintf(stderr, "af2 smallGemm: %d columns of a %d-wide input\n", N, K); exit(1); }
+  if (N % NC != 0 || (lnS && K != C)) { fprintf(stderr, "af2 smallGemm: %d columns of a %d-wide input\n", N, K); lfExit(1); }
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((smallGemmK<K, TI, MODE, WARPS>), (int)smem); attr = true; }
   // (one column tile a block: two or four a block, or 64 rows a block, were level or behind at 72..528 rows)

@@ -79,10 +79,10 @@ inline void ltGemm(const void* X, const void* Wt, void* Y, bool yHalf, size_t ro
     cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got);
     if (hs != CUBLAS_STATUS_SUCCESS) {
       fprintf(stderr, "cuBLASLt heuristic %d for %zu x %d x %d, f16 out %d, epilogue %d\n", (int)hs, rows, in, out, yHalf, epi);
-      exit(1);
+      lfExit(1);
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d\n", rows, in, out); exit(1); }
+    if (got == 0) { fprintf(stderr, "no cuBLASLt algorithm for %zu x %d x %d\n", rows, in, out); lfExit(1); }
     p.algo = res[0].algo; p.ok = true;
     it = plans.emplace(key, p).first;
   }
@@ -93,7 +93,7 @@ inline void ltGemm(const void* X, const void* Wt, void* Y, bool yHalf, size_t ro
       st != CUBLAS_STATUS_SUCCESS) {      // (the shape named: a cuBLASLt pick that fails at run time is a property of its shape)
     fprintf(stderr, "cuBLASLt %d: %zu x %d x %d (ldx %d, ldy %d), %s out, epilogue %d, beta %g\n", (int)st, rows, in, out, ldx, ldy,
             bf16 ? "bf16" : yHalf ? "f16" : "f32", epi, beta);
-    exit(1);
+    lfExit(1);
   }
 }
 // a weight slice's f16 copy: haiku name, stacked block (or -1)

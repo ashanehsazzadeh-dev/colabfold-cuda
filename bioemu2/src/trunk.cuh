@@ -28,7 +28,7 @@ inline void buildTokenStarts(int T, int N) {
   int last = -1;
   for (int a = 0; a < N; ++a) {
     if (!pad[a]) continue;
-    if (tok[a] < last) { fprintf(stderr, "BioEmu2: a token's atoms are not contiguous\n"); exit(1); }
+    if (tok[a] < last) { fprintf(stderr, "BioEmu2: a token's atoms are not contiguous\n"); lfExit(1); }
     if (tok[a] != last) { for (int t = last + 1; t <= tok[a]; ++t) start[t] = a; last = tok[a]; }
   }
   int real = 0; for (int a = 0; a < N; ++a) real += pad[a] != 0;

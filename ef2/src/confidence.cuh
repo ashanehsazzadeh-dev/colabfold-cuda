@@ -364,7 +364,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
   float* pooled16 = nullptr; float* paeL16 = nullptr;
   int pb = (int)dimOf("f/confidence/pae", 1);
   if (!zTrunk) {
-    if (!consume) { fprintf(stderr, "a parked bf16 trunk pair is read by the last confidence call only\n"); exit(1); }
+    if (!consume) { fprintf(stderr, "a parked bf16 trunk pair is read by the last confidence call only\n"); lfExit(1); }
     using B16 = __nv_bfloat16;
     const int rb = (int)std::max<size_t>(1, ((size_t)64 << 20) / ((size_t)T * C * 4));   // token rows a chunk
     const size_t per = (size_t)rb * T;
@@ -467,7 +467,7 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     if (tight && heldHave < P * C) {
       if (heldBuf) CK(cudaFreeHost(heldBuf));
       if (cudaMallocHost(&heldBuf, P * C * 4) != cudaSuccess) {
-        fprintf(stderr, "cannot pin %.2f GB of host memory for the confidence head's residual\n", P * C * 4 / 1e9); exit(1);
+        fprintf(stderr, "cannot pin %.2f GB of host memory for the confidence head's residual\n", P * C * 4 / 1e9); lfExit(1);
       }
       heldHave = P * C;
     }

@@ -27,7 +27,7 @@ namespace rfd4p {
 // format being slow to load.
 inline std::string readBlob(const std::string& path) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
-  if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
+  if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); lfExit(1); }
   const std::streamsize size = in.tellg();
   std::string out((size_t)size, '\0');
   in.seekg(0);
@@ -58,7 +58,7 @@ inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir) 
     const Json* ae = cfg ? cfg->get("autoencoder_config") : nullptr;
     const Json* nnAe = ae ? ae->get("nn_ae") : nullptr;
     const Json* dec = nnAe ? nnAe->get("decoder") : nullptr;
-    if (!nn || !dec) { fprintf(stderr, "%s/config.json has no nn/decoder\n", dir.c_str()); exit(1); }
+    if (!nn || !dec) { fprintf(stderr, "%s/config.json has no nn/decoder\n", dir.c_str()); lfExit(1); }
     auto num = [](const Json* o, const char* k, double fallback) {
       const Json* v = o ? o->get(k) : nullptr;
       return v && v->t == Json::NUM ? v->num : fallback;
@@ -96,7 +96,7 @@ inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir) 
   const Json* tensors = manifest.get("tensors");
   if (!tensors || tensors->t != Json::OBJ) {
     fprintf(stderr, "%s/manifest.json has no tensors\n", dir.c_str());
-    exit(1);
+    lfExit(1);
   }
 
   // One shard at a time, so the host never holds more than the largest of them.
@@ -161,7 +161,7 @@ inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir) 
       if (dtype == "float32") {
         if (off + elements * 4 > blob.size()) {
           fprintf(stderr, "%s: %s runs past %s\n", dir.c_str(), name.c_str(), shard.c_str());
-          exit(1);
+          lfExit(1);
         }
         CK(cudaMemcpyAsync(dev, devShard + off, elements * 4, cudaMemcpyDeviceToDevice, STREAM));
         ++plain;
@@ -173,7 +173,7 @@ inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir) 
         const size_t nBlocks = (elements + block - 1) / block;
         if (off + elements > blob.size() || scaleAt + nBlocks * 2 > blob.size()) {
           fprintf(stderr, "%s: %s runs past %s\n", dir.c_str(), name.c_str(), shard.c_str());
-          exit(1);
+          lfExit(1);
         }
         dequantInt8K<<<blocks(elements), 256, 0, STREAM>>>(
             (const int8_t*)(devShard + off), (const __half*)(devShard + scaleAt), dev, elements,
@@ -182,7 +182,7 @@ inline void loadInt8Bundle(const std::string& dir, const std::string& shardDir) 
       } else {
         fprintf(stderr, "%s: %s has dtype %s, which this reader does not know\n", dir.c_str(),
                 name.c_str(), dtype.c_str());
-        exit(1);
+        lfExit(1);
       }
       deviceWeight("w/" + name, dev, elements);
     }

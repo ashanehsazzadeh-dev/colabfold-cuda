@@ -159,7 +159,7 @@ rmsNormInK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
       case 768: KERNEL<24, TI, TO><<<b, 256, 0, STREAM>>> ARGS; return;                          \
       case 384: KERNEL<12, TI, TO><<<b, 256, 0, STREAM>>> ARGS; return;                          \
       case 256: KERNEL<8, TI, TO><<<b, 256, 0, STREAM>>> ARGS; return;                           \
-      default: fprintf(stderr, #NAME ": no kernel for %d channels\n", C); exit(1);               \
+      default: fprintf(stderr, #NAME ": no kernel for %d channels\n", C); lfExit(1);               \
     }                                                                                            \
   }
 RFD4P_NORM_IN(layerNormIn, layerNormInK, (x, y, rows, C, scale, offset, eps))
@@ -376,7 +376,7 @@ inline void hadamardThenLn(const float* pij, const float* pairMask, TZ* z, TO* o
   const unsigned g = blocks((size_t)n * n * 32, 256);
   if (C == 384) hadamardThenLnK<TZ, TO, 12><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
   else if (C == 256) hadamardThenLnK<TZ, TO, 8><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
-  else { fprintf(stderr, "hadamardThenLn: no kernel for %d channels\n", C); exit(1); }
+  else { fprintf(stderr, "hadamardThenLn: no kernel for %d channels\n", C); lfExit(1); }
 }
 
 template <class TA, class TG, class TZ, class TO, bool PLANE>
@@ -385,7 +385,7 @@ inline void gateAddThenLn(const TA* a, const TG* gate, const float* pairMask, TZ
   const unsigned g = blocks(rows * 32, 256);
   if (C == 384) gateAddThenLnK<TA, TG, TZ, TO, 12, PLANE><<<g, 256, 0, STREAM>>>(a, gate, pairMask, z, out, lnW, lnB, rows, C);
   else if (C == 256) gateAddThenLnK<TA, TG, TZ, TO, 8, PLANE><<<g, 256, 0, STREAM>>>(a, gate, pairMask, z, out, lnW, lnB, rows, C);
-  else { fprintf(stderr, "gateAddThenLn: no kernel for %d channels\n", C); exit(1); }
+  else { fprintf(stderr, "gateAddThenLn: no kernel for %d channels\n", C); lfExit(1); }
 }
 
 // ---------------------------------------------------------------- the attention's pair bias
@@ -494,7 +494,7 @@ inline void pairBias(const TZ* z, const std::string& normW, const std::string& b
                                                         stride, scale);
   } else {
     fprintf(stderr, "pairBias: no kernel for %d channels and %d heads\n", C, heads);
-    exit(1);
+    lfExit(1);
   }
   if (stride > n) {
     biasPadK<T><<<blocks((size_t)heads * n * (stride - n)), 256, 0, STREAM>>>(bias, n, stride, heads);
@@ -686,7 +686,7 @@ template <class T>
 inline void linearPlanes(const T* X, T* Y, size_t rows, int in, int out, const std::string& w, size_t ld = 0) {
   if (lenW(w) != (size_t)in * out) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", w.c_str(), lenW(w), in, out);
-    exit(1);
+    lfExit(1);
   }
   const float one = 1.f, zero = 0.f;
   constexpr cudaDataType_t TY = std::is_same_v<T, half> ? CUDA_R_16F : CUDA_R_32F;

@@ -897,7 +897,7 @@ inline EncodeFn encoder() {
 #else
     CK(cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &p, cudaEnableDefault, &q));
 #endif
-    if (!p || q != cudaDriverEntryPointSuccess) { fprintf(stderr, "cuTensorMapEncodeTiled: not found\n"); exit(1); }
+    if (!p || q != cudaDriverEntryPointSuccess) { fprintf(stderr, "cuTensorMapEncodeTiled: not found\n"); lfExit(1); }
     fn = (EncodeFn)p;
   }
   return fn;
@@ -908,7 +908,7 @@ inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_
   const cuuint32_t es[3] = { 1, 1, 1 };
   CUresult r = encoder()(&m, t, 3, const_cast<void*>(p), dims.data(), strides.data(), box.data(), es, CU_TENSOR_MAP_INTERLEAVE_NONE,
                          sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); exit(1); }
+  if (r != CUDA_SUCCESS) { fprintf(stderr, "cuTensorMapEncodeTiled failed (%d)\n", (int)r); lfExit(1); }
   return m;
 }
 constexpr int TC_GROUP = 8;     // the block order's row groups
@@ -917,7 +917,7 @@ template <int R>
 inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
                         int heads, size_t rows, float scale, const float* qBias) {
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
-  if (stride % 8) { fprintf(stderr, "flashTcRun: bias stride %d not a multiple of 8\n", stride); exit(1); }
+  if (stride % 8) { fprintf(stderr, "flashTcRun: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   const CUtensorMap mb = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)n, (uint64_t)n, (uint64_t)heads },
                               { (uint64_t)stride * 2, (uint64_t)n * stride * 2 }, { 64, 128, 1 }, CU_TENSOR_MAP_SWIZZLE_128B);
   const CUtensorMap mk = map3(CU_TENSOR_MAP_DATA_TYPE_UINT8, K8, { (uint64_t)W, (uint64_t)n, rows }, { (uint64_t)W, (uint64_t)n * W },
@@ -938,13 +938,13 @@ inline void flashTcRun(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, 
                        int heads, size_t rows, float scale, const float* qBias, int rowsPerBlock = 3) {
   if (rowsPerBlock == 3) flashTcRunR<3>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias);
   else if (rowsPerBlock == 2) flashTcRunR<2>(qkvg, K8, Vt8, bias, stride, out, n, heads, rows, scale, qBias);
-  else { fprintf(stderr, "flashTcRun: %d rows a block (2 or 3)\n", rowsPerBlock); exit(1); }
+  else { fprintf(stderr, "flashTcRun: %d rows a block (2 or 3)\n", rowsPerBlock); lfExit(1); }
 }
 // the diffusion's token attention (flashGridHalf's contract at D 48, no mask, no query range): rows the samples
 inline void flashTcHRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
                         const float* qBias) {
   const int W = heads * th::D, NK = (n + 63) / 64 * 64;
-  if (stride % 8) { fprintf(stderr, "flashTcHRun: bias stride %d not a multiple of 8\n", stride); exit(1); }
+  if (stride % 8) { fprintf(stderr, "flashTcHRun: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   half* vt = scratch<half>("attn.vtH", rows * (size_t)W * NK);
   vtHK<<<dim3(NK / 64, (W + 63) / 64, (unsigned)rows), 256, 0, STREAM>>>(qkvg, vt, n, NK, W);
   const CUtensorMap mb = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)n, (uint64_t)n, (uint64_t)heads },

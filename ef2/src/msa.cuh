@@ -306,7 +306,7 @@ __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, 
 // every variant's rows at once, the pair side and the per-head sums a variant at a time
 inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int T, int Cm, int C, const std::string& Bn,
                                          bool pair16 = false, int B = 1) {
-  if (pair16 && C != 256) { fprintf(stderr, "a bf16 pair's pair-weighted averaging is 256 channels\n"); exit(1); }
+  if (pair16 && C != 256) { fprintf(stderr, "a bf16 pair's pair-weighted averaging is 256 channels\n"); lfExit(1); }
   const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
   size_t rows = (size_t)S * T, P = (size_t)T * T;
   // (msa.lnh: one f16 copy of the normed MSA rows - MSA Pairformer's outer product normalises into the same buffer)
@@ -320,7 +320,7 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
   half* wh = scratch<half>("msah.w", (size_t)heads * T * Tp);
   int Sc = (int)std::max<size_t>(1, std::min<size_t>(S, ((size_t)128 << 20) / ((size_t)T * Wd * 2)));
   // the values and gates in one GEMM (valueGate: [Cm][2 Wd]), rows 2 Wd wide
-  if (d != 32) { fprintf(stderr, "the fused per-head kernel is 32 channels a head (%d)\n", d); exit(1); }
+  if (d != 32) { fprintf(stderr, "the fused per-head kernel is 32 channels a head (%d)\n", d); lfExit(1); }
   half* vg = scratch<half>("msah.vg", (size_t)Sc * T * 2 * Wd);
   half* v = scratch<half>("msah.v", (size_t)Sc * T * Wd);
   static bool attr = false;

@@ -67,7 +67,7 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "rfd4p: no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); exit(1); }
+    if (!got) { fprintf(stderr, "rfd4p: no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
     it = plans.emplace(key, pl).first;
   }
   Plan& pl = it->second;

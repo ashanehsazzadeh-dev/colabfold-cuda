@@ -416,7 +416,7 @@ inline void parkShare(Trunk& t) {
     if (PARK_HOST) CK(cudaFreeHost(PARK_HOST));
     if (cudaMallocHost(&PARK_HOST, used) != cudaSuccess) {
       fprintf(stderr, "cannot pin %.2f GB of host memory to park this GPU's share of the pair: this input needs more host RAM\n", used / 1e9);
-      exit(1);
+      lfExit(1);
     }
     PARK_HAVE = used;
   }
@@ -540,7 +540,7 @@ inline bool pair16Eligible(const Trunk& t) {
 // t.pair and t.prevPair (re)allocated in the precision a fold asks for, zeroed - the recycled state of a fresh fold
 inline void usePair16(Trunk& t, bool on) {
   size_t pc = (size_t)t.n * t.n * t.C, e = on ? 2 : 4;
-  if ((on != t.p16 || !t.pair) && sharded(t)) { fprintf(stderr, "a sharded pair stays bf16\n"); exit(1); }
+  if ((on != t.p16 || !t.pair) && sharded(t)) { fprintf(stderr, "a sharded pair stays bf16\n"); lfExit(1); }
   if (on != t.p16 || !t.pair) {
     const bool shared = mg::splitting(t.pair);     // (several GPUs: the shared pair has f32's room, and is kept)
     if (t.pair && !shared) { CK(cudaFree(t.pair)); ++MEM_GEN; }
@@ -631,10 +631,10 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   if (mg::WORLD > 1 && sh::ON) {
     // several GPUs on a sharded pair: this rank's slab and its z^T twin (shared), the MSA shared for its all-gathers,
     // the recycled pair the pair itself
-    if (!t.p16) { fprintf(stderr, "a sharded pair is bf16: fold with --fast\n"); exit(1); }
+    if (!t.p16) { fprintf(stderr, "a sharded pair is bf16: fold with --fast\n"); lfExit(1); }
     // every rank at least one 16-row share (each holding real rows): a rank with none would launch empty grids
     if (mg::WORLD > (t.n + 15) / 16) {
-      fprintf(stderr, "%d tokens fold on at most %d GPUs (a GPU takes rows 16 at a time)\n", t.n, (t.n + 15) / 16); exit(1);
+      fprintf(stderr, "%d tokens fold on at most %d GPUs (a GPU takes rows 16 at a time)\n", t.n, (t.n + 15) / 16); lfExit(1);
     }
     int lo, hi; sh::rowsOf(t.n, mg::RANK, lo, hi);
     const size_t slab = (size_t)sh::maxStored(t.n) * t.n * t.C * e;
@@ -880,7 +880,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   const bool chai = M.flag("trunk.dialect.recycleFromInit");
   const size_t hp = heldPairs(t), hf = heldFirst(t);      // (the whole pair, or a sharded pair's held rows)
   float* base = pairBase(t);
-  if (sharded(t) && (chai || !t.inPlaceRecycle)) { fprintf(stderr, "a sharded pair recycles in place, and not chai-1\n"); exit(1); }
+  if (sharded(t) && (chai || !t.inPlaceRecycle)) { fprintf(stderr, "a sharded pair recycles in place, and not chai-1\n"); lfExit(1); }
   auto chaiRelEnc = [&]() {
     WITH_PT(t.p16, chaiRelativeEncodingK<PT><<<blocks((C & 3) == 0 ? (pairs * (C >> 2)) : (pairs * C)), 256, 0, STREAM>>>(Idev("batch.features.residueIndex"),
       Idev("batch.features.tokenIndex"), Idev("batch.features.asymId"), Idev("batch.features.entityId"),
@@ -974,7 +974,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   if (M.has("batch.bondMatrix")) {
     // bond_embedding: bias-free, one input column (the token-pair contact); zero for a polymer
     // without links
-    if (lenW(E + "bondEmbedding") != (size_t)C) { fprintf(stderr, "bondEmbedding is not 1 x %d\n", C); exit(1); }
+    if (lenW(E + "bondEmbedding") != (size_t)C) { fprintf(stderr, "bondEmbedding is not 1 x %d\n", C); lfExit(1); }
     WITH_PT(t.p16, bondEmbedK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, Fdev("batch.bondMatrix"), W(E + "bondEmbedding"), hf + hp, C, hf * C));
   }
   bondTypeEmbed(base, hf + hp, C, E, t.p16, hf);
@@ -996,7 +996,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     float* fromSingle = scratch<float>("emb.fromTarget", (size_t)n * t.Cm);
     linear<float, float>(t.single, fromSingle, n, t.Cs, t.Cm, E + "extraMsaTargetFeat");
     size_t rows = (size_t)t.S * n;
-    if (lenW(E + "msaActivations") != (size_t)41 * t.Cm) { fprintf(stderr, "chai's msa features are not 41 wide\n"); exit(1); }
+    if (lenW(E + "msaActivations") != (size_t)41 * t.Cm) { fprintf(stderr, "chai's msa features are not 41 wide\n"); lfExit(1); }
     int chains = 1;
     { const int* asym = M.i("batch.features.asymId"); for (int k = 0; k < n; ++k) chains = std::max(chains, asym[k] + 1); }
     int* chainHit = scratch<int>("emb.chainHit", (size_t)t.S * chains);
@@ -1015,7 +1015,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
   linear<float, float>(t.targetFeat, fromTarget, n, t.F, t.Cm, E + "extraMsaTargetFeat");
   size_t rows = (size_t)t.S * n;
   int msaWidth = (int)(lenW(E + "msaActivations") / t.Cm);
-  if (msaWidth != 34 && msaWidth != 35) { fprintf(stderr, "msa feature width %d\n", msaWidth); exit(1); }
+  if (msaWidth != 34 && msaWidth != 35) { fprintf(stderr, "msa feature width %d\n", msaWidth); lfExit(1); }
   msaEmbedK<<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, W(E + "msaActivations"),
                                                      fromTarget, t.msa, rows, n, t.Cm, msaWidth,
                                                      M.flag("trunk.dialect.msaPairedQueryRow")
@@ -1165,13 +1165,13 @@ void templateEmbedding(Trunk& t, float* out) {
   int Ct = (int)M.meta(P + "channels");
   bool fused = M.flag(P + "fused");
   if (!M.has("template.passes")) {
-    fprintf(stderr, "this input was exported before template passes: featurise it again with cpp/featurise/af3-featurise\n"); exit(1);
+    fprintf(stderr, "this input was exported before template passes: featurise it again with cpp/featurise/af3-featurise\n"); lfExit(1);
   }
   int passes = (int)M.meta("template.passes"), templates = (int)M.meta("template.templates");
   int width = (int)M.meta("template.featureWidth");
   bool outer = M.flag("template.outerResidual");
   if (fused && lenW(P + "aProjection") != (size_t)width * Ct) {
-    fprintf(stderr, "template features are %d wide, the projection takes %zu\n", width, lenW(P + "aProjection") / Ct); exit(1);
+    fprintf(stderr, "template features are %d wide, the projection takes %zu\n", width, lenW(P + "aProjection") / Ct); lfExit(1);
   }
   // The query term, LN(pair) projected - the same for every pass. On a card short of room it is not
   // kept: each pass recomputes it into its activation in row chunks (the normalised pair is read once,
@@ -1224,7 +1224,7 @@ void templateEmbedding(Trunk& t, float* out) {
     if (fused) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection
       int K = (int)M.meta(S + "featuresK");
-      if (M.len(S + "featuresIdx") != allPairs * K) { fprintf(stderr, "%sfeatures: %zu entries, not %zu x %d\n", S.c_str(), M.len(S + "featuresIdx"), allPairs, K); exit(1); }
+      if (M.len(S + "featuresIdx") != allPairs * K) { fprintf(stderr, "%sfeatures: %zu entries, not %zu x %d\n", S.c_str(), M.len(S + "featuresIdx"), allPairs, K); lfExit(1); }
       float* dense = scratch<float>("tmpl.features", pairs * width);
       CK(cudaMemsetAsync(dense, 0, pairs * width * 4, STREAM));
       scatterRowsK<<<blocks(pairs * K), 256, 0, STREAM>>>(Idev(S + "featuresIdx") + hf * K, Fdev(S + "featuresVal") + hf * K, dense,
@@ -1239,7 +1239,7 @@ void templateEmbedding(Trunk& t, float* out) {
         int bins = (int)(lenW(P + "templatePairEmbedding0") / Ct);
         if (M.len(S + "distogramBin") != allPairs || (int)M.meta(S + "distogramBins") != bins) {
           fprintf(stderr, "%sdistogram: %zu pairs of %d bins, not %zu of %d\n", S.c_str(), M.len(S + "distogramBin"),
-                  (int)M.meta(S + "distogramBins"), allPairs, bins); exit(1);
+                  (int)M.meta(S + "distogramBins"), allPairs, bins); lfExit(1);
         }
         templateGeometryK<<<blocks((Ct & 3) == 0 ? (pairs * (Ct >> 2)) : (pairs * Ct)), 256, 0, STREAM>>>(actBase, Idev(S + "distogramBin"), Fdev(S + "pseudoBetaMask2d"),
           Fdev(S + "unitVector"), Fdev(S + "backboneMask2d"), W(P + "templatePairEmbedding0"), W(P + "templatePairEmbedding1"),
@@ -1806,7 +1806,7 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
     }
   }
   float* keyMask = scratch<float>("msaatt.keymask", n);
-  if (M.flag("trunk.dialect.chaiMsaFeatures")) { fprintf(stderr, "a sharded pair: not chai-1's MSA features\n"); exit(1); }
+  if (M.flag("trunk.dialect.chaiMsaFeatures")) { fprintf(stderr, "a sharded pair: not chai-1's MSA features\n"); lfExit(1); }
   keyMaskK<<<blocks(n, 128), 128, 0, STREAM>>>(t.msaMask, keyMask, S, n);
   const int ldw = std::is_same_v<T, float> ? n : (n + 7) / 8 * 8;
   float* w = (std::is_same_v<T, float> || n > 4096) ? scratch<float>("msaatt.w", (size_t)heads * std::max(ni, 1) * n) : nullptr;
@@ -1864,7 +1864,7 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
 template <class T>
 void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelTransition = "", T* lnGiven = nullptr) {
   if (sharded(t)) {
-    if (!parallelTransition.empty()) { fprintf(stderr, "a sharded pair: not chai-1's MSA update\n"); exit(1); }
+    if (!parallelTransition.empty()) { fprintf(stderr, "a sharded pair: not chai-1's MSA update\n"); lfExit(1); }
     msaAttentionSharded<T>(t, pre); return;
   }
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
@@ -2244,7 +2244,7 @@ void singleTrack(float* single, const float* pair, const float* seqMask, int n, 
   // scores, softmax and values - the [heads, n, n] logits, probabilities and pair logits never whole
   // (6.9 GB at 6000 tokens). The softmax is a row's alone and the projection is per pair position.
   const bool sharded = shardLo >= 0;
-  if (sharded && extraBias) { fprintf(stderr, "sharded pair: no extra single-attention bias\n"); exit(1); }
+  if (sharded && extraBias) { fprintf(stderr, "sharded pair: no extra single-attention bias\n"); lfExit(1); }
   if ((shortPair(pairs, C) && !extraBias) || sharded) {
     int R = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)heads * n)));
     const int qlo = sharded ? shardLo : 0, qhi = sharded ? shardLo + sh::storedRows(n, mg::RANK) : n;
@@ -2676,7 +2676,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
       if (have < zBytes) {
         if (host) CK(cudaFreeHost(host));
         if (cudaMallocHost(&host, zBytes) != cudaSuccess) {
-          fprintf(stderr, "cannot pin %.2f GB of host memory for boltz2's pre-MSA pair\n", zBytes / 1e9); exit(1);
+          fprintf(stderr, "cannot pin %.2f GB of host memory for boltz2's pre-MSA pair\n", zBytes / 1e9); lfExit(1);
         }
         have = zBytes;
       }
@@ -2706,7 +2706,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   if (mixer) {
     // Mol-1: eight PairMixer blocks at the pair's width, then the pairformer at its own narrower one between two
     // bias-free adapters - the narrow pair a buffer of its own, the full pair rewritten from it after
-    if (sharded(t)) { fprintf(stderr, "Mol-1's split trunk has no several-GPU form yet\n"); exit(1); }
+    if (sharded(t)) { fprintf(stderr, "Mol-1's split trunk has no several-GPU form yet\n"); lfExit(1); }
     for (int k = 0; k < mixer; ++k)
       pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
                            "trunk.pairMixerBlocks." + std::to_string(k), t.swap, t.divide);

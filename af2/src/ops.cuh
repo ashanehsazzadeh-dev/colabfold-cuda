@@ -561,7 +561,7 @@ inline void attention(int D, const float* q, const float* k, const float* v, con
       dim3 grid((unsigned)((size_t)Bt * nq), (unsigned)H);
       attentionK<8, 1><<<grid, 256, 0, STREAM>>>(q, k, v, g, gBias, keyMask, pairBias, out, Bt, n, H, scale);
     }
-  } else { fprintf(stderr, "attention: no kernel for head width %d\n", D); exit(1); }
+  } else { fprintf(stderr, "attention: no kernel for head width %d\n", D); lfExit(1); }
 }
 
 // ---------------------------------------------------------------- global (column) attention

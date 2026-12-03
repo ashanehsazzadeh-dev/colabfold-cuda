@@ -163,7 +163,7 @@ static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector
 // /dev/shm, for --warm: folding it loads what the real input's fold will need while that is exported
 static std::string writeWarmInput(int L, int N, int E, int T) {
   std::string dir = "/dev/shm/af2-warm-" + std::to_string(getpid()) + "-" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) % 1000000);
-  if (mkdir(dir.c_str(), 0755) && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", dir.c_str()); exit(1); }
+  if (mkdir(dir.c_str(), 0755) && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", dir.c_str()); lfExit(1); }
   FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
   std::string idx; size_t offset = 0;
   auto put = [&](char kind, const std::string& name, size_t n, float fv, bool cycle = false) {

@@ -47,12 +47,12 @@ inline void init() {
   const std::string name = "libcupti.so." + std::to_string(CUDART_VERSION / 1000);
   void* lib = dlopen(name.c_str(), RTLD_NOW | RTLD_GLOBAL);
   if (!lib) lib = dlopen("libcupti.so", RTLD_NOW | RTLD_GLOBAL);
-  if (!lib) { fprintf(stderr, "--profile needs CUPTI (%s, the CUDA toolkit's extras/CUPTI/lib64): %s\n", name.c_str(), dlerror()); exit(1); }
+  if (!lib) { fprintf(stderr, "--profile needs CUPTI (%s, the CUDA toolkit's extras/CUPTI/lib64): %s\n", name.c_str(), dlerror()); lfExit(1); }
   getNextRecord = (decltype(getNextRecord))dlsym(lib, "cuptiActivityGetNextRecord");
   registerCallbacks = (decltype(registerCallbacks))dlsym(lib, "cuptiActivityRegisterCallbacks");
   enable = (decltype(enable))dlsym(lib, "cuptiActivityEnable");
   flushAll = (decltype(flushAll))dlsym(lib, "cuptiActivityFlushAll");
-  if (!getNextRecord || !registerCallbacks || !enable || !flushAll) { fprintf(stderr, "--profile: this CUPTI lacks the activity API\n"); exit(1); }
+  if (!getNextRecord || !registerCallbacks || !enable || !flushAll) { fprintf(stderr, "--profile: this CUPTI lacks the activity API\n"); lfExit(1); }
   registerCallbacks(bufferRequested, bufferCompleted);
   enable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
 }

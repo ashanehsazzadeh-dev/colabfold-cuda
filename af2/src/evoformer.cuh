@@ -266,7 +266,7 @@ inline void embed(Trunk& t, int pass, const float* prevMsaRow, const float* prev
     prevRowLn, (size_t)N * L, L, 256);
   // pair = left[i] + right[j] + prev_pos_linear(dgram) + LN(prev pair) + relpos
   size_t pairs = (size_t)L * L;
-  if (!prevPair && AF2_P16) { fprintf(stderr, "the in-place re-embedding has no bf16-pair form\n"); exit(1); }
+  if (!prevPair && AF2_P16) { fprintf(stderr, "the in-place re-embedding has no bf16-pair form\n"); lfExit(1); }
   WITH_PT(AF2_P16, embedPairK<PT><<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(
     P(E + "left_single/weights", -1), P(E + "left_single/bias", -1),
     P(E + "right_single/weights", -1), P(E + "right_single/bias", -1),
@@ -509,7 +509,7 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
     // them live) in chunks, then laid out with the pair mask - no LN'd copy of the pair, no GEMM
     const half* bias;
     {
-      if (H > 16) { fprintf(stderr, "msa row attention: %d heads, the fused pair bias takes 16\n", H); exit(1); }
+      if (H > 16) { fprintf(stderr, "msa row attention: %d heads, the fused pair bias takes 16\n", H); lfExit(1); }
       int stride = (L + 7) / 8 * 8;
       const half* wb = paddedFeat2dWeight(P(R + "/feat_2d_weights", blk), 128, H);
       half* b = scratch<half>("fbias.bias", (size_t)H * L * stride);
@@ -800,7 +800,7 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   if (fitsSmem(smem) || H != 8 || D != 8) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((globalAttentionK), std::min<size_t>(160 * 1024, smemLimit())); attr = true; }
-    if (!fitsSmem(smem) || smem > 160 * 1024) { fprintf(stderr, "global attention: %d sequences do not fit one block\n", rowsN); exit(1); }
+    if (!fitsSmem(smem) || smem > 160 * 1024) { fprintf(stderr, "global attention: %d sequences do not fit one block\n", rowsN); lfExit(1); }
     globalAttentionK<<<L, 256, smem, STREAM>>>(xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk),
                                                P(A + "/attention/value_w", blk), avg, rowsN, C, H, D);
   } else {     // a device with less shared memory (a T4): the streamed form
@@ -1248,7 +1248,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     // 5CAJ with its 7,907-row alignment 1382 -> 1354 ms of GPU a fold, 0.014 A. (The same kernel for the row
     // attention's q/k/v/gate, 1024 columns, loses - 130 ms against the LN's 31 and cuBLAS's 80: its two-tile warps
     // reach ~100 TFLOP/s where cuBLAS reaches 167, the transition's note below found the same)
-    if (C != 256 && C != 64) { fprintf(stderr, "outer product mean: %d MSA channels (AlphaFold 2's are 256 and 64)\n", C); exit(1); }
+    if (C != 256 && C != 64) { fprintf(stderr, "outer product mean: %d MSA channels (AlphaFold 2's are 256 and 64)\n", C); lfExit(1); }
     auto ow = opmWeights(Op, blk, C, O);
     const float *s0 = P(Op + "/layer_norm_input/scale", blk), *o0 = P(Op + "/layer_norm_input/offset", blk);
     const float* msk = ones ? nullptr : msaMask;

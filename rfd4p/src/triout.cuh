@@ -42,7 +42,7 @@ inline const half* triOutWout(const std::string& wz, int cZ, int cH, int NC) {
   if (it != cache.end()) return it->second;
   if (lenW(wz) != (size_t)cZ * cH) {
     fprintf(stderr, "%s has %zu elements, not %d x %d\n", wz.c_str(), lenW(wz), cZ, cH);
-    exit(1);
+    lfExit(1);
   }
   const half* src = Wh(wz);
   const size_t n = ((size_t)cZ * cH + 127) / 128 * 128;

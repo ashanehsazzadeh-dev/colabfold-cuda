@@ -409,7 +409,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (SAMPLER_SIGMA_MAX > 0) sigmaMax = SAMPLER_SIGMA_MAX;
   if (M.flag("trunk.dialect.chaiSampler")) {
     if (opt.multistep || opt.splitAt > 0) {
-      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); exit(1);
+      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); lfExit(1);
     }
     // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
     return sampleChai(steps, seeds, mask, denoiseFn, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
@@ -420,7 +420,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     levels[k] = opt.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
                               : noiseSchedule((double)k / steps, 16, sigmaMin, sigmaMax, rho);
   if (opt.splitAt > 0) {      // two geometric segments, in A: 16 sigmaMax -> splitAt in splitAbove steps, then -> 16 sigmaMin
-    if (opt.splitAbove >= steps) { fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps); exit(1); }
+    if (opt.splitAbove >= steps) { fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps); lfExit(1); }
     const double top = std::log(16 * sigmaMax), mid = std::log(opt.splitAt), bottom = std::log(16 * sigmaMin);
     for (int k = 0; k <= steps; ++k)
       levels[k] = std::exp(k <= opt.splitAbove ? top + (double)k / opt.splitAbove * (mid - top)
@@ -429,7 +429,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   if (tail != 0) {
     if (opt.splitAt > 0) {
       fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's "
-                      "endpoints\n", tail); exit(1);
+                      "endpoints\n", tail); lfExit(1);
     }
     // (its points on whichever schedule the fold runs - Karras, or the geometric default - then its own ending)
     const int points = tail == 1 ? steps : steps + 1;
@@ -525,7 +525,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   std::ifstream tf(DATA_DIR + "/template.pdb");
   if (tf) {
     FILE* f = fopen(path.c_str(), "w");
-    if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); exit(1); }
+    if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
     std::string line;
     while (std::getline(tf, line)) {
       if (line.size() >= 66 && (!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM"))) {
@@ -551,7 +551,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
   const int* chain = M.i("batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
   FILE* f = fopen(path.c_str(), "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); exit(1); }
+  if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
   int serial = 1;
   // (PDB's fields: a serial of five digits and a chain of one letter - past 99,999 atoms the serial wraps, as the
   // chain letter already does past 26 chains, so the columns stay where every reader looks; mmCIF holds either)

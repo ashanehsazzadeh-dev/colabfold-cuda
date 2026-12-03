@@ -240,16 +240,16 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     // a trunk pair parked in host memory (af3.cu, a card short of room) is read a chunk of rows at a time:
     // each chunk copied up, and `trunkPair` a base the chunk's own row offsets land inside
     const bool fromHost = streamed && !trunkPair;
-    if (fromHost && !PARK_HOST) { fprintf(stderr, "the conditioning has no trunk pair\n"); exit(1); }
+    if (fromHost && !PARK_HOST) { fprintf(stderr, "the conditioning has no trunk pair\n"); lfExit(1); }
     // ...and a bf16 one (TRUNK_PAIR16), parked or on the device, is widened a chunk of rows at a time
-    if (TRUNK_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); exit(1); }
+    if (TRUNK_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
     const bool rows16 = streamed && TRUNK_PAIR16;
     const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
     float* trunkRows = fromHost || rows16 ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
     __nv_bfloat16* stage16 = rows16 && fromHost ? scratch<__nv_bfloat16>("dc.trunkRows16", per * Czt) : nullptr;
     // (several GPUs on a sharded pair: this rank's rows only, sh::DLO..; streamed, off the bf16 slab's base)
     const size_t pBeg = sh::DLO >= 0 ? (size_t)sh::DLO * n : 0, pEnd = sh::DLO >= 0 ? pBeg + (size_t)sh::DROWS * n : pairs;
-    if (sh::DLO >= 0 && !rows16) { fprintf(stderr, "a sharded pair's conditioning is streamed off its bf16 rows\n"); exit(1); }
+    if (sh::DLO >= 0 && !rows16) { fprintf(stderr, "a sharded pair's conditioning is streamed off its bf16 rows\n"); lfExit(1); }
     const size_t hostBase = sh::DLO >= 0 ? pBeg : 0;   // (a sharded rank parks its own rows alone, from its first)
     for (size_t p0 = pBeg; p0 < pEnd; p0 += per) {
       size_t r = std::min(per, pEnd - p0);
@@ -310,7 +310,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
     int sw = Cst + F + (pad ? 2 : 0);
     if (lenW(P + ".singleCondInitialNormScale") != (size_t)sw) {
-      fprintf(stderr, "single conditioning: the LayerNorm is %zu wide, the features %d\n", lenW(P + ".singleCondInitialNormScale"), sw); exit(1);
+      fprintf(stderr, "single conditioning: the LayerNorm is %zu wide, the features %d\n", lenW(P + ".singleCondInitialNormScale"), sw); lfExit(1);
     }
     float* f1 = scratch<float>("dc.f1", (size_t)n * sw);
     concatPadK<<<blocks((size_t)n * sw), 256, 0, STREAM>>>(trunkSingle, Cst, targetFeat, F, f1, n,
@@ -690,7 +690,7 @@ void gatedAddAdaLn(float* act, const TI* y, const TI* gate, int ldg, const TI* s
   } else if constexpr (std::is_same_v<TI, float>) {
     if (ADA_RAW) gatedAddAdaLnK<TO, true><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
     else gatedAddAdaLnK<TO><<<rows, 256, C * 4, STREAM>>>(act, y, gate, ldg, scale, shift, lds, out, C, period, noRes, scale2, shift2, out2, y2, gate2);
-  } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); exit(1); }
+  } else { fprintf(stderr, "gatedAddAdaLn: no f16-input kernel for %d channels\n", C); lfExit(1); }
 }
 // x += y * sigmoid(gate) with the gate read at a row stride, row r % period
 template <class TI>
@@ -951,7 +951,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
   // a streamed preparation hands the LayerNorm'd pair in f16 (pairCond null): the biases are made from it,
   // every block's now where they fit with room to spare, else a super block at a time in the step
   const bool given = pairCond == nullptr;
-  if (given && !(DIFF_HALF && PN16_GIVEN)) { fprintf(stderr, "a streamed preparation needs the f16 path\n"); exit(1); }
+  if (given && !(DIFF_HALF && PN16_GIVEN)) { fprintf(stderr, "a streamed preparation needs the f16 path\n"); lfExit(1); }
   if (DIFF_HALF && (given || shortPair(pairs, Cz))) {
     // as many super blocks' biases kept as the card has room for (what an earlier fold's bias and f16-pair buffers
     // hold counted), the rest made in the step - all or nothing it was: at 4,000 tokens the 12.3 GB of every
@@ -998,7 +998,7 @@ inline void prepareTransformer(const float* pairCond, int n) {
       return;
     }
   }
-  if (given) { fprintf(stderr, "a streamed preparation reached the whole-pair path\n"); exit(1); }
+  if (given) { fprintf(stderr, "a streamed preparation reached the whole-pair path\n"); lfExit(1); }
   float* pn = scratch<float>("dt.pn", pairs * Cz);
   layerNormSlow(pairCond, pn, pairs, Cz, W(T + ".pairInputLayerNormScale"), nullptr);
   float* flat = scratch<float>("dt.flat", pairs * perSuper * heads);
@@ -1138,7 +1138,7 @@ inline void refreshSuperBlockBias(int sb, int n) {
   int ri = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * std::max(Cz, ps * heads))));
   std::string w = "diffusion.transformer.superBlocks." + std::to_string(sb) + ".pairLogitsProjection";
   SuperBias sp{};
-  if (ps > 8) { fprintf(stderr, "a super block of %d blocks (8 at most)\n", ps); exit(1); }
+  if (ps > 8) { fprintf(stderr, "a super block of %d blocks (8 at most)\n", ps); lfExit(1); }
   for (int b = sb * ps; b < (sb + 1) * ps; ++b) sp.p[b % ps] = b < tc.nblocks ? tc.biasHalf[b] : nullptr;
   // (several GPUs on a sharded pair: this rank's query rows, pn16 holding them from 0, each plane rowsB high)
   const int rowsB = sh::DLO >= 0 ? sh::DROWS : n;
@@ -1288,7 +1288,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* P = std::is_same_v<T, half> ? nullptr : scratch<T>("dt.P", (size_t)heads * pairs);
   // (several GPUs on a sharded pair: o shared, each rank's query rows all-gathered - sized for ten samples, the batch's most)
   const bool shardedQ = sh::DLO >= 0;
-  if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); exit(1); }
+  if (shardedQ && (NS > 10 || !std::is_same_v<T, half>)) { fprintf(stderr, "a sharded pair's token attention: the f16 path, ten samples at most\n"); lfExit(1); }
   mg::Shared* oS = shardedQ && !tok ? &mg::shared("sh.dt.o", (std::is_same_v<T, half> ? padRows16((size_t)n * 10) : (size_t)n * 10) * Wd * sizeof(T)) : nullptr;
   T* o = oS ? (T*)oS->local : scratch<T>("dt.o", prows * Wd);
   T* att = scratch<T>("dt.att", prows * C);
@@ -1629,7 +1629,7 @@ inline float* atomDecoder(const float* tokenAct, const EncoderOut& enc, const De
                         prevAttGate, b == 0 && preNorm0);
   }
   float* upd = scratch<float>("dec.upd", qRows * 3);
-  if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); exit(1); }
+  if (lenW(Dd + ".atomFeaturesToPositionUpdate") != (size_t)C * 3) { fprintf(stderr, "decoder: position update is not C x 3\n"); lfExit(1); }
   const bool hasTr2Last = !d.blocks.empty() && hasW(Dd + ".blocks." + std::to_string(d.blocks.size() - 1) + ".Transition2");
   const float* prevGate = d.blocks.empty() ? nullptr : d.blocks.back().tg + r0 * C;
   const float* prevAttGate = (!d.blocks.empty() && st.noResidual) ? d.blocks.back().zg + r0 * C : nullptr;
@@ -1728,7 +1728,7 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
   size_t pairs = (size_t)n * n;
   const bool shardedPair = sh::DLO >= 0;
   if (shardedPair && !(DIFF_HALF && hasW(E + ".embedTrunkPairCond"))) {
-    fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); exit(1);
+    fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); lfExit(1);
   }
   // (and always for a bf16 trunk pair - TRUNK_PAIR16 - which the conditioning reads only streamed)
   if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || TRUNK_PAIR16) && hasW(E + ".embedTrunkPairCond")) {
@@ -1793,7 +1793,7 @@ inline void precomputeNow(DiffusionFold& f, const std::vector<float>& levels) {
   const std::string P = "diffusion.conditioning";
   int S = (int)levels.size(), n = f.n;
   int Cs = (int)M.meta(P + ".seqChannels"), Cse = (int)M.meta("diffusion.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
-  if (Cs != Cse) { fprintf(stderr, "conditioning width %d against %d\n", Cs, Cse); exit(1); }
+  if (Cs != Cse) { fprintf(stderr, "conditioning width %d against %d\n", Cs, Cse); lfExit(1); }
   if (!DCACHE.ready) diffusionConditioning(f.trunkSingle, f.trunkPair, f.targetFeat, SIGMA_DATA, n);   // the base
   // every step's at once is steps x tokens rows - 1.8 GB at 100 steps and 2900 tokens - so where that does
   // not fit with room to spare each step makes its own (denoiseCore's !usePre path; a few small kernels)
@@ -1949,7 +1949,7 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
   if (!f.preWanted.empty() && f.calls >= 1) { std::vector<float> l; l.swap(f.preWanted); precomputeNow(f, l); }
   if (f.usePre) {           // this step's precomputed conditioning, into the buffers the step reads
     auto at = std::find(f.preLevels.begin(), f.preLevels.end(), noiseLevel);
-    if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); exit(1); }
+    if (at == f.preLevels.end()) { fprintf(stderr, "noise level %g was not precomputed\n", noiseLevel); lfExit(1); }
     size_t s = at - f.preLevels.begin(), n = f.n;
     int Cs = (int)M.meta("diffusion.conditioning.seqChannels"), perToken = (int)M.meta("diffusion.perTokenChannels");
     size_t nSingle = n * Cs, nSnProj = n * perToken;

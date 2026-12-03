@@ -1292,7 +1292,7 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   size_t qRows = (size_t)sh.subsets * sh.queries, kRows = (size_t)sh.subsets * sh.keys;
   Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2k = gatherOf("batch.queriesToKeys");
   if ((size_t)t2q.count != qRows || (size_t)q2k.count != kRows) {
-    fprintf(stderr, "atom gathers %d/%d against %zu/%zu rows\n", t2q.count, q2k.count, qRows, kRows); exit(1);
+    fprintf(stderr, "atom gathers %d/%d against %zu/%zu rows\n", t2q.count, q2k.count, qRows, kRows); lfExit(1);
   }
   float* cond = perAtomConditioning(refPrefix, (int)atoms);
   o.qCond = scratch<float>(E + ".qCond", qRows * C);
@@ -1500,10 +1500,10 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   if (atomPositions) {
     // the start, the positions (and optional chirality gradients) gathered to queries, their three-row projections,
     // the query mask and the add, in one pass (a K = 3 GEMM wrote its whole output at a fraction of the bandwidth)
-    if (lenW(E + ".atomPositionsToFeatures") != (size_t)3 * C) { fprintf(stderr, "encoder: positions projection is not 3 x C\n"); exit(1); }
+    if (lenW(E + ".atomPositionsToFeatures") != (size_t)3 * C) { fprintf(stderr, "encoder: positions projection is not 3 x C\n"); lfExit(1); }
     float* grads = nullptr;
     if (chiral) {
-      if (!M.has("chiral.centers")) { fprintf(stderr, "this bundle reads chirality centres the input lacks: export it again\n"); exit(1); }
+      if (!M.has("chiral.centers")) { fprintf(stderr, "this bundle reads chirality centres the input lacks: export it again\n"); lfExit(1); }
       const Chirality& ch = chirality(atoms);
       grads = scratch<float>("enc.chiralGrads", atoms * NS * 3);
       if (CHIRALITY.ns < NS) {
@@ -1694,8 +1694,8 @@ inline float* buildTargetFeat() {
       esm = Fdev("batch.esmEmbeddings"); E = (int)(M.len("batch.esmEmbeddings") / tokens);
     } else {
       // ESM2 3B here (plm/esm2.cuh): each protein chain alone, its rows gathered onto the tokens, zeros elsewhere
-      if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); exit(1); }
-      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-bundle=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); exit(1); }
+      if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); lfExit(1); }
+      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-bundle=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
       esm = esmEmbeddings(tokens, E);
     }
     linear<float, float>(esm, feat, tokens, E, C, P + "esmWeights", false, 1.f);
@@ -1715,7 +1715,7 @@ inline float* buildTargetFeat() {
   }
   if (M.flag("trunk.dialect.targetFeatAtomOnly")) {
     const std::string S = "targetFeat.encoder.targetFeatSum.";
-    if (!hasW(S + "resType")) { fprintf(stderr, "atom-only target_feat without its six summed terms\n"); exit(1); }
+    if (!hasW(S + "resType")) { fprintf(stderr, "atom-only target_feat without its six summed terms\n"); lfExit(1); }
     EncoderOut e = atomEncoder("targetFeat.encoder", "targetFeat.reference", nullptr, nullptr, nullptr);
     int C = 384;
     float* tf = scratch<float>("targetFeat", (size_t)tokens * C);

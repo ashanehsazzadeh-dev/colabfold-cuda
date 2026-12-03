@@ -106,7 +106,7 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
       }
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); exit(1); }
+    if (!got) { fprintf(stderr, "no cuBLASLt FP8 algorithm for %d x %d x %d\n", m, n, k); lfExit(1); }
     it = plans.emplace(key, pl).first;
   }
   const Plan& pl = it->second;
