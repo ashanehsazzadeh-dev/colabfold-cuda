@@ -338,7 +338,8 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
 // (`queryDrawn`, read on the device: a recycle pass replays as a captured graph, which would bake an argument)
 __global__ void msaEmbedK(const int* rows, const float* deletion, const float* Wmsa, const float* fromTarget,
                           float* msa, size_t count, int n, int C, int width, bool pairedQuery,
-                          const float* dnMsa = nullptr, const int* isDna = nullptr, const int* queryDrawn = nullptr) {
+                          const float* dnMsa = nullptr, const int* isDna = nullptr, const int* queryDrawn = nullptr,
+                          const int* pairedCell = nullptr) {
   if (queryDrawn && !*queryDrawn) pairedQuery = false;
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -355,7 +356,7 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
     v.y += cd * w32.y + ad * w33.y + ft.y;
     v.z += cd * w32.z + ad * w33.z + ft.z;
     v.w += cd * w32.w + ad * w33.w + ft.w;
-    if (width > 34 && pairedQuery && row < (size_t)n) {
+    if (width > 34 && (pairedCell ? pairedCell[row] != 0 : pairedQuery && row < (size_t)n)) {
       float4 w34 = *reinterpret_cast<const float4*>(Wmsa + (size_t)34 * C + c);
       v.x += w34.x; v.y += w34.y; v.z += w34.z; v.w += w34.w;
     }
@@ -373,7 +374,7 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
   float v = (code >= 0 && code < 32) ? Wmsa[(size_t)code * C + c] : 0.f;
   v += fminf(fmaxf(d, 0.f), 1.f) * Wmsa[(size_t)32 * C + c];
   v += atanf(d / 3.f) * (2.f / 3.14159265358979f) * Wmsa[(size_t)33 * C + c];
-  if (width > 34 && pairedQuery && row < (size_t)n) v += Wmsa[(size_t)34 * C + c];
+  if (width > 34 && (pairedCell ? pairedCell[row] != 0 : pairedQuery && row < (size_t)n)) v += Wmsa[(size_t)34 * C + c];
   // boltz2's DN row: Boltz's DNA unknown, where a DNA column reads class 30 (af3-any-model's boltz2_dn_msa)
   if (dnMsa && isDna && code == 30 && isDna[token]) v += dnMsa[c];
   msa[t] = v + fromTarget[(size_t)token * C + c];
@@ -402,6 +403,9 @@ struct Trunk {
   bool native = false, mcOn = false; uint32_t mcThreshold = 0; float mcScale = 1.f;
   int* queryDrawn = nullptr;                     // (device: 1 when this pass's row 0 is the pool's query)
   int* hostRows = nullptr; float* hostDeletion = nullptr; float* hostMask = nullptr; int* hostQuery = nullptr;
+  // Boltz-2's msa_paired a cell (batch.msaPairedBits: bit 17 of each pool cell, boltz_pool.h), widened with the rows a
+  // pass reads - a slot-filled chain's cells 0, as Boltz-2 marks a paired row's filled chain; null where the input has none
+  int* msaPairedRows = nullptr; int* hostPaired = nullptr;
   cudaEvent_t drawDone = nullptr;
   bool swap, divide;
   int pass = 0;              // the recycle pass embed() is building (chai-1 seeds the first from z_init/s_init)
@@ -677,6 +681,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.queryDrawn = dallocT<int>(1);
   CK(cudaMallocHost(&t.hostRows, rows * 4)); CK(cudaMallocHost(&t.hostDeletion, rows * 4));
   CK(cudaMallocHost(&t.hostMask, rows * 4)); CK(cudaMallocHost(&t.hostQuery, 4));
+  if (M.meta("batch.msaPairedBits", 0) > 0) { t.msaPairedRows = dallocT<int>(rows); CK(cudaMallocHost(&t.hostPaired, rows * 4)); }
   CK(cudaEventCreateWithFlags(&t.drawDone, cudaEventDisableTiming));
   CK(cudaEventRecord(t.drawDone, STREAM));
   std::vector<int> first(t.S);
@@ -698,16 +703,19 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
     std::vector<int> tc(n); std::vector<float> td(n), tm(n);
     for (int k = 0; k < t.S; ++k)
       lf::unpackSlotRow(pool, chosen[k], slotSrc->data() + (size_t)k * t.slotChains, t.slotChain, t.slotChains, n,
-                        t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n, tc.data(), td.data(), tm.data());
+                        t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n, tc.data(), td.data(), tm.data(),
+                        t.hostPaired ? t.hostPaired + k * n : nullptr);
   } else {
     for (int k = 0; k < t.S; ++k)
-      lf::unpackMsaRow(pool, (size_t)chosen[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n);
+      lf::unpackMsaRow(pool, (size_t)chosen[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n,
+                       t.hostPaired ? t.hostPaired + k * n : nullptr);
   }
   *t.hostQuery = chosen[0] == 0;
   const size_t bytes = (size_t)t.S * n * 4;
   CK(cudaMemcpyAsync(t.msaRows, t.hostRows, bytes, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(t.deletion, t.hostDeletion, bytes, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(t.msaMask, t.hostMask, bytes, cudaMemcpyHostToDevice, STREAM));
+  if (t.msaPairedRows) CK(cudaMemcpyAsync(t.msaPairedRows, t.hostPaired, bytes, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(t.queryDrawn, t.hostQuery, 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaEventRecord(t.drawDone, STREAM));
 }
@@ -749,7 +757,9 @@ inline void freeTrunk(Trunk& t) {
   if (t.drawDone) {     // (the trunk's own MSA rows and their staging: makeTrunk)
     CK(cudaEventSynchronize(t.drawDone)); CK(cudaEventDestroy(t.drawDone));
     for (void* p : {(void*)t.msaRows, (void*)t.deletion, (void*)t.msaMask, (void*)t.queryDrawn}) { CK(cudaFree(p)); ++MEM_GEN; }
+    if (t.msaPairedRows) { CK(cudaFree(t.msaPairedRows)); t.msaPairedRows = nullptr; ++MEM_GEN; }
     for (void* p : {(void*)t.hostRows, (void*)t.hostDeletion, (void*)t.hostMask, (void*)t.hostQuery}) CK(cudaFreeHost(p));
+    if (t.hostPaired) { CK(cudaFreeHost(t.hostPaired)); t.hostPaired = nullptr; }
   }
   for (void* p : {(void*)t.pair, (void*)t.single, (void*)t.msa, (void*)t.targetFeat, (void*)t.pairMask,
                   (void*)t.prevSingle})
@@ -1026,7 +1036,8 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
                                                      M.flag("trunk.dialect.msaPairedQueryRow")
                                                        || (M.flag("trunk.dialect.msaPairedQueryRowAligned") && t.S > 1),
                                                      hasW(E + "boltz2DnMsa") ? W(E + "boltz2DnMsa") : nullptr,
-                                                     M.has("batch.isDna") ? Idev("batch.isDna") : nullptr, t.queryDrawn);
+                                                     M.has("batch.isDna") ? Idev("batch.isDna") : nullptr, t.queryDrawn,
+                                                     t.msaPairedRows);
   buildSingle();
   ++t.pass;
 }

@@ -97,9 +97,11 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   {   // the MSA pool packed, an int32 a cell: code | deletion << 8 | mask << 16 (shared/af3/msa-draw.js packMsa)
     std::vector<int> packed(b.msa.size());
     for (size_t k = 0; k < packed.size(); ++k)
-      packed[k] = (b.msa[k] & 0xff) | ((int)b.deletionMatrix[k] << 8) | ((b.msaMask[k] != 0 ? 1 : 0) << 16);
+      packed[k] = (b.msa[k] & 0xff) | ((int)b.deletionMatrix[k] << 8) | ((b.msaMask[k] != 0 ? 1 : 0) << 16)
+                | ((b.msaPairedBits && b.msaPaired[k]) ? 1 << 17 : 0);
     e.i(p + "msaPacked", std::move(packed));
   }
+  if (b.msaPairedBits) e.m(p + "msaPairedBits", 1);   // (Boltz-2's msa_paired, bit 17 of each cell: boltz_pool.h)
   e.i(p + "residueIndex", b.residueIndex); e.i(p + "tokenIndex", b.tokenIndex); e.i(p + "asymId", b.asymId);
   e.i(p + "entityId", b.entityId); e.i(p + "symId", b.symId); e.t(p + "seqMask", b.seqMask);
   e.t(p + "refPos", b.refPos); e.t(p + "refMask", b.refMask); e.i(p + "refElement", b.refElement);
@@ -154,7 +156,7 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   e.i(p + "features.residueIndex", b.residueIndex); e.i(p + "features.tokenIndex", b.tokenIndex);
   e.i(p + "features.asymId", b.asymId); e.i(p + "features.entityId", b.entityId); e.i(p + "features.symId", b.symId);
   if (!b.msaSource.empty()) e.i(p + "msaSource", b.msaSource);   // (chai1: applyChaiMsa adds these last)
-  if (!b.msaPaired.empty()) e.i(p + "msaPaired", b.msaPaired);
+  if (!b.msaPaired.empty() && !b.msaPairedBits) e.i(p + "msaPaired", b.msaPaired);   // (Boltz-2's rides in msaPacked)
   if (b.numMsa > 0) e.m(p + "numMsa", b.numMsa);                    // (af3BatchFromA3m sets it after that)
 }
 

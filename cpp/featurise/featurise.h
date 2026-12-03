@@ -98,6 +98,7 @@ struct Batch {
   std::vector<int> isDna, isRna, isLigand, isModified;
   // chai1's per-cell database and IsPairedMSA, sequences x tokens (chai_msa.h, chai-lab's own); empty for the rest
   std::vector<int> msaSource, msaPaired;
+  bool msaPairedBits = false;                      // msaPaired rides in the pool's packed cells (Boltz-2's, drawn per pass)
   double numMsa = 0;                              // the trunk's rows a pass (af3BatchFromA3m's batch.numMsa); 0 unset
   Gather tokenAtomsToQueries, queriesToKeys, queriesToTokenAtoms, tokensToQueries, tokensToKeys, tokenAtomsToPseudoBeta;
 };

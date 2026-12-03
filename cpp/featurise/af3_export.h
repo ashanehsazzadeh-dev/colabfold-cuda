@@ -18,6 +18,8 @@
 #include "entries.h"
 #include "featurise.h"
 #include "chai_msa.h"
+#include "boltz_pool.h"
+#include "rf3_pool.h"
 #include "job.h"
 #include "msa.h"
 #include "pdb.h"
@@ -620,6 +622,55 @@ inline Af3Export exportAf3(const Args& args) {
   Batch batch = featuriseProtein(sequence, o);
   // chai-1: with no alignment, or one holding nothing but each chain's query (ColabFold ebbd90d), an all-gap one; with
   // one, its own profile, single-sequence context and row deduplication (chai_msa.h)
+  // Boltz-2 (and IntelliFold-2, its fork): their own MSA rows - and Boltz-2's per-cell msa_paired - as genuine Boltz-2 and
+  // IntelliFold build them (boltz_pool.h)
+  const bool if2Msa = familyName == "intellifold2";
+  if ((familyName == "boltz2" || if2Msa) && alignment.present) {
+    auto seqs = splitOn(sequence, ':');
+    std::vector<int> lengths, ids;
+    for (size_t c = 0; c < seqs.size(); ++c)
+      if (o.msaCoversNucleic || (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein") {
+        lengths.push_back((int)seqs[c].size()); ids.push_back((int)c + 1);
+      }
+    std::vector<std::string> P = chainPaired, U = chainUnpaired;
+    if (U.empty()) {
+      auto split = [&](const std::string& text, bool keepGapRows) {
+        std::vector<std::string> per = chaiSplitMerged(text, lengths, ids, keepGapRows), out(seqs.size());
+        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
+        return out;
+      };
+      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpaired ? alignment.unpaired : "", false);
+      P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+    }
+    std::vector<std::vector<BoltzSeq>> msas(seqs.size());
+    for (size_t c = 0; c < seqs.size(); ++c) {
+      const bool protein = (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein";
+      const std::string up = c < U.size() ? U[c] : "", pp = c < P.size() ? P[c] : "";
+      if (protein && (!up.empty() || !pp.empty())) msas[c] = boltzChainMsa(pp, up, if2Msa ? 16384 : 8192);
+    }
+    applyBoltzMsa(batch, msas, if2Msa);
+  }
+  // RoseTTAFold3: its own MSA rows and residue_is_paired, as atomworks builds them (rf3_pool.h)
+  if (familyName == "rosettafold3" && alignment.present) {
+    auto seqs = splitOn(sequence, ':');
+    std::vector<std::string> kinds;
+    std::vector<int> lengths, ids;
+    for (size_t c = 0; c < seqs.size(); ++c) {
+      kinds.push_back(c < o.chainKinds.size() ? o.chainKinds[c] : "protein");
+      if (o.msaCoversNucleic || kinds.back() == "protein") { lengths.push_back((int)seqs[c].size()); ids.push_back((int)c + 1); }
+    }
+    std::vector<std::string> P = chainPaired, U = chainUnpaired;
+    if (U.empty()) {
+      auto split = [&](const std::string& text, bool keepGapRows) {
+        std::vector<std::string> per = chaiSplitMerged(text, lengths, ids, keepGapRows), out(seqs.size());
+        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
+        return out;
+      };
+      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpaired ? alignment.unpaired : "", false);
+      P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+    }
+    applyRf3Msa(batch, seqs, kinds, P, U);
+  }
   if (D.chaiMsaFeatures) {
     bool applied = false;
     if (alignment.present) {
