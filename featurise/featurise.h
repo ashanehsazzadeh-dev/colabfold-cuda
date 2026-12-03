@@ -961,12 +961,16 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   for (int t = 0; t < tokens; ++t) {
     if (ownProfile(t)) continue;
     int depth = depthOf(t);
+    // counted, then divided once, as AF3's compute_msa_profile counts (a float add of 1/depth a row drifts by ~1e-4 at
+    // depth 10k); the deletion sum likewise
+    std::vector<long> counts(RESTYPES, 0); double deletions = 0;
     for (int row = 0; row < depth; ++row) {
       int code = codeAt(row, t);
-      float& p = b.profile[(size_t)t * RESTYPES + (code >= 0 && code < RESTYPES ? code : 0)];
-      if (code >= 0 && code < RESTYPES) p = (float)((double)p + 1.0 / depth);
-      b.deletionMean[t] = (float)((double)b.deletionMean[t] + deletionAt(row, t) / depth);
+      if (code >= 0 && code < RESTYPES) ++counts[code];
+      deletions += deletionAt(row, t);
     }
+    for (int k = 0; k < RESTYPES; ++k) if (counts[k]) b.profile[(size_t)t * RESTYPES + k] = (float)((double)counts[k] / depth);
+    b.deletionMean[t] = (float)(deletions / depth);
   }
   for (int t = 0; t < tokens; ++t) if (ownProfile(t)) b.profile[(size_t)t * RESTYPES + queryRow[t]] = 1;
   if (o.ligandMsaUnk)   // (a ligand's profile UNK's one-hot: featurise.js)
