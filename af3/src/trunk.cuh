@@ -392,6 +392,10 @@ struct Trunk {
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): the featuriser's whole pool (P rows) stays on the host and
   // each pass's S rows are widened into msaRows/deletion/msaMask, which the trunk owns
   int P = 0; bool drawn = false; std::string drawMode; uint64_t drawSeed = 0;
+  // the most rows a pass can read (S after the draw rules: the whole pool for protenix's count, chai-1's up to 16,384) -
+  // every MSA-side memory choice is made against it, once: decided on a pass's own S, protenix's count (1 to P afresh each
+  // pass) let a small early pass take a whole-rows lever whose room a later, larger one then lacked (Mol-1 on a GH200)
+  int Smax = 0;
   bool slot = false, slotShuffle = true; int slotChains = 0; std::vector<int> slotChain; std::vector<uint8_t> slotOcc;
   // protenix's (msaNativeSample): a pass reads a row COUNT drawn from [1, P] - S changes pass to pass, the buffers hold
   // the whole pool - and its MC dropout on the recycled pair's projection (mcOn: decided once a seed, the fold sets it)
@@ -610,6 +614,7 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
   if (t.native) { t.S = t.P; t.drawn = t.P > 1; }
   t.slot = t.slot && t.drawn && !t.native;
+  t.Smax = t.S;
   if (t.slot) {
     lf::MsaPoolView pool;
     if (M.has("batch.msaPacked")) pool.packed = M.i("batch.msaPacked");
@@ -1322,17 +1327,32 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   const int qlo = sharded(t) ? t.shardLo : 0, qhi = sharded(t) ? t.shardLo + t.shardRows : n;   // (the rows written)
   int O = (int)M.meta(pre + ".outerChannels");
   size_t rows = (size_t)S * n;
-  T* ln = lnGiven ? lnGiven : scratch<T>("opm.ln", rows * Cm);
-  if (!lnGiven) layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+  // the LayerNorm and the two projections a block of rows at a time where the whole LayerNorm would not fit beside the
+  // rest at the most rows a pass reads (Mol-1: 16,383 rows x 1,456 tokens x 192 channels, 9 GB) - each row's own
+  // arithmetic, the same values either way; L and R stay whole, the contraction over the rows needs them
+  // (asked with the contraction's own buffers below counted too: taken whole while they still had to come, Mol-1's 8.1 GB
+  // LayerNorm left its 3.8 GB opm.Pt short on a 40 GB A100)
+  const size_t perPlan = (size_t)n * O * O;
+  const size_t biPlan = std::max<size_t>(1, std::min<size_t>((size_t)n, (size_t)CHUNK / perPlan));
+  const size_t contractBytes = 2 * biPlan * perPlan * sizeof(T) + biPlan * (size_t)n * C * sizeof(float);
+  const bool lnBlocked = !lnGiven && !roomFor((size_t)t.Smax * n * Cm * sizeof(T) + 2 * (size_t)t.Smax * n * O * sizeof(T)
+                                              + contractBytes, {"opm.ln", "opm.lr", "opm.Pt", "opm.Pp", "opm.X"});
+  const size_t brows = lnBlocked ? std::max<size_t>(n, std::min(rows, (size_t)CHUNK / Cm / n * n)) : rows;
+  T* ln = lnGiven ? lnGiven : scratch<T>("opm.ln", brows * Cm);
   T* lr = scratch<T>("opm.lr", 2 * rows * O); T* L = lr; T* R = lr + rows * O;
   {
     std::string w = concatColumns(pre + ".lr~stack", 1, {{pre + ".leftProjection", Cm * O, false},
                                                          {pre + ".rightProjection", Cm * O, false}});
     const void* Wp; if constexpr (std::is_same_v<T, float>) Wp = W(w); else Wp = Wh(w);
     const float one = 1.f, zero = 0.f;
-    CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, O, (int)rows, Cm, &one, Wp, cudaType<T>(), O,
-       (long long)Cm * O, ln, cudaType<T>(), Cm, 0, &zero, lr, cudaType<T>(), O, (long long)rows * O, 2,
-       CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    for (size_t r0 = 0; r0 < rows; r0 += brows) {
+      const size_t cr = std::min(brows, rows - r0);
+      const T* lnc = lnGiven ? lnGiven + r0 * Cm : ln;
+      if (!lnGiven) layerNorm2<float, T>(t.msa + r0 * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+      CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, O, (int)cr, Cm, &one, Wp, cudaType<T>(), O,
+         (long long)Cm * O, lnc, cudaType<T>(), Cm, 0, &zero, lr + r0 * O, cudaType<T>(), O, (long long)rows * O, 2,
+         CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
   }
   if (hasW(pre + ".leftProjectionBias")) {      // rosettafold3's biased projections, before the mask
     biasRowsK<T><<<blocks(rows * O), 256, 0, STREAM>>>(L, W(pre + ".leftProjectionBias"), rows, O);
@@ -1537,12 +1557,12 @@ inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
   // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
   // chai-1's 9oeg (1,456 tokens, 10,000 rows) had the transition's 22 GB taken where the next block's gopm.rg wanted 3.73)
-  lever("gopm.whole", 2 * rows * O * sizeof(float), {"gopm.lg", "gopm.rg"});
+  lever("gopm.whole", 2 * (size_t)t.Smax * n * O * sizeof(float), {"gopm.lg", "gopm.rg"});
   float* Lg = scratch<float>("gopm.lg", rows * O); float* Rg = scratch<float>("gopm.rg", rows * O);
   // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
   // reads every row: at 11,431 rows and 839 tokens they were 7.4 GB beside the 4.9 GB the products need) - each row's own
   // arithmetic, so the same values either way
-  const bool blocked = !roomFor(rows * ((size_t)Cm + 2 * (size_t)O) * sizeof(float), {"gopm.ln", "gopm.left", "gopm.right"});
+  const bool blocked = !roomFor((size_t)t.Smax * n * ((size_t)Cm + 2 * (size_t)O) * sizeof(float), {"gopm.ln", "gopm.left", "gopm.right"});
   const int Sb = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * (Cm + 2 * (size_t)O)))) : S;
   const size_t brows = (size_t)Sb * n;
   float* ln = scratch<float>("gopm.ln", brows * Cm);
@@ -1870,9 +1890,22 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int heads = (int)M.meta(pre + ".heads"), d = (int)M.meta(pre + ".dimension"), Wd = heads * d;
   size_t rows = (size_t)S * n, pairs = (size_t)n * n;
-  T* ln = lnGiven ? lnGiven : scratch<T>("msaatt.ln", rows * Cm);
-  if (!lnGiven) layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
-  if (!parallelTransition.empty()) transition<T>(t.msa, rows, Cm, 4, parallelTransition);
+  // the values, the per-head weighted sums, the gate and the output are each MSA row's own, so where the whole alignment's
+  // would not fit beside the rest they run in blocks of rows (a 1024-row alignment at 10761 tokens held five 5.6 GB tensors
+  // whole; chai-1's 11,431 rows at 839 tokens wanted 9.8 GB for msaatt.vg alone) - decided against the most rows a pass
+  // reads (t.Smax), and then the LayerNorm too is taken a block at a time (Mol-1's 16,383 x 1,456 x 192 is 9 GB), except
+  // under chai-1's parallel transition, which reads the normalised MSA whole
+  const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
+  const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
+  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes, {"msaatt.vg"});
+  const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
+                         && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
+  T* ln = lnGiven;
+  if (!lnGiven && !lnBlocked) {
+    ln = scratch<T>("msaatt.ln", rows * Cm);
+    layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
+  }
+  if (!parallelTransition.empty()) transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, (size_t)t.Smax * n);
   float* flat = scratch<float>("msaatt.flat", pairs * heads);
   bool headMajor = false;
   if constexpr (std::is_same_v<T, half>) {
@@ -1910,13 +1943,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     msaWeightsK<T><<<(unsigned)(heads * n), (n <= 256 ? 32 : 128), (n > 256 && n <= 4096 ? n * sizeof(float) : 0), STREAM>>>(flat, keyMask, w, n, heads, 0, headMajor, wh, ldw);
     wT = wh;
   }
-  // the values, the per-head weighted sums, the gate and the output - each MSA row's own, so on a card short of
-  // room they run in blocks of rows (a 1024-row alignment at 10761 tokens held five 5.6 GB tensors whole)
-  // ...and in blocks wherever the whole alignment's would not fit beside the rest (chai-1 reads every row: 11,431 at
-  // 839 tokens wanted 9.8 GB for msaatt.vg alone on a 40 GB card)
-  const size_t wholeBytes = (size_t)S * ((size_t)4 * n + (size_t)ldw) * Wd * sizeof(T);
-  int Sc = shortPair(pairs, C) || !roomFor(wholeBytes, {"msaatt.vg"})
-    ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd))) : S;
+  int Sc = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * std::max(Wd, Cm)))) : S;
+  T* lnBlock = lnBlocked ? scratch<T>("msaatt.ln", (size_t)Sc * n * Cm) : nullptr;
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
   T* gate = vg + (size_t)Sc * n * Wd;
@@ -1930,7 +1958,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   const void* Wvg; if constexpr (std::is_same_v<T, float>) Wvg = W(wvg); else Wvg = Wh(wvg);
   for (int s0 = 0; s0 < S; s0 += Sc) {
     int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * n;
-    const T* lnc = ln + (size_t)s0 * n * Cm;
+    const T* lnc = lnBlocked ? lnBlock : ln + (size_t)s0 * n * Cm;
+    if (lnBlocked) layerNorm2<float, T>(t.msa + (size_t)s0 * n * Cm, lnBlock, cr, Cm, pre + ".actNormScale", pre + ".actNormOffset");
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_N, Wd, (int)cr, Cm, &one, Wvg, cudaType<T>(), Wd,
        (long long)Cm * Wd, lnc, cudaType<T>(), Cm, 0, &zero, vg, cudaType<T>(), Wd, (long long)Sc * n * Wd, 2,
        CUBLAS_COMPUTE_32F, std::is_same_v<T, float> && !F32_TF32 ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP));
@@ -1972,7 +2001,9 @@ void msaBlock(Trunk& t, int k) {
   // the outer product off the pre-update MSA (AF3), or off the updated one (OpenDDE, boltz2)
   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
   T *lnOpm = nullptr, *lnAtt = nullptr;
-  if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)) {
+  // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads)
+  if (!updateFirst && !sharded(t) && !shortPair((size_t)t.n * t.n, t.C)
+      && roomFor(2 * (size_t)t.Smax * t.n * t.Cm * sizeof(T), {"opm.ln", "msaatt.ln"})) {
     size_t rows = (size_t)t.S * t.n;
     lnOpm = scratch<T>("opm.ln", rows * t.Cm);
     lnAtt = scratch<T>("msaatt.ln", rows * t.Cm);
@@ -1982,7 +2013,7 @@ void msaBlock(Trunk& t, int k) {
   }
   if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
   msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
-  transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition"); stage("msa.transition");
+  transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr, (size_t)t.Smax * t.n); stage("msa.transition");
   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
   PAIR16 = t.p16;
   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
