@@ -591,10 +591,18 @@ inline Af3Export exportAf3(const Args& args) {
   // af3BatchFromA3m: the rows (AF3's whole pool: the trunk draws a pass's own - msa_draw.h), then featuriseProtein with
   // the dialect's conventions
   if (alignment.present) {
-    std::vector<int> chainOfColumn;                // (each column's polymer chain: openbind0's main-MSA cap)
-    { int chain = 0; for (char c : sequence) { if (c == ':') ++chain; else chainOfColumn.push_back(chain); } }
+    // each column's chain: the chains the alignment spans (every polymer chain where the columns name their kinds, the
+    // protein chains otherwise) - batch.js; and AF3's pairing rule, more than one unique protein sequence
+    std::vector<int> chainOfColumn;
+    std::set<std::string> proteinSeqs;
+    { auto seqs = splitOn(sequence, ':');
+      for (size_t c = 0; c < seqs.size(); ++c) {
+        const bool protein = (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein";
+        if (protein) proteinSeqs.insert(seqs[c]);
+        if (!msaColumnKinds.empty() || protein) chainOfColumn.insert(chainOfColumn.end(), seqs[c].size(), (int)c);
+      } }
     MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
-                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa);
+                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0);
     o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
     o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
     o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;

@@ -226,29 +226,51 @@ inline int nucleicMsaCode(const std::string& kind, char c) {
   return (c >= 'A' && c <= 'Z') ? 30 : -1;
 }
 
-// msa-features.js capMainMsa: per chain, the first `cap` rows (the chain's query first), deduplicated on the aligned row
-inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainOfColumn) {
-  auto chainOf = [&](int row) {
-    const std::string& aligned = parsed.sequences[row];
-    for (size_t c = 0; c < aligned.size(); ++c) if (aligned[c] != '-') return chainOfColumn ? (*chainOfColumn)[c] : 0;
-    return chainOfColumn ? (*chainOfColumn)[0] : 0;
-  };
-  std::map<int, int> counted; std::map<int, std::set<std::string>> seen;
-  std::vector<int> keep{0};
-  for (int row = 1; row < parsed.depth; ++row) {
-    int chain = chainOf(row);
-    if (!seen.count(chain)) { seen[chain].insert(parsed.sequences[0]); counted[chain] = 1; }
-    int n = counted[chain]++;
-    if (n >= cap || seen[chain].count(parsed.sequences[row])) continue;
-    seen[chain].insert(parsed.sequences[row]);
-    keep.push_back(row);
+// msa-features.js capMainMsa: EACH CHAIN'S OWN rows (its query, then every row whose segment is not a pad), the first
+// `cap` of them, deduplicated on the aligned segment, the chains stacked side by side again (the block is dense, AF3's
+// layout: a row is not one chain's). Protein and RNA chains; a DNA chain's rows pass through
+inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainOfColumn,
+                      const std::vector<std::string>* columnKinds = nullptr) {
+  struct Range { int chain, from, to; };
+  std::vector<Range> ranges;
+  for (int c = 0; c < parsed.length; ++c) {
+    int chain = chainOfColumn ? (*chainOfColumn)[c] : 0;
+    if (ranges.empty() || ranges.back().chain != chain) ranges.push_back({chain, c, c});
+    ranges.back().to = c + 1;
   }
-  if ((int)keep.size() == parsed.depth) return parsed;
-  A3m out; out.length = parsed.length; out.depth = (int)keep.size();
-  for (int r : keep) {
-    out.descriptions.push_back(parsed.descriptions[r]); out.raw.push_back(parsed.raw[r]);
-    out.sequences.push_back(parsed.sequences[r]); out.deletions.push_back(parsed.deletions[r]);
+  struct One { std::string seq; std::vector<int> del; };
+  std::vector<std::vector<One>> lists;
+  for (auto& r : ranges) {
+    const bool capped = !(columnKinds && (*columnKinds)[r.from] == "dna");
+    std::vector<One> rows;
+    for (int row = 0; row < parsed.depth; ++row) {
+      One one{parsed.sequences[row].substr(r.from, r.to - r.from),
+              std::vector<int>(parsed.deletions[row].begin() + r.from, parsed.deletions[row].begin() + r.to)};
+      if (row > 0 && one.seq.find_first_not_of('-') == std::string::npos) continue;   // (a pad)
+      rows.push_back(std::move(one));
+    }
+    if (capped) {
+      if ((int)rows.size() > cap) rows.resize(cap);
+      std::set<std::string> seen; std::vector<One> kept;
+      for (auto& one : rows) if (seen.insert(one.seq).second) kept.push_back(std::move(one));
+      rows = std::move(kept);
+    }
+    lists.push_back(std::move(rows));
   }
+  int depth = 0;
+  for (auto& l : lists) depth = std::max(depth, (int)l.size());
+  A3m out; out.length = parsed.length; out.depth = depth;
+  for (int row = 0; row < depth; ++row) {
+    std::string seq; std::vector<int> del;
+    for (size_t k = 0; k < ranges.size(); ++k) {
+      const int w = ranges[k].to - ranges[k].from;
+      if (row < (int)lists[k].size()) { seq += lists[k][row].seq; del.insert(del.end(), lists[k][row].del.begin(), lists[k][row].del.end()); }
+      else { seq += std::string(w, '-'); del.insert(del.end(), w, 0); }
+    }
+    out.descriptions.push_back("row " + std::to_string(row)); out.raw.push_back(seq);
+    out.sequences.push_back(seq); out.deletions.push_back(del);
+  }
+  if (depth == parsed.depth && out.sequences == parsed.sequences) return parsed;
   return out;
 }
 
@@ -315,9 +337,86 @@ inline A3m pairedIntoUnpaired(const A3m* unpaired, const A3m* paired, const std:
   return out;
 }
 
+// msa-features.js pairedByHits: a complex's paired rows as AF3's species pairing keeps them (rows being the species):
+// the query, then rows with a hit in at least two chains, those in more chains first, then in their own order
+inline A3m pairedByHits(const A3m& paired, const std::vector<int>* chainOfColumn) {
+  struct Range { int chain, from, to; };
+  std::vector<Range> ranges;
+  for (int c = 0; c < paired.length; ++c) {
+    int chain = chainOfColumn ? (*chainOfColumn)[c] : 0;
+    if (ranges.empty() || ranges.back().chain != chain) ranges.push_back({chain, c, c});
+    ranges.back().to = c + 1;
+  }
+  std::vector<std::pair<int, int>> order;   // (row, hits)
+  for (int row = 1; row < paired.depth; ++row) {
+    int k = 0;
+    for (auto& r : ranges) {
+      const std::string& s = paired.sequences[row];
+      for (int c = r.from; c < r.to; ++c) if (s[c] != '-') { ++k; break; }
+    }
+    if (k >= 2) order.push_back({row, k});
+  }
+  std::stable_sort(order.begin(), order.end(), [](auto& a, auto& b) { return a.second > b.second; });
+  std::vector<int> keep{0};
+  for (auto& o : order) keep.push_back(o.first);
+  bool same = (int)keep.size() == paired.depth;
+  for (size_t i = 0; same && i < keep.size(); ++i) same = keep[i] == (int)i;
+  if (same) return paired;
+  A3m out; out.length = paired.length; out.depth = (int)keep.size();
+  for (int r : keep) {
+    out.descriptions.push_back(paired.descriptions[r]); out.raw.push_back(paired.raw[r]);
+    out.sequences.push_back(paired.sequences[r]); out.deletions.push_back(paired.deletions[r]);
+  }
+  return out;
+}
+
+// msa-features.js dedupeUnpairedAgainstPaired: AF3's resolve_msa_overlaps on a complex - each chain's unpaired rows that
+// repeat its query or one of its paired rows (its own columns, code for code: `keyOf`) dropped, the chains stacked side
+// by side again
+template <class KeyOf>
+inline A3m dedupeUnpairedAgainstPaired(const A3m& unpaired, const A3m* paired, const std::vector<int>* chainOfColumn,
+                                       KeyOf keyOf) {
+  struct Range { int chain, from, to; };
+  std::vector<Range> ranges;
+  for (int c = 0; c < unpaired.length; ++c) {
+    int chain = chainOfColumn ? (*chainOfColumn)[c] : 0;
+    if (ranges.empty() || ranges.back().chain != chain) ranges.push_back({chain, c, c});
+    ranges.back().to = c + 1;
+  }
+  struct One { std::string seq; std::vector<int> del; };
+  std::vector<std::vector<One>> lists;
+  for (auto& r : ranges) {
+    std::set<std::string> seen{keyOf(unpaired.sequences[0], r.from, r.to)};
+    if (paired) for (int row = 0; row < paired->depth; ++row) seen.insert(keyOf(paired->sequences[row], r.from, r.to));
+    std::vector<One> rows;
+    for (int row = 1; row < unpaired.depth; ++row) {
+      std::string seq = unpaired.sequences[row].substr(r.from, r.to - r.from);
+      if (seq.find_first_not_of('-') == std::string::npos) continue;          // (a pad)
+      if (seen.count(keyOf(unpaired.sequences[row], r.from, r.to))) continue;
+      rows.push_back({seq, std::vector<int>(unpaired.deletions[row].begin() + r.from, unpaired.deletions[row].begin() + r.to)});
+    }
+    lists.push_back(std::move(rows));
+  }
+  int depth = 0;
+  for (auto& l : lists) depth = std::max(depth, (int)l.size());
+  A3m out; out.length = unpaired.length; out.depth = depth;
+  for (int row = 0; row < depth; ++row) {
+    std::string seq; std::vector<int> del;
+    for (size_t k = 0; k < ranges.size(); ++k) {
+      const int w = ranges[k].to - ranges[k].from;
+      if (row < (int)lists[k].size()) { seq += lists[k][row].seq; del.insert(del.end(), lists[k][row].del.begin(), lists[k][row].del.end()); }
+      else { seq += std::string(w, '-'); del.insert(del.end(), w, 0); }
+    }
+    out.descriptions.push_back("row " + std::to_string(row)); out.raw.push_back(seq);
+    out.sequences.push_back(seq); out.deletions.push_back(del);
+  }
+  return out;
+}
+
 inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::string>* columnKinds,
                              int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
-                             bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false) {
+                             bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
+                             int pairing = -1) {   // (AF3's need_msa_pairing: 1, 0, or -1 unsaid - the old rule)
   auto codeOf = [&](const std::string& aligned, int column) {
     char ch = aligned[column];
     if (columnKinds == nullptr || (*columnKinds)[column] == "protein" ||
@@ -342,8 +441,8 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
   Parsed unpaired = alignment.blocks ? parse(alignment.hasUnpaired, alignment.unpaired) : parse(true, alignment.single);
   Parsed profileBlock = alignment.blocks ? parse(alignment.hasUnpairedProfile, alignment.unpairedProfile) : Parsed{};
   if (mainMsaCap > 0) {                           // (openbind0's main MSA: the unpaired block and the profile's rows)
-    if (unpaired.ok) unpaired.a = capMainMsa(unpaired.a, mainMsaCap, chainOfColumn);
-    if (profileBlock.ok) profileBlock.a = capMainMsa(profileBlock.a, mainMsaCap, chainOfColumn);
+    if (unpaired.ok) unpaired.a = capMainMsa(unpaired.a, mainMsaCap, chainOfColumn, columnKinds);
+    if (profileBlock.ok) profileBlock.a = capMainMsa(profileBlock.a, mainMsaCap, chainOfColumn, columnKinds);
   }
   if (protenixUnpairedMsa && (unpaired.ok || paired.ok)) {   // (protenix, opendde: pairedIntoUnpaired)
     const A3m* p = paired.ok ? &paired.a : nullptr;
@@ -360,12 +459,29 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
                                         chainOfColumn, columnKinds, 2);
     profileBlock.ok = true;
   }
-  const Parsed& unpairedProfile = profileBlock.ok ? profileBlock : unpaired;
+  const Parsed unpairedAsGiven = unpaired;   // (the profile's rows when no separate profile block: before any dedup)
+  const Parsed& unpairedProfile = profileBlock.ok ? profileBlock : unpairedAsGiven;
+  // AF3's pairing rule (msa-features.js): no paired MSA without it; with it each chain's unpaired rows that repeat its
+  // query or a paired row go. Protenix's / OpenDDE's unpaired MSA carries their paired rows by design and is left as is
+  Parsed pairedRows = pairing == 0 && !protenixUnpairedMsa ? Parsed{} : paired;
+  const bool resolved = pairing == 1 && unpaired.ok && !protenixUnpairedMsa;
+  if (resolved && pairedRows.ok) pairedRows.a = pairedByHits(pairedRows.a, chainOfColumn);
+  if (resolved) {
+    auto keyOf = [&](const std::string& aligned, int from, int to) {
+      std::string key;
+      for (int c = from; c < to; ++c) key += (char)(65 + codeOf(aligned, c));
+      return key;
+    };
+    unpaired.a = dedupeUnpairedAgainstPaired(unpaired.a, pairedRows.ok ? &pairedRows.a : nullptr, chainOfColumn, keyOf);
+  }
   // (msa-features.js: the rows are AF3's whole 16384-row MSA - features.py's crop, paired to half - and the trunk
   // draws num_msa of them afresh every pass, shared/af3/msa-draw.js and msa_draw.h)
-  int pairedBlock = !paired.ok ? 1 : paired.a.depth + 1;
+  // (on a complex the paired block holds the query once: the paired A3M's own first row carries no species - msa-features.js)
+  const int pairedFrom = resolved && pairedRows.ok ? 1 : 0;
+  int pairedBlock = !pairedRows.ok ? 1 : pairedRows.a.depth + 1 - pairedFrom;
   const int msaSize = 16384;
-  int pairedPool = !paired.ok ? 0 : std::min(paired.a.depth, std::min(pairedBlock, msaSize / 2) - 1);
+  int pairedPool = !pairedRows.ok ? 0
+                   : pairedFrom + std::min(pairedRows.a.depth - pairedFrom, std::min(pairedBlock, msaSize / 2) - 1);
   int unpairedPool = !unpaired.ok ? 0 : std::min(unpaired.a.depth, msaSize - std::min(pairedBlock, msaSize / 2));
   MsaRows out;
   auto append = [&](const Parsed& p, int from, int upTo) {
@@ -380,9 +496,9 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
       out.deletionMatrix.push_back(std::move(del));
     }
   };
-  append(paired, 0, pairedPool);
+  append(pairedRows, pairedFrom, pairedPool);
   int unpairedFrom = (int)out.msa.size() + 1;
-  int unpairedStart = !paired.ok ? 0 : 1;
+  int unpairedStart = resolved || !pairedRows.ok ? 0 : 1;
   append(unpaired, unpairedStart, unpairedPool);
   int unpairedRows = (int)out.msa.size() + 1 - unpairedFrom;
   if (unpairedProfile.ok) {
