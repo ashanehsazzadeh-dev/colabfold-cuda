@@ -49,7 +49,10 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
     a.het = !line.compare(0, 6, "HETATM");
     a.name = trim(line.substr(12, 4)); a.res = trim(line.substr(17, 3)); a.comp = a.res; a.chain = line.substr(21, 1);
     a.seq = std::stoi(line.substr(22, 4)); a.icode = line[26];
-    a.element = line.size() >= 78 ? trim(line.substr(76, 2)) : std::string();
+    // (to the line's end, not columns 77-78: template.pdb's x holds the atom's slot, and from slot 10,000 on it is nine
+    // characters in an eight-character field - every column after it one to the right, so a chlorine read " C" and was
+    // written to the mmCIF as carbon; a one-letter element read blank and fell back to its name's first letter)
+    a.element = line.size() > 76 ? trim(line.substr(76)) : std::string();
     out.push_back(a);
   }
   return out;
