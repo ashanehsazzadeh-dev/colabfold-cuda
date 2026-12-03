@@ -639,7 +639,8 @@ inline Af3Export exportAf3(const Args& args) {
         for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
         return out;
       };
-      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpaired ? alignment.unpaired : "", false);
+      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
+                 : alignment.hasUnpaired ? alignment.unpaired : "", false);
       P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
     }
     std::vector<std::vector<BoltzSeq>> msas(seqs.size());
@@ -666,7 +667,8 @@ inline Af3Export exportAf3(const Args& args) {
         for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
         return out;
       };
-      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpaired ? alignment.unpaired : "", false);
+      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
+                 : alignment.hasUnpaired ? alignment.unpaired : "", false);
       P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
     }
     applyRf3Msa(batch, seqs, kinds, P, U);
