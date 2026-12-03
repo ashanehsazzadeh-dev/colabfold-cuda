@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "featurise.h"
+#include "chai_pool.h"
 
 namespace lf {
 
@@ -109,147 +110,101 @@ inline std::string chaiChainHeader(const std::string& header, int chain) {
 
 struct ChaiChain { std::string sequence, kind; std::vector<std::pair<int, std::string>> modifications; };
 
-// false, the batch untouched, where no chain has a row but its own query
-inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains, const std::string& paired,
-                         const std::string& unpaired, bool coversNucleic) {
-  const int tokens = b.tokens, sequences = b.sequences;
-  std::vector<int> columnChains, offsets, lengths;
-  int column = 0;
-  for (size_t c = 0; c < chains.size(); ++c)
-    if (coversNucleic || chains[c].kind == "protein") {
-      columnChains.push_back((int)c); offsets.push_back(column); lengths.push_back((int)chains[c].sequence.size());
-      column += (int)chains[c].sequence.size();
-    }
-  auto chainRows = [&](int at) {
-    long width = offsets.back() + lengths.back();
-    std::vector<ChaiRow> out;
-    auto slice = [&](const std::string& row) {
-      ChaiRow full = chaiTokenise(row, width), one;
-      one.tokens.assign(full.tokens.begin() + offsets[at], full.tokens.begin() + offsets[at] + lengths[at]);
-      one.deletions.assign(full.deletions.begin() + offsets[at], full.deletions.begin() + offsets[at] + lengths[at]);
-      return one;
-    };
-    // (a chain's paired rows only where it has a paired alignment: chai-msa.js)
-    std::vector<ChaiRow> pairedRows;
-    for (auto& row : chaiRecords(paired)) pairedRows.push_back(slice(row));
-    bool own = false;
-    for (size_t r = 1; r < pairedRows.size() && !own; ++r)
-      own = std::any_of(pairedRows[r].tokens.begin(), pairedRows[r].tokens.end(), [](int t) { return t != MSA_GAP; });
-    if (own) out.insert(out.end(), pairedRows.begin(), pairedRows.end());
-    for (auto& row : chaiRecords(unpaired)) {
-      ChaiRow one = slice(row);
-      if (std::any_of(one.tokens.begin(), one.tokens.end(), [](int t) { return t != MSA_GAP; })) out.push_back(one);
-    }
-    return out;
-  };
-  std::vector<std::vector<ChaiRow>> rowsOf(chains.size());
+// false, the batch untouched, where no chain has a row but its own query. `tables` holds each chain's chai-lab
+// table (chai_pool.h: chaiA3mTable or chaiServerTable over its own alignment), empty for a chain with none; the
+// batch's MSA is replaced by chai-lab's joined rows, every cell with its database (msaSource) and IsPairedMSA
+// (msaPaired), and the profile and deletion mean are over each chain's own rows after the quota, deduplicated
+inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
+                         const std::vector<std::vector<ChaiTableRow>>& tables, bool coversNucleic) {
+  const int tokens = b.tokens;
+  std::map<std::string, int> keyIds;
+  std::vector<ChaiContext> contexts(chains.size());
+  std::vector<std::vector<int>> tokenOf(chains.size());
   std::vector<char> homologs(chains.size(), 0);
   bool any = false;
   for (size_t c = 0; c < chains.size(); ++c) {
-    auto at = std::find(columnChains.begin(), columnChains.end(), (int)c);
-    if (chains[c].kind == "protein" && at != columnChains.end()) rowsOf[c] = chainRows((int)(at - columnChains.begin()));
-    std::vector<int> query = chaiTokenise(chains[c].sequence).tokens;
-    for (auto& r : rowsOf[c]) if (r.tokens != query) { homologs[c] = 1; any = true; break; }
+    for (int t = 0; t < tokens; ++t) if (b.asymId[t] == (int)c + 1) tokenOf[c].push_back(t);
+    ChaiContext& m = contexts[c];
+    m.width = (int)tokenOf[c].size();
+    const bool aligned = chains[c].kind == "protein" && c < tables.size() && !tables[c].empty()
+                         && (coversNucleic || chains[c].kind == "protein");
+    std::vector<ChaiRow> rows;
+    std::vector<ChaiTableRow> parsed;
+    if (aligned) {
+      parsed = chaiParse(tables[c]);
+      for (auto& r : parsed) rows.push_back(chaiTokenise(r.seq, (long)chains[c].sequence.size()));
+      std::vector<int> query = chaiTokenise(chains[c].sequence).tokens;
+      for (auto& r : rows) if (r.tokens != query) { homologs[c] = 1; any = true; break; }
+    } else {
+      // chai's single-sequence context: the sequence string (a modification written "(CCD)") through the PROTEIN
+      // a3m tokeniser - a DNA A/C/G/T reads ALA/CYS/GLY/THR - as the query row, the query's database
+      std::string text;
+      for (size_t i = 0; i < chains[c].sequence.size(); ++i) {
+        const std::string* code = nullptr;
+        for (auto& md : chains[c].modifications) if (md.first == (int)i + 1) code = &md.second;
+        text += code ? "(" + *code + ")" : std::string(1, chains[c].sequence[i]);
+      }
+      rows.push_back(chaiTokenise(text));
+      parsed.push_back({"", "query", ""});
+    }
+    m.depth = (int)rows.size();
+    m.tokens.resize((size_t)m.depth * m.width); m.deletions.resize(m.tokens.size());
+    m.key.resize(m.tokens.size()); m.source.resize(m.tokens.size()); m.mask.assign(m.tokens.size(), 1);
+    for (int r = 0; r < m.depth; ++r) {
+      int key = -1;
+      if (!parsed[r].key.empty()) key = keyIds.emplace(parsed[r].key, (int)keyIds.size()).first->second;
+      const int source = chaiSourceInt(parsed[r].source);
+      for (int k = 0; k < m.width; ++k) {
+        int col = std::min(b.residueIndex[tokenOf[c][k]] - 1, (int)rows[r].tokens.size() - 1);
+        size_t at = (size_t)r * m.width + k;
+        m.tokens[at] = col >= 0 ? rows[r].tokens[col] : MSA_GAP;
+        m.deletions[at] = col >= 0 ? rows[r].deletions[col] : 0;
+        m.key[at] = key; m.source[at] = source;
+      }
+    }
   }
   if (!any) return false;
-  // each row's database by its a3m header (chai-msa.js msaSource): 2 UniRef, 0 otherwise, the query 4
-  b.msaSource.assign(sequences, 2);
-  b.msaSource[0] = 4;
-  {
-    long width = offsets.back() + lengths.back();
-    for (size_t c = 0; c < chains.size(); ++c) {
-      auto it = std::find(columnChains.begin(), columnChains.end(), (int)c);
-      if (!homologs[c] || it == columnChains.end()) continue;
-      int at = (int)(it - columnChains.begin());
-      std::map<std::vector<int>, int> want;
-      for (const std::string* block : {&paired, &unpaired}) {
-        auto records = chaiHeadedRecords(*block);
-        for (size_t r = 1; r < records.size(); ++r) {
-          ChaiRow full = chaiTokenise(records[r].row, width);
-          std::vector<int> key(full.tokens.begin() + offsets[at], full.tokens.begin() + offsets[at] + lengths[at]);
-          if (!want.count(key)) want[key] = chaiChainHeader(records[r].header, (int)c + 1).rfind("UniRef", 0) == 0 ? 2 : 0;
-        }
-      }
-      std::vector<int> columns;
-      for (int t = 0; t < tokens; ++t) {
-        if (b.asymId[t] != (int)c + 1) continue;
-        if (columns.empty() || b.residueIndex[columns.back()] != b.residueIndex[t]) columns.push_back(t);
-      }
-      bool first = true;
-      for (int row = 0; row < sequences; ++row) {
-        bool live = false;
-        for (int t : columns) live = live || b.msaMask[(size_t)row * tokens + t] != 0;
-        if (!live) continue;
-        if (first) { first = false; continue; }
-        std::vector<int> key; bool residue = false;
-        for (int t : columns) { int v = b.msa[(size_t)row * tokens + t]; key.push_back(v); residue = residue || v != MSA_GAP; }
-        auto hit = want.find(key);
-        if (hit != want.end() && residue) b.msaSource[row] = hit->second;
-      }
-    }
-  }
+  ChaiJoined j = chaiJoin(contexts, tokenOf, tokens);
+  b.sequences = j.depth;
+  b.msa.assign(j.tokens.begin(), j.tokens.end());
+  b.msaMask.assign(j.mask.begin(), j.mask.end());
+  b.deletionMatrix.resize(j.deletions.size());
+  for (size_t i = 0; i < j.deletions.size(); ++i) b.deletionMatrix[i] = (uint8_t)std::min(j.deletions[i], 255);
+  b.msaSource = j.source;
+  b.msaPaired = j.paired;
+  b.pairedRows = 0;
+  // the profile and deletion mean: each chain's own rows, deduplicated, counted in chai's uint8 (a count wraps at
+  // 256 before it is normalised by their sum: MSAProfileGenerator's scatter_add), the mean over the same rows
   for (size_t c = 0; c < chains.size(); ++c) {
-    std::vector<int> selected;
-    for (int t = 0; t < tokens; ++t) if (b.asymId[t] == (int)c + 1) selected.push_back(t);
-    if (selected.empty()) continue;
-    ChaiRow query = chaiTokenise(chains[c].sequence);
-    if (homologs[c]) {
-      std::set<std::vector<int>> seen;
-      std::vector<const ChaiRow*> kept;
-      if (seen.insert(query.tokens).second) kept.push_back(&query);
-      for (auto& r : rowsOf[c]) if (seen.insert(r.tokens).second) kept.push_back(&r);
-      size_t length = query.tokens.size();
-      std::vector<std::vector<float>> profile(length, std::vector<float>(RESTYPES));
-      std::vector<float> deletionMean(length);
-      for (size_t col = 0; col < length; ++col) {
-        std::vector<int> counts(RESTYPES, 0);
-        long deletions = 0;
-        for (auto* r : kept) { counts[r->tokens[col]] += 1; deletions += r->deletions[col]; }
-        long total = 0;
-        for (auto& k : counts) { k %= 256; total += k; }
-        for (int k = 0; k < RESTYPES; ++k) profile[col][k] = (float)((double)counts[k] / (double)std::max(total, 1L));
-        deletionMean[col] = (float)((double)deletions / (double)kept.size());
-      }
-      for (int t : selected) {
-        int col = b.residueIndex[t] - 1;
-        for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = profile[col][k];
-        b.deletionMean[t] = deletionMean[col];
-      }
-      continue;
+    const ChaiContext& m = contexts[c];
+    if (!m.width) continue;
+    std::set<std::vector<int>> seen;
+    std::vector<int> kept;
+    for (int r = 0; r < m.depth; ++r) {
+      std::vector<int> row(m.tokens.begin() + (size_t)r * m.width, m.tokens.begin() + (size_t)(r + 1) * m.width);
+      if (seen.insert(row).second) kept.push_back(r);
     }
-    std::string text;
-    for (size_t i = 0; i < chains[c].sequence.size(); ++i) {
-      const std::string* code = nullptr;
-      for (auto& m : chains[c].modifications) if (m.first == (int)i + 1) code = &m.second;
-      text += code ? "(" + *code + ")" : std::string(1, chains[c].sequence[i]);
-    }
-    std::vector<int> context = chaiTokenise(text).tokens;
-    for (int t : selected) {
-      int q = context[std::min(b.residueIndex[t] - 1, (int)context.size() - 1)];
-      b.msa[t] = q;
-      for (int row = 1; row < sequences; ++row) {
-        b.msa[(size_t)row * tokens + t] = 31;
-        b.msaMask[(size_t)row * tokens + t] = 0;
+    for (int k = 0; k < m.width; ++k) {
+      std::vector<int> counts(RESTYPES, 0);
+      long deletions = 0;
+      for (int r : kept) {
+        int v = m.tokens[(size_t)r * m.width + k];
+        if (v >= 0 && v < RESTYPES) counts[v] += 1;
+        deletions += m.deletions[(size_t)r * m.width + k];
       }
-      for (int row = 0; row < sequences; ++row) b.deletionMatrix[(size_t)row * tokens + t] = 0;
-      for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = k == q ? 1.f : 0.f;
-      b.deletionMean[t] = 0;
+      long total = 0;
+      for (auto& n : counts) { n %= 256; total += n; }
+      const int t = tokenOf[c][k];
+      for (int q = 0; q < RESTYPES; ++q) b.profile[(size_t)t * RESTYPES + q] = (float)((double)counts[q] / (double)std::max(total, 1L));
+      b.deletionMean[t] = (float)((double)deletions / (double)kept.size());
     }
   }
   // a ligand token: UNK in the query row, masked padding in the others, UNK's profile (chai-msa.js)
   for (int t = 0; t < tokens; ++t) {
     if (t >= (int)b.isLigand.size() || !b.isLigand[t] || !b.seqMask[t]) continue;
     b.msa[t] = 20;
-    for (int row = 1; row < sequences; ++row) b.msa[(size_t)row * tokens + t] = 31;
+    for (int row = 1; row < b.sequences; ++row) b.msa[(size_t)row * tokens + t] = 31;
     for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = k == 20 ? 1.f : 0.f;
-  }
-  std::set<std::vector<int>> seen;
-  for (int row = 0; row < sequences; ++row) {
-    bool live = false;
-    for (int t = 0; t < tokens && !live; ++t) live = b.msaMask[(size_t)row * tokens + t] != 0;
-    if (!live) continue;
-    std::vector<int> key(b.msa.begin() + (size_t)row * tokens, b.msa.begin() + (size_t)(row + 1) * tokens);
-    if (!seen.insert(key).second) std::fill(b.msaMask.begin() + (size_t)row * tokens, b.msaMask.begin() + (size_t)(row + 1) * tokens, 0.f);
   }
   return true;
 }

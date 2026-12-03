@@ -96,7 +96,8 @@ struct Batch {
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;
   std::vector<int> isDna, isRna, isLigand, isModified;
-  std::vector<int> msaSource;                     // chai1's per-row database (chai_msa.h); empty for the rest
+  // chai1's per-cell database and IsPairedMSA, sequences x tokens (chai_msa.h, chai-lab's own); empty for the rest
+  std::vector<int> msaSource, msaPaired;
   double numMsa = 0;                              // the trunk's rows a pass (af3BatchFromA3m's batch.numMsa); 0 unset
   Gather tokenAtomsToQueries, queriesToKeys, queriesToTokenAtoms, tokensToQueries, tokensToKeys, tokenAtomsToPseudoBeta;
 };
