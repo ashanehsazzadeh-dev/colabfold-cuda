@@ -123,8 +123,9 @@ inline bool chaiAllGap(const std::string& s) {
 // header (chaiChainHeader) and its columns with the insertions before them; a record that is only gaps in a chain is
 // another chain's row and is left out of it, the first (the query) kept in all
 inline std::string chaiChainHeader(const std::string& header, int chain);
+// (keepGapRows: every record kept in every chain - a paired block, whose row index is its pairing key: boltz_pool.h)
 inline std::vector<std::string> chaiSplitMerged(const std::string& text, const std::vector<int>& lengths,
-                                                const std::vector<int>& chainIds) {
+                                                const std::vector<int>& chainIds, bool keepGapRows = false) {
   std::vector<std::string> out(lengths.size());
   auto recs = chaiFasta(text);
   for (size_t r = 0; r < recs.size(); ++r) {
@@ -141,7 +142,7 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
     for (size_t k = 0; k < lengths.size(); ++k) {
       bool gaps = true;
       for (char ch : piece[k]) if (ch != '-' && !(ch >= 'a' && ch <= 'z')) gaps = false;
-      if (r > 0 && gaps) continue;
+      if (r > 0 && gaps && !keepGapRows) continue;
       out[k] += ">" + chaiChainHeader(recs[r].first, chainIds[k]) + "\n" + piece[k] + "\n";
     }
   }

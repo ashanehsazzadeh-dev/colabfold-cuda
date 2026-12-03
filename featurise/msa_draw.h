@@ -77,21 +77,25 @@ inline std::vector<int> msaDrawRows(const std::string& mode, uint64_t seed, int 
 }
 
 // The pool as an input carries it: `batch.msaPacked`, an int32 a cell (code | deletion << 8 | mask << 16 -
-// shared/af3/msa-draw.js packMsa), or an older input's three entries. A trunk widens only the rows a pass reads.
+// shared/af3/msa-draw.js packMsa - and, where the input says batch.msaPairedBits, paired << 17: Boltz-2's per-cell
+// msa_paired, boltz_pool.h), or an older input's three entries. A trunk widens only the rows a pass reads.
 struct MsaPoolView {
   const int32_t* packed = nullptr;                             // batch.msaPacked, or
   const int32_t* codes = nullptr; const float* deletion = nullptr; const float* mask = nullptr;   // the three entries
 };
-inline void unpackMsaRow(const MsaPoolView& pool, size_t row, size_t n, int* codes, float* deletion, float* mask) {
+inline void unpackMsaRow(const MsaPoolView& pool, size_t row, size_t n, int* codes, float* deletion, float* mask,
+                         int* paired = nullptr) {
   const size_t at = row * n;
   if (pool.packed) {
     for (size_t k = 0; k < n; ++k) {
       const int32_t v = pool.packed[at + k];
       codes[k] = (int8_t)(v & 0xff); deletion[k] = (float)((v >> 8) & 0xff); mask[k] = (float)((v >> 16) & 1);
+      if (paired) paired[k] = (v >> 17) & 1;
     }
     return;
   }
   for (size_t k = 0; k < n; ++k) { codes[k] = pool.codes[at + k]; deletion[k] = pool.deletion[at + k]; mask[k] = pool.mask[at + k]; }
+  if (paired) std::fill(paired, paired + n, 0);
 }
 
 
@@ -157,13 +161,16 @@ inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std
   return src;
 }
 // drawn row k widened: chosen[k], with each chain's cells from that chain's source (msaSlotSources)
+// (paired: a filled chain's cells are filler, never a pairing - 0, as Boltz-2 marks a paired row's filled chain)
 inline void unpackSlotRow(const MsaPoolView& pool, int row, const int* src, const std::vector<int>& chainOf, int chains,
-                          size_t n, int* codes, float* deletion, float* mask, int* tc, float* td, float* tm) {
-  unpackMsaRow(pool, (size_t)row, n, codes, deletion, mask);
+                          size_t n, int* codes, float* deletion, float* mask, int* tc, float* td, float* tm,
+                          int* paired = nullptr) {
+  unpackMsaRow(pool, (size_t)row, n, codes, deletion, mask, paired);
   for (int c = 0; c < chains; ++c) {
     if (src[c] == row) continue;
     unpackMsaRow(pool, (size_t)src[c], n, tc, td, tm);
-    for (size_t k = 0; k < n; ++k) if (chainOf[k] == c) { codes[k] = tc[k]; deletion[k] = td[k]; mask[k] = tm[k]; }
+    for (size_t k = 0; k < n; ++k)
+      if (chainOf[k] == c) { codes[k] = tc[k]; deletion[k] = td[k]; mask[k] = tm[k]; if (paired) paired[k] = 0; }
   }
 }
 
