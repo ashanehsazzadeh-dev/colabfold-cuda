@@ -1905,7 +1905,10 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
     ln = scratch<T>("msaatt.ln", rows * Cm);
     layerNorm2<float, T>(t.msa, ln, rows, Cm, pre + ".actNormScale", pre + ".actNormOffset");
   }
-  if (!parallelTransition.empty()) transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, (size_t)t.Smax * n);
+  // (a deep read - more than 1,024 rows, protenix's count or chai-1's whole alignment - always takes its MSA transition in
+  // chunks: at 64M-element chunks each GEMM is still ~43,000 rows, so the whole-rows form buys it nothing, and taken on
+  // whatever was free it held 62 GB that Mol-1's outer product then lacked - 12er, 947 tokens x 15,989 rows, GH200)
+  if (!parallelTransition.empty()) transition<T>(t.msa, rows, Cm, 4, parallelTransition, nullptr, t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * n);
   float* flat = scratch<float>("msaatt.flat", pairs * heads);
   bool headMajor = false;
   if constexpr (std::is_same_v<T, half>) {
@@ -2013,7 +2016,8 @@ void msaBlock(Trunk& t, int k) {
   }
   if (!updateFirst) { outerProductMean<T>(t, B + ".outerProductMean", lnOpm); stage("msa.opm"); }
   msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
-  transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr, (size_t)t.Smax * t.n); stage("msa.transition");
+  transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
+                t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
   PAIR16 = t.p16;
   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle

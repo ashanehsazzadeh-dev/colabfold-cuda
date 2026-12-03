@@ -609,6 +609,7 @@ __global__ void centerNormStreamK(const float* prod, TO* out, size_t r0, size_t 
 
 inline LF_TLS bool TIGHT_STACK = false;          // the template stack on a trunk short of room (triangle, templateEmbedding)
 constexpr size_t CHUNK = (size_t)64 << 20;   // elements in a chunk tensor
+constexpr size_t NEVER_WHOLE = ~(size_t)0;     // (transition's rowsMost: always in chunks)
 #include "fusedtriangle.cuh"
 #include "fused256.cuh"
 template <class T, class PT = float>
@@ -1323,8 +1324,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #include "fusedtransition.cuh"
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
-// decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere
+// decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
+// for a call site that always takes its rows in chunks
 void transition(float* x, size_t rows, int C, int factor, const std::string& pre, T* xnGiven = nullptr, size_t rowsMost = 0) {
+  const bool neverWhole = rowsMost == NEVER_WHOLE;
+  if (neverWhole) rowsMost = rows;
   // the width is the weight's (OpenDDE's refiner is factor 2 where its trunk is 4)
   (void)factor;
   size_t w1 = lenW(pre + ".transition1");
@@ -1357,7 +1361,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
                            : (CC <= 256 && WU == 8 && XR == 1) ? 2 : 1;      // (transitionUpK's own default)
           constexpr size_t smem = transitionUpSmem<CC, WU, NC, XR>();
           const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
-          const size_t budget = (!shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
+          const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated", "tr.gatedbf"})) ? full : CHUNK / 2;
           size_t rowsPer = transitionUpChunkRows<CC, WU, NC, XR>(smem, std::max<size_t>(R, budget / I));
           if (PAIR16) {
             // a bf16 pair: the gated rows in bf16 and the second GEMM bf16 throughout, accumulating straight into the
@@ -1413,7 +1417,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   // every row in one pass where the card has the room (OpenDDE at 255 tokens: the trunk's transitions 370 -> 353
   // ms for 0.6 GB; chunks of 1-8k rows, small enough for L2 to hold the widening, are 397-615 - the GEMMs lose more)
   size_t rowsPer = std::max<size_t>(1, CHUNK / (2 * I));
-  if (rows > rowsPer && lever(rowsMost ? "tr.whole.msa" : "tr.whole", std::max(rows, rowsMost) * (C + 3 * (size_t)I) * sizeof(T), {"tr.x", "tr.wide", "tr.gated"})) rowsPer = rows;
+  if (rows > rowsPer && !neverWhole && lever(rowsMost ? "tr.whole.msa" : "tr.whole", std::max(rows, rowsMost) * (C + 3 * (size_t)I) * sizeof(T), {"tr.x", "tr.wide", "tr.gated"})) rowsPer = rows;
   T* xn = xnGiven ? xnGiven : scratch<T>("tr.x", std::min(rowsPer, rows) * C);
   T* wide = scratch<T>("tr.wide", std::min(rowsPer, rows) * 2 * I);
   T* gated = scratch<T>("tr.gated", std::min(rowsPer, rows) * I);
