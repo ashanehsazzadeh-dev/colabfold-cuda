@@ -283,17 +283,18 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
                               const int* __restrict__ isLigand, const float* __restrict__ Wmsa,
                               const float* __restrict__ bias, const float* __restrict__ fromSingle,
                               float* __restrict__ msa, size_t count, int n, int C,
-                              const int* __restrict__ source = nullptr) {
+                              const int* __restrict__ source = nullptr, const int* __restrict__ pairedCell = nullptr) {
   if ((C & 3) == 0) {
     size_t c4 = (size_t)(C >> 2), t4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (t4 >= count * c4) return;
     int c = (int)(t4 % c4) << 2; size_t row = t4 / c4; int token = (int)(row % n); size_t s = row / n;
-    bool paired = s > 0 && s < (size_t)pairedRows && __ldg(msaMask + row) != 0
+    bool paired = pairedCell ? __ldg(pairedCell + row) != 0
+               : s > 0 && s < (size_t)pairedRows && __ldg(msaMask + row) != 0
                && __ldg(chainHit + s * chains + __ldg(asymId + token)) && __ldg(chainHit + s * chains + __ldg(asymId));
     float d = __ldg(deletion + row);
     int code = __ldg(rows + row);
     if (isLigand && __ldg(isLigand + token)) code = s == 0 ? 20 : 31;
-    int srcIdx = s == 0 ? 4 : source ? __ldg(source + s) : 2;
+    int srcIdx = pairedCell ? __ldg(source + row) : s == 0 ? 4 : source ? __ldg(source + s) : 2;
     float ad = atanf(d / 3.f) * (2.f / 3.14159265358979f);
     float cd = fminf(fmaxf(d, 0.f), 1.f);
     float4 b4 = __ldg(reinterpret_cast<const float4*>(bias + c));
@@ -314,15 +315,17 @@ __global__ void chaiMsaEmbedK(const int* __restrict__ rows, const float* __restr
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count * C) return;
   int c = (int)(t % C); size_t row = t / C; int token = (int)(row % n); size_t s = row / n;
-  bool paired = s > 0 && s < (size_t)pairedRows && msaMask[row] != 0
+  bool paired = pairedCell ? pairedCell[row] != 0
+             : s > 0 && s < (size_t)pairedRows && msaMask[row] != 0
              && chainHit[s * chains + asymId[token]] && chainHit[s * chains + asymId[0]];
   float d = deletion[row];
   int code = rows[row];
   // a non-polymer token: chai's query row carries the unknown residue (20) and every other row its mask class
   // (31), where AlphaFold 3 puts the gap on all of them (featurization.py create_msa_feat, chai1)
   if (isLigand && isLigand[token]) code = s == 0 ? 20 : 31;
-  // (each row's database: the query 4, the featuriser's per-row UNIREF90 2 / BFD_UNICLUST 0 - batch.msaSource)
-  float v = bias[c] + (paired ? Wmsa[c] : 0.f) + Wmsa[(size_t)(1 + (s == 0 ? 4 : source ? source[s] : 2)) * C + c]
+  // (each cell's database and IsPairedMSA as chai-lab gives them - batch.msaSource, batch.msaPaired, chai_pool.h -
+  // else each row's: the query 4, the featuriser's per-row UNIREF90 2 / BFD_UNICLUST 0)
+  float v = bias[c] + (paired ? Wmsa[c] : 0.f) + Wmsa[(size_t)(1 + (pairedCell ? source[row] : s == 0 ? 4 : source ? source[s] : 2)) * C + c]
           + atanf(d / 3.f) * (2.f / 3.14159265358979f) * Wmsa[(size_t)7 * C + c]
           + fminf(fmaxf(d, 0.f), 1.f) * Wmsa[(size_t)8 * C + c]
           + (code >= 0 && code < 32 ? Wmsa[(size_t)(9 + code) * C + c] : 0.f);
@@ -376,6 +379,8 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
   msa[t] = v + fromTarget[(size_t)token * C + c];
 }
 
+// chai-1's rows a pass: its whole alignment, to chai-lab's FULL_DEPTH (data/dataset/msas/preprocess.py)
+constexpr int CHAI_MSA_DEPTH = 16384;
 struct Trunk {
   int n, S;                 // tokens, MSA rows used
   int C, Cs, Cm, F;         // pair, single, msa channels, target-feature width
@@ -586,8 +591,20 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // above - chai-1's still its prefix, in file order - and each chain's gaps in them filled from that chain's own rows
   t.drawMode = MSA_DRAW;
   const bool chaiRows = M.flag("trunk.dialect.chaiMsaFeatures");
+  // 🔴 CHAI-1 READS ITS WHOLE ALIGNMENT EVERY RECYCLE (chai-lab 0.6.1 chai1.py: recycle_msa_subsample=0, the MSA up
+  // to FULL_DEPTH 16,384 rows, its chains stacked row for row by merge_main_msas_by_chain) - this port read AF3's 1,024
+  // until 2026-12-03, and on CASP17 9zcl (a TCR on peptide-MHC) that lost the TCR's docking: TM 0.82 and the four
+  // TCR-pMHC interfaces' DockQ ~0.2, against genuine Chai-1's 0.93 and ~0.6 on the identical alignments (0.93 / ~0.6
+  // here with the rows). And its rows are chai-lab's own (cpp/featurise/chai_pool.h: the quota, numpy's quicksort,
+  // the pairing and the joined dedup - at most 16,384), never drawn or slot-filled. A --max-msa below the
+  // featuriser's default 1,024 still sets fewer, the first of them
+  if (chaiRows && M.has("batch.numMsa")) {
+    const int asked = (int)M.meta("batch.numMsa");
+    t.S = std::min(t.P, asked < 1024 ? asked : CHAI_MSA_DEPTH);
+  }
   t.slot = t.drawMode == "slot";
-  t.drawn = t.P > t.S && M.has("batch.numMsa") && (!chaiRows || t.slot) && t.drawMode != "prefix";
+  // (chai-1 never: chai-lab reads its joined rows as they are, and batch.msaSource / msaPaired are per POOL cell)
+  t.drawn = t.P > t.S && M.has("batch.numMsa") && !chaiRows && t.drawMode != "prefix";
   // ...and protenix's own: a random COUNT of the whole pool every pass, with no num_msa cap (shared/af3/msa-draw.js) -
   // drawn however shallow the alignment, so its buffers are sized for every row
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
@@ -990,7 +1007,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     chaiMsaEmbedK<<<blocks((t.Cm & 3) == 0 ? (rows * (t.Cm >> 2)) : (rows * t.Cm)), 256, 0, STREAM>>>(t.msaRows, t.deletion, t.msaMask, Idev("batch.features.asymId"),
       chainHit, chains, pairedRows, M.has("batch.isLigand") ? Idev("batch.isLigand") : nullptr, W(E + "msaActivations"),
       W(E + "msaActivationsBias"), fromSingle, t.msa, rows, n, t.Cm,
-      M.has("batch.msaSource") ? Idev("batch.msaSource") : nullptr);
+      M.has("batch.msaSource") ? Idev("batch.msaSource") : nullptr, M.has("batch.msaPaired") ? Idev("batch.msaPaired") : nullptr);
     ++t.pass;
     return;
   }
@@ -1499,17 +1516,45 @@ __global__ void layerNormEpsK(float* x, int rows, int C, const float* scale, con
   float inv = rsqrtf(v / C + eps);
   for (int c = lane; c < C; c += 32) xr[c] = (xr[c] - mean) * inv * scale[c] + offset[c];
 }
+// groupMajorDualK for rows [s0, s0 + sc) of an S-row alignment: L, R hold just those rows, Lg, Rg the whole group-major
+// [g][s][i][k] (groupedOuterProduct's blocked form)
+__global__ void groupMajorDualRowsK(const float* __restrict__ L, const float* __restrict__ R, const float* __restrict__ mask,
+                                    float* __restrict__ Lg, float* __restrict__ Rg, int s0, int sc, int S, int n, int G, int K) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)sc * n * G * K) return;
+  int k = (int)(t % K); size_t r = t / K;
+  int g = (int)(r % G); r /= G;
+  int i = (int)(r % n); int s = (int)(r / n);
+  size_t sn = (size_t)(s0 + s) * n + i;
+  float m = mask[sn];
+  size_t dst = (((size_t)g * S + s0 + s) * n + i) * K + k;
+  Lg[dst] = L[t] * m; Rg[dst] = R[t] * m;
+}
 inline void groupedOuterProduct(Trunk& t, const std::string& pre) {
   int n = t.n, S = t.S, Cm = t.Cm, C = t.C;
   int O = (int)M.meta(pre + ".outerChannels"), G = (int)M.meta(pre + ".groups"), K = O / G, per = G * K * K;
   size_t rows = (size_t)S * n;
-  float* ln = scratch<float>("gopm.ln", rows * Cm);
-  layerNorm2<float, float>(t.msa, ln, rows, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
-  float* L = scratch<float>("gopm.left", rows * O); float* R = scratch<float>("gopm.right", rows * O);
-  linear<float, float>(ln, L, rows, Cm, O, pre + ".leftProjection");
-  linear<float, float>(ln, R, rows, Cm, O, pre + ".rightProjection");
+  // (its two whole group-major buffers a lever, so the MSA transition's whole-rows lever - decided after it in the first
+  // block - leaves them their room: near the card's limit they are given back after each block, and on a 40 GB A100
+  // chai-1's 9oeg (1,456 tokens, 10,000 rows) had the transition's 22 GB taken where the next block's gopm.rg wanted 3.73)
+  lever("gopm.whole", 2 * rows * O * sizeof(float), {"gopm.lg", "gopm.rg"});
   float* Lg = scratch<float>("gopm.lg", rows * O); float* Rg = scratch<float>("gopm.rg", rows * O);
-  groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
+  // the LayerNorm and the two projections a block of rows at a time where the whole alignment's would not fit (chai-1
+  // reads every row: at 11,431 rows and 839 tokens they were 7.4 GB beside the 4.9 GB the products need) - each row's own
+  // arithmetic, so the same values either way
+  const bool blocked = !roomFor(rows * ((size_t)Cm + 2 * (size_t)O) * sizeof(float), {"gopm.ln", "gopm.left", "gopm.right"});
+  const int Sb = blocked ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * (Cm + 2 * (size_t)O)))) : S;
+  const size_t brows = (size_t)Sb * n;
+  float* ln = scratch<float>("gopm.ln", brows * Cm);
+  float* L = scratch<float>("gopm.left", brows * O); float* R = scratch<float>("gopm.right", brows * O);
+  for (int s0 = 0; s0 < S; s0 += Sb) {
+    const int sc = std::min(Sb, S - s0); const size_t cr = (size_t)sc * n;
+    layerNorm2<float, float>(t.msa + (size_t)s0 * n * Cm, ln, cr, Cm, pre + ".layerNormInputScale", pre + ".layerNormInputOffset");
+    linear<float, float>(ln, L, cr, Cm, O, pre + ".leftProjection");
+    linear<float, float>(ln, R, cr, Cm, O, pre + ".rightProjection");
+    if (!blocked) groupMajorDualK<<<blocks((K & 3) == 0 ? (rows * O >> 2) : rows * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, S, n, G, K);
+    else groupMajorDualRowsK<<<blocks(cr * O), 256, 0, STREAM>>>(L, R, t.msaMask, Lg, Rg, s0, sc, S, n, G, K);
+  }
   int Bi = (int)std::max<size_t>(1, std::min<size_t>(n, CHUNK / ((size_t)n * per * 2 + (size_t)n * C)));
   float* P = scratch<float>("gopm.P", (size_t)Bi * n * per);
   float* Pp = scratch<float>("gopm.Pp", (size_t)Bi * n * per);
@@ -1867,7 +1912,11 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   }
   // the values, the per-head weighted sums, the gate and the output - each MSA row's own, so on a card short of
   // room they run in blocks of rows (a 1024-row alignment at 10761 tokens held five 5.6 GB tensors whole)
-  int Sc = shortPair(pairs, C) ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd))) : S;
+  // ...and in blocks wherever the whole alignment's would not fit beside the rest (chai-1 reads every row: 11,431 at
+  // 839 tokens wanted 9.8 GB for msaatt.vg alone on a 40 GB card)
+  const size_t wholeBytes = (size_t)S * ((size_t)4 * n + (size_t)ldw) * Wd * sizeof(T);
+  int Sc = shortPair(pairs, C) || !roomFor(wholeBytes, {"msaatt.vg"})
+    ? (int)std::max<size_t>(1, std::min<size_t>(S, CHUNK / ((size_t)n * Wd))) : S;
   T* vg = scratch<T>("msaatt.vg", 2 * (size_t)Sc * n * Wd);
   T* v = vg;
   T* gate = vg + (size_t)Sc * n * Wd;

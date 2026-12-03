@@ -2222,3 +2222,36 @@ the pipeline; `alphafold_input.json` is `src/alphafold3/common/test_data/`'s
 kitchen-sink input, which uses nearly every field the format has at once.
 
 [repo]: https://github.com/google-deepmind/alphafold3
+
+## 🔴 Chai-1 reads chai-lab's OWN MSA, not AlphaFold 3's pool with chai's features (2026-12-03)
+
+CASP17, against Chai-1's published predictions (18 cases, 5 seeds x 5 samples, top-ranked): chai1 here read AF3's
+1,024-row draw until today, which lost 9zcl's TCR docking (TM 0.82 against 0.93). Reading the whole pool instead
+(`CHAI_MSA_DEPTH`, chai-lab's `recycle_msa_subsample=0`) fixed 9zcl and broke 9oeg/9oef (lDDT 0.59 -> 0.45): AF3's
+pool is 7,964 species-paired rows and then every unpaired row - the paired ones' duplicates included - up to 16,383,
+where chai-lab itself, on the identical alignments, reads 11,237 (MSA-server route) or 10,000 (a3m route) and folds
+9oeg at 0.58, as the reference does.
+
+So `cpp/featurise/chai_pool.h` builds chai-lab 0.6.1's rows: the a3m route (`merge_a3m_in_directory` over each chain's
+own unpaired alignment: its first record the query, the rest uniref90, no key), the uniref90 quota (`head(quota - 1)`
+over the groups in SORTED name order), the priority sort - numpy's `argsort(kind="quicksort")`, an unstable introsort,
+ported (`npArgsortQuick`) and the same permutation on x86 and aarch64 - the pairing (`pair_and_merge_msas`), the
+16,384 cut, the joined `drop_duplicates`, the profile and deletion mean over each chain's rows after the quota, and
+every cell's database and IsPairedMSA (`batch.msaSource`, `batch.msaPaired`, which the trunk's chai embedding reads per
+cell). Held to chai-lab's own `get_msa_contexts` on 9sr1 and 9oeg: 0 of 14,560,000 cells differ in token, mask,
+deletion, database or IsPairedMSA; profile and deletion mean to 3e-8. The trunk never draws or slot-fills chai's rows.
+
+| top-ranked, 18 cases | lDDT | TM | iLDDT | DockQ |
+|---|---|---|---|---|
+| reference | 0.686 | 0.614 | 0.417 | 0.387 |
+| AF3's pool, slot draw of 1,024 (before) | 0.685 | 0.603 | 0.410 | 0.390 |
+| AF3's pool, whole | 0.674 | 0.607 | 0.405 | 0.371 |
+| chai-lab's rows (now) | 0.687 | 0.614 | 0.409 | 0.385 |
+
+Which route made the reference is not settled: on 9sr1 (one 17-residue chain) the a3m route reproduces its pTM to
+3e-4 where the server route (which drops a single-protein job's query row) is 2e-3 off, but on 9zcl and 9oeg no route
+tried reproduces it exactly (9zcl pTM: a3m route 0.735, the package's TaxID-tagged pairing.a3m with chai's own species
+pairing 0.756, against 0.765). Memory: a deep chai alignment's trunk scratch is given back after the trunk where the
+MSA outweighs the pair, and the grouped outer product's two whole buffers are a lever, so 9oeg (1,456 tokens, 10,000
+rows) folds on a 40 GB A100 (it ran out twice: the distogram after the trunk, and the transition's whole-rows lever
+taking the outer product's room).

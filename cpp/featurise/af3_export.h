@@ -389,6 +389,7 @@ inline Af3Export exportAf3(const Args& args) {
   ComponentSource components(args);
   Alignment alignment;
   bool jobAlignment = false;
+  std::vector<std::string> chainUnpaired, chainPaired;   // a job's own alignments, one a polymer chain (chai-1's route)
   std::vector<std::string> msaColumnKinds;
   if (haveJob) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
@@ -438,6 +439,10 @@ inline Af3Export exportAf3(const Args& args) {
       };
       alignment.present = true;
       alignment.blocks = true;
+      for (size_t i = 0; i < request.chains.size(); ++i) {
+        chainUnpaired.push_back(job.unpaired[i].present ? job.unpaired[i].text : "");
+        chainPaired.push_back(job.paired[i].present ? job.paired[i].text : "");
+      }
       merged(job.unpaired, alignment.hasUnpaired, alignment.unpaired);
       merged(job.paired, alignment.hasPaired, alignment.paired);
       // a pairedMsa naming UniProt species (AF3's own pipeline) is paired by species (pairA3msBySpecies)
@@ -620,15 +625,27 @@ inline Af3Export exportAf3(const Args& args) {
     if (alignment.present) {
       std::vector<ChaiChain> chains;
       auto seqs = splitOn(sequence, ':');
+      std::vector<int> lengths, ids;
       for (size_t c = 0; c < seqs.size(); ++c) {
         ChaiChain one{seqs[c], c < o.chainKinds.size() ? o.chainKinds[c] : "protein", {}};
         for (auto& m : o.modifications) if (m.chain == (int)c) one.modifications.push_back({m.position, m.component.code});
         chains.push_back(one);
+        if (o.msaCoversNucleic || one.kind == "protein") { lengths.push_back((int)one.sequence.size()); ids.push_back((int)c + 1); }
       }
-      const std::string paired = alignment.blocks && alignment.hasPaired ? alignment.paired : "";
-      const std::string unpaired = !alignment.blocks ? alignment.single
-        : alignment.hasUnpairedProfile ? alignment.unpairedProfile : alignment.hasUnpaired ? alignment.unpaired : "";
-      applied = applyChaiMsa(batch, chains, paired, unpaired, o.msaCoversNucleic);
+      // each chain's own alignment, as chai-lab's a3m route reads it (chai_pool.h chaiA3mTable): a job's own
+      // unpairedMsa, else that chain's rows out of the merged alignment
+      std::vector<std::string> own = chainUnpaired;
+      if (own.empty()) {
+        const std::string& text = !alignment.blocks ? alignment.single
+          : alignment.hasUnpairedProfile ? alignment.unpairedProfile : alignment.hasUnpaired ? alignment.unpaired : alignment.paired;
+        std::vector<std::string> split = chaiSplitMerged(text, lengths, ids);
+        for (size_t c = 0, at = 0; c < chains.size(); ++c)
+          own.push_back(o.msaCoversNucleic || chains[c].kind == "protein" ? split[at++] : "");
+      }
+      std::vector<std::vector<ChaiTableRow>> tables(chains.size());
+      for (size_t c = 0; c < chains.size() && c < own.size(); ++c)
+        if (chains[c].kind == "protein" && !own[c].empty()) tables[c] = chaiA3mTable(own[c]);
+      applied = applyChaiMsa(batch, chains, tables, o.msaCoversNucleic);
     }
     if (!applied) {
       std::fill(batch.msaMask.begin(), batch.msaMask.end(), 0.0f);
