@@ -15,7 +15,8 @@
 //   - drops the joined rows that repeat one before them (drop_duplicates over the tokens).
 // The profile is over each chain's own rows after the quota, deduplicated (load.py profile_msa). Every cell keeps its
 // database and its pairing key: MSADataSource is 4 (none) on a masked cell or the query, and IsPairedMSA is a cell
-// whose key is the row's first token's, on a live cell with a key. shared/af3/featurise/chai-pool.js is the twin.
+// whose key is the row's first token's, on a live cell with a key. 🔴 NO JAVASCRIPT TWIN YET: LocalFold's page
+// (shared/af3/featurise/chai-msa.js) still builds AF3's pool for chai-1, so the two featurisers part here.
 #pragma once
 #include <algorithm>
 #include <cctype>
