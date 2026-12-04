@@ -68,7 +68,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
         std::vector<Component> parts;
         for (auto& c : l.codes) parts.push_back(components.get(c));
         o.ligands.push_back(ligandChain(parts));
-      } else o.ligands.push_back(chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code));
+      } else o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code)));   // (esm names a SMILES ligand by canonical rank)
     }
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
@@ -78,7 +78,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (auto& s : splitNonEmpty(args.option("smiles"), '|')) {
       size_t at = std::find(seen.begin(), seen.end(), s) - seen.begin();
       if (at == seen.size()) seen.push_back(s);
-      o.ligands.push_back(chem::smilesComponent(s, ligandName(at)));
+      o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(s, ligandName(at))));   // (esm names a SMILES ligand by canonical rank)
     }
   }
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {

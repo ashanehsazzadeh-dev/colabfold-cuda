@@ -1365,6 +1365,7 @@ inline Component smilesComponent(const std::string& smiles, const std::string& c
   Component c;
   c.code = code;
   c.smiles = true;
+  c.smilesText = smiles;
   std::map<std::string, int> counts;
   const auto& symbols = elementSymbols();
   for (size_t i = 0; i < g.atoms.size(); ++i) {
@@ -1386,6 +1387,24 @@ inline Component smilesComponent(const std::string& smiles, const std::string& c
     bool closer = b.ring && !b.fromOpener;
     c.bonds.push_back({closer ? b.to : b.from, closer ? b.from : b.to, orders[k]});
   }
+  return c;
+}
+
+
+// canonicallyNamed (canon-rank.js): a SMILES component's heavy atoms renamed SYMBOL + (RDKit canonical rank + 1), the
+// rank over Chem.AddHs(Chem.MolFromSmiles(smiles)) - how Boltz-2 (parse/schema.py), IntelliFold-2 (its Boltz fork) and
+// ESMFold2 (esm's tokenize_ligand_smiles) name a SMILES ligand's atoms, where AlphaFold 3 counts each element. The names
+// are a model input (ref_atom_name_chars). A dictionary component is returned unchanged.
+inline Component canonicallyNamed(Component c) {
+  if (!c.smiles || c.smilesText.empty()) return c;
+  CanonRanks r = canonicalRankAtoms(c.smilesText);
+  size_t heavy = 0;
+  for (auto& a : c.atoms) heavy += a.element != 1;
+  if (heavy != r.heavyAtomNames.size())
+    throw std::runtime_error("canonicallyNamed: " + c.smilesText + " has " + std::to_string(heavy) + " heavy atoms and its ranking " +
+                             std::to_string(r.heavyAtomNames.size()));
+  size_t k = 0;
+  for (auto& a : c.atoms) if (a.element != 1) a.name = r.heavyAtomNames[k++];
   return c;
 }
 

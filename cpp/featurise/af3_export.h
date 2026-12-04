@@ -557,7 +557,7 @@ inline Af3Export exportAf3(const Args& args) {
         for (auto& c : l.codes) parts.push_back(components.get(c));
         o.ligands.push_back(ligandChain(parts));
       } else {
-        o.ligands.push_back(chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code));
+        o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code)) : chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code));
       }
     }
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
@@ -573,7 +573,7 @@ inline Af3Export exportAf3(const Args& args) {
     for (auto& s : list) {        // nameSmilesLigands: one name a distinct SMILES
       size_t at = std::find(seen.begin(), seen.end(), s) - seen.begin();
       if (at == seen.size()) seen.push_back(s);
-      o.ligands.push_back(chem::smilesComponent(s, ligandName(at)));
+      o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(s, ligandName(at))) : chem::smilesComponent(s, ligandName(at)));
     }
   }
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
