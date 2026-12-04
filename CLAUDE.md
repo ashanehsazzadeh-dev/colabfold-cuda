@@ -12,10 +12,13 @@ work here and the traps that cost time more than once.
 - **No JavaScript; Python only for gates and tools.** The JavaScript a port is compared against is LocalFold's
   (`tools/native-ref/`, `npm run test:featurise` there, and RFD4-Proteina's byte-for-byte gate on its
   `opus-55-opt`); `rfd4p/gate.py` here folds RFD4-Proteina natively.
-- **`cpp/` is shared with colabfold-metal, byte for byte, at the same paths**: the featurisers, the weight fetcher,
-  the host headers Metal includes. A change to it is made in both repositories (`diff` the two trees before
-  committing). So are `af2/gate.py`, `ef2/gate.py`, `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`,
-  `served.py` and `gate_baseline.py`, which Metal runs as they are.
+- **`cpp/` is sokrypton/colabfold-cpp (public), a git subtree here and in colabfold-metal** - the featurisers, the
+  weight fetcher, the host headers Metal includes; one copy, not two (since 2026-12-04). Edit it here as usual, commit,
+  then `dev/check_cpp.sh push` (to colabfold-cpp's main) and `dev/check_cpp.sh pull` in colabfold-metal;
+  `dev/check_cpp.sh` alone fails when this checkout's `cpp/` is not colabfold-cpp's main - run it before pushing.
+- **Still shared by hand, byte for byte:** `af2/gate.py` (whose header differs on the Metal side), `ef2/gate.py`,
+  `rfd4p/gate.py`, `af3/score.py`, `af3/bonds.py`, `served.py` and `gate_baseline.py`, which Metal runs as they are -
+  a change to one is made in both repositories (`diff` them before committing).
 - **Generated, not edited:** `cpp/featurise/tables.inc`, `dialects.inc`, `bundles.inc` and `crosslinkers.inc` are
   written by LocalFold's `tools/gen-native-featuriser-tables.mjs`, whose staleness gate is there.
 - **Weights:** `~/.cache/localfold`, or `--weights-dir`, for every binary and both backends.
