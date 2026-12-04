@@ -9,6 +9,7 @@
 //                                                            name (boltz2, model_3_ptm, ef2-fast-600m, ...), and
 //                                                            `ccd`: wwPDB's whole component dictionary
 //   chem-probe < smiles.txt         each SMILES's component, one line, as tools/chem-probe.mjs prints the page's
+//   chem-probe canon-rank <file>    each SMILES's RDKit canonical atom ranks and RDKit-typed bond orders (canon_rank.h)
 //
 // each the JavaScript it replaces (af3/export-model.mjs --no-weights, af2/export_input.mjs,
 // ef2/export_input.mjs, resolve_templates.mjs), byte for byte - tools/check-native-featuriser.py.
@@ -18,6 +19,7 @@
 //   g++ -std=c++17 -O2 -ffp-contract=off -pthread -o featurise featurise.cpp
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -201,6 +203,28 @@ static int resolveMain(int argc, char** argv) {
   } catch (const std::exception& e) {
     fprintf(stderr, "Error: %s\n", e.what());
     return 1;
+  }
+  return 0;
+}
+
+// chem-probe canon-rank <file>: each SMILES's RDKit canonical ranks (canon_rank.h) and RDKit-typed bond orders, one
+// line, as LocalFold's tools/check-canon-rank.mjs --native= compares them with shared/chem/canon-rank.js
+static int canonRankMain(const char* path) {
+  std::ifstream in(path);
+  if (!in) { fprintf(stderr, "chem-probe canon-rank: cannot read %s\n", path); return 2; }
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    std::string ranks, orders;
+    try {
+      auto r = lf::chem::canonicalRankAtoms(line);
+      for (size_t i = 0; i < r.ranks.size(); ++i) ranks += (i ? "," : "") + std::to_string(r.ranks[i]);
+    } catch (const std::exception& e) { ranks = std::string("error: ") + e.what(); }
+    try {
+      auto o = lf::chem::rdkitBondOrders(lf::chem::parseSmiles(line));
+      for (size_t i = 0; i < o.size(); ++i) orders += (i ? "," : "") + std::to_string(o[i]);
+    } catch (const std::exception& e) { orders = std::string("error: ") + e.what(); }
+    std::cout << ranks << "\t" << orders << "\n";
   }
   return 0;
 }
@@ -417,7 +441,7 @@ int main(int argc, char** argv) {
   if (self == "ef2-featurise") return esmfold2Main(argc, argv);
   if (self == "bioemu2-featurise") return bioemu2Main(argc, argv);
   if (self == "resolve-templates") return resolveMain(argc, argv);
-  if (self == "chem-probe") return chemMain();
+  if (self == "chem-probe") return argc > 2 && !strcmp(argv[1], "canon-rank") ? canonRankMain(argv[2]) : chemMain();
   if (self == "fetch-weights" || self == "cf-fetch") return fetchMain(argc, argv);   // (the wheel's name for it)
   if (self == "msa-search") return msaMain(argc, argv);
   fprintf(stderr, "featurise: run as af3-featurise, af2-featurise, ef2-featurise, bioemu2-featurise, resolve-templates, fetch-weights or msa-search (not %s)\n", self.c_str());

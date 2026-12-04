@@ -3,6 +3,8 @@
 // geometry-tables.js (lengths and angles), conformer.js (distance bounds, smoothing, embedding, refinement) and
 // component.js (sixteen seeded starts, the best kept, named and rounded). Every step in the JavaScript's order and
 // arithmetic, its Math through jsmath.h, so the conformer is the page's to the last bit; every refusal in its words.
+// canon_rank.h (rdkit-view.js and canon-rank.js) is RDKit's molecule and CanonicalRankAtoms over this graph; the
+// component's bond orders are RDKit's perceived types from it.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -69,6 +71,8 @@ struct Bond {
   char direction = 0;          // '/' or '\\', 0 for none
   bool ring = false;
   bool aromatic = false;
+  int label = 0;               // a ring closure's digit (RDKit adds closures in digit order)
+  bool fromOpener = false;     // RDKit begins a closure at its opener when the opening digit carried a bond order
   bool hasGeometryOrder = false;
   double geometryOrder = 0;
   double geo() const { return hasGeometryOrder ? geometryOrder : order; }
@@ -199,7 +203,85 @@ inline void delocalizeCharges(Graph& g) {
 }
 
 // ---------------------------------------------------------------- smiles.js
-inline Graph parseSmiles(const std::string& text) {
+// rdkitBondOrder: chain bonds as created, then the ring closures by digit and then as they closed (RDKit's order)
+inline std::vector<int> rdkitBondOrder(const std::vector<Bond>& bonds) {
+  std::vector<int> chain, closures;
+  for (size_t i = 0; i < bonds.size(); ++i) (bonds[i].ring ? closures : chain).push_back((int)i);
+  std::stable_sort(closures.begin(), closures.end(), [&](int x, int y) {
+    if (bonds[x].label != bonds[y].label) return bonds[x].label < bonds[y].label;
+    return x < y;
+  });
+  chain.insert(chain.end(), closures.begin(), closures.end());
+  return chain;
+}
+
+// rdkitCleanUp: RDKit's MolOps::cleanUp (nitro and N#N zwitterions, C=P(=O)X, perchlorate-like halogens)
+inline void rdkitCleanUp(Graph& g) {
+  auto& atoms = g.atoms;
+  auto& bonds = g.bonds;
+  std::vector<int> order = rdkitBondOrder(bonds);
+  std::vector<std::vector<int>> around(atoms.size());
+  for (int index : order) { around[bonds[index].from].push_back(index); around[bonds[index].to].push_back(index); }
+  auto other = [&](int index, int atom) { return bonds[index].from == atom ? bonds[index].to : bonds[index].from; };
+  auto valence = [&](int atom) {
+    double accum = atoms[atom].hasHydrogens ? atoms[atom].hydrogens : 0;
+    for (int index : around[atom]) accum += bonds[index].order;
+    return std::floor(accum) == accum ? accum : std::ceil(accum);
+  };
+  std::vector<int> considered;
+  for (int i = 0; i < (int)atoms.size(); ++i) {
+    Atom& atom = atoms[i];
+    if (atom.symbol != "N" || atom.charge != 0 || valence(i) != 5) continue;
+    considered.push_back(i);
+    for (int index : around[i]) {
+      int o = other(index, i);
+      if (atoms[o].symbol == "O" && atoms[o].charge == 0 && bonds[index].order == 2) {
+        bonds[index].order = 1; atom.charge = 1; atoms[o].charge = -1;
+        break;
+      }
+    }
+  }
+  for (int i : considered) {
+    for (int index : around[i]) {
+      int o = other(index, i);
+      if (atoms[o].symbol == "N" && atoms[o].charge == 0 && bonds[index].order == 3) {
+        bonds[index].order = 2; atoms[i].charge = 1; atoms[o].charge = -1;
+        break;
+      }
+    }
+  }
+  for (int i = 0; i < (int)atoms.size(); ++i) {
+    Atom& atom = atoms[i];
+    if (atom.symbol == "P") {
+      if (atom.charge != 0 || valence(i) != 5 || around[i].size() != 3) continue;
+      int toOxygen = -1;
+      bool toCarbonOrNitrogen = false;
+      for (int index : around[i]) {
+        int o = other(index, i);
+        if (atoms[o].symbol == "O" && atoms[o].charge == 0 && bonds[index].order == 2) toOxygen = index;
+        else if ((atoms[o].symbol == "C" || atoms[o].symbol == "N") && around[o].size() >= 2 && bonds[index].order == 2)
+          toCarbonOrNitrogen = true;
+      }
+      if (toCarbonOrNitrogen && toOxygen >= 0) {
+        atoms[other(toOxygen, i)].charge = -1; bonds[toOxygen].order = 1; atom.charge = 1;
+      }
+    } else if (atom.symbol == "CL" || atom.symbol == "BR" || atom.symbol == "I") {
+      double ev = valence(i);
+      if (atom.charge != 0 || (ev != 7 && ev != 5 && ev != 3)) continue;
+      bool allO = true;
+      for (int index : around[i]) if (atoms[other(index, i)].symbol != "O") allO = false;
+      if (!allO) continue;
+      int charge = 0;
+      for (int index : around[i]) {
+        if (bonds[index].order != 2) continue;
+        bonds[index].order = 1; ++charge; atoms[other(index, i)].charge = -1;
+      }
+      atom.charge = charge;
+    }
+  }
+}
+
+inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
   std::string smiles = trimWs(text);
   if (smiles.empty()) throw std::runtime_error("an empty SMILES");
   if (smiles.find('>') != std::string::npos) throw std::runtime_error("reaction SMILES (`>`) is not a ligand");
@@ -335,6 +417,8 @@ inline Graph parseSmiles(const std::string& text) {
       char direction = isDirection(o.symbol) ? o.symbol : (isDirection(here) ? (here == '/' ? '\\' : '/') : 0);
       addBond(o.atom, previous, order, direction, true);
       int created = (int)g.bonds.size() - 1;
+      g.bonds[created].label = std::stoi(label);
+      g.bonds[created].fromOpener = o.symbol != 0 && !isDirection(o.symbol);
       g.writtenNeighbours[o.atom][o.slot] = created;
       g.writtenNeighbours[previous].push_back(created);
       continue;
@@ -376,6 +460,14 @@ inline Graph parseSmiles(const std::string& text) {
       if (a.symbol != "H" || lists[index].size() != 1) continue;
       int host = lists[index][0].atom;
       if (g.atoms[host].symbol == "H" || a.charge != 0) continue;
+      if (rdkitHydrogens) {        // what RDKit's RemoveHs keeps: an isotope, a mark that defines a double bond's stereo
+        if (a.isotope != 0) continue;
+        const Bond& bond = g.bonds[lists[index][0].bond];
+        bool definesStereo = false;
+        if (bond.direction != 0 && lists[host].size() == 2)
+          for (auto& st : lists[host]) if (g.bonds[st.bond].order == 2) definesStereo = true;
+        if (definesStereo) continue;
+      }
       g.atoms[host].hydrogens = (g.atoms[host].hasHydrogens ? g.atoms[host].hydrogens : 0) + 1;
       g.atoms[host].hasHydrogens = true;
       drop[index] = 1;
@@ -397,13 +489,14 @@ inline Graph parseSmiles(const std::string& text) {
       for (size_t i = 0; i < g.atoms.size(); ++i) {
         if (drop[i]) continue;
         std::vector<int> list;
-        for (int e : g.writtenNeighbours[i]) { int m = bondMoved[e]; if (m != -1) list.push_back(m); }
+        for (int e : g.writtenNeighbours[i]) list.push_back(bondMoved[e] == -1 ? -2 : bondMoved[e]);   // -2: a merged [H], in its place
         written.push_back(list);
         atoms.push_back(g.atoms[i]);
       }
       g.atoms = atoms; g.bonds = kept; g.writtenNeighbours = written;
     }
   }
+  rdkitCleanUp(g);
   kekulize(g);
   // fillImplicitHydrogens
   {
@@ -575,6 +668,26 @@ inline std::vector<bool> bondsInRings(const Graph& g, const std::vector<std::vec
 }
 
 // ---------------------------------------------------------------- stereo.js
+// writtenNeighbourOrder: the neighbours as written, -1 standing for the hydrogen (a merged [H] in its written place,
+// else an implicit one after the preceding atom); false when a bond is unaccounted for
+inline bool writtenNeighbourOrder(const Graph& g, const std::vector<std::vector<Step>>& lists, int index, std::vector<int>& order) {
+  order.clear();
+  size_t numbers = 0;
+  bool marker = false;
+  for (int e : g.writtenNeighbours[index]) {
+    if (e >= 0) { ++numbers; order.push_back(g.bonds[e].from == index ? g.bonds[e].to : g.bonds[e].from); }
+    else if (e == -2) { marker = true; order.push_back(-1); }
+  }
+  if (numbers != lists[index].size()) return false;
+  const Atom& atom = g.atoms[index];
+  int hydrogens = atom.hasHydrogens ? atom.hydrogens : 0;
+  if (hydrogens > 0 && !marker) {
+    bool hasPreceding = !order.empty() && order[0] != -1 && order[0] < index;
+    order.insert(order.begin() + (hasPreceding ? 1 : 0), -1);
+  }
+  return true;
+}
+
 struct Centre { int atom; int neighbours[4]; int sign; };
 inline std::vector<Centre> chiralCentres(const Graph& g) {
   auto lists = adjacency(g);
@@ -582,16 +695,9 @@ inline std::vector<Centre> chiralCentres(const Graph& g) {
   for (int index = 0; index < (int)g.atoms.size(); ++index) {
     const Atom& atom = g.atoms[index];
     if (atom.chirality == 0) continue;
-    std::vector<int> written;
-    for (int e : g.writtenNeighbours[index]) if (e >= 0) written.push_back(e);
-    if (written.size() != lists[index].size()) continue;
     std::vector<int> order;
-    for (int bond : written) order.push_back(g.bonds[bond].from == index ? g.bonds[bond].to : g.bonds[bond].from);
+    if (!writtenNeighbourOrder(g, lists, index, order)) continue;
     int hydrogens = atom.hasHydrogens ? atom.hydrogens : 0;
-    if (hydrogens > 0) {
-      bool hasPreceding = !order.empty() && order[0] < index;
-      order.insert(order.begin() + (hasPreceding ? 1 : 0), -1);
-    }
     if (order.size() != 4 || hydrogens > 1) continue;
     Centre c;
     c.atom = index;
@@ -1230,6 +1336,10 @@ inline uint32_t hashOf(const std::string& text) {      // FNV-1a over the UTF-16
   return hash ? hash : 1;
 }
 
+}  // namespace lf::chem
+#include "canon_rank.h"
+namespace lf::chem {
+
 inline Component smilesComponent(const std::string& smiles, const std::string& code) {
   Graph g = parseSmiles(smiles);
   Bounds bounds = distanceBounds(g);
@@ -1269,8 +1379,13 @@ inline Component smilesComponent(const std::string& smiles, const std::string& c
     a.name = symbol + std::to_string(++counts[symbol]);
     c.atoms.push_back(a);
   }
-  for (auto& b : g.bonds)
-    c.bonds.push_back({b.ring ? b.to : b.from, b.ring ? b.from : b.to, b.aromatic ? 4 : (int)jsmath::round(b.order)});
+  // AROMATIC only where RDKit's aromaticity model perceives it (component.js): an aryl-aryl bond is SINGLE
+  std::vector<int> orders = rdkitBondOrders(g);
+  for (size_t k = 0; k < g.bonds.size(); ++k) {
+    const Bond& b = g.bonds[k];
+    bool closer = b.ring && !b.fromOpener;
+    c.bonds.push_back({closer ? b.to : b.from, closer ? b.from : b.to, orders[k]});
+  }
   return c;
 }
 
