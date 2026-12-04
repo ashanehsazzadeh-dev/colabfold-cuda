@@ -20,6 +20,7 @@
 #include "chai_msa.h"
 #include "boltz_pool.h"
 #include "rf3_pool.h"
+#include "protenix_pool.h"
 #include "job.h"
 #include "msa.h"
 #include "pdb.h"
@@ -658,6 +659,32 @@ inline Af3Export exportAf3(const Args& args) {
       if (protein && (!up.empty() || !pp.empty())) msas[c] = boltzChainMsa(pp, up, if2Msa ? 16384 : 8192);
     }
     applyBoltzMsa(batch, msas, if2Msa);
+  }
+  // Protenix-2, Mol-1 and OpenDDE: their own MSA rows, as genuine Protenix builds them (Mol-1's and OpenDDE's MSA code
+  // is Protenix's, line for line) - species pairing, msa_pair_as_unpair (protenix_pool.h)
+  if ((familyName == "protenix2" || familyName == "mol1" || familyName == "opendde") && alignment.present) {
+    auto seqs = splitOn(sequence, ':');
+    std::vector<int> lengths, ids;
+    for (size_t c = 0; c < seqs.size(); ++c)
+      if (o.msaCoversNucleic || (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein") {
+        lengths.push_back((int)seqs[c].size()); ids.push_back((int)c + 1);
+      }
+    std::vector<std::string> P = chainPaired, U = chainUnpaired;
+    if (U.empty()) {
+      auto split = [&](const std::string& text, bool keepGapRows) {
+        std::vector<std::string> per = chaiSplitMerged(text, lengths, ids, keepGapRows), out(seqs.size());
+        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
+        return out;
+      };
+      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
+                 : alignment.hasUnpaired ? alignment.unpaired : "", false);
+      P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+    }
+    std::vector<PxChain> chains;
+    for (size_t c = 0; c < seqs.size(); ++c)
+      chains.push_back({seqs[c], c < o.chainKinds.size() ? o.chainKinds[c] : "protein", c < P.size() ? P[c] : "",
+                        c < U.size() ? U[c] : ""});
+    applyProtenixMsa(batch, chains);
   }
   // RoseTTAFold3: its own MSA rows and residue_is_paired, as atomworks builds them (rf3_pool.h)
   if (familyName == "rosettafold3" && alignment.present) {
