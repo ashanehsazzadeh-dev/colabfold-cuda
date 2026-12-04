@@ -602,6 +602,35 @@ inline Af3Export exportAf3(const Args& args) {
         if (protein) proteinSeqs.insert(seqs[c]);
         if (!msaColumnKinds.empty() || protein) chainOfColumn.insert(chainOfColumn.end(), seqs[c].size(), (int)c);
       } }
+    // 🔴 OpenBind-0 (OpenFold3 v0.5.0) REFUSES a job whose precomputed paired alignments are not one row-aligned block:
+    // each representative's (each distinct protein sequence's) paired file is cut at max_rows_paired 8,191 and every one
+    // must then be the same depth (sample_processing/msa.py create_paired_from_precomputed raises, and the inference
+    // dataset marks the sample invalid and folds nothing). CASP17's 9yw4 job carries per-chain files of 5,344 / 6,443 /
+    // 1 / 9,944 / 4,272 rows: where this port padded them into one block and folded, OpenFold3 refuses - so does this.
+    if (D.mainMsaCap > 0 && proteinSeqs.size() > 1 && !chainPaired.empty()) {
+      std::map<std::string, int> depthOf;   // (a representative: its sequence; a homomer's copies share one file)
+      for (size_t i = 0; i < chainPaired.size() && i < request.chains.size(); ++i) {
+        if (request.chainKinds[i] != "protein" || trimWs(chainPaired[i]).empty()) continue;
+        int records = 0;
+        for (size_t at = 0; (at = chainPaired[i].find('>', at)) != std::string::npos; ++at)
+          if (at == 0 || chainPaired[i][at - 1] == '\n') ++records;
+        depthOf[request.chains[i]] = std::min(records, 8191);
+      }
+      bool uniform = true;
+      for (auto& kv : depthOf) uniform = uniform && kv.second == depthOf.begin()->second;
+      if (!uniform) {
+        std::string list;
+        for (size_t i = 0; i < request.chains.size(); ++i)
+          if (depthOf.count(request.chains[i])) {
+            list += (list.empty() ? "" : ", ") + std::string("chain ") + std::to_string(i + 1) + " " + std::to_string(depthOf[request.chains[i]]);
+            depthOf.erase(request.chains[i]);
+          }
+        throw std::runtime_error("openbind0 takes a job's paired alignments as one row-aligned block, as OpenFold3 does, and "
+                                 "these are not: after its cut at 8,191 rows the chains' pairedMsa are " + list +
+                                 " rows deep (OpenFold3 refuses such a job too: give every chain's pairedMsa the same rows, "
+                                 "or none and let the search pair them)");
+      }
+    }
     MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
                                  D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0);
     o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
