@@ -58,6 +58,7 @@ struct FamilyFlags {
   bool protenixConformers;          // protenix2, mol1, opendde: standard residues on Protenix's CCD-cache conformers
   bool boltz2ConformerSets;         // boltz2: each residue's conformer drawn from Boltz-2's ten stored (the fold's seed)
   bool intellifold2Conformers;      // intellifold2: standard residues on its CCD cache's Computed conformer, uncentred
+  bool canonicalSmilesNames;        // boltz2, intellifold2: a SMILES ligand's atoms named element + RDKit canonical rank (canon_rank.h)
 };
 // shared/af3/featurise/boltz2-conformers.js: a residue's stored atoms in Boltz-2's raw frame
 struct RawAtom { const char* name; double x, y, z; };

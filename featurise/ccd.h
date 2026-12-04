@@ -51,6 +51,7 @@ struct Component {
   std::string parent;              // "" is null
   std::vector<CompPart> residues;  // ligandChain's; empty for one component
   bool smiles = false;             // built from a SMILES (shared/chem), not read from the dictionary
+  std::string smilesText;          // ...and that SMILES, for a family that names its atoms by canonical rank
   bool glycan = false;             // _chem_comp.type names a saccharide (parseCcdComponent)
   std::string oneLetter;           // _chem_comp.one_letter_code, "" for ? or absent
   CompGraph graph;
