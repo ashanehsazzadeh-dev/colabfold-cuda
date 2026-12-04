@@ -45,6 +45,10 @@ if METAL:
     import gate_baseline  # noqa: E402
     A100, BASELINE = BASELINE, gate_baseline.baseline(HERE, write="--write" in sys.argv)
     TMP = tmp_dir("/tmp/metal-native-af2-gate")
+else:   # (this card's own baseline, else the A100's: gate_baseline.py cuda_baseline)
+    sys.path.insert(0, REPO)
+    import gate_baseline  # noqa: E402
+    BASELINE = gate_baseline.cuda_baseline(HERE, write="--write" in sys.argv)
 SEQ_6MRR = "GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE"
 # RMSD may move 0.05 A or 1% of itself, whichever is more: the no-template arms are unfolded answers
 # (17-22 A), whose RMSD swings a twentieth of an angstrom with an f16 path's rounding; pLDDT 0.5 points

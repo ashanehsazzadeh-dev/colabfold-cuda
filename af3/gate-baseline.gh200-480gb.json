@@ -1,0 +1,94 @@
+{
+ "af3-1brs-template": {
+  "plddt": 94.67,
+  "ptm": "0.9376",
+  "rmsd": 0.546
+ },
+ "af3-5caj-msa": {
+  "plddt": 95.49,
+  "ptm": "0.9518",
+  "rmsd": 2.03
+ },
+ "af3-5caj-template": {
+  "plddt": 94.93,
+  "ptm": "0.9505",
+  "rmsd": 0.487
+ },
+ "af3-6mrr": {
+  "plddt": 87.7,
+  "ptm": "0.7643",
+  "rmsd": 0.609
+ },
+ "af3-6mrr-gol-sep3": {
+  "ligand": 0.038,
+  "plddt": 90.06,
+  "ptm": "0.8481",
+  "rmsd": 1.508
+ },
+ "af3-dna-5cm": {
+  "ligand": 0.044,
+  "nucleic": 0.041,
+  "plddt": 94.02,
+  "ptm": "0.8160",
+  "rmsd": null
+ },
+ "af3-dna-duplex": {
+  "nucleic": 0.038,
+  "plddt": 93.45,
+  "ptm": "0.2057",
+  "rmsd": null
+ },
+ "af3-glycan": {
+  "ligand": 0.015,
+  "plddt": 46.47,
+  "ptm": "0.4108",
+  "rmsd": null
+ },
+ "af3-kitchen-sink": {
+  "ligand": 0.047,
+  "nucleic": 0.035,
+  "plddt": 68.2,
+  "ptm": "0.6926",
+  "rmsd": null
+ },
+ "boltz2-5caj-template": {
+  "plddt": 97.75,
+  "ptm": "0.9757",
+  "rmsd": 0.267
+ },
+ "boltz2-6mrr": {
+  "plddt": 96.49,
+  "ptm": "0.8068",
+  "rmsd": 0.58
+ },
+ "intellifold2-6mrr": {
+  "plddt": 85.4,
+  "ptm": "0.7016",
+  "rmsd": 1.582
+ },
+ "mol1-6mrr": {
+  "plddt": 87.86,
+  "ptm": "0.8947",
+  "rmsd": 1.497
+ },
+ "openbind0-6mrr": {
+  "plddt": 83.66,
+  "ptm": "0.7922",
+  "rmsd": 1.715
+ },
+ "opendde-6mrr": {
+  "plddt": 89.57,
+  "ptm": "0.8720",
+  "rmsd": 0.815
+ },
+ "protenix2-6mrr": {
+  "plddt": 87.6,
+  "ptm": "0.8814",
+  "rmsd": 1.505
+ },
+ "rosettafold3-6mrr": {
+  "plddt": 81.44,
+  "ptm": "0.8058",
+  "rmsd": 1.025
+ }
+}

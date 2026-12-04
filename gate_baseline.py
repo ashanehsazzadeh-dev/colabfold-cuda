@@ -37,3 +37,29 @@ def baseline(here, write=False):
             return family
     print(f"(no gate baseline for this chip ({chip()}): held to the M2's - --write records its own)")
     return os.path.join(here, "gate-baseline.m2.json")
+
+
+def gpu():
+    """'a100-sxm4-40gb', 'gh200-480gb', 'rtx-pro-6000-...' - the first CUDA device's name, from nvidia-smi."""
+    try:
+        name = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader", "-i", "0"],
+                              capture_output=True, text=True).stdout
+    except OSError:
+        name = ""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower().replace("nvidia", "")).strip("-")
+    return slug or "unknown"
+
+
+def cuda_baseline(here, write=False):
+    """The CUDA gates' rule, the Macs' one: an A100 reads and writes gate-baseline.json (the file every baseline here was
+    recorded in); any other card its own gate-baseline.<gpu>.json, else the A100's, and says so. A chaotic fold settles
+    somewhere else on another card's arithmetic - AF3's kitchen sink, pLDDT 69.52 on the A100 and 68.20 on a GH200 from
+    byte-identical input - so a card held to another's numbers fails for being a different card."""
+    shared = os.path.join(here, "gate-baseline.json")
+    if gpu().startswith("a100"):
+        return shared
+    own = os.path.join(here, f"gate-baseline.{gpu()}.json")
+    if write or os.path.exists(own):
+        return own
+    print(f"(no gate baseline for this GPU ({gpu()}): held to the A100's - --write records its own)")
+    return shared

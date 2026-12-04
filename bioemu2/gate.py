@@ -34,6 +34,10 @@ FIX = os.path.join(REPO, "fixtures")
 JOBS = os.path.join(FIX, "bioemu2")
 DUMPS = os.path.join(REPO, "oracle-dumps")
 BASELINE = os.path.join(HERE, "gate-baseline.json")
+# (this card's own baseline, else the A100's: gate_baseline.py cuda_baseline)
+sys.path.insert(0, os.path.dirname(HERE))
+import gate_baseline  # noqa: E402
+BASELINE = gate_baseline.cuda_baseline(HERE, write="--write" in sys.argv)
 def tmp_dir(default):
     """--tmp=<dir>: where the gate's folds write their files (default: a fixed directory under /tmp)."""
     named = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--tmp=")]
