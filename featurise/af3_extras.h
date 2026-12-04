@@ -62,23 +62,22 @@ inline void addEsm2Inputs(Entries& e, const Batch& b) {
   e.i("esm.ids", ids); e.i("esm.chainLengths", chainLengths); e.i("esm.tokenRow", tokenRow);
 }
 
-// chiralCentres: every CA (N, C, CB) and ILE/THR's CB, three impropers each, all four atoms real
+// chiralCentres: rf3's chiral features from the featuriser's keys (every CCD stereocentre), three impropers a side
 inline void addChiralCentres(Entries& e, const Batch& b) {
   const double CHIRAL_ANGLE = 0.61547970867038737;    // Math.asin(1 / Math.sqrt(3)), as V8 computes it
   std::vector<int> centers;
   std::vector<float> angles;
-  auto emit = [&](int base, int pivot, int x, int y, int z) {
-    for (int slot : {pivot, x, y, z}) if (!(b.refMask[base + slot] > 0)) return;
-    int triples[3][4] = {{x, y, z, 1}, {x, z, y, -1}, {y, z, x, 1}};
-    for (auto& tr : triples) {
-      centers.insert(centers.end(), {base + pivot, base + tr[0], base + tr[1], base + tr[2]});
-      angles.push_back((float)(tr[3] * CHIRAL_ANGLE));
+  // the featuriser's keys (featurise.h chiralKeys: every CCD stereocentre, as RoseTTAFold3's featuriser builds them),
+  // each sign the conformer's - the signed volume of its three neighbours about the centre (template-features.js)
+  {
+    for (size_t at = 0; at + 3 < b.chiralKeys.size(); at += 4) {
+      const int c = b.chiralKeys[at], i = b.chiralKeys[at + 1], j = b.chiralKeys[at + 2], k = b.chiralKeys[at + 3];
+      auto p = [&](int n, int d) { return (double)b.refPos[n * 3 + d] - (double)b.refPos[c * 3 + d]; };
+      double volume = p(i, 0) * (p(j, 1) * p(k, 2) - p(j, 2) * p(k, 1)) - p(i, 1) * (p(j, 0) * p(k, 2) - p(j, 2) * p(k, 0))
+                    + p(i, 2) * (p(j, 0) * p(k, 1) - p(j, 1) * p(k, 0));
+      centers.insert(centers.end(), {c, i, j, k});
+      angles.push_back((float)((volume > 0) - (volume < 0)) * (float)CHIRAL_ANGLE);
     }
-  };
-  for (int t = 0; t < b.tokens; ++t) {
-    int base = t * b.dense;
-    emit(base, 1, 0, 2, 4);
-    if (b.aatype[t] == 9 || b.aatype[t] == 16) emit(base, 4, 1, 5, 6);
   }
   e.i("chiral.centers", centers);
   e.t("chiral.angles", angles);

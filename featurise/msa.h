@@ -461,6 +461,72 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
   }
   const Parsed unpairedAsGiven = unpaired;   // (the profile's rows when no separate profile block: before any dedup)
   const Parsed& unpairedProfile = profileBlock.ok ? profileBlock : unpairedAsGiven;
+  // 🔴 OpenBind-0 IS OpenFold3 v0.5.0, AND ITS PAIRED ROWS ARE NOT AF3's: a precomputed (ColabFold) paired alignment is
+  // taken AS GIVEN - row-aligned by the server, cropped to max_rows_paired 8,191 with no hit filter - behind one query
+  // row, and each chain's main rows (capped and deduplicated above, as create_main does) lose those its own paired rows
+  // repeat, the stack cut at max_rows 16,384 (sample_processing/msa.py create_paired_from_precomputed, create_main;
+  // featurization/msa.py). AF3's two-chain hit rule had cut 9yw4's paired block to 6,443 rows where OpenFold3 keeps
+  // 8,191; held to OpenFold3's own featuriser row for row.
+  if (mainMsaCap > 0 && paired.ok && pairing != 0) {
+    const int maxRows = 16384, maxPaired = 8191;
+    struct Range { int from, to; };
+    std::vector<Range> ranges;
+    for (int c = 0, last = -1; c < paired.a.length; ++c) {
+      int chain = chainOfColumn ? (*chainOfColumn)[c] : 0;
+      if (ranges.empty() || chain != last) ranges.push_back({c, c});
+      ranges.back().to = c + 1; last = chain;
+    }
+    const int nPaired = std::min(paired.a.depth, maxPaired);   // (its own query, row 0, included: create_paired's truncate)
+    MsaRows out;
+    auto push = [&](const std::string& seq, const std::vector<int>& del) {
+      std::vector<int8_t> codes(seq.size());
+      for (size_t c = 0; c < seq.size(); ++c) codes[c] = (int8_t)codeOf(seq, (int)c);
+      out.msa.push_back(std::move(codes));
+      std::vector<uint8_t> d(del.size());
+      for (size_t c = 0; c < d.size(); ++c) d[c] = (uint8_t)std::min(del[c], 255);
+      out.deletionMatrix.push_back(std::move(d));
+    };
+    const A3m& query = unpaired.ok ? unpaired.a : paired.a;   // (its row: the exporter's own query row 0, above these)
+    for (int row = 0; row < nPaired; ++row) push(paired.a.sequences[row], paired.a.deletions[row]);
+    struct One { std::string seq; std::vector<int> del; };
+    std::vector<std::vector<One>> lists;
+    int depth = 0;
+    for (auto& r : ranges) {
+      // (the query is its own row above: a main row repeating it goes too)
+      std::set<std::string> inPaired{query.sequences[0].substr(r.from, r.to - r.from)};
+      for (int row = 0; row < nPaired; ++row) inPaired.insert(paired.a.sequences[row].substr(r.from, r.to - r.from));
+      std::vector<One> rows;
+      for (int row = 0; unpaired.ok && row < unpaired.a.depth; ++row) {
+        std::string seq = unpaired.a.sequences[row].substr(r.from, r.to - r.from);
+        if (row > 0 && seq.find_first_not_of('-') == std::string::npos) continue;    // (capMainMsa's pad)
+        if (inPaired.count(seq)) continue;
+        rows.push_back({seq, std::vector<int>(unpaired.a.deletions[row].begin() + r.from, unpaired.a.deletions[row].begin() + r.to)});
+      }
+      depth = std::max(depth, (int)rows.size());
+      lists.push_back(std::move(rows));
+    }
+    depth = std::min(depth, std::max(0, maxRows - nPaired - 1));
+    out.unpairedFrom = depth == 0 ? 0 : (int)out.msa.size() + 1;
+    for (int row = 0; row < depth; ++row) {
+      std::string seq; std::vector<int> del;
+      for (size_t k = 0; k < ranges.size(); ++k) {
+        const int w = ranges[k].to - ranges[k].from;
+        if (row < (int)lists[k].size()) { seq += lists[k][row].seq; del.insert(del.end(), lists[k][row].del.begin(), lists[k][row].del.end()); }
+        else { seq += std::string(w, '-'); del.insert(del.end(), w, 0); }
+      }
+      push(seq, del);
+    }
+    if (unpairedProfile.ok) {
+      for (int row = 0; row < unpairedProfile.a.depth; ++row) {
+        std::vector<int> codes(unpairedProfile.a.length);
+        for (int c = 0; c < unpairedProfile.a.length; ++c) codes[c] = codeOf(unpairedProfile.a.sequences[row], c);
+        out.profileMsa.push_back(codes);
+        out.profileDeletionMatrix.emplace_back(unpairedProfile.a.deletions[row].begin(), unpairedProfile.a.deletions[row].end());
+      }
+    }
+    out.hasProfile = true;
+    return out;
+  }
   // AF3's pairing rule (msa-features.js): no paired MSA without it; with it each chain's unpaired rows that repeat its
   // query or a paired row go. Protenix's / OpenDDE's unpaired MSA carries their paired rows by design and is left as is
   Parsed pairedRows = pairing == 0 && !protenixUnpairedMsa ? Parsed{} : paired;
@@ -472,7 +538,17 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
       for (int c = from; c < to; ++c) key += (char)(65 + codeOf(aligned, c));
       return key;
     };
-    unpaired.a = dedupeUnpairedAgainstPaired(unpaired.a, pairedRows.ok ? &pairedRows.a : nullptr, chainOfColumn, keyOf);
+    // (against the paired block as AF3 keeps it: create_paired_features' all_rows[:max_paired_sequences], the query
+    // included - 9yrb's paired alignment runs past 8,192 rows, and a sequence only beyond the cap stays unpaired there)
+    A3m kept;
+    if (pairedRows.ok) {
+      kept = pairedRows.a;
+      const int cap = 16384 / 2;
+      if (kept.depth > cap) {
+        kept.depth = cap; kept.descriptions.resize(cap); kept.raw.resize(cap); kept.sequences.resize(cap); kept.deletions.resize(cap);
+      }
+    }
+    unpaired.a = dedupeUnpairedAgainstPaired(unpaired.a, pairedRows.ok ? &kept : nullptr, chainOfColumn, keyOf);
   }
   // (msa-features.js: the rows are AF3's whole 16384-row MSA - features.py's crop, paired to half - and the trunk
   // draws num_msa of them afresh every pass, shared/af3/msa-draw.js and msa_draw.h)

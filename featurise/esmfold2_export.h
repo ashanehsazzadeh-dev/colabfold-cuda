@@ -95,6 +95,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   o.declaredBondLeavingAtoms = true; // (...and the leaving group at a declared bond goes)
   o.modifiedTerminalLast = true;     // (a modified residue's leaving atoms kept only as the chain's last)
   o.atomizedBackboneBonds = 1;
+  o.esmfold2Conformers = true;      // (every standard residue on biohub's ccd.pkl Computed conformer, raw)
   o.hasUnpairedFrom = false;
   Batch b = featuriseProtein(sequence, o);
   const int T = b.tokens, dense = b.dense, CLASSES = 33, UNKNOWN = 22;

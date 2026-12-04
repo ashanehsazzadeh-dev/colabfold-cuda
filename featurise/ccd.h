@@ -30,6 +30,7 @@ struct CompAtom {
   int element = 0;
   double charge = 0;
   bool leaving = false;
+  bool stereo = false;             // a CCD stereocentre, pdbx_stereo_config R or S (featurise.h chiralKeysOf)
   double x = 0, y = 0, z = 0;
   int componentSlot = -1;          // polymerResidue's: the atom's index in its component
 };
@@ -247,6 +248,7 @@ inline Component parseCcdComponent(const std::string& text) {
     double q = jsParseFloat(atOr(row, "charge", "0"));
     a.charge = (std::isnan(q) || q == 0) ? 0 : q;
     a.leaving = upper(atOr(row, "pdbx_leaving_atom_flag", "N")) == "Y";
+    { std::string st = upper(atOr(row, "pdbx_stereo_config", "N")); a.stereo = st == "R" || st == "S"; }
     a.x = coordinate(row, 0); a.y = coordinate(row, 1); a.z = coordinate(row, 2);
     c.atoms.push_back(a);
   }
