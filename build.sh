@@ -22,6 +22,9 @@
 # No environment variable is read: every setting is one of these flags.
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
+# cpp/ is the submodule sokrypton/colabfold-cpp: a clone without --recursive (or a tarball made without
+# git ls-files --recurse-submodules) has it empty
+[ -f "$here/cpp/featurise/featurise.cpp" ] || { echo "cpp/ is empty: run  git submodule update --init  (it is sokrypton/colabfold-cpp)" >&2; exit 1; }
 archs=""; rpath_dir=""; cuda_home=""; ports=(); defines=()
 for a in "$@"; do
   case "$a" in

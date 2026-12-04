@@ -1,29 +1,25 @@
 #!/bin/bash
-# dev/check_cpp.sh [pull|push]: cpp/ is sokrypton/colabfold-cpp, a git subtree here and in the other port
-# (colabfold-cuda / colabfold-metal). With no argument it FAILS when this checkout's committed cpp/ is not
-# colabfold-cpp's main tree - the check that replaced mirroring cpp/ by hand between the two ports.
-#   pull  bring colabfold-cpp's main into cpp/ (git subtree pull --squash)
-#   push  send this port's cpp/ commits to colabfold-cpp's main (git subtree push), then pull in the other port
+# dev/check_cpp.sh [pull|push]: cpp/ is sokrypton/colabfold-cpp, a git SUBMODULE here and in the other port
+# (colabfold-cuda / colabfold-metal). With no argument it FAILS unless cpp/ is checked out at the commit this port pins,
+# with nothing uncommitted, and that commit is colabfold-cpp's main - so both ports build the same featuriser.
+#   pull  move cpp/ to colabfold-cpp's main and stage the new pin (then commit it)
+#   push  push cpp/'s current commit to colabfold-cpp's main, then stage the pin here (and pull in the other port)
 set -euo pipefail
 cd "$(dirname "$0")/.."
-URL=https://github.com/sokrypton/colabfold-cpp.git
+[ -e cpp/.git ] || { echo "cpp/ is not checked out: git submodule update --init" >&2; exit 1; }
 case "${1:-check}" in
-  pull) exec git subtree pull --prefix=cpp "$URL" main --squash -m "cpp/: colabfold-cpp's main (subtree pull)" ;;
-  push) exec git subtree push --prefix=cpp "$URL" main ;;
+  pull) git -C cpp fetch -q origin main && git -C cpp checkout -q --detach FETCH_HEAD && git add cpp
+        echo "cpp/ now at colabfold-cpp's main ($(git -C cpp rev-parse --short HEAD)); commit the pin"; exit 0 ;;
+  push) git -C cpp push origin HEAD:main && git add cpp
+        echo "pushed cpp/ $(git -C cpp rev-parse --short HEAD) to colabfold-cpp's main; commit the pin, then pull in the other port"; exit 0 ;;
   check) ;;
   *) echo "usage: dev/check_cpp.sh [pull|push]" >&2; exit 2 ;;
 esac
-git fetch -q "$URL" main
-want=$(git rev-parse 'FETCH_HEAD^{tree}'); have=$(git rev-parse HEAD:cpp)
-if [ "$want" = "$have" ]; then
-  echo "cpp/ is colabfold-cpp's main ($(git rev-parse --short FETCH_HEAD))"
-else
-  echo "cpp/ differs from colabfold-cpp's main ($(git rev-parse --short FETCH_HEAD)):" >&2
-  git diff --stat FETCH_HEAD HEAD:cpp >&2 || true
-  echo "  edited here?  dev/check_cpp.sh push, then dev/check_cpp.sh pull in the other port" >&2
-  echo "  behind?       dev/check_cpp.sh pull" >&2
-  exit 1
-fi
-if ! git diff --quiet -- cpp || ! git diff --cached --quiet -- cpp; then
-  echo "(and cpp/ has uncommitted changes - they reach colabfold-cpp only once committed and pushed)" >&2
-fi
+pin=$(git rev-parse HEAD:cpp); have=$(git -C cpp rev-parse HEAD)
+git -C cpp fetch -q origin main; main=$(git -C cpp rev-parse FETCH_HEAD)
+bad=0
+[ "$have" = "$pin" ] || { echo "cpp/ is checked out at $(git -C cpp rev-parse --short HEAD), the port pins ${pin:0:7} (git submodule update, or commit the new pin)" >&2; bad=1; }
+[ -z "$(git -C cpp status --porcelain --untracked-files=no)" ] || { echo "cpp/ has uncommitted changes (commit them in cpp/, then dev/check_cpp.sh push)" >&2; bad=1; }
+[ "$pin" = "$main" ] || { echo "the pin ${pin:0:7} is not colabfold-cpp's main ${main:0:7} (behind: dev/check_cpp.sh pull; ahead: dev/check_cpp.sh push)" >&2; bad=1; }
+[ $bad = 0 ] && echo "cpp/ pins colabfold-cpp's main (${main:0:7})"
+exit $bad
