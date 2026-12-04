@@ -29,8 +29,12 @@ TOL_RMS, TOL_MAX = 0.05, 0.5
 INPUT_FLAGS = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template", "template-search-chains",
                "kinds", "ligands", "smiles", "modify", "max-msa", "max-extra", "msa-mask", "template-pad",
                "no-span-chains", "ccd", "mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"}
-# the dictionary the standalone hands its featuriser when it is on disk (standalone.cpp, ccdFlag)
-CCD = os.path.join(REPO, "ccd", "components.cif")
+# the dictionary the standalone hands its featuriser when it is on disk (standalone.cpp ccdFlag: fetch.h's
+# ccdPath(home()), $HOME/.cache/localfold/ccd/components.cif). It was this checkout's ccd/, which nothing writes, so the
+# served arm's featuriser read the RCSB's components one by one where the cold fold read the whole dictionary - two
+# HEMs on the GH200 (the dictionary's, and the RCSB's revision of 2026-11-20 with Kekule bond orders), and the
+# kitchen sink 6.8 A from its cold fold with nothing carried between jobs
+CCD = os.path.join(os.environ.get("HOME", ""), ".cache", "localfold", "ccd", "components.cif")
 
 
 def weights(model):

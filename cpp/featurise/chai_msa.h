@@ -164,6 +164,22 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
     }
   }
   if (!any) return false;
+  // a ligand chain's own context, as chai-lab's get_msa_contexts_for_seq builds one for any chain that is not a
+  // protein with an MSA (MSAContext.create_single_seq): one query row, UNK, live - joined and deduplicated with the
+  // rest, so the query row is live on its tokens and a hit equal to the query on the protein columns is kept
+  // (30zq's alignment carries its own query as a hit: 9,991 rows with the ligands, 9,990 without)
+  {
+    std::map<int, std::vector<int>> ligandTokens;
+    for (int t = 0; t < tokens; ++t)
+      if (t < (int)b.isLigand.size() && b.isLigand[t] && b.seqMask[t]) ligandTokens[b.asymId[t]].push_back(t);
+    for (auto& [asym, ts] : ligandTokens) {
+      ChaiContext m;
+      m.depth = 1; m.width = (int)ts.size();
+      m.tokens.assign(ts.size(), 20); m.deletions.assign(ts.size(), 0); m.key.assign(ts.size(), -1);
+      m.source.assign(ts.size(), chaiSourceInt("query")); m.mask.assign(ts.size(), 1);
+      contexts.push_back(m); tokenOf.push_back(ts);
+    }
+  }
   ChaiJoined j = chaiJoin(contexts, tokenOf, tokens);
   b.sequences = j.depth;
   b.msa.assign(j.tokens.begin(), j.tokens.end());
