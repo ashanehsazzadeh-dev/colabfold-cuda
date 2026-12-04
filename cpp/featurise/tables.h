@@ -5,6 +5,8 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <array>
+#include <map>
 #include <vector>
 
 namespace lf {
@@ -53,10 +55,14 @@ struct FamilyFlags {
   int templateModified;             // a template's modified residue: 0 parent, 1 unk_n, 2 drop_hit, 3 unk_restype
   bool templateAltlocFirst;         // boltz2, rf3: a template residue's first altloc
   const char* constraintFamily;     // constraints.h: "boltz2", "chai1", or "" for a family trained on neither
+  bool protenixConformers;          // protenix2, mol1, opendde: standard residues on Protenix's CCD-cache conformers
+  bool boltz2ConformerSets;         // boltz2: each residue's conformer drawn from Boltz-2's ten stored (the fold's seed)
+  bool intellifold2Conformers;      // intellifold2: standard residues on its CCD cache's Computed conformer, uncentred
 };
 // shared/af3/featurise/boltz2-conformers.js: a residue's stored atoms in Boltz-2's raw frame
 struct RawAtom { const char* name; double x, y, z; };
 struct RawConformer { const char* residue; std::vector<RawAtom> atoms; };
+struct RawConformerSet { const char* residue; std::vector<std::vector<RawAtom>> sets; };
 
 #include "tables.inc"
 

@@ -24,6 +24,7 @@
 
 #include "featurise.h"
 #include "chai_pool.h"
+#include "jsmath.h"
 
 namespace lf {
 
@@ -236,7 +237,9 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     }
     live = std::max(live, 1);
     for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)(counts[k] / live);
-    b.deletionMean[t] = (float)(del / live);
+    // (atomworks transforms the mean as it does each cell's count - msa.py featurize_msa_like_af3:
+    // `ins_mean = transform_ins_counts(ins_mean)`, 2/pi atan(m/3); RF3 reads deletion_mean that way)
+    b.deletionMean[t] = (float)(2 / 3.141592653589793 * jsmath::atan(del / live / 3));   // (Math.PI, Math.atan)
   }
   b.msaPairedBits = true;
   b.pairedRows = 0;
