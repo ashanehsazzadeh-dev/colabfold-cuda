@@ -68,7 +68,7 @@ __global__ void mulVecBwdK(const real* x, const real* v, const real* dy, real* d
   if (c >= C) return;
   real s = 0;
   for (size_t r = 0; r < rows; ++r) { s += dy[r * C + c] * x[r * C + c]; dx[r * C + c] += dy[r * C + c] * v[c]; }
-  dv[c] += s;
+  if (dv) dv[c] += s;   // (frozen weights: null)
 }
 // y = sigmoid(g + gb) * x (+ s);  the adaLN combine and the out gate, and their backward
 __global__ void sigGateK(const real* g, const real* gb, const real* x, const real* s, real* y, size_t rows, int C, bool add) {

@@ -8,8 +8,10 @@
 //   grad/test-af2-frozen [--L=256 --S=128 --blocks=8]   (the timing shape)
 #include <cstring>
 #include <chrono>
+#include <algorithm>
 #include <curand.h>
 #include "af2.cuh"
+#include "af3.cuh"
 using namespace grad;
 
 static curandGenerator_t gen;
@@ -113,8 +115,11 @@ static const char* NAMES[4] = {"msa out", "pair out", "d msa (input gradient)", 
 int main(int argc, char** argv) {
   init();
   curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_DEFAULT);
+  // (--cold-capture: the CUDA-graph arm alone, its first call captured cold)
+  const bool coldOnly = std::any_of(argv + 1, argv + argc, [](const char* x) { return !strcmp(x, "--cold-capture"); });
+  if (coldOnly) ARENA.growable();   // (the arena mapping its memory as it grows, as the training programs run it)
   std::vector<std::vector<float>> ref;   // (float32 DETERMINISTIC: what BF16 is held to - the same weights and inputs)
-  for (int bf = 0; bf < 2; ++bf) {
+  for (int bf = 0; bf < 2 && !coldOnly; ++bf) {
     setBf16(bf);
     printf("AF2 main stack, 3 blocks, L 48, S 32, %s\n", bf ? "BF16" : "float32");
     Case c(32, 48, 3, 11);
@@ -164,9 +169,105 @@ int main(int argc, char** argv) {
     }
     setDeterministic(false);
   }
+  // the AF3 lineage's pairformer block (af3.cuh): the same three checks - DETERMINISTIC to the bit, frozen weights'
+  // input gradients bitwise the full backward's
+  for (int bf = 0; bf < 2 && !coldOnly; ++bf) {
+    setBf16(bf);
+    printf("AF3 pairformer block, n 80, %s\n", bf ? "BF16" : "float32");
+    curandSetPseudoRandomGeneratorSeed(gen, 4); curandSetGeneratorOffset(gen, 0);
+    const int n = 80, Cz = 128, Cs = 384, Hp = 4, Dp = 32, Hs = 16, Ds = 24;
+    af3::Pairformer b; af3::Dialect d; Params ps;
+    af3::forEachParam(b, "blk", Cz, Cs, Hp, Dp, Hs, Ds, 4, 4, false, true, [&](const std::string& nm, Param& p, size_t len) {
+      p.name = nm; p.n = len; p.w = randn(len, 0.05f); GK(cudaMalloc(&p.g, len * 4)); ps.add(p); });
+    for (auto* p : ps.all)
+      if (p->name.find("Scale") != std::string::npos) { std::vector<float> one(p->n, 1.f); GK(cudaMemcpy(p->w, one.data(), p->n * 4, cudaMemcpyHostToDevice)); }
+    const size_t nn = (size_t)n * n;
+    float *pair = randn(nn * Cz, 1.f), *sing = randn((size_t)n * Cs, 1.f), *ctp = randn(nn * Cz, 1.f), *cts = randn((size_t)n * Cs, 1.f);
+    float *pm = mask(n, n, 7), *seq = mask(1, n, 9);
+    float *po, *so, *dp, *ds;
+    GK(cudaMalloc(&po, nn * Cz * 4)); GK(cudaMalloc(&so, (size_t)n * Cs * 4)); GK(cudaMalloc(&dp, nn * Cz * 4)); GK(cudaMalloc(&ds, (size_t)n * Cs * 4));
+    auto run = [&]() {
+      ps.zeroGrad(); ARENA.reset();
+      auto sv = af3::pairformerForward(b, d, pair, sing, pm, pm, seq, nullptr, po, so, n);
+      af3::pairformerBackward(b, d, sv, pm, pm, seq, ctp, cts, dp, ds, nullptr);
+      GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+      return std::vector<std::vector<float>>{hostv(po, nn * Cz), hostv(so, (size_t)n * Cs), hostv(dp, nn * Cz), hostv(ds, (size_t)n * Cs)};
+    };
+    const char* nm[4] = {"pair out", "single out", "d pair (input gradient)", "d single (input gradient)"};
+    char buf[160], what[120];
+    setDeterministic(false);
+    auto a1 = run(), a2 = run();
+    double self = 0; for (int k = 0; k < 4; ++k) self = std::max(self, rel(a1[k], a2[k]));
+    snprintf(buf, sizeof buf, "default, run to run: worst %.2e", self);
+    check("(the float atomics' run-to-run difference)", true, buf);
+    setDeterministic(true);
+    auto d1 = run(), d2 = run();
+    for (int k = 0; k < 4; ++k) {
+      const size_t m = differing(d1[k], d2[k]);
+      snprintf(buf, sizeof buf, "%zu of %zu differ", m, d1[k].size()); snprintf(what, sizeof what, "DETERMINISTIC run to run, %s", nm[k]);
+      check(what, m == 0, buf);
+    }
+    freezeParams(ps);
+    auto f1 = run();
+    for (int k = 0; k < 4; ++k) {
+      const size_t m = differing(f1[k], d1[k]);
+      snprintf(buf, sizeof buf, "%zu of %zu differ", m, d1[k].size()); snprintf(what, sizeof what, "frozen against full (DETERMINISTIC), %s", nm[k]);
+      check(what, m == 0, buf);
+    }
+    setDeterministic(false);
+  }
+  // THE WHOLE CALL AS A CUDA GRAPH (what an XLA FFI custom call marked command-buffer compatible gets): on a stream of
+  // its own, DETERMINISTIC, the stack's forward and backward captured once - parameter gradients zeroed, forward,
+  // cotangents loaded, backward - then replayed twice; each replay's outputs and input gradients bitwise a launched run's
+  for (int bf = 0; bf < 2; ++bf) {
+    setBf16(bf);
+    setDeterministic(true);
+    printf("AF2 main stack as one CUDA graph, 3 blocks, L 48, S 32, %s\n", bf ? "BF16" : "float32");
+    cudaStream_t own; GK(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
+    STREAM = own; GB(cublasSetStream(BLAS, STREAM));
+    Case c(32, 48, 3, 11);
+    // (--cold-capture, a fresh process: the first call captured, its one-off work - a GEMM plan, an arena chunk -
+    // inside the capture; otherwise a launched call first does it uncaptured)
+    const bool cold = std::any_of(argv + 1, argv + argc, [](const char* x) { return !strcmp(x, "--cold-capture"); });
+    std::vector<std::vector<float>> launched;
+    if (!cold) launched = c.run();
+    else c.st.prepare(c.S, c.L);   // (the stack's buffers: all a cold capture needs first)
+    auto call = [&]() {
+      for (auto& b : c.st.blocks) b.params.zeroGrad();
+      ARENA.reset();
+      c.st.forward(c.msa, c.pair, c.mm, c.pm, c.S, c.L);
+      GK(cudaMemcpyAsync(c.dm, c.ctm, c.mr * 4, cudaMemcpyDeviceToDevice, STREAM));
+      GK(cudaMemcpyAsync(c.dp, c.ctp, c.pr * 4, cudaMemcpyDeviceToDevice, STREAM));
+      c.st.backward(c.mm, c.pm, c.dm, c.dp);
+    };
+    cudaGraph_t g; cudaGraphExec_t ge;
+    GK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
+    call();
+    GK(cudaStreamEndCapture(STREAM, &g));
+    GK(cudaGraphInstantiate(&ge, g, 0));
+    if (cold) launched = c.run();
+    char buf[160], what[120];
+    for (int rep = 0; rep < 2; ++rep) {
+      GK(cudaMemsetAsync(c.dm, 0, c.mr * 4, STREAM)); GK(cudaMemsetAsync(c.dp, 0, c.pr * 4, STREAM));
+      GK(cudaGraphLaunch(ge, STREAM));
+      GK(cudaStreamSynchronize(STREAM)); GK(cudaGetLastError());
+      std::vector<std::vector<float>> got = {hostv(c.st.msaIn.back(), c.mr), hostv(c.st.pairIn.back(), c.pr), hostv(c.dm, c.mr), hostv(c.dp, c.pr)};
+      for (int k = 0; k < 4; ++k) {
+        const size_t m = differing(got[k], launched[k]);
+        snprintf(buf, sizeof buf, "%zu of %zu differ", m, got[k].size());
+        snprintf(what, sizeof what, "replay %d against launched, %s", rep + 1, NAMES[k]);
+        check(what, m == 0, buf);
+      }
+    }
+    GK(cudaGraphExecDestroy(ge)); GK(cudaGraphDestroy(g));
+    GK(cudaStreamSynchronize(STREAM));
+    STREAM = 0; GB(cublasSetStream(BLAS, STREAM));
+    GK(cudaStreamDestroy(own));
+    setDeterministic(false);
+  }
   // timing at a design-loop shape: the backward with every parameter gradient, then frozen
   const int L = opt(argc, argv, "--L", 256), S = opt(argc, argv, "--S", 128), nb = opt(argc, argv, "--blocks", 8);
-  for (int bf = 0; bf < 2; ++bf) {
+  for (int bf = 0; bf < 2 && !coldOnly; ++bf) {
     setBf16(bf);
     Case c(S, L, nb, 3);
     c.backwardMs(2);

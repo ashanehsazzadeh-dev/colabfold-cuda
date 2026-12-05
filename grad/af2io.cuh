@@ -125,9 +125,10 @@ __global__ void msaAddBwdK(const int* aatype, const real* d, real* gW, real* gB,
   for (int i = 0; i < L; ++i) {
     real si = 0;
     for (size_t r = 0; r < rows / L; ++r) si += d[(r * L + i) * C + c];
-    gW[clipAa(aatype[i]) * C + c] += si; s += si;
+    if (gW) gW[clipAa(aatype[i]) * C + c] += si;
+    s += si;
   }
-  gB[c] += s;
+  if (gB) gB[c] += s;   // (frozen weights: null)
 }
 // [one-hot(23) | has_deletion | deletion_value] per extra row
 __global__ void extraFeatK(const int* codes, const real* hasDel, const real* delVal, real* f, size_t rows) {

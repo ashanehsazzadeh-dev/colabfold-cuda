@@ -310,9 +310,11 @@ inline void gridBackwardBf(GridAttn& g, const Dialect& d, const GridSave& s, con
     if (roles[r]->hasBias) colSumBf(roles[r]->b.g, dqkvg + r * HD, nn, HD, P);
   {
     Scratch sc;
-    real* dW = ARENA.get((size_t)g.C * P);
-    mmATBf(act, dqkvg, dW, (int)nn, g.C, P, 0.f);
-    packQkvg(g, nullptr, dW, true);
+    if (g.q.w.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+      real* dW = ARENA.get((size_t)g.C * P);
+      mmATBf(act, dqkvg, dW, (int)nn, g.C, P, 0.f);
+      packQkvg(g, nullptr, dW, true);
+    }
   }
   // dx in bf16 (its transpose too): the LayerNorm's backward is its only reader
   bf* dact = bfGet(nn * g.C);

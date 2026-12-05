@@ -359,10 +359,10 @@ __global__ void msaEmbedBwdK(const int* rows, const real* del, const real* d, re
   for (size_t row = tok; row < count; row += n) {
     real g = d[row * C + c]; s += g;
     int code = rows[row]; real dl = del[row];
-    if (code >= 0 && code < 32) atomicAdd(&dW[(size_t)code * C + c], g);
-    atomicAdd(&dW[32 * C + c], fmin(fmax(dl, (real)0), (real)1) * g);
-    atomicAdd(&dW[33 * C + c], atan(dl / 3) * (real)(2 / 3.14159265358979) * g);
-    if (width > 34 && pairedQuery && (pairedRow ? pairedRow[row / n] != 0 : row < (size_t)n)) atomicAdd(&dW[34 * C + c], g);
+    if (dW && code >= 0 && code < 32) atomicAdd(&dW[(size_t)code * C + c], g);
+    if (dW) atomicAdd(&dW[32 * C + c], fmin(fmax(dl, (real)0), (real)1) * g);
+    if (dW) atomicAdd(&dW[33 * C + c], atan(dl / 3) * (real)(2 / 3.14159265358979) * g);
+    if (dW && width > 34 && pairedQuery && (pairedRow ? pairedRow[row / n] != 0 : row < (size_t)n)) atomicAdd(&dW[34 * C + c], g);
   }
   dft[t] = s;
 }

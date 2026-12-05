@@ -184,6 +184,34 @@ switches serve it (shown on AlphaFold 2's main Evoformer stack, `af2::Stack`; `g
 | `setDeterministic(true)` (core.cuh) | dQ and the attention-bias gradients summed in fixed point, cuBLASLt's algorithm not timed: every run and process gives the same bits | +6% on the float32 backward, none measurable in BF16 |
 | `af2::Stack::forwardOnly` | a pass no backward follows (a stopped recycle): nothing kept for a backward | the same time; frees what a forward keeps (16.5 GiB in float32, 9.0 GiB in BF16 here) |
 
+**Against JAX, 48 blocks** (`compare_af2_stack_jax.py` writes the input, model_1_multimer_v3's main stack and JAX's
+answers in float64, float32 at 'highest' and its BF16 mode; `grad/compare-af2-stack <dump>` runs the native stack
+frozen and deterministic). At L 128, S 64 on an A100, the input gradients' relative error against JAX float64:
+
+| | d msa | d pair | forward + backward |
+|---|---|---|---|
+| JAX float32 (highest) | 6.3e-4 | 5.5e-4 | 702 ms |
+| native float32 | 6.3e-4 | 5.4e-4 | 550 ms |
+| JAX BF16 | 18.2% | 15.9% | 290 ms |
+| native BF16 | 13.5% | 12.0% | 178 ms |
+
+Through 48 blocks bf16's rounding grows into a gradient ~15% from float64 in either program, and two BF16 programs
+are as far from each other (19.4% / 17.2%) as JAX's BF16 is from its own float32: a BF16-against-BF16 difference of
+that size is bf16, not a defect.
+
+**As one CUDA graph** (what an XLA FFI custom call marked command-buffer compatible gets): a whole stack forward and
+backward captured on a stream of its own replays bitwise as launched. Capturing a process's first call needs
+`setDeterministic(true)` (a timed GEMM plan synchronises), `ARENA.growable()` (the arena then maps memory as it grows,
+which capture allows; the default chunked arena's `cudaMalloc` it does not) and `af2::Stack::prepare(S, L)` once before
+capturing (the stack's buffers, its keep arena made growable, cuBLASLt's workspace); otherwise one launched call first
+does all of it. Inside a caller's capture the stack's backward captures nothing of its own.
+
+**The AF3 lineage** takes the same three switches through the shared code: its pairformer block is checked in
+`test-af2-frozen` (frozen and deterministic, float32 and BF16), and the embedder's, denoiser's and confidence head's
+own weight-gradient kernels skip a frozen weight. `setDeterministic` there covers attention and the GEMMs; the
+atom-level scatters of the diffusion and atom modules (`scatterK`, the atom pair's row and column sums) still add in
+float, so a full AF3-lineage call is not yet bitwise reproducible.
+
 Without `setDeterministic`, the flash attention backward's float atomics make two runs differ in the last bits; through 48
 blocks and a whole design call that grows to a visible difference, so compare runs with it on. To judge BF16, hold it
 against float32 on the same inputs rather than against another BF16 implementation: per block, its input gradients

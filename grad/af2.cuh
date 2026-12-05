@@ -765,6 +765,15 @@ struct Stack {
     const bool c = false;
 #endif
     if (S_ == S && L_ == L && !msaIn.empty() && c == carry) return;
+    if (STREAM) {   // (the buffers are allocated here, which a stream capture forbids: prepare first)
+      cudaStreamCaptureStatus cs;
+      GK(cudaStreamIsCapturing(STREAM, &cs));
+      if (cs != cudaStreamCaptureStatusNone) {
+        fprintf(stderr, "af2::Stack: S %d, L %d first seen inside a stream capture - call prepare(S, L) (or one call) "
+                "before capturing\n", S_, L_);
+        exit(1);
+      }
+    }
     for (real* p : msaIn) if (p) GK(cudaFree(p));
     for (real* p : pairIn) if (p) GK(cudaFree(p));
     const size_t n = blocks.size();
@@ -904,6 +913,18 @@ struct Stack {
   }
   real *scratchM = nullptr, *scratchP = nullptr;
   // gradients of the stack's output -> of its input (dmsa, dpair: in place)
+  // PREPARE: the stack's buffers for S x L allocated now, outside any stream capture - what a caller that captures the
+  // whole call into a CUDA graph (an XLA command buffer) runs once first. The kernels' other one-off work (a GEMM's
+  // plan, a kernel attribute) is capture-safe under setDeterministic(true), with the arenas growable (ARENA.growable(), as
+  // the training programs run it; prepare makes the stack's own); otherwise one launched call before capturing does it
+  // (a GEMM's timed plan synchronises).
+  void prepare(int S_, int L_) {
+    ensure(S_, L_);
+    if (!keep.base && keep.chunks.empty()) keep.growable();   // (the kept saves' arena mapping as it grows: no cudaMalloc)
+#ifndef GRAD_F64
+    ltWorkspace();   // (cuBLASLt's handle and workspace, the bf16 GEMMs')
+#endif
+  }
   // FORWARD ONLY: a pass no backward follows (a stopped recycle, whose output only feeds the next): every block run in
   // its own scratch with nothing kept - no keep tiers, no graded attention outputs - the output msaIn.back() /
   // pairIn.back() as forward's. (A backward after it would replay every block from its saved input, as keepBytes 0.)
@@ -923,6 +944,10 @@ struct Stack {
       toBf(dmsa, bm, nm()); toBf(dpair, bp, np());
       cudaGraphExec_t ge = nullptr;
       int geKind = -1;   // (the kind of block ge was built from: kept, graded, replayed)
+      // (inside a caller's capture - the whole call made a CUDA graph, as an XLA command buffer does - the blocks run
+      // into that capture rather than each into its own)
+      cudaStreamCaptureStatus outer = cudaStreamCaptureStatusNone;
+      if (STREAM) GK(cudaStreamIsCapturing(STREAM, &outer));
       bool ranKept = false, ranReplay = false, ranGraded = false;
       for (size_t i = blocks.size(); i-- > 0;) {
         {
@@ -931,7 +956,7 @@ struct Stack {
           // timed plan, an arena chunk - it does there, where nothing is being captured)
           const int kind = i >= firstKept ? 0 : isGraded[i] ? 1 : 2;
           bool& ran = kind == 0 ? ranKept : kind == 1 ? ranGraded : ranReplay;
-          const bool cap = graphs && STREAM && ran;
+          const bool cap = graphs && STREAM && ran && outer == cudaStreamCaptureStatusNone;
           ran = true;
           if (cap) GK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
           const BlockSave s = saves(i, msaMask, pairMask);

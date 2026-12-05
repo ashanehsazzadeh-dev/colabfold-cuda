@@ -376,6 +376,7 @@ __global__ void perAtomBwdK(const real* pos, const real* mask, const int* elemen
   real m = mask[r], g = d[t] * m;
   if (g == 0) return;
   real ch = rawCharge ? charge[r] : asinh(charge[r]);
+  if (!dWpos) return;   // (frozen weights: these are all weight gradients)
   for (int a = 0; a < 3; ++a) atomicAdd(&dWpos[a * C + c], g * pos[r * 3 + a]);
   if (dbias) atomicAdd(&dbias[c], g);
   atomicAdd(&dWmask[c], g * m);
@@ -415,9 +416,9 @@ __global__ void atomPairBwdK(const real* d, const real* qPos, const real* kPos, 
   bool valid = qUid[qi] == kUid[ki] && (!maskPadded || kMask[ki] != 0);
   if (valid) {
     real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
-    atomicAdd(&dWoff[c], g * d0); atomicAdd(&dWoff[Cp + c], g * d1); atomicAdd(&dWoff[2 * Cp + c], g * d2);
-    atomicAdd(&dWdist[c], g / (1 + d0 * d0 + d1 * d1 + d2 * d2));
-    atomicAdd(&dWvalid[c], g);
+    if (dWoff) { atomicAdd(&dWoff[c], g * d0); atomicAdd(&dWoff[Cp + c], g * d1); atomicAdd(&dWoff[2 * Cp + c], g * d2); }
+    if (dWdist) atomicAdd(&dWdist[c], g / (1 + d0 * d0 + d1 * d1 + d2 * d2));
+    if (dWvalid) atomicAdd(&dWvalid[c], g);
   }
   if (dtp && tqM[qi] != 0 && tkM[ki] != 0) atomicAdd(&dtp[((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c], g);
 }
@@ -526,13 +527,15 @@ __global__ void chaiPairBwdK(const real* d, const real* qPos, const real* kPos, 
   int c = t % Cp; size_t rest = t / Cp; int key = rest % K; size_t qi = rest / K; int s = qi / Q;
   size_t ki = (size_t)s * K + key;
   real g = d[t];
-  atomicAdd(&drow[qi * Cp + c], g); atomicAdd(&dcol[ki * Cp + c], g); atomicAdd(&dbf[c], g);
+  atomicAdd(&drow[qi * Cp + c], g); atomicAdd(&dcol[ki * Cp + c], g); if (dbf) atomicAdd(&dbf[c], g);
   bool valid = qUid[qi] == kUid[ki];
   real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
   real sq = d0 * d0 + d1 * d1 + d2 * d2;
-  atomicAdd(&dWf[(size_t)chaiPairBin(sq, valid) * Cp + c], g);
-  atomicAdd(&dWf[(size_t)12 * Cp + c], g / (1 + sq));
-  if (valid) atomicAdd(&dWf[(size_t)13 * Cp + c], g);
+  if (dWf) {
+    atomicAdd(&dWf[(size_t)chaiPairBin(sq, valid) * Cp + c], g);
+    atomicAdd(&dWf[(size_t)12 * Cp + c], g / (1 + sq));
+    if (valid) atomicAdd(&dWf[(size_t)13 * Cp + c], g);
+  }
   if (dtp && tqM[qi] != 0 && tkM[ki] != 0) atomicAdd(&dtp[((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c], g);
 }
 // chai-1's attention mask: both atoms real and in one reference space (af3's sameRefSpaceMaskK), on the bias

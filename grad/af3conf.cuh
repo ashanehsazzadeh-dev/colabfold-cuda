@@ -102,7 +102,7 @@ __global__ void confPairInitBwdWK(const real* d, const int* bin, const real* sq,
       if (dWdist) sd += g * sqrt(sq[ij] + (real)1e-10);
     }
   if (c >= C) return;
-  for (int b = 0; b < bins; ++b) if (acc[b * 128 + tc] != 0) atomicAdd(&dWd[(size_t)b * C + c], acc[b * 128 + tc]);
+  for (int b = 0; b < bins; ++b) if (dWd && acc[b * 128 + tc] != 0) atomicAdd(&dWd[(size_t)b * C + c], acc[b * 128 + tc]);
   if (dWdist) atomicAdd(&dWdist[c], sd);
 }
 inline void confPairInitBwdW(const real* d, const int* bin, const real* sq, const real* pm, real* dWd, real* dWdist, int n, int C, int bins) {
@@ -155,9 +155,9 @@ __global__ void reembedTermsBwdK(const real* d, const real* bonds, const real* o
     if (bonds) sb += bonds[ij] * g;
     su += g;
   }
-  for (int o = 0; o < 7; ++o) if (acc[o][tc] != 0) atomicAdd(&dwbt[(size_t)o * C + c], acc[o][tc]);
-  if (bonds) atomicAdd(&dwb[c], sb);
-  atomicAdd(&dun[c], su);
+  for (int o = 0; o < 7; ++o) if (dwbt && acc[o][tc] != 0) atomicAdd(&dwbt[(size_t)o * C + c], acc[o][tc]);
+  if (bonds && dwb) atomicAdd(&dwb[c], sb);
+  if (dun) atomicAdd(&dun[c], su);
 }
 // pair[i, j] += a[i] * b[j] (by channel), and back
 __global__ void outerRowsK(const real* a, const real* b, real* out, int n, int C) {
