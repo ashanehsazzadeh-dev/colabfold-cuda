@@ -1,0 +1,34 @@
+{
+ "1qys_A": {
+  "full_L": 0.8125,
+  "full_L2": 0.9167,
+  "full_L5": 1.0,
+  "native_L": 0.5521,
+  "native_L2": 0.625,
+  "native_L5": 0.7368
+ },
+ "6mrr_A": {
+  "full_L": 0.8088,
+  "full_L2": 0.9706,
+  "full_L5": 1.0,
+  "native_L": 0.6029,
+  "native_L2": 0.8529,
+  "native_L5": 1.0
+ },
+ "7bpm_A": {
+  "full_L": 0.8333,
+  "full_L2": 0.9091,
+  "full_L5": 0.9231,
+  "native_L": 0.7424,
+  "native_L2": 0.9394,
+  "native_L5": 0.9231
+ },
+ "7bqd_A": {
+  "full_L": 0.6667,
+  "full_L2": 0.7436,
+  "full_L5": 0.8667,
+  "native_L": 0.4359,
+  "native_L2": 0.4872,
+  "native_L5": 0.7333
+ }
+}
