@@ -19,6 +19,7 @@ notebook fold through them. This repository also stands alone.
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
 | `./cf-rfd4p` | RFD4-Proteina, a design model | [`rfd4p/`](rfd4p/README.md) |
 | `./cf-msap` | MSA Pairformer: residue contacts from an alignment | [`msap/`](msap/README.md) |
+| `./cf-mfold` | MarinFold: residue contacts from the sequence alone, no alignment (a 1.5B Qwen3 decoder) | [`mfold/`](mfold/README.md) |
 | `grad/train-of3`* | Training (experimental): the backward pass of every port, and OpenFold3's training recipe for the AF3 lineage | [`grad/`](grad/README.md) |
 | `grad/train-boltz2`* | Training (experimental): Boltz-2's own recipe, its structure and confidence stages | [`grad/`](grad/README.md) |
 | `grad/train-protenix`* | Training (experimental): Protenix's own recipe for Protenix-2 | [`grad/`](grad/README.md) |
@@ -29,7 +30,7 @@ notebook fold through them. This repository also stands alone.
 `build.sh` builds the `cf-` commands into the top of the checkout. The starred training commands, omm's
 molecular-dynamics tools and the OpenMM plugin are built by hand, with the commands in their READMEs. Each folder
 holds a method's source and its README: every option, what each model takes, its outputs, its accuracy and its
-speed. The six `cf-` ports also have a regression gate (`gate.py`; MSA Pairformer's is its README's check).
+speed. The seven `cf-` ports also have a regression gate (`gate.py`; MSA Pairformer's is its README's check).
 Development notes are in [`dev/`](dev/README.md).
 
 ## What you need
