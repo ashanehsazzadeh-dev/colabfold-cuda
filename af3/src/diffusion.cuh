@@ -872,6 +872,28 @@ layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t 
   for (int c = lane; c < C; c += 32) out[row * C + c] = __float2half((__ldg(x + c) - mean) * inv * __ldg(scale + c));
 }
 inline LF_TLS half* PN16_GIVEN = nullptr;     // a streamed preparation's LayerNorm'd pair (prepareTransformer)
+// OpenDDE's structural-token attention bias [i][j] (the expander's, structural.cuh), added to every head's pair logits in
+// every diffusion transformer block, as genuine OpenDDE's DiffusionTransformer takes extra_attn_bias and af3-any-model's
+// extra_pair_bias; null for every other model. Set by the fold before the conditioning is prepared.
+// 🔴 MISSING UNTIL 2026-12-04: the expander built it and only the refiner and the confidence head read it - against
+// genuine on CASP17 30zr (fp32, identical inputs) the denoiser's last-steps correction was 17% off (0.27% with it)
+inline LF_TLS const float* DIFF_EXTRA_BIAS = nullptr;
+__global__ void addExtraBiasK(float* L, const float* B, size_t pairs, int heads) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= pairs * heads) return;
+  L[t] += B[t % pairs];
+}
+// the f16 form: [h][i][stride], log2(e)-scaled, rows [0, rows) of n, columns past n left zero
+__global__ void addExtraBiasHalfK(half* out, const float* B, int heads, int n, int rows, int stride) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)heads * rows * stride) return;
+  int j = (int)(t % stride), i = (int)((t / stride) % rows);
+  if (j >= n) return;
+  out[t] = __float2half(__half2float(out[t]) + B[(size_t)i * n + j] * LOG2E);
+}
+inline void addExtraBiasHalf(half* out, int heads, int n, int stride) {
+  if (DIFF_EXTRA_BIAS && out) addExtraBiasHalfK<<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(out, DIFF_EXTRA_BIAS, heads, n, n, stride);
+}
 inline void refreshSuperBlockBias(int sb, int n);
 inline void refreshBlockBias(int b, int n);
 struct TransformerCache {
@@ -1023,14 +1045,17 @@ inline void prepareTransformer(const float* pairCond, int n) {
           static LF_TLS int granted = 0;
           if (smem > 48 * 1024 && smem > granted) { smemAttr(flatToBiasSuperK, smem); granted = smem; }
           flatToBiasSuperK<<<dim3((unsigned)((tc.stride + 31) / 32), (unsigned)n), 256, smem, STREAM>>>(flat, sp, perSuper, heads, n, tc.stride, 0);
+          for (int k = 0; k < perSuper; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
         }
       } else {
         flatToBiasHalfK<<<blocks((size_t)heads * n * tc.stride), 256, 0, STREAM>>>(flat, tc.biasHalf[b], b % perSuper,
                                                                                 perSuper, heads, n, tc.stride);
+        addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
       }
     } else {
       tc.pairLogits[b] = scratch<float>("dt.pl" + std::to_string(b), (size_t)heads * pairs);
       atomLogitsLayoutK<<<blocks((size_t)heads * pairs), 256, 0, STREAM>>>(flat, tc.pairLogits[b], b % perSuper, perSuper, 1, heads, n, n);
+      if (DIFF_EXTRA_BIAS) addExtraBiasK<<<blocks((size_t)heads * pairs), 256, 0, STREAM>>>(tc.pairLogits[b], DIFF_EXTRA_BIAS, pairs, heads);
     }
   }
   tc.n = n; tc.ready = true;
@@ -1146,6 +1171,7 @@ inline void refreshSuperBlockBias(int sb, int n) {
     constexpr int smem = (64 * (128 + 8) + 128 * (64 + 8)) * 2;
     if (rowsB) pairBiasSuperK<128, 64><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
                  tc.pn16, Wh(w), sp, heads, n, tc.stride, 0, rowsB);
+    for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
     return;
   }
   float* flatc = scratch<float>("dt.flat", (size_t)ri * n * ps * heads);
@@ -1159,6 +1185,7 @@ inline void refreshSuperBlockBias(int sb, int n) {
     flatToBiasSuperK<<<dim3((unsigned)((tc.stride + 31) / 32), (unsigned)r), 256, smem, STREAM>>>(flatc, sp, ps, heads, n, tc.stride, i0,
                                                                                                rowsB);
   }
+  for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
 }
 // block b's biases alone (TransformerCache::oneBlock): its 16 heads' columns of the super block's projection
 inline void refreshBlockBias(int b, int n) {
@@ -1169,6 +1196,7 @@ inline void refreshBlockBias(int b, int n) {
   constexpr int smem = (64 * (128 + 8) + 128 * (16 + 8)) * 2;
   if (rowsB) pairBiasSuperK<128, 16><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
                tc.pn16, Wh(w) + (size_t)(b % ps) * heads, sp, heads, n, tc.stride, 0, rowsB, ps * heads);
+  addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
 }
 // several GPUs, the tokens split (one sample): this rank's rows [lo, hi) of k and v (qkvg's columns [Wd, 3Wd)) written into
 // every other rank's inbox - PUSHED, as every exchange here (a read of another GPU's memory through a PCIe host bridge ran

@@ -127,7 +127,7 @@ static int foldMain(int argc, char** argv) {
                     { "msaatt.", "tr." }, { "msaatt.", "opm." }, { "st.", "tr." } };
   // the MSA rows a trunk pass reads at most: AlphaFold 3's num_msa, which every model of its lineage keeps (Boltz-2
   // subsamples to 1024 too); the featuriser's --max-msa sets fewer, and more is refused (runInput)
-  const int msaCap = 1024;
+  int msaCap = 1024;            // (a family's own where its dialect says: msaDepth, set once the input is read)
   bool fast = false, profile = false; int steps = 200, recycles = 3, samples = 1; double recycleTolerance = 0;   // 3 recycles: the page's default
   DiffusionOptions diffusion;     // --schedule=geometric, --update=exponential, --no-churn (sampler.cuh)
   // --af3-defaults: AlphaFold 3's own run_alphafold.py settings - 10 recycles (11 trunk passes) and
@@ -285,6 +285,8 @@ static int foldMain(int argc, char** argv) {
   }
   M.load(inputs[which]); DATA_DIR = inputs[which];
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
+  // OpenDDE reads 1,280 rows a pass (its msa_depth, config/data.py), not AF3's 1,024 - its dialect's msaDepth
+  msaCap = M.has("trunk.dialect.msaDepth") ? (int)M.meta("trunk.dialect.msaDepth") : 1024;
   // (the featuriser's --max-msa is the rows a pass reads, batch.numMsa: past msaCap it was capped there in silence)
   if (M.has("batch.numMsa") && M.meta("batch.numMsa") > msaCap) {
     fprintf(stderr, "--max-msa=%.0f: a trunk pass reads at most %d MSA rows (AlphaFold 3's num_msa, which every model of its "
@@ -618,6 +620,12 @@ static int foldMain(int argc, char** argv) {
     ROOM_ANSWERED.clear();     // (a fold's own eager answers only: a resident server's last job asked on another card state)
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
     for (int pass = 0; pass <= lastPass; ++pass) {
+      // 🔴 THE PASS COUNTER FROM THE LOOP, NOT FROM embed(): embed() advances t.pass on the host, and a replayed graph runs
+      // no host code - so from the second replay on every pass drew the CAPTURED pass's rows again (passes 4-9 of a
+      // 10-pass fold all read pass 3's 1,280 rows). Every fold that recycles through the graph (>= 7 recycles or >= 200
+      // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
+      // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
+      t.pass = pass;
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
@@ -754,6 +762,7 @@ static int foldMain(int argc, char** argv) {
       st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast);
       swapBatch();
       dS = st.single; dP = st.pair; dTf = st.targetFeat; dSeq = st.seqMask; nD = st.n;
+      DIFF_EXTRA_BIAS = st.bias;     // (every diffusion transformer block reads it: diffusion.cuh)
     }
     int dense = (int)M.meta("batch.dense");
     std::vector<float> mask(M.f("batch.predDenseAtomMask"), M.f("batch.predDenseAtomMask") + (size_t)nD * dense);
@@ -1196,6 +1205,7 @@ static int foldMain(int argc, char** argv) {
       fclose(rf);
     }
     if (structural) {
+      DIFF_EXTRA_BIAS = nullptr;
       for (float* p : {st.single, st.pair, st.targetFeat, st.bias, st.seqMask, st.pairMask}) CK(cudaFree(p));
     }
     auto f2 = clock();
