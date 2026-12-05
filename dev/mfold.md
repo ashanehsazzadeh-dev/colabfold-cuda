@@ -96,3 +96,25 @@ Compare a change against the same seed, and quote a mean over realisations or `-
   resident server must forget it at the start of each one.
 - **f16 weights**, which would halve both the file and the GEMMs' memory traffic. The `model.idx` format would need a
   dtype; `loadBundle` already reads f16 blobs, so the other route is to publish a bundle instead.
+
+## 🔴 The Python arm to compare against is `transformers`, NOT the default `vllm`
+
+MarinFold's `InferenceConfig.backend` defaults to `"vllm"` and this port's speed table was written against
+`transformers`, which looked like comparing against a fallback. Measured rather than assumed, it is the other way
+round: for the PAIRWISE readout vLLM is **1.2 to 2.7x slower**, and the gap widens with length (136 vs 111 ms at 50
+residues, 2555 vs 939 at 800). Cold it is 18.7 s against 5.8.
+
+The reason is the shape of the work. Pairwise is one prefill and one batched step - two forward passes, no
+generation - so vLLM's continuous batching and paged KV have nothing to amortise, while every call still pays engine
+scheduling, IPC to a separate EngineCore process, and logprob extraction over the vocabulary. vLLM is built for many
+concurrently generating sequences; this method has none.
+
+🔴 **AND ROLLOUT CANNOT RUN ON A CURRENT vLLM AT ALL**: on 0.31.0 EngineCore raises on the first sampled request and
+the engine dies. `pyproject.toml` pins only `vllm>=0.6`, so the default backend and the non-default method are an
+untested combination upstream. Rollout measurements here are all `transformers` (14.4 s a protein at n=100).
+
+🔴 **AND INSTALLING vLLM REWRITES THE ENVIRONMENT EVERY EARLIER NUMBER CAME FROM** - it pulled transformers 4.57 ->
+5.17 (past marinfold's own `transformers<5` pin) and torch 2.7 -> 2.13, and the venv then needed isolating from the
+system `dist-packages` and about fifteen packages reinstalling. Re-measured after: transformers is 111 ms at 50
+residues against 113 before and 939 at 800 against 878, so the earlier figures stand. **Re-run the arm you are
+comparing against after any environment change, rather than assuming it moved or that it did not.**

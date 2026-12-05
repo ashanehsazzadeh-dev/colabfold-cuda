@@ -43,8 +43,24 @@ protein.
 
 The document carries two deliberate nuisances from training: where the residue numbering starts in a 2000-index ring,
 and the order of the sequence statements. `--ensemble=K` averages `P(contact)` over K draws of them, the
-Monte-Carlo marginal MarinFold calls "×10 ens". It is worth having: over the eight NF folds below, mean precision in
-the top L/5 goes **0.805 → 0.877** from one realisation to eight, for 0.5 s.
+Monte-Carlo marginal MarinFold calls "×10 ens".
+
+🔴 **IT IS WORTH +0.030 AND IT IS SPENT BY K = 8.** Swept over 58 proteins (38 de novo designs and the 20 FoldBench
+eval-test), four seeds each, full-ConFind precision in the top L/5 - so each row is a mean of four means and the sd
+is across the seeds, not the proteins:
+
+| K | P@L/5 | sd across seeds | all 58 |
+|---:|---:|---:|---:|
+| 1 | 0.838 | 0.0054 | 2.8 s |
+| 2 | 0.857 | 0.0046 | 4.6 s |
+| 4 | 0.867 | 0.0102 | 8.3 s |
+| **8** | **0.868** | 0.0028 | **15.7 s** |
+| 16 | 0.870 | 0.0036 | 30.4 s |
+| 32 | 0.868 | 0.0008 | 60 s |
+
+So 8 is the default worth quoting: 16 and 32 are flat against it and cost two and four times the time. The sd column
+is the other reason to use it - it is **what resolution an A/B has**. At K = 8 a difference under ~0.006 is seed
+noise; at K = 1 it takes 0.011, which is wider than most changes worth making.
 
 ## Input
 
@@ -96,6 +112,23 @@ Scored with MarinFold's own metric (precision in the top L/5, L/2 and L over pai
 side-chain contacts, in two modes: **full** (all 18 substitutable amino acids placed at every position, ConFind's
 default) and **native** (only the residue present, MarinFold's own setting).
 
+Over **38 de novo designs** (every one checked to be designed rather than a native edited), against LLM agents
+reasoning from the same sequences with a shell and no tools, on MarinFold's native truth:
+
+| | targets | P@L/5 |
+|---|---:|---:|
+| cf-mfold ×8 | 38 | **0.835** |
+| cf-mfold ×1 | 38 | 0.779 |
+| Claude Fable 5.2 (114 sessions) | 38 | 0.437 |
+| Gemini 4 Neon | 8 | 0.299 |
+
+🔴 **AND ITS ERA PROFILE IS NOT THE AGENTS'.** Split by when the design was published, cf-mfold reads
+**0.947 / 0.743 / 0.840** over classic (<= 2019, n=11), 2020-22 (n=14) and 2023-26 (n=13), where Fable reads
+**0.631 / 0.351 / 0.365**. The agent falls off a cliff after the famous ones and stays down; this model's worst era
+is the MIDDLE one and it recovers on the newest designs, which is not the shape recall makes. Length is not the
+explanation either — score against length is **r = -0.13** over the 38, and classic wins on both sides of the median.
+With 11 to 14 proteins an era a few points are noise; the cliff and the recovery are not.
+
 The eight **NF folds** — de novo designs from one paper whose topologies do not exist in nature, so no model can have
 memorised them — beside two LLM agents given the same sequences:
 
@@ -135,8 +168,31 @@ On a GH200, compute a protein (the two forward passes), and the wall clock of on
 | 400 | 0.180 s | 0.73 s |
 | 800 | 0.500 s | 1.13 s |
 
-MarinFold's Python pairwise path on the same card and the same eight proteins is **0.152 s** a protein with the model
-resident and 5.4 s to load it, so this is 1.5× on compute and about 9× for one protein cold.
+🔴 **AND THE SPEEDUP IS A SHORT-PROTEIN EFFECT THAT DECAYS TO 1.6×.** Warm, median ms a protein, against BOTH of
+MarinFold's Python backends on this card:
+
+| residues | cf-mfold | transformers | vLLM |
+|---:|---:|---:|---:|
+| 50 | 3 | 111 | 136 |
+| 100 | 22 | 142 | 258 |
+| 200 | 56 | 203 | 527 |
+| 400 | 175 | 354 | 1259 |
+| 800 | 581 | 939 | 2555 |
+
+Cold, one 78-residue protein start to finished contacts: **0.56 s** against transformers' 5.8 and vLLM's 18.7.
+
+Python has a ~110 ms FLOOR that barely moves from 50 to 200 residues - interpreter and dispatch overhead, not
+arithmetic - and this port has none, so the ratio is 37× at 50 residues and 1.6× at 800, where both are doing real
+work. Quote the length: a sweep of 61-300 residue proteins sees 3-6× a protein warm, plus the ~10× on cold start that
+`--batch` turns into 13× of wall clock.
+
+🔴 **AND vLLM - MarinFold's DEFAULT backend - IS THE SLOWER ARM FOR THIS METHOD, 1.2 TO 2.7×.** That is the
+workload rather than a misconfiguration: pairwise is one prefill and one batched step, TWO forward passes and no
+generation, so continuous batching and paged KV have nothing to amortise while every call still pays engine
+scheduling, IPC to a separate EngineCore process and logprob extraction. So the honest reference for this method is
+transformers, which is what the table compares against. 🔴 **AND ROLLOUT ON vLLM 0.31 DIES OUTRIGHT** - EngineCore
+raises on the first sampled request - while MarinFold pins only `vllm>=0.6`, so its default backend cannot run its
+other method on a current vLLM at all.
 
 🔴 **MOST OF A COLD RUN IS THE WEIGHT FILE, NOT THE MODEL**: 5.9 GB of float32 read at 14.2 GB/s is 0.40 s of the
 0.57 s. So for a sweep, use `--batch` and pay it once. Measured over 58 proteins of 62-300 residues:
