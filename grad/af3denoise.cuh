@@ -256,7 +256,7 @@ inline void condSingleBatchBackward(DiffCond& c, const CondSave& s, const real* 
   colSumSK<<<blocks((size_t)S * c.Cs), 256, 0, STREAM>>>(dnp, ds, n, c.Cs, S);
   real* den = ARENA.get((size_t)S * c.nc); c.noiseProj.backward(s.en, dnp, den, S);
   real* de = ARENA.get((size_t)S * c.nc); lnBackward(c.noiseLn, s.le, den, de, S, false);
-  fourierBwdSK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, scal, de, c.fw.g, c.fb.g, c.nc, S);
+  if (c.fw.g) fourierBwdSK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, scal, de, c.fw.g, c.fb.g, c.nc, S);
   real* dsum = ARENA.zeros((size_t)n * c.Cs); addRep(dsum, ds, (size_t)n * c.Cs, S);
   real* df1n = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, dsum, df1n, n);
   real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
@@ -280,7 +280,7 @@ inline void condBackward(DiffCond& c, const CondSave& s, const real* dpairIn, co
   colSum(dnp, ds, n, c.Cs);
   real* den = ARENA.get(c.nc); c.noiseProj.backward(s.en, dnp, den, 1);
   real* de = ARENA.get(c.nc); lnBackward(c.noiseLn, s.le, den, de, 1, false);
-  fourierBwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, de, c.fw.g, c.fb.g, c.nc);
+  if (c.fw.g) fourierBwdK<<<blocks(c.nc), 256, 0, STREAM>>>(c.fw.w, c.fb.w, s.tr, de, c.fw.g, c.fb.g, c.nc);
   real* df1n = ARENA.get((size_t)n * SW); c.singleProj.backward(s.f1n, ds, df1n, n);
   real* df1 = ARENA.get((size_t)n * SW); lnBackward(c.singleLn, s.ls, df1n, df1, n, false);
   real* tsd = dtrunkSingle ? dtrunkSingle : ARENA.zeros((size_t)n * c.Cst);
@@ -405,14 +405,15 @@ __global__ void atomPairFwdK(const real* row, const real* col, const real* qPos,
 __global__ void atomPairBwdK(const real* d, const real* qPos, const real* kPos, const real* qUid, const real* kUid,
                              const real* kMask, real* drow, real* dcol, real* dWoff, real* dWdist, real* dWvalid, real* dtp,
                              const int* tqI, const real* tqM, const int* tkI, const real* tkM, int subsets, int Q, int K,
-                             int Cp, int tokens, bool maskPadded) {
+                             int Cp, int tokens, bool maskPadded,
+                             unsigned long long* fxRow = nullptr, unsigned long long* fxCol = nullptr, unsigned long long* fxTp = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)subsets * Q * K * Cp) return;
   int c = t % Cp; size_t rest = t / Cp; int key = rest % K; size_t qi = rest / K; int s = qi / Q;
   size_t ki = (size_t)s * K + key;
   real g = d[t];
-  atomicAdd(&drow[qi * Cp + c], g);
-  atomicAdd(&dcol[ki * Cp + c], g);
+  addFx(&drow[qi * Cp + c], fxRow ? fxRow + qi * Cp + c : nullptr, g);
+  addFx(&dcol[ki * Cp + c], fxCol ? fxCol + ki * Cp + c : nullptr, g);
   bool valid = qUid[qi] == kUid[ki] && (!maskPadded || kMask[ki] != 0);
   if (valid) {
     real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
@@ -420,7 +421,10 @@ __global__ void atomPairBwdK(const real* d, const real* qPos, const real* kPos, 
     if (dWdist) atomicAdd(&dWdist[c], g / (1 + d0 * d0 + d1 * d1 + d2 * d2));
     if (dWvalid) atomicAdd(&dWvalid[c], g);
   }
-  if (dtp && tqM[qi] != 0 && tkM[ki] != 0) atomicAdd(&dtp[((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c], g);
+  if (dtp && tqM[qi] != 0 && tkM[ki] != 0) {
+    const size_t k = ((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c;
+    addFx(&dtp[k], fxTp ? fxTp + k : nullptr, g);
+  }
 }
 // tokenAct[t] = mean over t's real atoms of relu(projected[query of the atom]) + snProj[t]
 __global__ void aggregateK(const real* proj, const int* q2tI, const real* q2tM, const real* atomMask, const real* snProj,
@@ -440,7 +444,7 @@ __global__ void aggregateK(const real* proj, const int* q2tI, const real* q2tM, 
   out[t] = (cnt > 0 ? s / cnt : (real)0) + (snProj ? snProj[t] : (real)0);
 }
 __global__ void aggregateBwdK(const real* proj, const int* q2tI, const real* q2tM, const real* atomMask, const real* d,
-                              real* dproj, int tokens, int dense, int P) {
+                              real* dproj, int tokens, int dense, int P, unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * P) return;
   int tok = t / P, c = t % P;
@@ -451,7 +455,7 @@ __global__ void aggregateBwdK(const real* proj, const int* q2tI, const real* q2t
     size_t atom = (size_t)tok * dense + a;
     if (atomMask[atom] == 0 || q2tM[atom] == 0) continue;
     size_t q = (size_t)q2tI[atom] * P + c;
-    if (proj[q] > 0) atomicAdd(&dproj[q], d[t] / cnt);
+    if (proj[q] > 0) addFx(&dproj[q], fx ? fx + q : nullptr, d[t] / cnt);
   }
 }
 
@@ -466,13 +470,13 @@ __global__ void broadcastK(const real* proj, const int* t2qI, const real* t2qM, 
   act[t] = (v + skip[t]) * qMask[q];
 }
 __global__ void broadcastBwdK(const real* d, const int* t2qI, const real* t2qM, const real* qMask, real* dproj, real* dskip,
-                              size_t Rq, int C, int dense) {
+                              size_t Rq, int C, int dense, unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= Rq * C) return;
   size_t q = t / C; int c = t % C;
   real g = d[t] * qMask[q];
   dskip[t] += g;
-  if (t2qM[q] != 0) atomicAdd(&dproj[(size_t)(t2qI[q] / dense) * C + c], g);
+  if (t2qM[q] != 0) { const size_t k = (size_t)(t2qI[q] / dense) * C + c; addFx(&dproj[k], fx ? fx + k : nullptr, g); }
 }
 // out = (skip x + out upd) mask, and the scaled input x mask in
 // (scal: [tr, in, sk, ou] on the device instead - a sample's every perS atoms, samples stacked; perS 0: one)
@@ -521,13 +525,16 @@ __global__ void chaiPairFwdK(const real* row, const real* col, const real* qPos,
 }
 __global__ void chaiPairBwdK(const real* d, const real* qPos, const real* kPos, const real* qUid, const real* kUid, real* drow,
                              real* dcol, real* dWf, real* dbf, real* dtp, const int* tqI, const real* tqM, const int* tkI,
-                             const real* tkM, int subsets, int Q, int K, int Cp, int tokens) {
+                             const real* tkM, int subsets, int Q, int K, int Cp, int tokens,
+                             unsigned long long* fxRow = nullptr, unsigned long long* fxCol = nullptr, unsigned long long* fxTp = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)subsets * Q * K * Cp) return;
   int c = t % Cp; size_t rest = t / Cp; int key = rest % K; size_t qi = rest / K; int s = qi / Q;
   size_t ki = (size_t)s * K + key;
   real g = d[t];
-  atomicAdd(&drow[qi * Cp + c], g); atomicAdd(&dcol[ki * Cp + c], g); if (dbf) atomicAdd(&dbf[c], g);
+  addFx(&drow[qi * Cp + c], fxRow ? fxRow + qi * Cp + c : nullptr, g);
+  addFx(&dcol[ki * Cp + c], fxCol ? fxCol + ki * Cp + c : nullptr, g);
+  if (dbf) atomicAdd(&dbf[c], g);
   bool valid = qUid[qi] == kUid[ki];
   real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
   real sq = d0 * d0 + d1 * d1 + d2 * d2;
@@ -536,7 +543,10 @@ __global__ void chaiPairBwdK(const real* d, const real* qPos, const real* kPos, 
     atomicAdd(&dWf[(size_t)12 * Cp + c], g / (1 + sq));
     if (valid) atomicAdd(&dWf[(size_t)13 * Cp + c], g);
   }
-  if (dtp && tqM[qi] != 0 && tkM[ki] != 0) atomicAdd(&dtp[((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c], g);
+  if (dtp && tqM[qi] != 0 && tkM[ki] != 0) {
+    const size_t k = ((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c;
+    addFx(&dtp[k], fxTp ? fxTp + k : nullptr, g);
+  }
 }
 // chai-1's attention mask: both atoms real and in one reference space (af3's sameRefSpaceMaskK), on the bias
 __global__ void chaiRefMaskK(real* mb, const real* qUid, const real* tqM, const real* kUid, const real* tkM, int subsets, int Q, int K) {
@@ -707,8 +717,12 @@ inline void encSampleBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
   const int C = e.C, Cp = e.Cp, n = s.n;
   const size_t Rq = (size_t)b.subsets * b.Q, rows = Rq * b.K;
   real* dproj = ARENA.zeros(Rq * e.perToken);
-  aggregateBwdK<<<blocks((size_t)n * e.perToken), 256, 0, STREAM>>>(s.proj, b.q2t.idx, b.q2t.mask, b.refMask, dtokenAct, dproj,
-                                                                     n, b.dense, e.perToken);
+  {
+    const FixedSum fs(dproj, Rq * e.perToken);
+    aggregateBwdK<<<blocks((size_t)n * e.perToken), 256, 0, STREAM>>>(s.proj, b.q2t.idx, b.q2t.mask, b.refMask, dtokenAct, dproj,
+                                                                       n, b.dense, e.perToken, fs.fx());
+    fs.finish();
+  }
   real* dskip = cloneR(dskipIn, Rq * C);
   e.aggr.backward(s.skip, dproj, dskip, Rq, true);
   rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dskip, s.qMask, Rq, C);
@@ -722,7 +736,7 @@ inline void encSampleBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     real* dpos = ARENA.get(Rq * 3);
     e.posProj.backward(s.pos, dpp, dpos, Rq);
     if (e.hasChiral) { real* cg = ARENA.get(Rq * 3); gather(b.t2q, chiralTerm(b, positions), cg, 3); e.chiralProj.backward(cg, dpp, nullptr, Rq); }
-    if (dpositions) scatter(b.t2q, dpos, dpositions, 3);
+    if (dpositions) scatter(b.t2q, dpos, dpositions, 3, (size_t)b.tokens * b.dense);
   }
   const int S = s.ctx.samples();   // (samples stacked: their gradients into the shared conditioning summed)
   if (e.preTrunkQuery && (trunkSingle || e.chai)) {
@@ -759,12 +773,17 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     add(dpair, dr, rows * Cp);                       // d pair0 = d pair (the residual) + the MLP's
   }
   real *drow = ARENA.zeros(Rq * Cp), *dcol = ARENA.zeros(Rk * Cp), *dtp = s.tp ? ARENA.zeros((size_t)n * n * Cp) : nullptr;
-  if (e.chai)
-    chaiPairBwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, drow, dcol, e.wPairFeat.g, e.pairFeatBias.g,
-        dtp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, b.Q, b.K, Cp, n);
-  else
-  atomPairBwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, s.kMask, drow, dcol, e.wOff.g,
-      e.wDist.g, e.wValid.g, dtp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, b.Q, b.K, Cp, n, e.maskPaddedKeys);
+  {
+    const FixedSum fr(drow, Rq * Cp), fc(dcol, Rk * Cp), ft(dtp, (size_t)n * n * Cp);
+    if (e.chai)
+      chaiPairBwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, drow, dcol, e.wPairFeat.g, e.pairFeatBias.g,
+          dtp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, b.Q, b.K, Cp, n, fr.fx(), fc.fx(), ft.fx());
+    else
+      atomPairBwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, s.kMask, drow, dcol, e.wOff.g,
+          e.wDist.g, e.wValid.g, dtp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, b.Q, b.K, Cp, n, e.maskPaddedKeys,
+          fr.fx(), fc.fx(), ft.fx());
+    fr.finish(); fc.finish(); ft.finish();
+  }
   if (s.tp) {
     const size_t nn = (size_t)n * n;
     real* dtpn = ARENA.get(nn * e.Cz); e.tpProj.backward(s.tpn, dtp, dtpn, nn);
@@ -775,7 +794,7 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
   reluBwdK<<<blocks(Rq * C), 256, 0, STREAM>>>(drq, s.qCond, Rq * C); add(dqCond, drq, Rq * C);
   real* drk = ARENA.get(Rk * C); e.col.backward(s.rk, dcol, drk, Rk);
   reluBwdK<<<blocks(Rk * C), 256, 0, STREAM>>>(drk, s.kCond, Rk * C); add(dkCond, drk, Rk * C);
-  scatter(b.q2k, dkCond, dqCond, C);                 // kCond = gather(qCond)
+  scatter(b.q2k, dkCond, dqCond, C, Rq);             // kCond = gather(qCond)
   rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dqCond, s.qMask, Rq, C);   // qCond = mask (qCond0 + trunk term)
   if (e.chai) {     // ... its LayerNorm (affine-free, so its weights take nothing)
     real* d = ARENA.get(Rq * C);
@@ -785,12 +804,12 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
   }
   add(dqCond0, dqCond, Rq * C);
   if (trunkSingle) {
-    real* dts = ARENA.zeros((size_t)n * C); scatter(b.tq, dqCond, dts, C);
+    real* dts = ARENA.zeros((size_t)n * C); scatter(b.tq, dqCond, dts, C, n);
     real* dtsn = ARENA.get((size_t)n * e.Cst); e.tsProj.backward(s.tsn, dts, dtsn, n);
     if (dtrunkSingle) lnBackward(e.tsLn, s.lts, dtsn, dtrunkSingle, n, true);
     else { real* t = ARENA.get((size_t)n * e.Cst); lnBackward(e.tsLn, s.lts, dtsn, t, n, false); }
   }
-  real* dcond = ARENA.zeros(atoms * C); scatter(b.t2q, dqCond0, dcond, C);
+  real* dcond = ARENA.zeros(atoms * C); scatter(b.t2q, dqCond0, dcond, C, atoms);
   perAtomBwdK<<<blocks(atoms * C), 256, 0, STREAM>>>(b.refPos, b.refMask, b.refElement, b.refCharge, b.nameChars, dcond, e.wPos.g,
       e.wMask.g, e.wElem.g, e.wCharge.g, e.wName.g, e.hasBias ? e.bias.g : nullptr, (int)atoms, C, e.rawCharge);
 }
@@ -860,7 +879,7 @@ inline void decSharedBackward(Denoiser& m, const AtomBatch& b, const EncSave& en
   const int C = m.enc.C;
   real *dq = ARENA.zeros(Rq * C), *dk = ARENA.zeros(Rk * C);
   stackPreBackward(m.decStack, d.ctx, enc.pair, d.pre, sg, dq, dk, eg.dpair);
-  scatter(b.q2k, dk, dq, C);
+  scatter(b.q2k, dk, dq, C, Rq);
   if (m.decChai) { real* t = ARENA.get(Rq * C); lnBackward(m.decCondLn, d.lc, dq, t, Rq, false); dq = t; }
   add(eg.dqCond, dq, Rq * C);
 }
@@ -956,7 +975,7 @@ inline DenoiseGrads denoiseBackPost(Denoiser& m, const AtomBatch& b, const Denoi
     scaleMaskK<<<blocks(atoms * 3), 256, 0, STREAM>>>(dout, b.atomMask, t, atoms, s.sk, s.scal ? s.scal + 2 : nullptr, s.perS);
     add(dx, t, atoms * 3);
   }
-  real* dupd = ARENA.zeros(Rq * 3); scatter(b.q2t, dupdA, dupd, 3);
+  real* dupd = ARENA.zeros(Rq * 3); scatter(b.q2t, dupdA, dupd, 3, Rq);
   real* dxn = ARENA.get(Rq * C); m.decUpdate.backward(s.ds.xn, dupd, dxn, Rq);
   real* dact = ARENA.get(Rq * C); lnBackward(m.decLn, s.ds.ln, dxn, dact, Rq, false);
   rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dact, s.es.qMask, Rq, C);
@@ -967,11 +986,15 @@ inline DenoiseGrads denoiseBackPost(Denoiser& m, const AtomBatch& b, const Denoi
     real* dkCondDec = ARENA.zeros(Rk * C);
     g.dqCondDec = ARENA.zeros(Rq * C); g.dpairDec = ARENA.zeros(rows * Cp);
     stackBackward(m.decStack, s.ds.ctx, s.es.pair, s.ds.run, dact, dact0, g.dqCondDec, dkCondDec, g.dpairDec);
-    scatter(b.q2k, dkCondDec, g.dqCondDec, C);
+    scatter(b.q2k, dkCondDec, g.dqCondDec, C, Rq);
     if (m.decChai) { real* t = ARENA.get(Rq * C); lnBackward(m.decCondLn, s.ds.lc, g.dqCondDec, t, Rq, false); g.dqCondDec = t; }
   }
   real* ddproj = ARENA.zeros((size_t)n * C); g.dskip = ARENA.zeros(Rq * C);
-  broadcastBwdK<<<blocks(Rq * C), 256, 0, STREAM>>>(dact0, b.t2q.idx, b.t2q.mask, s.es.qMask, ddproj, g.dskip, Rq, C, b.dense);
+  {
+    const FixedSum fs(ddproj, (size_t)n * C);
+    broadcastBwdK<<<blocks(Rq * C), 256, 0, STREAM>>>(dact0, b.t2q.idx, b.t2q.mask, s.es.qMask, ddproj, g.dskip, Rq, C, b.dense, fs.fx());
+    fs.finish();
+  }
   real* dactn = ARENA.get((size_t)n * P); m.decBroadcast.backward(s.actn, ddproj, dactn, n);
   g.dtrOut = ARENA.get((size_t)n * P); lnBackward(m.outLn, s.lout, dactn, g.dtrOut, n, false);
   return g;

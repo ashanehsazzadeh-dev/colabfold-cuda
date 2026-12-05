@@ -163,6 +163,7 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
   in=grad/data/af3-in-$2
   [ -d $in ] || cpp/featurise/af3-featurise $in --no-weights --family=$2 --sequence=GWSTELEKHREELKEFLKKEGITNVEIRIDNGRLEVRVEGGTERLKRFLEELRQKLEKKGYTVDIKIE > /dev/null
   run grad/test-af3denoise --bundle=$1 --family=$2 --input=$in          # (OpenDDE's on its structural tokens)
+  run grad/test-af3denoise --bundle=$1 --family=$2 --input=$in --deterministic   # (DETERMINISTIC and frozen: to the bit)
   run grad/test-af3denoise-f64 --bundle=$1 --family=$2 --input=$in
   # the template embedder: 6MRR with its own crystal in two slots (every family; chai-1 through templateEmbedding alone)
   tin=grad/data/af3-tmpl-$2

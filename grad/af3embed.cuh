@@ -187,11 +187,11 @@ inline void targetFeatBackward(TargetFeat& m, const AtomBatch& b, const TargetFe
     m.ct.tok.backward(s.oh, dfeat, nullptr, n);
     mmAT(s.profile, dfeat, m.ct.prof.g, n, 31, Ct);
     mmAT(s.delMean, dfeat, m.ct.prof.g + (size_t)31 * Ct, n, 1, Ct);
-    if (m.ct.hasDx) dnaUnknownSumK<<<blocks(Ct, 64), 64, 0, STREAM>>>(dfeat, s.aatype, m.flags.isDna, m.ct.dx.g, n, Ct);
+    if (m.ct.hasDx && m.ct.dx.g) dnaUnknownSumK<<<blocks(Ct, 64), 64, 0, STREAM>>>(dfeat, s.aatype, m.flags.isDna, m.ct.dx.g, n, Ct);
     m.ct.esm.backward(s.esm, dfeat, desm, n, desm != nullptr);
   } else if (m.atomOnly) {
     GK(cudaMemcpyAsync(datom, dout, (size_t)n * P * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
-    atomSumBwdK<<<blocks((size_t)40 * P), 256, 0, STREAM>>>(dout, s.aatype, s.profile, m.flags, m.sum.res.g, m.sum.mol.g, m.sum.method.g,
+    if (m.sum.res.g) atomSumBwdK<<<blocks((size_t)40 * P), 256, 0, STREAM>>>(dout, s.aatype, s.profile, m.flags, m.sum.res.g, m.sum.mol.g, m.sum.method.g,
       m.sum.mod.g, m.sum.dn ? m.sum.dnRes.g : nullptr, m.sum.dn ? m.sum.dnProf.g : nullptr, n, P);
     mmAT(s.profile, dout, m.sum.prof.g, n, 31, P);                       // (rows 0..30: the profile)
     mmAT(s.delMean, dout, m.sum.prof.g + (size_t)31 * P, n, 1, P);      // (row 31: the mean deletion)

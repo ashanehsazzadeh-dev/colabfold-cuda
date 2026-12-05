@@ -122,16 +122,18 @@ __global__ void plddtBwdWK(const real* sn, const int* a2t, const int* slot, cons
   int b = t % bins; size_t r = t / bins; int c = r % Cs, sl = r / Cs;
   real acc = 0;
   for (int a = 0; a < A; ++a) if (slot[a] == sl) acc += sn[(size_t)a2t[a] * Cs + c] * d[(size_t)a * bins + b];
-  dW[t] += acc;
+  if (dW) dW[t] += acc;   // (frozen weights: null)
 }
-__global__ void plddtBwdSK(const real* W, const int* a2t, const int* slot, const real* d, real* dsn, int A, int Cs, int bins) {
+__global__ void plddtBwdSK(const real* W, const int* a2t, const int* slot, const real* d, real* dsn, int A, int Cs, int bins,
+                           unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)A * Cs) return;
   int a = t / Cs, c = t % Cs;
   const real* w = W + ((size_t)slot[a] * Cs + c) * bins;
   real acc = 0;
   for (int b = 0; b < bins; ++b) acc += w[b] * d[(size_t)a * bins + b];
-  atomicAdd(&dsn[(size_t)a2t[a] * Cs + c], acc);
+  const size_t k = (size_t)a2t[a] * Cs + c;
+  addFx(&dsn[k], fx ? fx + k : nullptr, acc);
 }
 struct ConfInputs { const Tokens* tok; const real* x; const int *rep, *atomToToken, *slot; int A; };
 struct ConfLogits { real *plddt, *pae; };          // [A, bins], [T T, pb]
@@ -191,7 +193,12 @@ inline void confBackward(Ef2Confidence& h, const ConfInputs& in, const ConfSave&
     plddtBwdWK<<<blocks((size_t)h.slots * h.Cs * h.bins), 256, 0, STREAM>>>(s.sn, in.atomToToken, in.slot, d.plddt, h.plddtW.g, in.A,
                                                                               h.Cs, h.bins, h.slots);
     real* dsn = ARENA.zeros((size_t)T * h.Cs);
-    plddtBwdSK<<<blocks((size_t)in.A * h.Cs), 256, 0, STREAM>>>(h.plddtW.w, in.atomToToken, in.slot, d.plddt, dsn, in.A, h.Cs, h.bins);
+    {
+      const FixedSum fs(dsn, (size_t)T * h.Cs);
+      plddtBwdSK<<<blocks((size_t)in.A * h.Cs), 256, 0, STREAM>>>(h.plddtW.w, in.atomToToken, in.slot, d.plddt, dsn, in.A, h.Cs,
+                                                                  h.bins, fs.fx());
+      fs.finish();
+    }
     real* dsg = ARENA.get((size_t)T * h.Cs); lnBackward(h.plddtLn, s.lpl, dsn, dsg, T, false);
     real* dpool = ARENA.get((size_t)T * C); h.poolOut.backward(s.pooled, dsg, dpool, T);
     real* dscore = ARENA.get(P);
@@ -205,7 +212,7 @@ inline void confBackward(Ef2Confidence& h, const ConfInputs& in, const ConfSave&
   // z0's terms
   real *dr = ARENA.get((size_t)T * C), *dc = ARENA.get((size_t)T * C);
   af3::confPairInitBwdLRK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(dz0, dc, dr, T, C);   // (left: column j, right: row i)
-  bucketBwdK<<<blocks((h.edges.size() + 1) * C), 256, 0, STREAM>>>(dz0, s.bucket, h.distEmb.g, P, C, (int)h.edges.size() + 1);
+  if (h.distEmb.g) bucketBwdK<<<blocks((h.edges.size() + 1) * C), 256, 0, STREAM>>>(dz0, s.bucket, h.distEmb.g, P, C, (int)h.edges.size() + 1);
   h.zi->rel.backward(relOneHot(*in.tok), dz0, nullptr, P);
   if (in.tok->bonds) mmAT(in.tok->bonds, dz0, h.zi->bond.g, (int)P, 1, C);
   {

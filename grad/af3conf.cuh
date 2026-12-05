@@ -593,8 +593,10 @@ inline void confidenceBackward(ConfidenceHead& h, const ConfidenceSave& s, const
     real* ones = ARENA.get(n); GK(cudaMemcpy(ones, one.data(), n * sizeof(real), cudaMemcpyHostToDevice));
     real* cl = ARENA.zeros(h.C); real* cr = ARENA.zeros(h.C);
     mmAT(ones, dl, cl, n, 1, h.C, 0); mmAT(ones, dr, cr, n, 1, h.C, 0);    // (the column sums)
-    axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g, cl, v, h.C); axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g + h.C, cl, v, h.C);
-    axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g, cr, v, h.C); axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g + h.C, cr, v, h.C);
+    if (h.absL.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g, cl, v, h.C);
+    if (h.absL.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absL.g + h.C, cl, v, h.C);
+    if (h.absR.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g, cr, v, h.C);
+    if (h.absR.g) axpyR<<<blocks(h.C), 256, 0, STREAM>>>(h.absR.g + h.C, cr, v, h.C);
     double dv = dot(cl, h.absL.w, h.C) + dot(cl, h.absL.w + h.C, h.C) + dot(cr, h.absR.w, h.C) + dot(cr, h.absR.w + h.C, h.C);
     extraMean = -dv * s.gt.istd; extraIstd = -dv * s.gt.mean;
   }

@@ -206,11 +206,13 @@ which capture allows; the default chunked arena's `cudaMalloc` it does not) and 
 capturing (the stack's buffers, its keep arena made growable, cuBLASLt's workspace); otherwise one launched call first
 does all of it. Inside a caller's capture the stack's backward captures nothing of its own.
 
-**The AF3 lineage** takes the same three switches through the shared code: its pairformer block is checked in
-`test-af2-frozen` (frozen and deterministic, float32 and BF16), and the embedder's, denoiser's and confidence head's
-own weight-gradient kernels skip a frozen weight. `setDeterministic` there covers attention and the GEMMs; the
-atom-level scatters of the diffusion and atom modules (`scatterK`, the atom pair's row and column sums) still add in
-float, so a full AF3-lineage call is not yet bitwise reproducible.
+**The AF3 lineage** takes the same switches through the shared code. Its pairformer block is checked in
+`test-af2-frozen`, and the whole denoiser (atom encoder, transformer, decoder, conditioning) in `test-af3denoise
+--deterministic`: two backwards bitwise equal and a frozen one bitwise theirs, for af3, boltz2, chai1, mol1, opendde
+and rosettafold3 (before, 640,000 of its input-gradient values differed run to run). `setDeterministic` there also
+sums the atom-level scatters (an atom's gradient into its token, a key's into its query, the atom pair's row and column
+sums, OpenDDE's structural tokens into their parents) in fixed point (`FixedSum`, core.cuh); every module's own
+weight-gradient kernel skips a frozen weight.
 
 Without `setDeterministic`, the flash attention backward's float atomics make two runs differ in the last bits; through 48
 blocks and a whole design call that grows to a visible difference, so compare runs with it on. To judge BF16, hold it

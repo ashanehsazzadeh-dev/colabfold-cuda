@@ -61,6 +61,7 @@ int main(int argc, char** argv) {
   // float32's last place; --stages: every seam; --kink: the aggregation's ReLU inputs near zero; --save=<file> this
   // run's update, --against=<file> a saved one beside it; --rel=<x> the gradient check's relative step
   bool falsify = false, sens = false, stages = false, kink = false;
+  bool deterministic = false;   // --deterministic: DETERMINISTIC twice and frozen, the input gradients to the bit
   std::string save, against;
   double rel = -1;
   for (int i = 1; i < argc; ++i) {
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--sens")) sens = true;
     else if (!strcmp(argv[i], "--stages")) stages = true;
     else if (!strcmp(argv[i], "--kink")) kink = true;
+    else if (!strcmp(argv[i], "--deterministic")) deterministic = true;
     else if (auto v = g::cli::value(argv[i], "--save")) save = g::cli::path(argv[i], v);
     else if (auto v = g::cli::value(argv[i], "--against")) against = g::cli::path(argv[i], v);
     else if (auto v = g::cli::value(argv[i], "--rel")) rel = g::cli::number(argv[i], v);
@@ -252,6 +254,36 @@ int main(int argc, char** argv) {
   if (!(eu < 1e-3)) { printf("  <-- ABOVE 1e-3\n"); ++failed; }
 #endif
   }
+#ifndef GRAD_F64
+  if (deterministic) {   // DETERMINISTIC: two backwards bitwise equal, and a frozen one bitwise theirs
+    auto ctH = gauss(atoms * 3, 9, 1);
+    g::real* ct = devReal(ctH);
+    g::real *dts, *dtp, *dtf, *dx;
+    const size_t ns = (size_t)n * c.Cst, np = nn * c.Czt, nf = (size_t)n * c.F, nx = atoms * 3;
+    GK(cudaMalloc(&dts, ns * 4)); GK(cudaMalloc(&dtp, np * 4)); GK(cudaMalloc(&dtf, nf * 4)); GK(cudaMalloc(&dx, nx * 4));
+    g::setDeterministic(true);
+    auto run = [&]() {
+      const std::pair<g::real*, size_t> z[4] = {{dts, ns}, {dtp, np}, {dtf, nf}, {dx, nx}};
+      for (const auto& [p, k] : z) GK(cudaMemset(p, 0, k * 4));
+      ps.zeroGrad(); g::ARENA.reset();
+      auto s = g::af3::denoiseForward(m, b, ts, tp, tf, sm, x, (g::real)sigma, ri, ti, asym, ent, sym, out);
+      g::af3::denoiseBackward(m, b, s, ts, sm, ct, dts, dtp, dtf, dx);
+      GK(cudaDeviceSynchronize());
+      return std::vector<std::vector<g::real>>{g::host(dts, ns), g::host(dtp, np), g::host(dtf, nf), g::host(dx, nx)};
+    };
+    auto differ = [](const std::vector<std::vector<g::real>>& a, const std::vector<std::vector<g::real>>& b2) {
+      size_t k = 0; for (size_t t = 0; t < a.size(); ++t) for (size_t i = 0; i < a[t].size(); ++i) k += memcmp(&a[t][i], &b2[t][i], 4) != 0;
+      return k;
+    };
+    auto r1 = run(), r2 = run();
+    for (auto* p : ps.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
+    auto r3 = run();
+    const size_t a12 = differ(r1, r2), a13 = differ(r1, r3);
+    printf("  DETERMINISTIC: run to run %zu input-gradient values differ; frozen against full %zu\n", a12, a13);
+    if (a12 || a13) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    g::setDeterministic(false);
+  }
+#endif
 #ifdef GRAD_F64
   // the gradcheck: every input and a sample of the parameters, each at a few entries
   auto ctH = gauss(atoms * 3, 9, 1);

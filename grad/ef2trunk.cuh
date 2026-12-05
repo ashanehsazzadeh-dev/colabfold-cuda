@@ -430,7 +430,7 @@ inline void trunkBackward(Trunk& t, const TrunkRun& r, const real* zi, const rea
       real *inj = ARENA.get(P), *drop = ARENA.get(P);
       injection(t, r, zi, lmZ, l, inj, drop);
       LnSave ls = lnForward(t.recNorm, inj, xn, rows);
-      prodColSumK<<<blocks(C, 128), 128, 0, STREAM>>>(r.zPrev[l], dz, t.decay.g, rows, C);
+      if (t.decay.g) prodColSumK<<<blocks(C, 128), 128, 0, STREAM>>>(r.zPrev[l], dz, t.decay.g, rows, C);
       t.recProj.backward(xn, dz, dxn, rows);
       real* dinj = ARENA.get(P);
       lnBackward(t.recNorm, ls, dxn, dinj, rows, false);
@@ -692,7 +692,7 @@ inline void msaEncBackward(MsaEncoder& e, const MsaBatch& b, const MsaEncRun& r,
     opmBackward(bk.opm, s.opm, b.mask, dp, dm);
     GK(cudaMemcpyAsync(dz, dp, P * C * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
   }
-  msaEmbedBwdK<<<blocks((size_t)35 * Cm), 256, 0, STREAM>>>(b.rows, b.del, b.mask, dm, e.embed.g, R, Cm);
+  if (e.embed.g) msaEmbedBwdK<<<blocks((size_t)35 * Cm), 256, 0, STREAM>>>(b.rows, b.del, b.mask, dm, e.embed.g, R, Cm);
   real* dfi = ARENA.get((size_t)b.T * Cm);
   sumRowsOverSK<<<blocks((size_t)b.T * Cm), 256, 0, STREAM>>>(dm, dfi, b.S, b.T, Cm);
   e.project.backward(sIn, dfi, dsIn, b.T, true);

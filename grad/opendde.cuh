@@ -62,11 +62,12 @@ __global__ void gatherParentK(const real* src, const int* parent, const int* rol
   int i = t / C, c = t % C;
   out[t] = src[(size_t)parent[i] * C + c] + (emb ? emb[(size_t)role[i] * C + c] : (real)0);
 }
-__global__ void gatherParentBwdK(const real* d, const int* parent, const int* role, real* dsrc, real* demb, int n, int C) {
+__global__ void gatherParentBwdK(const real* d, const int* parent, const int* role, real* dsrc, real* demb, int n, int C,
+                                 unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)n * C) return;
   int i = t / C, c = t % C;
-  if (dsrc) atomicAdd(&dsrc[(size_t)parent[i] * C + c], d[t]);
+  if (dsrc) { const size_t k = (size_t)parent[i] * C + c; addFx(&dsrc[k], fx ? fx + k : nullptr, d[t]); }
   if (demb) atomicAdd(&demb[(size_t)role[i] * C + c], d[t]);
 }
 __global__ void siluFK(const real* x, real* y, size_t n) {
@@ -87,12 +88,14 @@ __global__ void gatherPairSortedK(const real* pair, const int* order, const int*
   int ij = order[r], i = ij / n, j = ij % n;
   out[t] = pair[((size_t)parent[i] * nRes + parent[j]) * C + c];
 }
-__global__ void scatterPairSortedK(const real* d, const int* order, const int* parent, real* dpair, int n, int nRes, int C, size_t rows) {
+__global__ void scatterPairSortedK(const real* d, const int* order, const int* parent, real* dpair, int n, int nRes, int C, size_t rows,
+                                   unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   size_t r = t / C; int c = t % C;
   int ij = order[r], i = ij / n, j = ij % n;
-  atomicAdd(&dpair[((size_t)parent[i] * nRes + parent[j]) * C + c], d[t]);
+  const size_t k = ((size_t)parent[i] * nRes + parent[j]) * C + c;
+  addFx(&dpair[k], fx ? fx + k : nullptr, d[t]);
 }
 // pair[order[r]] = gathered[r] + projected[r] + the five embeddings; the sorted rows' gradient back out of the pair's
 __global__ void scatterFeatK(real* pair, const real* gathered, const real* projected, const int* order, const int* sp, const int* tw,
@@ -122,7 +125,7 @@ __global__ void featBwdK(const real* d, const int* sp, const int* tw, const int*
   real acc = 0;
   for (size_t ij = 0; ij < pairs; ++ij) if (idx[ij] == row) acc += d[ij * C + c];
   real* g = table == 0 ? gS : table == 1 ? gT : table == 2 ? gP : table == 3 ? gN : gY;
-  g[(size_t)row * C + c] += acc;
+  if (g) g[(size_t)row * C + c] += acc;   // (frozen weights: null)
 }
 __global__ void attnBiasK(real* bias, const int* sp, const int* tw, const int* pv, const int* nx, const int* ty, const real* bS,
                           const real* bT, const real* bP, const real* bN, const real* bY, size_t pairs) {
@@ -139,7 +142,8 @@ __global__ void attnBiasBwdK(const real* d, const int* sp, const int* tw, const 
     if (k == 0) acc += g * sp[ij]; else if (k == 1) acc += g * tw[ij]; else if (k == 2) acc += g * pv[ij];
     else if (k == 3) acc += g * nx[ij]; else if (ty[ij] == k - 4) acc += g;
   }
-  (k == 0 ? gS : k == 1 ? gT : k == 2 ? gP : k == 3 ? gN : gY + (k - 4))[0] += acc;
+  real* g = k == 0 ? gS : k == 1 ? gT : k == 2 ? gP : k == 3 ? gN : gY ? gY + (k - 4) : nullptr;
+  if (g) *g += acc;   // (frozen weights: null)
 }
 struct ExpandSave { real *ps, *ln, *h, *hs; LnSave lsp; };
 // trunkSingle [nRes, Cs], trunkPair [nRes nRes, C], tf [nRes, F] -> sIn [n, F], single [n, Cs], pair [n n, C], bias [n n]
@@ -180,7 +184,11 @@ inline void expandBackward(Expander& x, const Layout& L, const ExpandSave& s, co
                            const real* dsingle, const real* dpair, const real* dbias, real* dtrunkSingle, real* dtrunkPair, real* dtf) {
   Scratch scratch;
   const int n = L.n, Cs = x.Cs, C = x.C; const size_t pairs = (size_t)n * n;
-  if (dsIn) gatherParentBwdK<<<blocks((size_t)n * x.F), 256, 0, STREAM>>>(dsIn, L.parent, L.role, dtf, x.roleIn.g, n, x.F);
+  if (dsIn) {
+    const FixedSum fs(dtf, (size_t)L.nRes * x.F);
+    gatherParentBwdK<<<blocks((size_t)n * x.F), 256, 0, STREAM>>>(dsIn, L.parent, L.role, dtf, x.roleIn.g, n, x.F, fs.fx());
+    fs.finish();
+  }
   if (dsingle) {
     gatherParentBwdK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(dsingle, L.role, L.role, x.role.g, nullptr, n, Cs);
     real* dhs = ARENA.get((size_t)n * 2 * Cs); x.split2.backward(s.hs, dsingle, dhs, n);
@@ -188,7 +196,11 @@ inline void expandBackward(Expander& x, const Layout& L, const ExpandSave& s, co
     real* dln = ARENA.get((size_t)n * Cs); x.split1.backward(s.ln, dhs, dln, n);
     real* dps = cloneR(dsingle, (size_t)n * Cs);
     lnBackward(x.splitLn, s.lsp, dln, dps, n, true);
-    if (dtrunkSingle) gatherParentBwdK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(dps, L.parent, L.role, dtrunkSingle, nullptr, n, Cs);
+    if (dtrunkSingle) {
+      const FixedSum fs(dtrunkSingle, (size_t)L.nRes * Cs);
+      gatherParentBwdK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(dps, L.parent, L.role, dtrunkSingle, nullptr, n, Cs, fs.fx());
+      fs.finish();
+    }
   }
   if (dbias) attnBiasBwdK<<<1, 64, 0, STREAM>>>(dbias, L.sameParent, L.twin, L.prev, L.next, L.type, x.bSame.g, x.bTwin.g,
                                                x.bPrev.g, x.bNext.g, x.bType.g, pairs, x.types);
@@ -205,7 +217,11 @@ inline void expandBackward(Expander& x, const Layout& L, const ExpandSave& s, co
     mmAT(g + lo * C, dp + lo * C, x.pairProj.g + (size_t)k * C * C, (int)(hi - lo), C, C);
     mmBT(dp + lo * C, x.pairProj.w + (size_t)k * C * C, dg + lo * C, (int)(hi - lo), C, C, 1);
   }
-  if (dtrunkPair) scatterPairSortedK<<<blocks(pairs * C), 256, 0, STREAM>>>(dg, L.dOrder, L.parent, dtrunkPair, n, L.nRes, C, pairs);
+  if (dtrunkPair) {
+    const FixedSum fs(dtrunkPair, (size_t)L.nRes * L.nRes * C);
+    scatterPairSortedK<<<blocks(pairs * C), 256, 0, STREAM>>>(dg, L.dOrder, L.parent, dtrunkPair, n, L.nRes, C, pairs, fs.fx());
+    fs.finish();
+  }
 }
 
 // ---------------------------------------------------------------- the refiner: pairformer blocks with the bias
@@ -286,9 +302,9 @@ __global__ void ddeInitBwdK(const real* d, const real* dist, const int* bin, rea
     real r = 0;
     for (size_t ij = 0; ij < (size_t)n * n; ++ij) {
       real g = d[ij * C + c]; r += dist[ij] * g;
-      if (bin[ij] >= 0) dWd[(size_t)bin[ij] * C + c] += g;
+      if (dWd && bin[ij] >= 0) dWd[(size_t)bin[ij] * C + c] += g;
     }
-    dWr[c] += r;
+    if (dWr) dWr[c] += r;
   }
 }
 __global__ void ddeSymK(const real* x, real* out, int n, int C) {
@@ -357,7 +373,7 @@ inline void confBackward(Confidence& h, const af3::Dialect& d, const ConfSave& s
   if (g.plddt) {
     real* dw = ARENA.zeros((size_t)h.slots * h.Cs * h.PB);
     mmAT(s.pln, g.plddt, dw, n, h.Cs, h.slots * h.PB);
-    slotMajorK<<<blocks((size_t)h.slots * h.Cs * h.PB), 256, 0, STREAM>>>(dw, h.plddtW.g, h.slots, h.Cs, h.PB, true);
+    if (h.plddtW.g) slotMajorK<<<blocks((size_t)h.slots * h.Cs * h.PB), 256, 0, STREAM>>>(dw, h.plddtW.g, h.slots, h.Cs, h.PB, true);
     real* dpl = ARENA.get((size_t)n * h.Cs); mmBT(g.plddt, s.wslot, dpl, n, h.Cs, h.slots * h.PB);
     lnBackward(h.plddtLn, s.lpl, dpl, dsg, n, true);
   }

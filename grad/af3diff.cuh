@@ -569,17 +569,21 @@ __global__ void gatherK(const int* idx, const real* m, const real* src, real* ou
   size_t r = t / C; int c = t % C;
   out[t] = m[r] != 0 ? src[(size_t)idx[r] * C + c] : (real)0;
 }
-__global__ void scatterK(const int* idx, const real* m, const real* d, real* dsrc, int count, int C) {
+__global__ void scatterK(const int* idx, const real* m, const real* d, real* dsrc, int count, int C,
+                         unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)count * C) return;
   size_t r = t / C; int c = t % C;
-  if (m[r] != 0) atomicAdd(&dsrc[(size_t)idx[r] * C + c], d[t]);
+  if (m[r] != 0) { const size_t k = (size_t)idx[r] * C + c; addFx(&dsrc[k], fx ? fx + k : nullptr, d[t]); }
 }
 inline void gather(const Gather& g, const real* src, real* out, int C) {
   gatherK<<<blocks((size_t)g.count * C), 256, 0, STREAM>>>(g.idx, g.mask, src, out, g.count, C);
 }
-inline void scatter(const Gather& g, const real* d, real* dsrc, int C) {
-  scatterK<<<blocks((size_t)g.count * C), 256, 0, STREAM>>>(g.idx, g.mask, d, dsrc, g.count, C);
+// dsrc [rows, C] (rows: its extent, for DETERMINISTIC's fixed-point sum)
+inline void scatter(const Gather& g, const real* d, real* dsrc, int C, size_t rows) {
+  const FixedSum fs(dsrc, rows * C);
+  scatterK<<<blocks((size_t)g.count * C), 256, 0, STREAM>>>(g.idx, g.mask, d, dsrc, g.count, C, fs.fx());
+  fs.finish();
 }
 // the attention's mask bias [subsets, Q, K]
 __global__ void atomMaskBiasK(const real* qm, const real* km, real* out, int subsets, int Q, int K, bool keyMasked) {
@@ -699,7 +703,7 @@ inline void atomBackward(AtomBlock& b, const AtomCtx& c, const AtomSave& s, cons
   b.v.backward(s.xk, dv, dxk, Rk, true);
   real* dkeys = ARENA.zeros(Rk * C);
   if (bg) adaBackward(b.lnK, s.ak, dxk, dkeys, bg->sigK, bg->shK, S); else adaBackward(b.lnK, s.ak, dxk, dkeys, dkCond);
-  if (b.chained) scatter(c.toKeys, dkeys, dxq, C); else scatter(c.toKeys, dkeys, dact0, C);
+  if (b.chained) scatter(c.toKeys, dkeys, dxq, C, Rq); else scatter(c.toKeys, dkeys, dact0, C, Rq);
   if (bg) adaBackward(b.lnQ, s.aq, dxq, dact0, bg->sigQ, bg->shQ, S); else adaBackward(b.lnQ, s.aq, dxq, dact0, dqCond);
   add(dx1, dact0, Rq * C);
   if (b.maskActPerBlock) rowMaskK<<<blocks(Rq * C), 256, 0, STREAM>>>(dx1, c.qMask, Rq, C);

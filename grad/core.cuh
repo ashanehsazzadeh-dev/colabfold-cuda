@@ -208,6 +208,30 @@ struct Arena {
   }
 };
 inline Arena ARENA;
+
+// DETERMINISTIC's other half: an activation gradient scattered by atomics (an atom's into its token, a key's into its
+// query) summed in fixed point - 2^40, gradients to 8e6 resolved to 1e-12 - then added into the gradient once, so the
+// sum is the same in any order. FixedSum(g, n) is a no-op unless DETERMINISTIC; a kernel adds through addFx(p, f, v)
+// with f = sum.at(p) (null when off: a float atomic, as before).
+constexpr double FIXED_GRAD = 1099511627776.0;
+__device__ __forceinline__ void addFx(real* p, unsigned long long* f, real v) {
+  if (f) atomicAdd(f, (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
+  else atomicAdd(p, v);
+}
+__global__ void addFromFixedK(real* g, const unsigned long long* f, size_t n) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && f[i]) g[i] += (real)((double)(long long)f[i] / FIXED_GRAD);
+}
+struct FixedSum {
+  real* g = nullptr; unsigned long long* f = nullptr; size_t n = 0;
+  FixedSum(real* g_, size_t n_) : g(g_), n(n_) {
+    if (!DETERMINISTIC || !g || !n) return;
+    f = reinterpret_cast<unsigned long long*>(ARENA.get((n * 8 + sizeof(real) - 1) / sizeof(real)));
+    GK(cudaMemsetAsync(f, 0, n * 8, STREAM));
+  }
+  unsigned long long* fx() const { return f; }
+  void finish() const { if (f) addFromFixedK<<<(unsigned)((n + 255) / 256), 256, 0, STREAM>>>(g, f, n); }
+};
 // Scratch for the rest of a scope: everything ARENA hands out after this is returned when it ends. A module's
 // backward runs in one, so only the saves and the running gradients outlive it.
 struct Scratch {
