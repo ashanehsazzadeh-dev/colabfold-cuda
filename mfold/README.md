@@ -127,10 +127,17 @@ On a GH200, compute a protein (the two forward passes), and the wall clock of on
 MarinFold's Python pairwise path on the same card and the same eight proteins is **0.152 s** a protein with the model
 resident and 5.4 s to load it, so this is 1.5× on compute and about 9× for one protein cold.
 
-🔴 **MOST OF A COLD RUN IS THE WEIGHT FILE, NOT THE MODEL.** 5.9 GB of float32 read at 14.2 GB/s is 0.40 s of the
-0.57 s. Folding many proteins in one process is the lever, not the kernels.
+🔴 **MOST OF A COLD RUN IS THE WEIGHT FILE, NOT THE MODEL**: 5.9 GB of float32 read at 14.2 GB/s is 0.40 s of the
+0.57 s. So for a sweep, use `--batch` and pay it once. Measured over 58 proteins of 62-300 residues:
 
-🔴 **AND THE KERNEL THAT MATTERS IS THE ATTENTION, WHICH IS STILL 88% OF COMPUTE.** It is memory-bound rather than
+| | one process a protein | `--batch` |
+|---|---:|---:|
+| 58 proteins | 35 s | **2.75 s** |
+
+(1.87 s of compute and 0.88 s of start-up. The per-protein compute also falls — 300 residues in 0.080 s against
+0.11 s cold — because the scratch buffers are already allocated.) The output is bit-identical either way.
+
+🔴 **AND THE KERNEL THAT MATTERS IS THE ATTENTION, 88% of compute at 400 residues and 68% over the sweep above.** It is memory-bound rather than
 arithmetic-bound: every (row, head) block re-reads K and V, about 5.4 GB a call at 400 residues. Blocking several
 query rows into one block would divide that by the row count. The first version of the kernel was **97.7%** of the
 port's GPU time — it recomputed each dot product for the softmax's second pass and accumulated the output with 64

@@ -53,14 +53,20 @@ Every gate case is unchanged to the digit; `lp1`/`lp2` move by at most 5e-5, whi
 ### The two levers left, both measured
 
 - **Start-up, 0.57 s, of which 0.40 s is reading the 5.9 GB float32 weight file** (14.2 GB/s, measured with `dd` on a
-  warm page cache). Two ways down: f16 on disk, which halves it but needs a dtype in the `model.idx` format, which is
-  float32 and int32 today; or the resident server (`serveJobs`, `common.cuh`), which pays it once for a whole sweep.
-  For 58 proteins that is 35 s against 3.5 s, and CLAUDE.md wants a served arm in the gate anyway.
-- **Attention is still 88% of compute and is memory-bound.** Every (row, head) block re-reads K and V: about 5.4 GB a
-  call at 400 residues, against a measured 133 ms, which is roughly the card's bandwidth for that traffic. Blocking
-  several query rows into one block divides the traffic by the row count — the standard flash structure, predicted
-  4-6x on the kernel. It is worth doing for long proteins and for sweeps of thousands; at the 60-300 residues this
-  has been used on, attention is about 6% of wall time and the weight file is ten times bigger.
+  warm page cache). **Done, by `--batch`**: every record of a FASTA in one process, 58 proteins in 2.75 s against 35 s
+  one at a time, output bit-identical. What is left of this lever is f16 on disk (halves the read, but needs a dtype
+  in the `model.idx` format, which is float32 and int32 today) and `--serve` for the worker protocol, which CLAUDE.md
+  wants a gate arm for.
+- **Attention is memory-bound and is what is left**: 88% of compute at 400 residues, 68% over the 58-protein sweep
+  (1.21 s of its 1.79 s). Every (row, head) block re-reads K and V — about 5.4 GB a call at 400 residues, which is
+  roughly the card's bandwidth for the 133 ms measured — and the four query heads that share a key/value head read
+  the same bytes four times over. Blocking several query rows, and the heads of one group, into a block divides that
+  traffic; the standard flash structure, predicted 4-6x on the kernel.
+
+  🔴 **NOT TAKEN, AND HERE IS THE ARITHMETIC FOR WHY.** With `--batch` the sweep is 2.75 s; a 4x attention would make
+  it about 1.8 s. That is a second, for a kernel rewrite with real bug risk on a port whose correctness took three
+  bisections to establish. Revisit it when a sweep is thousands of proteins or the proteins are long, and measure
+  before building: at 60-300 residues the weight file was always the bigger number.
 
 Neither is a kernel-tuning problem. The arithmetic was never the cost: at 400 residues the whole forward is about
 0.9 TFLOP, which this card does in milliseconds.

@@ -38,6 +38,8 @@ static const char* USAGE =
     "OPTIONS\n"
     "  --seq=<AA>        the sequence, one letter a residue (X and anything unknown become UNK)\n"
     "  --fasta=<file>    its first record instead\n"
+    "  --batch=<file>    EVERY record of a FASTA, in one process, writing <out>/<name>/contacts.json each. The\n"
+    "                    weights are read once rather than once a protein, which is most of a short protein's wall\n"
     "  --out=<dir>       where to write (default mfold-out)\n"
     "  --name=<id>       the record's entry_id (default the FASTA header, else \"sequence\")\n"
     "  --ensemble=<K>    average over K document realisations (default 1)\n"
@@ -137,15 +139,33 @@ __global__ void accumulateK(const float* __restrict__ lp1, const float* __restri
   P[t] += __expf(a) + __expf(b);
 }
 
-static std::vector<int> readSequence(const std::string& s, std::string& name) {
+static std::vector<int> readSequence(const std::string& s) {
   std::vector<int> aa;
   for (char ch : s) {
     if (isspace((unsigned char)ch)) continue;
     const char* p = strchr(mfold::AA_ORDER, toupper((unsigned char)ch));
     aa.push_back(p ? (int)(p - mfold::AA_ORDER) : -1);
   }
-  (void)name;
   return aa;
+}
+
+// every record of a FASTA: (name, sequence), the name the header's first word
+static std::vector<std::pair<std::string, std::string>> readFastaAll(const std::string& path) {
+  FILE* f = fopen(path.c_str(), "r");
+  if (!f) { fprintf(stderr, "Error: cannot read %s\n", path.c_str()); lfExit(1); }
+  std::vector<std::pair<std::string, std::string>> out;
+  char line[8192];
+  while (fgets(line, sizeof line, f)) {
+    std::string t(line);
+    while (!t.empty() && isspace((unsigned char)t.back())) t.pop_back();
+    if (t.empty()) continue;
+    if (t[0] == '>') {
+      std::string h = t.substr(1);
+      out.push_back({h.substr(0, h.find(' ')), ""});
+    } else if (!out.empty()) out.back().second += t;
+  }
+  fclose(f);
+  return out;
 }
 
 static std::string readFasta(const std::string& path, std::string& name) {
@@ -169,10 +189,91 @@ static std::string readFasta(const std::string& path, std::string& name) {
   return seq;
 }
 
+// One protein: the prefill, the batched step, the accumulation over realisations, and the two files. Every
+// device buffer comes from the named scratch pool, which grows but is never freed - so folding a second protein in
+// the same process reuses them and pays no allocation.
+static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std::string& name,
+                   const std::string& out, int ensemble, uint64_t seed, int top, double* secsOut) {
+  int L = (int)aa.size();
+  int P = 2 * L + 8;                 // the prefix, ending at <contact>
+  int cacheRows = P + L;             // the prefix's slots, then one a row of the step
+  size_t kvPerLayer = (size_t)cacheRows * c.kvHeads * c.headDim;
+  float* K = scratch<float>("mfold.K", (size_t)c.layers * kvPerLayer);
+  float* V = scratch<float>("mfold.V", (size_t)c.layers * kvPerLayer);
+  int* ids = scratch<int>("mfold.ids", std::max(P, L));
+  int* limit = scratch<int>("mfold.limit", std::max(P, L));
+  int* own = scratch<int>("mfold.own", L);
+  int* cols = scratch<int>("mfold.cols", L);
+  float* logits = scratch<float>("mfold.logits", (size_t)std::max(P, L) * c.vocab);      // (the prefill writes P rows)
+  float* lp1 = scratch<float>("mfold.lp1", L);
+  float* lp2 = scratch<float>("mfold.lp2", (size_t)L * L);
+  float* Pacc = scratch<float>("mfold.Pacc", (size_t)L * L);
+  CK(cudaMemsetAsync(Pacc, 0, (size_t)L * L * sizeof(float), STREAM));
+
+  std::mt19937_64 rng(seed);
+  auto t0 = std::chrono::steady_clock::now();
+  for (int e = 0; e < ensemble; ++e) {
+    Prompt pr = buildPrompt(c, aa, rng);
+    if ((int)pr.ids.size() != P) { fprintf(stderr, "Error: prompt is %zu tokens, not %d\n", pr.ids.size(), P); return 1; }
+
+    // the prefix, causal: row r sees 0..r
+    { std::vector<int> h(P);
+      for (int r = 0; r < P; ++r) h[r] = r + 1;
+      CK(cudaMemcpyAsync(ids, pr.ids.data(), P * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(limit, h.data(), P * sizeof(int), cudaMemcpyHostToDevice, STREAM)); }
+    mfold::forward(c, ids, P, K, V, cacheRows, 0, limit, nullptr, 0, 1, logits);
+    CK(cudaMemcpyAsync(cols, pr.posToken.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+    gatherLogSoftmaxK<<<1, 256, 0, STREAM>>>(logits + (size_t)(P - 1) * c.vocab, cols, 1, c.vocab, L, lp1);
+
+    // one step, L rows: row i is <p_i> at position P, seeing the whole prefix and itself
+    { std::vector<int> h(L), lim(L), ow(L);
+      for (int i = 0; i < L; ++i) { h[i] = pr.posToken[i]; lim[i] = P; ow[i] = P + i; }
+      CK(cudaMemcpyAsync(ids, h.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(limit, lim.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
+      CK(cudaMemcpyAsync(own, ow.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM)); }
+    mfold::forward(c, ids, L, K, V, cacheRows, P, limit, own, P, 0, logits);
+    gatherLogSoftmaxK<<<L, 256, 0, STREAM>>>(logits, cols, L, c.vocab, L, lp2);
+
+    accumulateK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(lp1, lp2, Pacc, L, logf(1e-30f));
+  }
+  CK(cudaStreamSynchronize(STREAM));
+  *secsOut = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+  std::vector<float> score = download(Pacc, (size_t)L * L);
+  for (auto& v : score) v /= (float)ensemble;
+
+  // every pair |i - j| >= 6, highest first: MarinFold's own record
+  std::vector<std::pair<int, int>> pairs;
+  for (int i = 0; i < L; ++i)
+    for (int j = i + MIN_SEP; j < L; ++j) pairs.push_back({i, j});
+  std::stable_sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+    return score[(size_t)a.first * L + a.second] > score[(size_t)b.first * L + b.second];
+  });
+  if (top > 0 && (size_t)top < pairs.size()) pairs.resize(top);
+
+  std::string cmd = "mkdir -p '" + out + "'";
+  if (system(cmd.c_str())) { fprintf(stderr, "Error: cannot create %s\n", out.c_str()); return 1; }
+  FILE* f = fopen((out + "/contacts.json").c_str(), "w");
+  if (!f) { fprintf(stderr, "Error: cannot write %s/contacts.json\n", out.c_str()); return 1; }
+  fprintf(f, "{\"entry_id\": \"%s\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n",
+          name.c_str(), L, MIN_SEP);
+  fprintf(f, " \"n_ensemble\": %d, \"pairs\": [", ensemble);
+  for (size_t k = 0; k < pairs.size(); ++k)
+    fprintf(f, "%s[%d, %d]", k ? ", " : "", pairs[k].first + 1, pairs[k].second + 1);
+  fprintf(f, "],\n \"score\": [");
+  for (size_t k = 0; k < pairs.size(); ++k)
+    fprintf(f, "%s%.6g", k ? ", " : "", score[(size_t)pairs[k].first * L + pairs[k].second]);
+  fprintf(f, "]}\n");
+  fclose(f);
+  writeNpy(out + "/score.npy", score, {(size_t)L, (size_t)L});
+
+  return 0;
+}
+
 int main(int argc, char** argv) {
   processSettings(argc, argv);
   FAST = true;
-  std::string seqArg, fasta, out = "mfold-out", name, weights, oracle, idsArg, probe;
+  std::string seqArg, fasta, out = "mfold-out", name, weights, oracle, idsArg, probe, batch;
   int ensemble = 1, top = 0;
   uint64_t seed = 0;
   bool check = false;
@@ -190,6 +291,7 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
+    else if (!strncmp(argv[i], "--batch=", 8)) batch = argv[i] + 8;
     else if (!strcmp(argv[i], "--check")) check = true;
     else if (!strcmp(argv[i], "--exact")) FAST = false;
     else if (!strcmp(argv[i], "--fast")) {}
@@ -278,10 +380,10 @@ int main(int argc, char** argv) {
     printf("\n  sum %.4f  logit[0] %.4f  logit[143] %.4f  logit[2844] %.4f\n", sum, h[0], h[143], h[2844]);
     return 0;
   }
-  if (seqArg.empty() && fasta.empty()) { fputs(USAGE, stderr); return 1; }
+  if (seqArg.empty() && fasta.empty() && batch.empty()) { fputs(USAGE, stderr); return 1; }
   if (ensemble < 1) { fprintf(stderr, "Error: --ensemble must be at least 1\n"); return 1; }
-  std::string raw = fasta.empty() ? seqArg : readFasta(fasta, name);
-  std::vector<int> aa = readSequence(raw, name);
+  std::string raw = batch.empty() ? (fasta.empty() ? seqArg : readFasta(fasta, name)) : std::string(MIN_SEP + 1, 'A');
+  std::vector<int> aa = readSequence(raw);
   int L = (int)aa.size();
   if (L < MIN_SEP + 1) { fprintf(stderr, "Error: %d residues is too short to hold a |i - j| >= %d pair\n", L, MIN_SEP); return 1; }
   if (L > RING) { fprintf(stderr, "Error: %d residues is past contacts-v1's %d-index ring\n", L, RING); return 1; }
@@ -310,77 +412,26 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  int P = 2 * L + 8;                 // the prefix, ending at <contact>
-  int cacheRows = P + L;             // the prefix's slots, then one a row of the step
-  size_t kvPerLayer = (size_t)cacheRows * c.kvHeads * c.headDim;
-  float* K = dallocT<float>((size_t)c.layers * kvPerLayer);
-  float* V = dallocT<float>((size_t)c.layers * kvPerLayer);
-  int* ids = dallocT<int>(std::max(P, L));
-  int* limit = dallocT<int>(std::max(P, L));
-  int* own = dallocT<int>(L);
-  int* cols = dallocT<int>(L);
-  float* logits = dallocT<float>((size_t)std::max(P, L) * c.vocab);      // (the prefill writes P rows, the step L)
-  float* lp1 = dallocT<float>(L);
-  float* lp2 = dallocT<float>((size_t)L * L);
-  float* Pacc = dallocT<float>((size_t)L * L);
-  CK(cudaMemsetAsync(Pacc, 0, (size_t)L * L * sizeof(float), STREAM));
-
-  std::mt19937_64 rng(seed);
-  auto t0 = std::chrono::steady_clock::now();
-  for (int e = 0; e < ensemble; ++e) {
-    Prompt pr = buildPrompt(c, aa, rng);
-    if ((int)pr.ids.size() != P) { fprintf(stderr, "Error: prompt is %zu tokens, not %d\n", pr.ids.size(), P); return 1; }
-
-    // the prefix, causal: row r sees 0..r
-    { std::vector<int> h(P);
-      for (int r = 0; r < P; ++r) h[r] = r + 1;
-      CK(cudaMemcpyAsync(ids, pr.ids.data(), P * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaMemcpyAsync(limit, h.data(), P * sizeof(int), cudaMemcpyHostToDevice, STREAM)); }
-    mfold::forward(c, ids, P, K, V, cacheRows, 0, limit, nullptr, 0, 1, logits);
-    CK(cudaMemcpyAsync(cols, pr.posToken.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-    gatherLogSoftmaxK<<<1, 256, 0, STREAM>>>(logits + (size_t)(P - 1) * c.vocab, cols, 1, c.vocab, L, lp1);
-
-    // one step, L rows: row i is <p_i> at position P, seeing the whole prefix and itself
-    { std::vector<int> h(L), lim(L), ow(L);
-      for (int i = 0; i < L; ++i) { h[i] = pr.posToken[i]; lim[i] = P; ow[i] = P + i; }
-      CK(cudaMemcpyAsync(ids, h.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaMemcpyAsync(limit, lim.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM));
-      CK(cudaMemcpyAsync(own, ow.data(), L * sizeof(int), cudaMemcpyHostToDevice, STREAM)); }
-    mfold::forward(c, ids, L, K, V, cacheRows, P, limit, own, P, 0, logits);
-    gatherLogSoftmaxK<<<L, 256, 0, STREAM>>>(logits, cols, L, c.vocab, L, lp2);
-
-    accumulateK<<<blocks((size_t)L * L), 256, 0, STREAM>>>(lp1, lp2, Pacc, L, logf(1e-30f));
+  if (!batch.empty()) {      // every record in one process: the weights are read once, not once a protein
+    double total = 0;
+    int n = 0;
+    for (auto& rec : readFastaAll(batch)) {
+      std::vector<int> ba = readSequence(rec.second);
+      int bl = (int)ba.size();
+      if (bl < MIN_SEP + 1 || bl > RING || 2 * bl + 9 > c.ctx) {
+        fprintf(stderr, "  %s: %d residues, skipped\n", rec.first.c_str(), bl);
+        continue;
+      }
+      double s1 = 0;
+      if (int rc = foldOne(c, ba, rec.first, out + "/" + rec.first, ensemble, seed, top, &s1)) return rc;
+      total += s1; ++n;
+      printf("  %-24s %4d residues  %.3f s\n", rec.first.c_str(), bl, s1);
+    }
+    printf("mfold: %d proteins in %.2f s of compute -> %s\n", n, total, out.c_str());
+    return 0;
   }
-  CK(cudaStreamSynchronize(STREAM));
-  double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-  std::vector<float> score = download(Pacc, (size_t)L * L);
-  for (auto& v : score) v /= (float)ensemble;
-
-  // every pair |i - j| >= 6, highest first: MarinFold's own record
-  std::vector<std::pair<int, int>> pairs;
-  for (int i = 0; i < L; ++i)
-    for (int j = i + MIN_SEP; j < L; ++j) pairs.push_back({i, j});
-  std::stable_sort(pairs.begin(), pairs.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
-    return score[(size_t)a.first * L + a.second] > score[(size_t)b.first * L + b.second];
-  });
-  if (top > 0 && (size_t)top < pairs.size()) pairs.resize(top);
-
-  std::string cmd = "mkdir -p '" + out + "'";
-  if (system(cmd.c_str())) { fprintf(stderr, "Error: cannot create %s\n", out.c_str()); return 1; }
-  FILE* f = fopen((out + "/contacts.json").c_str(), "w");
-  if (!f) { fprintf(stderr, "Error: cannot write %s/contacts.json\n", out.c_str()); return 1; }
-  fprintf(f, "{\"entry_id\": \"%s\", \"n_residues\": %d, \"min_seq_separation\": %d, \"method\": \"pairwise\",\n",
-          name.c_str(), L, MIN_SEP);
-  fprintf(f, " \"n_ensemble\": %d, \"pairs\": [", ensemble);
-  for (size_t k = 0; k < pairs.size(); ++k)
-    fprintf(f, "%s[%d, %d]", k ? ", " : "", pairs[k].first + 1, pairs[k].second + 1);
-  fprintf(f, "],\n \"score\": [");
-  for (size_t k = 0; k < pairs.size(); ++k)
-    fprintf(f, "%s%.6g", k ? ", " : "", score[(size_t)pairs[k].first * L + pairs[k].second]);
-  fprintf(f, "]}\n");
-  fclose(f);
-  writeNpy(out + "/score.npy", score, {(size_t)L, (size_t)L});
+  double secs = 0;
+  if (int rc = foldOne(c, aa, name, out, ensemble, seed, top, &secs)) return rc;
 
   if (check && oracle.empty()) { fprintf(stderr, "Error: --check needs --oracle=<dir>\n"); return 1; }
   printf("mfold: %s, %d residues, %d realisation%s in %.2f s -> %s\n", name.c_str(), L, ensemble,
