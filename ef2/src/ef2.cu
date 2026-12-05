@@ -519,8 +519,13 @@ static int foldMain(int argc, char** argv) {
     else {
       std::string base = blob.substr(blob.rfind('/') + 1);
       base.resize(base.size() - 8);
-      const std::vector<std::string>* walk = base == "esmfold2" ? &walk_esmfold2() : base == "esmfold2_fast" ? &walk_esmfold2_fast() : nullptr;
-      if (!walk) { fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast)\n", foldBundle.c_str(), base.c_str()); return 1; }
+      // (ESMFold2.1's blobs are 2.0's records with a retrained confidence head, so they read through 2.0's walks)
+      const std::vector<std::string>* walk = base == "esmfold2" || base == "esmfold2_1" ? &walk_esmfold2()
+                                           : base == "esmfold2_fast" || base == "esmfold2_1_fast" ? &walk_esmfold2_fast() : nullptr;
+      if (!walk) {
+        fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast)\n", foldBundle.c_str(), base.c_str());
+        return 1;
+      }
       M.loadBundle(foldBundle, "", [walk](const std::map<std::string, std::vector<long long>>&) { return *walk; });
     }
     M.loadBundle(esmcBundle, "c", nullptr, "", findBlob(esmcBundle).empty() ? "blocks/" : "esmc/blocks/");

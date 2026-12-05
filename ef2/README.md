@@ -42,6 +42,7 @@ More examples:
 | `ef2-fast-600m` (default) | biohub's experimental ESMFold2 on ESM-C 600M, with Synthyra's confidence head | 129 MB + 224 MB (ESM-C) |
 | `ef2-fast-300m` | its 300M sibling | 129 MB + 130 MB |
 | `ef2-fast`, `ef2` | biohub's two released checkpoints (ESMFold2-Fast and ESMFold2) on ESM-C 6B (below) | 698 MB / 868 MB + 5.5 GB (ESM-C 6B) |
+| `ef2.1-fast`, `ef2.1` | their 2.1 releases, with a retrained confidence head (below) | the same |
 
 ### The released models: ESMFold2-Fast and ESMFold2
 
@@ -60,6 +61,14 @@ and mean deletion as input. ESMFold2 also has 48 trunk blocks (against 24) and a
 - The weights are sokrypton/af3-any-model's, read as published; ESM-C 6B is kept on the device as 6.4 GB of int8
   codes.
 - 5CAJ from its sequence: ESMFold2 **1.97 Å**, pLDDT 97.4; ESMFold2-Fast 1.69-1.91 Å, pLDDT 92.3.
+- `ef2.1` and `ef2.1-fast` are biohub's ESMFold2.1 and ESMFold2.1-Fast (2026-12-03): the same weights with a
+  retrained confidence head, which no longer over-reports pLDDT on disordered regions. At the same seed a fold's
+  coordinates are the 2.0 model's to the bit; only pLDDT, PAE and pTM move:
+
+  | mean pLDDT, 2.0 -> 2.1 | 6MRR | alpha-synuclein | 5CAJ |
+  |---|---:|---:|---:|
+  | ESMFold2 | 71.6 -> 77.3 | 79.0 -> 74.0 | 97.0 -> 92.0 |
+  | ESMFold2-Fast | 74.9 -> 82.0 | 46.7 -> 45.4 | 93.1 -> 92.3 |
 - On a T4, ESMFold2 folds up to about 1,750 tokens.
 
 ## Input
@@ -95,7 +104,7 @@ never fetched from the network behind it. Folds are the same either way.
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | the structure; the other outputs are named after it |
 | `--seed=N` | 0 | the sampler's noise (a job's `modelSeeds` are not read) |
-| `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
+| `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
 | `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
 | `--defaults` | | biohub's own `ESMFold2Processor.fold` settings where unset: 21 passes (its `num_loops` 20). Its 200 steps, its language-model dropout of 0.3 (over the checkpoints' 0.25, a fresh mask each pass) and its MSA handling (a fresh 1,024-row draw every pass, one 10% column mask for the fold) are already the defaults. On the CASP17 12er (5 seeds) 21 passes did not help, mean lDDT 0.82 against 0.84 at 4 - measured before the per-pass draw and the 0.3 |
 | `--msa-draw=slot\|native` | slot | how the encoder's 1,024 drawn alignment rows are filled. The alignment is each chain's a3m stacked row for row, so a chain shallower than the deepest is all gap past its own depth, and the draw keeps that ratio (CASP17's 12ER: an 886-row chain present in ~70 of the 1,024). `slot` fills each drawn row's all-gap chain segment from that chain's own undrawn rows, shuffled from the seed (the AF3 ports' slot draw); `native` is biohub's stack as drawn. On CASP17's six cases with a shallow chain (25 seeds): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with none folds byte-identical. A served job may set its own |
