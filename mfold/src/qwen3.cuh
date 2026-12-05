@@ -173,64 +173,62 @@ __global__ void qkNormRopeK(float* __restrict__ qkv, const float* __restrict__ q
 // Attention over an explicit key set: row r attends to every key < limit[r], and to key own[r] if it is not -1.
 //   prefill  limit[r] = r + 1, own[r] = -1                  (causal over one sequence)
 //   one step limit[r] = P,     own[r] = P + r               (every row shares the prefix, then its own token)
-// q is [rows][heads][D] (the qkv buffer's query part), K and V are [keys][kvHeads][D] (their own buffers).
-// One block a (row, head), blockDim.x threads striding the keys.
+//
+// One block a (row, head), blockDim.x == D, thread d owning output dimension d. The softmax is online (a running
+// maximum and denominator, the output rescaled as the maximum moves), so K and V are each read ONCE and the output
+// accumulates in a register - no second pass and no shared-memory atomics.
+//
+// 🔴 THE FIRST VERSION OF THIS KERNEL WAS 97.7% OF THE WHOLE PORT'S GPU TIME. It recomputed every dot product in a
+// second pass and accumulated the output with 64 shared-memory atomicAdds a key a thread; at 400 residues that is
+// 670 M contended atomics a call. The arithmetic was never the cost.
+template <int TILE>
 __global__ void attnK(const float* __restrict__ qkv, const float* __restrict__ K, const float* __restrict__ V,
                       float* __restrict__ out, const int* __restrict__ limit, const int* __restrict__ own,
-                      int heads, int kvHeads, int D, int qStride, int kStride, float scale, int maxKeys) {
-  int r = blockIdx.x, h = blockIdx.y;
-  const float* q = qkv + (size_t)r * qStride + (size_t)h * D;
+                      int heads, int kvHeads, int D, int qStride, int kStride, float scale) {
+  int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   int kh = h / (heads / kvHeads);
   extern __shared__ float sh[];
-  float* qs = sh;                     // [D]
-  float* acc = sh + D;                // [D] the running weighted sum
-  if (threadIdx.x < D) { qs[threadIdx.x] = q[threadIdx.x]; acc[threadIdx.x] = 0.f; }
+  float* qs = sh;                                   // [D]
+  float* Ks = sh + D;                               // [TILE][D + 1] - the pad keeps the dot free of bank conflicts
+  float* sc = Ks + (size_t)TILE * (D + 1);          // [TILE] the tile's scores, then its weights
+  qs[d] = qkv[(size_t)r * qStride + (size_t)h * D + d];
+  float acc = 0.f, m = -INFINITY, l = 0.f;
   __syncthreads();
   int lim = limit[r], mine = own ? own[r] : -1;
-  // pass one: the maximum, for a stable softmax
-  float best = -INFINITY;
-  for (int k = threadIdx.x; k < maxKeys; k += blockDim.x) {
-    if (k >= lim && k != mine) continue;
-    const float* kp = K + (size_t)k * kStride + (size_t)kh * D;
+
+  for (int k0 = 0; k0 < lim; k0 += TILE) {
+    int n = min(TILE, lim - k0);
+    for (int idx = d; idx < n * D; idx += D)        // (coalesced: a whole key's row across the D threads)
+      Ks[(idx / D) * (D + 1) + idx % D] = K[(size_t)(k0 + idx / D) * kStride + (size_t)kh * D + idx % D];
+    __syncthreads();
+    if (d < n) {
+      float dot = 0.f;
+      for (int t = 0; t < D; ++t) dot += qs[t] * Ks[d * (D + 1) + t];
+      sc[d] = dot * scale;
+    }
+    __syncthreads();
+    float tm = -INFINITY;                           // (every thread scans the tile: a broadcast read, no reduction)
+    for (int i = 0; i < n; ++i) tm = fmaxf(tm, sc[i]);
+    float mNew = fmaxf(m, tm);
+    __syncthreads();                                // (every thread has read sc before it becomes the weights)
+    if (d < n) sc[d] = __expf(sc[d] - mNew);
+    __syncthreads();
+    float corr = __expf(m - mNew);
+    acc *= corr; l *= corr; m = mNew;
+    for (int i = 0; i < n; ++i) { l += sc[i]; acc += sc[i] * V[(size_t)(k0 + i) * kStride + (size_t)kh * D + d]; }
+    __syncthreads();
+  }
+  if (mine >= 0) {      // the row's own token, its one slot past the shared prefix
+    const float* kp = K + (size_t)mine * kStride + (size_t)kh * D;
     float dot = 0.f;
-    for (int d = 0; d < D; ++d) dot += qs[d] * kp[d];
-    best = fmaxf(best, dot * scale);
+    for (int t = 0; t < D; ++t) dot += qs[t] * kp[t];
+    float s2 = dot * scale, mNew = fmaxf(m, s2), corr = __expf(m - mNew);
+    acc *= corr; l *= corr; m = mNew;
+    float w = __expf(s2 - m);
+    l += w;
+    acc += w * V[(size_t)mine * kStride + (size_t)kh * D + d];
   }
-  __shared__ float red[32];
-  __shared__ float shMax, shDen;      // (not red[0]: a warp reducing the denominator would overwrite the max)
-  for (int o = 16; o; o >>= 1) best = fmaxf(best, __shfl_down_sync(0xffffffff, best, o));
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = best;
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    float v = threadIdx.x < (blockDim.x + 31) / 32 ? red[threadIdx.x] : -INFINITY;
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffff, v, o));
-    if (!threadIdx.x) shMax = v;
-  }
-  __syncthreads();
-  float mx = shMax;
-  // pass two: the weights and their sum, accumulating V as we go
-  float denom = 0.f;
-  for (int k = threadIdx.x; k < maxKeys; k += blockDim.x) {
-    if (k >= lim && k != mine) continue;
-    const float* kp = K + (size_t)k * kStride + (size_t)kh * D;
-    const float* vp = V + (size_t)k * kStride + (size_t)kh * D;
-    float dot = 0.f;
-    for (int d = 0; d < D; ++d) dot += qs[d] * kp[d];
-    float w = __expf(dot * scale - mx);
-    denom += w;
-    for (int d = 0; d < D; ++d) atomicAdd(acc + d, w * vp[d]);
-  }
-  for (int o = 16; o; o >>= 1) denom += __shfl_down_sync(0xffffffff, denom, o);
-  __syncthreads();      // (every thread is past its read of the max before red is written again)
-  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = denom;
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    float v = threadIdx.x < (blockDim.x + 31) / 32 ? red[threadIdx.x] : 0.f;
-    for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffff, v, o);
-    if (!threadIdx.x) shDen = v;
-  }
-  __syncthreads();
-  if (threadIdx.x < D) out[(size_t)r * heads * D + (size_t)h * D + threadIdx.x] = acc[threadIdx.x] / shDen;
+  out[(size_t)r * heads * D + (size_t)h * D + d] = acc / l;
 }
 
 // the key and value halves of one block's qkv, copied into the cache at [slot0 ...]
@@ -291,8 +289,10 @@ inline void forward(const Config& c, const int* ids, int rows, float* K, float* 
     stashKvK<<<blocks((size_t)rows * c.kvHeads * D), 256, 0, STREAM>>>(qkv, Kl, Vl, rows, c.heads, c.kvHeads, D,
                                                                        slot0);
     dim3 ga(rows, c.heads);
-    attnK<<<ga, 256, 2 * D * sizeof(float), STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads, c.kvHeads, D, qkvCols,
-                                                      c.kvHeads * D, scale, cacheRows);
+    constexpr int TILE = 64;
+    size_t shared = ((size_t)D + (size_t)TILE * (D + 1) + TILE) * sizeof(float);
+    attnK<TILE><<<ga, D, shared, STREAM>>>(qkv, Kl, Vl, ctx, limit, own, c.heads, c.kvHeads, D, qkvCols,
+                                           c.kvHeads * D, scale);
     gemm(ctx, blockW(l, "attnOut"), proj, rows, c.heads * D, C);
     addK<<<blocks((size_t)rows * C), 256, 0, STREAM>>>(x, proj, (size_t)rows * C);
 
