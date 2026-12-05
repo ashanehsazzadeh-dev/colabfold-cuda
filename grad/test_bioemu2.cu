@@ -7,8 +7,8 @@
 //   nvcc -O1 -std=c++17 -arch=sm_80 -o grad/test-bioemu2 grad/test_bioemu2.cu -lcublas -lcublasLt -ldl -lcurand
 //   grad/test-bioemu2 [--bundle=<dir with bioemu2.bin.zst: af3-any-model's float32 blob, ~/ported/bioemu2>] [--S=5] [--T=29] [--layer=0]
 //   nvcc -O2 -std=c++17 -arch=sm_80 -DGRAD_F64 -o grad/test-bioemu2-f64 grad/test_bioemu2.cu -lcublas -lcurand
-#ifndef GRAD_F64
 #include "cli.h"
+#ifndef GRAD_F64
 #include "../bioemu2/src/layers.cuh"
 #include "../bioemu2/src/trunk.cuh"
 #endif

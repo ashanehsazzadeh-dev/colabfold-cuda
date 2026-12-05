@@ -49,12 +49,14 @@ int main(int argc, char** argv) {
   std::string weights = std::string(getenv("HOME") ? getenv("HOME") : "") + "/ported/bioemu2", input = "grad/data/be2-6mrr";
   int passes = 2;
   bool verbose = false;          // --verbose: every tensor's check
+  bool deterministic = false;    // --deterministic: DETERMINISTIC twice and frozen, the input gradients to the bit
   double rel = 1e-8;             // --rel=<x>: the gradient check's relative step (the atom pair MLP's ReLUs)
   for (int i = 1; i < argc; ++i) {
     if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
     else if (!strncmp(argv[i], "--input=", 8)) input = argv[i] + 8;
     else if (!strncmp(argv[i], "--passes=", 9)) passes = atoi(argv[i] + 9);
     else if (!strcmp(argv[i], "--verbose")) verbose = true;
+    else if (!strcmp(argv[i], "--deterministic")) deterministic = true;
     else if (auto v = g::cli::value(argv[i], "--rel")) rel = g::cli::number(argv[i], v);
     else g::cli::unknown(argv[i]);
   }
@@ -176,6 +178,50 @@ int main(int argc, char** argv) {
   cmp("the single after the passes", hv(s, (size_t)T * Cs), hostD(pS, (size_t)T * Cs), 1e-4);
   cmp("the pair after the passes", hv(z, P * C), hostD(pZ, P * C), 1e-4);
   cmp("the distogram", hv(lg, P * m.B), hostD(pL, P * m.B), 1e-4);
+  if (deterministic) {   // DETERMINISTIC: two backwards bitwise equal, and one through frozen weights bitwise theirs
+    g::setDeterministic(true);
+    g::real *ctL = devReal(gauss(P * m.B, 7, 1)), *ctS = devReal(gauss((size_t)T * Cs, 8, 1));
+    const size_t ls = (size_t)T * Cs, lz = P * C, li = (size_t)T * Si;
+    g::real *ds, *dz, *dsInit, *dzInit, *dsIn;
+    for (auto [p, len] : std::vector<std::pair<g::real**, size_t>>{{&ds, ls}, {&dz, lz}, {&dsInit, ls}, {&dzInit, lz}, {&dsIn, li}})
+      GK(cudaMalloc(p, len * sizeof(g::real)));
+    auto once = [&]() {
+      tps.zeroGrad(); W.all.zeroGrad();
+      for (auto [p, len] : std::vector<std::pair<g::real*, size_t>>{{ds, ls}, {dz, lz}, {dsInit, ls}, {dzInit, lz}, {dsIn, li}})
+        GK(cudaMemset(p, 0, len * sizeof(g::real)));
+      g::ARENA.reset();
+      Run rr; forward(rr, true);
+      GK(cudaMemcpy(ds, ctS, ls * sizeof(g::real), cudaMemcpyDeviceToDevice));
+      g::be2::distogramBackward(m, z, T, ctL, dz);
+      for (int k = passes; k-- > 0;) {
+        GK(cudaMemcpy(s, rr.r.sPrev[k], ls * sizeof(g::real), cudaMemcpyDeviceToDevice));
+        GK(cudaMemcpy(z, rr.r.zPrev[k], lz * sizeof(g::real), cudaMemcpyDeviceToDevice));
+        g::be2::PassSave p = g::be2::passForward(m, tb, rr.r, rr.sIn->v, s, z, true);
+        g::be2::passBackward(m, tb, rr.r, p, rr.sIn->v, ds, dz, dsInit, dzInit, dsIn);
+      }
+      g::be2::initBackward(m, tb, rr.sIn->v, dsInit, dzInit, dsIn);
+      GK(cudaStreamSynchronize(STREAM));
+      return std::vector<std::vector<g::real>>{g::host(dsInit, ls), g::host(dzInit, lz), g::host(dsIn, li)};
+    };
+    auto differ = [](const std::vector<std::vector<g::real>>& u, const std::vector<std::vector<g::real>>& v) {
+      size_t k = 0; for (size_t t = 0; t < u.size(); ++t) for (size_t i = 0; i < u[t].size(); ++i) k += memcmp(&u[t][i], &v[t][i], 4) != 0;
+      return k;
+    };
+    auto pgrads = [&](auto& list) { std::vector<g::real> all; for (auto* p : list) if (p->g) { auto h = g::host(p->g, p->n); all.insert(all.end(), h.begin(), h.end()); } return all; };
+    auto pdiff = [](const std::vector<g::real>& u, const std::vector<g::real>& v) { size_t k = 0; for (size_t i = 0; i < u.size(); ++i) k += memcmp(&u[i], &v[i], sizeof(g::real)) != 0; return k; };
+    auto a1 = once(); auto q1 = pgrads(W.all.all); auto t1 = pgrads(tps.all);
+    auto a2 = once(); auto q2 = pgrads(W.all.all); auto t2 = pgrads(tps.all);
+    const size_t pd = pdiff(q1, q2) + pdiff(t1, t2);
+    printf("  DETERMINISTIC: run to run %zu of %zu parameter-gradient values differ\n", pd, q1.size() + t1.size());
+    if (pd) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    for (auto* p : tps.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
+    for (auto* p : W.all.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
+    auto a3 = once();
+    const size_t d12 = differ(a1, a2), d13 = differ(a1, a3);
+    printf("  DETERMINISTIC: run to run %zu input-gradient values differ; frozen against full %zu\n", d12, d13);
+    if (d12 || d13) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    g::setDeterministic(false);
+  }
 #else
   g::real *ctL = devReal(gauss(P * m.B, 7, 1)), *ctS = devReal(gauss((size_t)T * Cs, 8, 1)), *oS;
   GK(cudaMalloc(&oS, (size_t)T * Cs * sizeof(g::real)));

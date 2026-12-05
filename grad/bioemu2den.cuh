@@ -69,10 +69,10 @@ __global__ void atomFeatBK(const real* g, const real* ref, const real* charge, c
   size_t a = t / C; int k = t % C;
   if (!pad[a]) return;
   const real in[4] = {ref[a * 3], ref[a * 3 + 1], ref[a * 3 + 2], charge[a]};
-  for (int q = 0; q < 4; ++q) atomicAdd(&gC[k * 4 + q], g[t] * in[q]);
-  atomicAdd(&gE[(size_t)element[a] * C + k], g[t]);
+  for (int q = 0; q < 4; ++q) addFxT(&gC[k * 4 + q], g[t] * in[q]);
+  addFxT(&gE[(size_t)element[a] * C + k], g[t]);
   real* tb[4] = {g0, g1, g2, g3};
-  for (int q = 0; q < 4; ++q) atomicAdd(&tb[q][(size_t)names[a * 4 + q] * C + k], g[t]);
+  for (int q = 0; q < 4; ++q) addFxT(&tb[q][(size_t)names[a * 4 + q] * C + k], g[t]);
 }
 // the windowed pair's geometry: (W_pos disp + W_dist / (1 + |disp|^2) + W_mask same) same
 __device__ inline void geomOf(const real* ref, const int* uid, const int* pad, int N, size_t t, real d[3], real& inv, real& same) {
@@ -116,12 +116,16 @@ __global__ void pairTokAddK(const real* zp, const int* atomTok, const int* pad, 
   if (ka >= 0 && ka < N && pad[ka] && pad[qa]) v += zp[((size_t)atomTok[qa] * T + atomTok[ka]) * CP + c];
   pr[t] = v;
 }
-__global__ void pairTokAddBK(const real* g, const int* atomTok, const int* pad, real* gzp, int N, int T, int CP) {
+__global__ void pairTokAddBK(const real* g, const int* atomTok, const int* pad, real* gzp, int N, int T, int CP,
+                             unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)N * WK * CP) return;
   int c = t % CP; size_t r = t / CP; int j = r % WK; size_t qa = r / WK; int w = qa / WQ;
   int ka = w * WQ - CTX + j;
-  if (ka >= 0 && ka < N && pad[ka] && pad[qa]) atomicAdd(&gzp[((size_t)atomTok[qa] * T + atomTok[ka]) * CP + c], g[t]);
+  if (ka >= 0 && ka < N && pad[ka] && pad[qa]) {
+    const size_t k = ((size_t)atomTok[qa] * T + atomTok[ka]) * CP + c;
+    addFx(&gzp[k], fx ? fx + k : nullptr, g[t]);
+  }
 }
 __global__ void pairQKAddK(const real* in, const real* cq, const real* ck, real* pr, int N, int CP) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -130,13 +134,14 @@ __global__ void pairQKAddK(const real* in, const real* cq, const real* ck, real*
   int ka = w * WQ - CTX + j;
   pr[t] = in[t] + cq[qa * CP + c] + (ka >= 0 && ka < N ? ck[(size_t)ka * CP + c] : (real)0);
 }
-__global__ void pairQKAddBK(const real* g, real* gcq, real* gck, int N, int CP) {
+__global__ void pairQKAddBK(const real* g, real* gcq, real* gck, int N, int CP, unsigned long long* fq = nullptr,
+                            unsigned long long* fk = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)N * WK * CP) return;
   int c = t % CP; size_t r = t / CP; int j = r % WK; size_t qa = r / WK; int w = qa / WQ;
   int ka = w * WQ - CTX + j;
-  atomicAdd(&gcq[qa * CP + c], g[t]);
-  if (ka >= 0 && ka < N) atomicAdd(&gck[(size_t)ka * CP + c], g[t]);
+  addFx(&gcq[qa * CP + c], fq ? fq + qa * CP + c : nullptr, g[t]);
+  if (ka >= 0 && ka < N) addFx(&gck[(size_t)ka * CP + c], fk ? fk + (size_t)ka * CP + c : nullptr, g[t]);
 }
 // [rows (qa WK + j), H] -> [NW, H, WQ, WK]; [P, H] -> [H, P]; and back
 __global__ void winPermK(const real* x, real* y, int N, int H, bool back) {
@@ -177,9 +182,9 @@ __global__ void relEmbBK(const real* g, const int* asym, const int* ent, const i
   if (t >= (size_t)T * T * C) return;
   int c = t % C; size_t ij = t / C; int i = ij / T, j = ij % T;
   int dR, dT, dC; bool se; relRows(asym, ent, res, sym, i, j, dR, dT, dC, se);
-  atomicAdd(&gP[(size_t)dR * C + c], g[t]); atomicAdd(&gT[(size_t)dT * C + c], g[t]);
-  if (se) atomicAdd(&gE[c], g[t]);
-  atomicAdd(&gC[(size_t)dC * C + c], g[t]);
+  addFxT(&gP[(size_t)dR * C + c], g[t]); addFxT(&gT[(size_t)dT * C + c], g[t]);
+  if (se) addFxT(&gE[c], g[t]);
+  addFxT(&gC[(size_t)dC * C + c], g[t]);
 }
 // cos(2 pi (t w + b)), one row; its parameters' gradient (t a constant here)
 __global__ void fourK(const real* w, const real* b, real tt, real* y, int F) {
@@ -257,8 +262,9 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
     atomFeatK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(b.ref, b.charge, b.element, b.names, b.atomPad, wC.w, wE.w, wn[0]->w, wn[1]->w,
                                                           wn[2]->w, wn[3]->w, y->v, N, Ca);
   }, [=, wn0 = wn[0], wn1 = wn[1], wn2 = wn[2], wn3 = wn[3], pC = &wC, pE = &wE](Node* y) {
-    atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
-                                                           wn1->g, wn2->g, wn3->g, N, Ca);
+    { FxScope fxs({{pC->g, pC->n}, {pE->g, pE->n}, {wn0->g, wn0->n}, {wn1->g, wn1->n}, {wn2->g, wn2->n}, {wn3->g, wn3->n}});
+      if (pC->g) atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
+                                                           wn1->g, wn2->g, wn3->g, N, Ca); }
   });
   x.q0 = c;
   // c' = c + s_to_c(LN s_trunk) at each real atom
@@ -272,7 +278,7 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
   Node* geo = t.custom((size_t)N * WK, CP, [&](Node* y) {
     pairGeomK<<<blocks((size_t)N * WK), 256, 0, STREAM>>>(b.ref, b.uid, b.atomPad, wP.w, wD.w, wM.w, y->v, N, CP);
   }, [=, pP = &wP, pD = &wD, pM = &wM](Node* y) {
-    pairGeomBK<<<blocks(CP, 32), 32, 0, STREAM>>>(y->g, b.ref, b.uid, b.atomPad, pP->g, pD->g, pM->g, N, CP);
+    if (pP->g) pairGeomBK<<<blocks(CP, 32), 32, 0, STREAM>>>(y->g, b.ref, b.uid, b.atomPad, pP->g, pD->g, pM->g, N, CP);
   });
   Node* z2p = t.linear(t.layerNorm(zTrunk, &W.get(SM + af + "z_to_p_trans_0/weight"), W.opt(SM + af + "z_to_p_trans_0/bias")),
                        W.get(SM + af + "z_to_p_trans_1/weight"), nullptr, CP);
@@ -280,7 +286,9 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
     pairTokAddK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(z2p->v, b.tokAtAtom, b.atomPad, geo->v, y->v, N, T, CP);
   }, [=](Node* y) {
     tp::accK<<<blocks(y->n()), 256, 0, STREAM>>>(geo->g, y->g, y->n());
-    pairTokAddBK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(y->g, b.tokAtAtom, b.atomPad, z2p->g, N, T, CP);
+    const FixedSum fs(z2p->g, z2p->n());
+    pairTokAddBK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(y->g, b.tokAtAtom, b.atomPad, z2p->g, N, T, CP, fs.fx());
+    fs.finish();
   });
   Node* rc = t.relu(cp);
   Node* cq = t.linear(rc, W.get(SM + af + "c_to_p_trans_q_1/weight"), nullptr, CP);
@@ -289,7 +297,9 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
     pairQKAddK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(p1->v, cq->v, ck->v, y->v, N, CP);
   }, [=](Node* y) {
     tp::accK<<<blocks(y->n()), 256, 0, STREAM>>>(p1->g, y->g, y->n());
-    pairQKAddBK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(y->g, cq->g, ck->g, N, CP);
+    const FixedSum fq(cq->g, cq->n()), fk(ck->g, ck->n());
+    pairQKAddBK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(y->g, cq->g, ck->g, N, CP, fq.fx(), fk.fx());
+    fq.finish(); fk.finish();
   });
   Node* h = p2;
   for (int k : {1, 3, 5}) h = t.linear(t.relu(h), W.get(SM + af + "p_mlp_" + std::to_string(k) + "/weight"), nullptr, CP);
@@ -300,7 +310,8 @@ inline Ctx staticContext(Graph& g, Node* sTrunk, Node* zTrunk, Node* sInputs, in
   Node* rel = t.custom(P, C, [&](Node* y) {
     relEmbK<<<blocks(P * C), 256, 0, STREAM>>>(b.asym, b.ent, b.res, b.sym, rP.w, rT.w, rE.w, rC.w, y->v, T, C);
   }, [=, gP = &rP, gT = &rT, gE = &rE, gC = &rC](Node* y) {
-    relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(y->g, b.asym, b.ent, b.res, b.sym, gP->g, gT->g, gE->g, gC->g, T, C);
+    { FxScope fxs({{gP->g, gP->n}, {gT->g, gT->n}, {gE->g, gE->n}, {gC->g, gC->n}});
+      if (gP->g) relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(y->g, b.asym, b.ent, b.res, b.sym, gP->g, gT->g, gE->g, gC->g, T, C); }
   });
   Node* z = t.linear(t.layerNorm(t.concat(zTrunk, rel), &W.get(SM + pc + "dim_pairwise_init_proj_0/weight"),
                                  W.opt(SM + pc + "dim_pairwise_init_proj_0/bias")),
@@ -334,7 +345,7 @@ inline Node* denoise(Graph& g, const Ctx& c, Node* x, double sigma, int layers) 
   const int F = W.dim(SM + sc + "fourier_embed/proj/bias", 0);
   Param &fw = W.get(SM + sc + "fourier_embed/proj/weight"), &fb = W.get(SM + sc + "fourier_embed/proj/bias");
   Node* four = t.custom(1, F, [&](Node* y) { fourK<<<blocks(F), 256, 0, STREAM>>>(fw.w, fb.w, (real)tt, y->v, F); },
-                        [=, pw = &fw, pb = &fb](Node* y) { fourBK<<<blocks(F), 256, 0, STREAM>>>(pw->w, pb->w, (real)tt, y->g, pw->g, pb->g, F); });
+                        [=, pw = &fw, pb = &fb](Node* y) { if (pw->g) fourBK<<<blocks(F), 256, 0, STREAM>>>(pw->w, pb->w, (real)tt, y->g, pw->g, pb->g, F); });
   four = t.layerNorm(four, &W.get(SM + sc + "norm_fourier/weight"), W.opt(SM + sc + "norm_fourier/bias"));
   Node* fr = t.linear(four, W.get(SM + sc + "fourier_to_single/weight"), nullptr, Dt);
   std::vector<int> rowsH(T + 1), realH(T + 1, 1), zeroH(T + 1, 0);

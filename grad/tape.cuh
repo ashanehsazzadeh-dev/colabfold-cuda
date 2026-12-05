@@ -20,7 +20,7 @@ __global__ void addBK(const real* a, const real* b, real* y, size_t n, size_t bn
 }
 __global__ void colSumAccK(real* g, const real* d, size_t rows, int C) {
   int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= C) return;
+  if (c >= C || !g) return;   // (a frozen parameter: no gradient)
   real s = 0; for (size_t r = 0; r < rows; ++r) s += d[r * C + c];
   g[c] += s;
 }
@@ -48,10 +48,11 @@ __global__ void gatherK2(const real* x, real* y, const int* idx, size_t rows, in
   if (t >= rows * C) return;
   int i = idx[t / C]; y[t] = i < 0 ? 0 : x[(size_t)i * C + t % C];
 }
-__global__ void scatterBK(real* g, const real* d, const int* idx, size_t rows, int C) {
+__global__ void scatterBK(real* g, const real* d, const int* idx, size_t rows, int C, unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
-  int i = idx[t / C]; if (i >= 0) atomicAdd(&g[(size_t)i * C + t % C], d[t]);
+  int i = idx[t / C];
+  if (i >= 0) { const size_t k = (size_t)i * C + t % C; addFx(&g[k], fx ? fx + k : nullptr, d[t]); }
 }
 __global__ void copyColsK2(const real* x, int ldx, int from, real* y, int ldy, int to, size_t rows, int w) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -175,7 +176,8 @@ __global__ void attnFK(AttnShape a, const real* qkv, const real* qb, const real*
   }
 }
 // dl [R, H, K] = P (dP - P.dP), the live keys' (a -1e6 logit carries no gradient); the query's gradient and the bias's
-__global__ void attnBQK(AttnShape a, const real* qkv, const real* P, const real* go, real* dl, real* gqkv, real* gqb, real* gbias) {
+__global__ void attnBQK(AttnShape a, const real* qkv, const real* P, const real* go, real* dl, real* gqkv, real* gqb, real* gbias,
+                        unsigned long long* fxBias = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)a.R * a.H) return;
   int q = t / a.H, h = t % a.H;
@@ -193,13 +195,13 @@ __global__ void attnBQK(AttnShape a, const real* qkv, const real* P, const real*
   for (int j = 0; j < a.K; ++j) {
     int k = keyOf(a, q, j);
     d[j] = (k >= 0 && a.live[k]) ? p[j] * (d[j] - dot) : 0;
-    if (k >= 0 && a.live[k] && gbias) atomicAdd(&gbias[biasAt(a, q, h, j)], d[j]);
+    if (k >= 0 && a.live[k] && gbias) { const size_t at = biasAt(a, q, h, j); addFx(&gbias[at], fxBias ? fxBias + at : nullptr, d[j]); }
   }
   for (int e = 0; e < a.HD; ++e) {
     real s = 0;
     for (int j = 0; j < a.K; ++j) { int k = keyOf(a, q, j); if (k >= 0) s += d[j] * qkv[(size_t)k * 3 * D + D + h * a.HD + e]; }
     gqkv[(size_t)q * 3 * D + h * a.HD + e] += s * sc;
-    if (gqb) atomicAdd(&gqb[h * a.HD + e], s * sc);
+    if (gqb) addFxT(&gqb[h * a.HD + e], s * sc);
   }
 }
 // the key and value gradients, a thread a (key, head): every query whose window holds it
@@ -320,7 +322,11 @@ class Tape {
   Node* gather(Node* x, const int* index, size_t rows) {
     Node* y = &make(rows, x->cols);
     gatherK2<<<blocks(y->n()), 256, 0, STREAM>>>(x->v, y->v, index, rows, (int)x->cols);
-    backs.push_back([=] { scatterBK<<<blocks(y->n()), 256, 0, STREAM>>>(x->g, y->g, index, rows, (int)x->cols); });
+    backs.push_back([=] {   // (DETERMINISTIC: summed in fixed point)
+      const FixedSum fs(x->g, x->n());
+      scatterBK<<<blocks(y->n()), 256, 0, STREAM>>>(x->g, y->g, index, rows, (int)x->cols, fs.fx());
+      fs.finish();
+    });
     return y;
   }
   Node* concat(Node* a, Node* b) {
@@ -365,7 +371,10 @@ class Tape {
     Param* qp = &qb;
     backs.push_back([=] {
       real* dl = ARENA.get((size_t)a.R * a.H * a.K);
-      attnBQK<<<blocks((size_t)a.R * a.H, 64), 64, 0, STREAM>>>(a, qkv->v, P, y->g, dl, qkv->g, qp->g, bias->g);
+      const FixedSum fb(bias->g, bias->n());   // (DETERMINISTIC: the pair bias's gradient in fixed point, the query bias's too)
+      FxScope fxs({{qp->g, qp->n}});
+      attnBQK<<<blocks((size_t)a.R * a.H, 64), 64, 0, STREAM>>>(a, qkv->v, P, y->g, dl, qkv->g, qp->g, bias->g, fb.fx());
+      fxs.finish(); fb.finish();
       attnBKV<<<blocks((size_t)a.R * a.H, 64), 64, 0, STREAM>>>(a, qkv->v, qp->w, P, dl, y->g, qkv->g);
     });
     return y;

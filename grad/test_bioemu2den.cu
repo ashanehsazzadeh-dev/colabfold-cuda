@@ -205,6 +205,36 @@ int main(int argc, char** argv) {
   if (!(eg < 5e-2)) { printf("  <-- ABOVE 5e-2\n"); ++failed; }
 #endif
   }
+#ifndef GRAD_F64
+  {   // DETERMINISTIC: two backwards bitwise equal, and one through frozen weights bitwise theirs
+    g::setDeterministic(true);
+    auto once = [&]() {
+      W.all.zeroGrad();
+      Run rr; forward(rr);
+      rr.t.backward(rr.den, devReal(ctH));
+      GK(cudaStreamSynchronize(g::STREAM));
+      return std::vector<std::vector<g::real>>{g::host(rr.s->g, (size_t)T * Cs), g::host(rr.z->g, P * C),
+                                               g::host(rr.i->g, (size_t)T * Si), g::host(rr.x->g, (size_t)N * 3)};
+    };
+    auto differ = [](const std::vector<std::vector<g::real>>& u, const std::vector<std::vector<g::real>>& v) {
+      size_t k = 0; for (size_t t = 0; t < u.size(); ++t) for (size_t i = 0; i < u[t].size(); ++i) k += memcmp(&u[t][i], &v[t][i], 4) != 0;
+      return k;
+    };
+    auto pgrads = [&](auto& list) { std::vector<g::real> all; for (auto* p : list) if (p->g) { auto h = g::host(p->g, p->n); all.insert(all.end(), h.begin(), h.end()); } return all; };
+    auto pdiff = [](const std::vector<g::real>& u, const std::vector<g::real>& v) { size_t k = 0; for (size_t i = 0; i < u.size(); ++i) k += memcmp(&u[i], &v[i], sizeof(g::real)) != 0; return k; };
+    auto a1 = once(); auto q1 = pgrads(W.all.all);
+    auto a2 = once(); auto q2 = pgrads(W.all.all);
+    const size_t pd = pdiff(q1, q2);
+    printf("  DETERMINISTIC: run to run %zu of %zu parameter-gradient values differ\n", pd, q1.size());
+    if (pd) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    for (auto* p : W.all.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
+    auto a3 = once();
+    const size_t d12 = differ(a1, a2), d13 = differ(a1, a3);
+    printf("  DETERMINISTIC: run to run %zu input-gradient values differ; frozen against full %zu\n", d12, d13);
+    if (d12 || d13) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    g::setDeterministic(false);
+  }
+#endif
 #ifdef GRAD_F64
   W.all.zeroGrad();
   Run r; forward(r);

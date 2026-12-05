@@ -156,7 +156,8 @@ __global__ void triPrepBfK(bf* __restrict__ pre, const real* __restrict__ mask, 
 // channel-major read coalesced along rows, the row-major side a column pair (bf162) a thread
 __global__ void mergeGateBwdLdBfK(const bf* __restrict__ dab, const bf* __restrict__ ab, const bf* __restrict__ gs,
                                   int GS, const real* __restrict__ mask, bf* __restrict__ dpre, size_t rows, int I2,
-                                  int P, bool inter, float* __restrict__ gProj, float* __restrict__ gGate) {
+                                  int P, bool inter, float* __restrict__ gProj, float* __restrict__ gGate,
+                                  unsigned long long* fxP = nullptr, unsigned long long* fxG = nullptr) {
   // (gProj, gGate: the two biases' gradients, summed here over the tile's rows - a separate column-sum pass each
   // re-read what this writes. From ab = pj g and the gate g [rows][GS]: dproj = dab g m, dgate_pre = dab ab (1 - g),
   // so the masked projection itself is never kept)
@@ -195,15 +196,15 @@ __global__ void mergeGateBwdLdBfK(const bf* __restrict__ dab, const bf* __restri
   __syncthreads();
   if (ty || c >= I2) return;
   for (int y = 1; y < 8; ++y) { const float4 v = part[y][tx]; acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w; }
-  if (gProj) { atomicAdd(gProj + c, acc.x); atomicAdd(gProj + c + 1, acc.y); }
-  if (gGate) { atomicAdd(gGate + c, acc.z); atomicAdd(gGate + c + 1, acc.w); }
+  if (gProj) { addFx(gProj + c, fxP ? fxP + c : nullptr, acc.x); addFx(gProj + c + 1, fxP ? fxP + c + 1 : nullptr, acc.y); }
+  if (gGate) { addFx(gGate + c, fxG ? fxG + c : nullptr, acc.z); addFx(gGate + c + 1, fxG ? fxG + c + 1 : nullptr, acc.w); }
 }
 // out = pre_out * og, og at row stride P: dpre_out = dy og (contiguous), d og_pre = dy pre_out og (1 - og) at P
 // outGateBwdLdBfK on a bf16 dy, eight columns a thread (C, P multiples of 8, C / 8 dividing 256, pointers 16-byte
 // aligned): a block's 256 / (C / 8) row groups, its gating sums through shared memory
 __global__ void outGateBwdLdBf8K(const uint4* __restrict__ dy, const uint4* __restrict__ a, const uint4* __restrict__ og,
                                  uint4* __restrict__ da, uint4* __restrict__ dgl, size_t rows, int C8, int P8,
-                                 float* gGating, int G8) {   // (G8: og's row stride, in eights; dgl's is P8)
+                                 float* gGating, int G8, unsigned long long* fx = nullptr) {   // (G8: og's row stride, in eights; dgl's is P8)
   extern __shared__ float gs[];   // [256 / C8][8 C8]
   const int c8 = threadIdx.x % C8, rg = threadIdx.x / C8, RG = blockDim.x / C8;
   float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -232,13 +233,13 @@ __global__ void outGateBwdLdBf8K(const uint4* __restrict__ dy, const uint4* __re
   for (int c = threadIdx.x; c < 8 * C8; c += blockDim.x) {
     float t = 0.f;
     for (int q = 0; q < RG; ++q) t += gs[q * 8 * C8 + c];
-    if (gGating) atomicAdd(gGating + c, t);
+    if (gGating) addFx(gGating + c, fx ? fx + c : nullptr, t);
   }
 }
 // (gGating: the output gate's bias gradient, summed here: a block 32 columns x 8 row lanes, rows strided)
 template <class DY>
 __global__ void outGateBwdLdBfK(const DY* dy, const bf* a, const bf* og, bf* da, bf* dgl, size_t rows, int C,
-                                int P, float* gGating, int G) {   // (G: og's row stride; dgl's is P)
+                                int P, float* gGating, int G, unsigned long long* fx = nullptr) {   // (G: og's row stride; dgl's is P)
   __shared__ float part[8][32];
   const int c = blockIdx.x * 32 + threadIdx.x;
   float acc = 0.f;
@@ -256,7 +257,7 @@ __global__ void outGateBwdLdBfK(const DY* dy, const bf* a, const bf* og, bf* da,
   __syncthreads();
   if (threadIdx.y || c >= C) return;
   for (int y = 1; y < 8; ++y) acc += part[y][threadIdx.x];
-  if (gGating) atomicAdd(gGating + c, acc);
+  if (gGating) addFx(gGating + c, fx ? fx + c : nullptr, acc);
 }
 __global__ void gateSigCopyBfK(const bf* __restrict__ x, int ldx, bf* __restrict__ y, int ldy, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;   // y[r, c] = sigmoid(x[r, c])
@@ -497,6 +498,9 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
            *W = reinterpret_cast<const bf*>(s.gate), *ab = reinterpret_cast<const bf*>(s.ab),
            *cn = reinterpret_cast<const bf*>(s.cn);
   bf* dpre = bfGet(rows * P);
+  // (DETERMINISTIC: the three biases' gradients in fixed point)
+  const FixedSum fGating(m.gating.hasBias ? m.gating.b.g : nullptr, (size_t)m.C), fProj(m.proj.hasBias ? m.proj.b.g : nullptr, (size_t)I2),
+                 fGate(m.gate.hasBias ? m.gate.b.g : nullptr, (size_t)I2);
   const bf* po = reinterpret_cast<const bf*>(s.og);
   bf* dpo = bfGet(rows * m.C);
   if (sizeof(PD) == 2 && m.C % 8 == 0 && P % 8 == 0 && 256 % (m.C / 8) == 0 && !((uintptr_t)dout & 15) &&
@@ -504,12 +508,12 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
     const int C8 = m.C / 8;
     outGateBwdLdBf8K<<<432, 256, 256 / C8 * m.C * sizeof(float), STREAM>>>(reinterpret_cast<const uint4*>(dout),
         reinterpret_cast<const uint4*>(po), reinterpret_cast<const uint4*>(gs + I2), reinterpret_cast<uint4*>(dpo),
-        reinterpret_cast<uint4*>(dpre + 2 * I2), rows, C8, P / 8, m.gating.hasBias ? m.gating.b.g : nullptr, GS / 8);
+        reinterpret_cast<uint4*>(dpre + 2 * I2), rows, C8, P / 8, m.gating.hasBias ? m.gating.b.g : nullptr, GS / 8, fGating.fx());
   } else {
     const unsigned xb = (m.C + 31) / 32;
     dim3 b8(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));
     outGateBwdLdBfK<<<gr, b8, 0, STREAM>>>(dout, po, gs + I2, dpo, dpre + 2 * I2, rows, m.C, P,
-                                           m.gating.hasBias ? m.gating.b.g : nullptr, GS);
+                                           m.gating.hasBias ? m.gating.b.g : nullptr, GS, fGating.fx());
   }
   bf* dcn = bfGet(rows * m.I);   // (only the centre norm's backward reads it)
   linearBwdBf(m.out, cn, dpo, dcn, rows);
@@ -533,7 +537,9 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
   }
   dim3 g2((unsigned)((rows + 31) / 32), (I2 + 63) / 64);
   mergeGateBwdLdBfK<<<g2, b, 0, STREAM>>>(dab, ab, gs, GS, m.masked ? mask : nullptr, dpre, rows, I2, P, m.interleaved,
-                                          m.proj.hasBias ? m.proj.b.g : nullptr, m.gate.hasBias ? m.gate.b.g : nullptr);
+                                          m.proj.hasBias ? m.proj.b.g : nullptr, m.gate.hasBias ? m.gate.b.g : nullptr,
+                                          fProj.fx(), fGate.fx());
+  fGating.finish(); fProj.finish(); fGate.finish();
   const Linear* roles[3] = {&m.proj, &m.gate, &m.gating};   // (their bias gradients summed in the two kernels above)
   {
     Scratch sc;

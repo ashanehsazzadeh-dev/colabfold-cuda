@@ -63,11 +63,16 @@ __global__ void lnFwdK(const X* __restrict__ x, const real* __restrict__ g, cons
   if (lane == 0) { mean[r] = mu; rstd[r] = rs; }
 }
 // dx = rstd (dxhat - mean(dxhat) - xhat mean(dxhat xhat)), dxhat = dy g; dg += dy xhat, db += dy (atomics a block)
+// (FX, DETERMINISTIC: the block's partials summed in fixed point, then added through fg / fb)
+template <bool FX = false>
 __global__ void lnBwdK(const real* __restrict__ x, const real* __restrict__ dy, const real* __restrict__ g,
                        const real* __restrict__ mean, const real* __restrict__ rstd, real* __restrict__ dx,
-                       real* __restrict__ dg, real* __restrict__ db, size_t rows, int C, bool accumulate) {
-  extern __shared__ real sh[];           // [2 C] block partials of dg, db
-  for (int c = threadIdx.x; c < 2 * C; c += blockDim.x) sh[c] = 0;
+                       real* __restrict__ dg, real* __restrict__ db, size_t rows, int C, bool accumulate,
+                       unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
+  extern __shared__ __align__(8) unsigned char shRaw[];   // [2 C] block partials of dg, db
+  real* sh = reinterpret_cast<real*>(shRaw);
+  unsigned long long* shF = reinterpret_cast<unsigned long long*>(shRaw);
+  for (int c = threadIdx.x; c < 2 * C; c += blockDim.x) { if (FX) shF[c] = 0; else sh[c] = 0; }
   __syncthreads();
   int warps = blockDim.x / 32, lane = threadIdx.x & 31;
   for (size_t r = (size_t)blockIdx.x * warps + threadIdx.x / 32; r < rows; r += (size_t)gridDim.x * warps) {
@@ -76,8 +81,13 @@ __global__ void lnBwdK(const real* __restrict__ x, const real* __restrict__ dy, 
     for (int c = lane; c < C; c += 32) {
       real xh = (xr[c] - mu) * rs, dh = dr[c] * (g ? g[c] : (real)1);
       s1 += dh; s2 += dh * xh;
-      atomicAdd(&sh[c], dr[c] * xh);
-      atomicAdd(&sh[C + c], dr[c]);
+      if (FX) {
+        atomicAdd(&shF[c], (unsigned long long)__double2ll_rn((double)(dr[c] * xh) * FIXED_GRAD));
+        atomicAdd(&shF[C + c], (unsigned long long)__double2ll_rn((double)dr[c] * FIXED_GRAD));
+      } else {
+        atomicAdd(&sh[c], dr[c] * xh);
+        atomicAdd(&sh[C + c], dr[c]);
+      }
     }
     for (int o = 16; o; o >>= 1) { s1 += __shfl_xor_sync(~0u, s1, o); s2 += __shfl_xor_sync(~0u, s2, o); }
     s1 /= C; s2 /= C;
@@ -87,7 +97,15 @@ __global__ void lnBwdK(const real* __restrict__ x, const real* __restrict__ dy, 
     }
   }
   __syncthreads();
-  for (int c = threadIdx.x; c < C; c += blockDim.x) { if (dg) atomicAdd(&dg[c], sh[c]); if (db) atomicAdd(&db[c], sh[C + c]); }
+  for (int c = threadIdx.x; c < C; c += blockDim.x) {
+    if (FX) {   // (the block's exact fixed-point sums added on: integers, in any order)
+      if (dg) atomicAdd(fg + c, shF[c]);
+      if (db) atomicAdd(fb + c, shF[C + c]);
+    } else {
+      if (dg) atomicAdd(&dg[c], sh[c]);
+      if (db) atomicAdd(&db[c], sh[C + c]);
+    }
+  }
 }
 
 struct LnSave { const real* x; real* mean; real* rstd; const void* xb = nullptr; };   // (xb: x - mean in bf16, the
@@ -151,7 +169,7 @@ template <int N, class X = real, class DY = real, class DX = real, int HB = 0>  
 __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, const real* __restrict__ g,
                           const real* __restrict__ mean, const real* __restrict__ rstd, DX* __restrict__ dx,
                           real* __restrict__ dg, real* __restrict__ db, size_t rows, bool accumulate,
-                          LnPairBias pbias = {}) {
+                          LnPairBias pbias = {}, unsigned long long* fg = nullptr, unsigned long long* fb = nullptr) {
   constexpr int C = 32 * N;
   constexpr int HW = HB > 0 ? HB : 1;
   extern __shared__ real sh[];           // [warps][2 C]
@@ -224,8 +242,8 @@ __global__ void lnBwdRegK(const X* __restrict__ x, const DY* __restrict__ dy, co
   for (int c = threadIdx.x; c < C; c += blockDim.x) {
     real a = 0, b = 0;
     for (int w = 0; w < warps; ++w) { a += sh[w * 2 * C + c]; b += sh[w * 2 * C + C + c]; }
-    if (dg) atomicAdd(&dg[c], a);
-    if (db) atomicAdd(&db[c], b);
+    if (dg) addFx(&dg[c], fg ? fg + c : nullptr, a);
+    if (db) addFx(&db[c], fb ? fb + c : nullptr, b);
   }
   if constexpr (HB > 0) {   // dw a head at a time through the same [warps][C] of shared memory
 #pragma unroll
@@ -251,9 +269,12 @@ inline bool lnBackwardBf(LayerNorm& ln, const LnSave& s, const DY* dy, DX* dx, s
   unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
   const bf* xb = static_cast<const bf*>(s.xb);
-#define LNREGB(N) case N: if (xb) lnBwdRegK<N, bf, DY, DX><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate); \
-                          else lnBwdRegK<N, real, DY, DX><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate); return true;
-  if (ln.C % 32 == 0 && sh <= 48 * 1024) switch (ln.C / 32) { LNREGB(1) LNREGB(2) LNREGB(3) LNREGB(4) LNREGB(5) LNREGB(6) LNREGB(7) LNREGB(8) LNREGB(10) LNREGB(12) LNREGB(14) default: break; }
+  if (!(ln.C % 32 == 0 && sh <= 48 * 1024)) return false;
+  const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);   // (DETERMINISTIC: the scale's and offset's gradients in fixed point)
+#define LNREGB(N) case N: if (xb) lnBwdRegK<N, bf, DY, DX><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, LnPairBias{}, fg.fx(), fb.fx()); \
+                          else lnBwdRegK<N, real, DY, DX><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, LnPairBias{}, fg.fx(), fb.fx()); \
+                          fg.finish(); fb.finish(); return true;
+  switch (ln.C / 32) { LNREGB(1) LNREGB(2) LNREGB(3) LNREGB(4) LNREGB(5) LNREGB(6) LNREGB(7) LNREGB(8) LNREGB(10) LNREGB(12) LNREGB(14) default: break; }
 #undef LNREGB
   return false;
 }
@@ -283,9 +304,21 @@ inline void lnBackward(LayerNorm& ln, const LnSave& s, const real* dy, real* dx,
 #endif
   unsigned gr = (unsigned)std::min<size_t>(blocks(rows, 8), 1024);
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
-#define LNREG(N) case N: lnBwdRegK<N><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate); return;
+  const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);   // (DETERMINISTIC: the scale's and offset's gradients in fixed point)
+#define LNREG(N) case N: lnBwdRegK<N><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, LnPairBias{}, fg.fx(), fb.fx()); \
+                 fg.finish(); fb.finish(); return;
   if (ln.C % 32 == 0 && sh <= 48 * 1024) switch (ln.C / 32) { LNREG(1) LNREG(2) LNREG(3) LNREG(4) LNREG(5) LNREG(6) LNREG(7) LNREG(8) LNREG(10) LNREG(12) LNREG(14) default: break; }
 #undef LNREG
+  if (DETERMINISTIC) {
+    // (a missing gradient needs no sum: a frozen LayerNorm takes the sums into a scratch pair that is never read)
+    unsigned long long *g8 = fg.fx(), *b8 = fb.fx();
+    if (!g8) { g8 = reinterpret_cast<unsigned long long*>(ARENA.get(2 * (size_t)ln.C)); GK(cudaMemsetAsync(g8, 0, 8 * (size_t)ln.C, STREAM)); }
+    if (!b8) { b8 = reinterpret_cast<unsigned long long*>(ARENA.get(2 * (size_t)ln.C)); GK(cudaMemsetAsync(b8, 0, 8 * (size_t)ln.C, STREAM)); }
+    lnBwdK<true><<<gr, 256, 2 * ln.C * sizeof(unsigned long long), STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows,
+                                                                            ln.C, accumulate, g8, b8);
+    fg.finish(); fb.finish();
+    return;
+  }
   lnBwdK<<<gr, 256, 2 * ln.C * sizeof(real), STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, ln.C, accumulate);
 }
 
@@ -310,15 +343,17 @@ inline void lnBackwardPairBias(LayerNorm& ln, const LnSave& s, const DY* dy, DX*
   const size_t sh = 8 * 2 * ln.C * sizeof(real);
   const int n = ln.C * H;
   const LnPairBias pb{dnb, w.w, ARENA.get((size_t)gr * n), ln.b.w};
+  const FixedSum fg(ln.g.g, ln.C), fb(ln.b.g, ln.C);   // (DETERMINISTIC: the scale's and offset's gradients)
 #ifndef GRAD_F64
   if (s.xb) {   // (x - mean in bf16: a zero mean)
     const bf* xb = static_cast<const bf*>(s.xb);
-    if (H == 4) lnBwdRegK<4, bf, DY, DX, 4><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb);
-    else lnBwdRegK<4, bf, DY, DX, 8><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb);
+    if (H == 4) lnBwdRegK<4, bf, DY, DX, 4><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+    else lnBwdRegK<4, bf, DY, DX, 8><<<gr, 256, sh, STREAM>>>(xb, dy, ln.g.w, nullptr, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
   } else
 #endif
-  if (H == 4) lnBwdRegK<4, real, DY, DX, 4><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb);
-  else lnBwdRegK<4, real, DY, DX, 8><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb);
+  if (H == 4) lnBwdRegK<4, real, DY, DX, 4><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+  else lnBwdRegK<4, real, DY, DX, 8><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb, fg.fx(), fb.fx());
+  fg.finish(); fb.finish();
   if (w.g) sumColsK<<<(n + 31) / 32, 256, 0, STREAM>>>(w.g, pb.part, (int)gr, n);
 }
 
@@ -607,8 +642,8 @@ __global__ void softmaxBwdK(real* __restrict__ dP, const real* __restrict__ P, S
   for (int k = lane; k < K; k += 32) {
     real v = p[k] * (d[k] - s);
     d[k] = v;
-    if (g0) atomicAdd(&g0[k], v);
-    if (g1) atomicAdd(&g1[k], v);
+    if (g0) addFx(&g0[k], a.biasFx[0] ? a.biasFx[0] + (&g0[k] - a.bias[0].grad) : nullptr, v);
+    if (g1) addFx(&g1[k], a.biasFx[1] ? a.biasFx[1] + (&g1[k] - a.bias[1].grad) : nullptr, v);
   }
 }
 
@@ -726,6 +761,18 @@ inline void sdpaBackward(const Sdpa& a, const real* q, int ldq, const real* k, i
     return;
   }
 #endif
+  // (DETERMINISTIC: the bias gradients summed in fixed point, as the flash path does)
+  Sdpa ad = a;
+  size_t bext[2] = {0, 0};
+#ifndef GRAD_F64
+  if (DETERMINISTIC)
+    for (int j = 0; j < 2; ++j)
+      if (a.bias[j].grad) {
+        bext[j] = flash::biasExtent(a, j);
+        ad.biasFx[j] = reinterpret_cast<unsigned long long*>(ARENA.get(2 * bext[j]));
+        GK(cudaMemsetAsync(ad.biasFx[j], 0, bext[j] * 8, STREAM));
+      }
+#endif
   int chunk = sdpaChunk(a, 2, 5);
   real *P = ARENA.get((size_t)chunk * H * Q * K), *dP = ARENA.get((size_t)chunk * H * Q * K);
   size_t hq = (size_t)chunk * H * Q * D, hk = (size_t)chunk * H * K * D;
@@ -744,12 +791,16 @@ inline void sdpaBackward(const Sdpa& a, const real* q, int ldq, const real* k, i
     bmm(true, false, K, D, Q, P, ss, doh, sq, tmp, sk, nb * H);                         // dV = P^T dO
     fromHeadsK<<<blocks(nk), 256, 0, STREAM>>>(tmp, dv + (size_t)b0 * K * lddv, lddv, nb, K, H, D, 1.f, accV);
     bmm(false, true, Q, K, D, doh, sq, vh, sk, dP, ss, nb * H);                         // dP = dO V^T
-    softmaxBwdK<<<blocks((size_t)nb * H * Q, 8), 256, 0, STREAM>>>(dP, P, a, b0, nb);
+    softmaxBwdK<<<blocks((size_t)nb * H * Q, 8), 256, 0, STREAM>>>(dP, P, ad, b0, nb);
     bmm(false, false, Q, D, K, dP, ss, kh, sk, tmp, sq, nb * H);                        // dq = scale dS K
     fromHeadsK<<<blocks(nq), 256, 0, STREAM>>>(tmp, dq + (size_t)b0 * Q * lddq, lddq, nb, Q, H, D, a.scale, accQ);
     bmm(true, false, K, D, Q, dP, ss, qh, sq, tmp, sk, nb * H);                         // dk = scale dS^T q
     fromHeadsK<<<blocks(nk), 256, 0, STREAM>>>(tmp, dk + (size_t)b0 * K * lddk, lddk, nb, K, H, D, a.scale, accK);
   }
+#ifndef GRAD_F64
+  for (int j = 0; j < 2; ++j)
+    if (ad.biasFx[j]) flash::fromFixedK<<<blocks(bext[j]), 256, 0, STREAM>>>(a.bias[j].grad, ad.biasFx[j], bext[j]);
+#endif
 }
 #ifndef GRAD_F64
 // the same with q, k, v in bf16 (a module on bf16 storage): the flash kernels read them as they are; without flash
@@ -963,7 +1014,7 @@ __global__ void gateBwdLdDiBfK(const G* __restrict__ dog, const OT* __restrict__
 // one atomic a column a block - a separate column sum re-read what this writes, 256 of every 1024 bytes of a row)
 __global__ void gateBwdLdDiBf8K(const uint4* __restrict__ dog, const uint4* __restrict__ o, const uint4* __restrict__ g,
                                 uint4* __restrict__ dO, uint4* __restrict__ dgp, float* __restrict__ Di, size_t rows,
-                                int H, int D, int ld, int Q, float* __restrict__ gGate) {
+                                int H, int D, int ld, int Q, float* __restrict__ gGate, unsigned long long* fx = nullptr) {
   extern __shared__ float gsum[];   // [256 / (H D / 8)][H D]
   const int T = D / 8, W8 = H * T;   // (a row's eight-channel groups)
   const int cg = threadIdx.x % W8, rg = threadIdx.x / W8, RG = blockDim.x / W8;
@@ -1000,7 +1051,7 @@ __global__ void gateBwdLdDiBf8K(const uint4* __restrict__ dog, const uint4* __re
   for (int c = threadIdx.x; c < 8 * W8; c += blockDim.x) {
     float a = 0.f;
     for (int q = 0; q < RG; ++q) a += gsum[q * 8 * W8 + c];
-    if (gGate) atomicAdd(gGate + c, a);
+    if (gGate) addFx(gGate + c, fx ? fx + c : nullptr, a);
   }
 }
 // Di[b, h, q] = sum_d x o over bf16 rows [B Q, H D] (a warp a row and head)
@@ -1086,9 +1137,11 @@ inline void attnBackwardBf(Attention& a, const AttnSave& s, const real* mask, co
     real* Di = ARENA.get(rows * a.H);
     if (a.D % 8 == 0 && a.D <= 256 && !((a.D / 8) & (a.D / 8 - 1)) && P % 8 == 0 && 256 % (HD / 8) == 0) {
       gateSummed = true;
+      const FixedSum fs(a.bg.g, (size_t)HD);
       gateBwdLdDiBf8K<<<432, 256, 256 / (HD / 8) * HD * sizeof(float), STREAM>>>(reinterpret_cast<const uint4*>(dog),
           reinterpret_cast<const uint4*>(ob), reinterpret_cast<const uint4*>(qkvg + 3 * HD), reinterpret_cast<uint4*>(dO),
-          reinterpret_cast<uint4*>(dqb + 3 * HD), Di, rows, a.H, a.D, P, Q, a.bg.g);
+          reinterpret_cast<uint4*>(dqb + 3 * HD), Di, rows, a.H, a.D, P, Q, a.bg.g, fs.fx());
+      fs.finish();
     } else
       gateBwdLdDiBfK<<<blocks(rows * a.H * 32), 256, 0, STREAM>>>(dog, ob, qkvg + 3 * HD, dO, dqb + 3 * HD, Di, rows,
                                                                  a.H, a.D, P, Q);
@@ -1290,7 +1343,7 @@ __global__ void rowMaskBfK(bf* x, const float* mask, size_t rows, int C) {
   if (t < rows * C) bfs(x + t, bfv(x[t]) * mask[t / C]);
 }
 // g[c] += sum over rows of d[r, c], d bf16: two columns a thread, 8 row lanes, one atomic a column a block
-__global__ void colSumBfK(float* g, const __nv_bfloat162* d, size_t rows, int C2, int ld2) {
+__global__ void colSumBfK(float* g, const __nv_bfloat162* d, size_t rows, int C2, int ld2, unsigned long long* fx = nullptr) {
   __shared__ float2 part[8][32];
   const int c = blockIdx.x * 32 + threadIdx.x;
   float2 s = make_float2(0.f, 0.f);
@@ -1303,11 +1356,11 @@ __global__ void colSumBfK(float* g, const __nv_bfloat162* d, size_t rows, int C2
   __syncthreads();
   if (threadIdx.y || c >= C2) return;
   for (int y = 1; y < 8; ++y) { s.x += part[y][threadIdx.x].x; s.y += part[y][threadIdx.x].y; }
-  atomicAdd(&g[2 * c], s.x); atomicAdd(&g[2 * c + 1], s.y);
+  addFx(&g[2 * c], fx ? fx + 2 * c : nullptr, s.x); addFx(&g[2 * c + 1], fx ? fx + 2 * c + 1 : nullptr, s.y);
 }
 // the same, eight columns a thread from one 16-byte load (C, ld multiples of 8, d 16-byte aligned, C / 8 dividing
 // 256): a block's 256 / (C / 8) row groups reduced through shared memory, one atomic a column a block
-__global__ void colSumBf8K(float* g, const uint4* __restrict__ d, size_t rows, int C8, int ld8) {
+__global__ void colSumBf8K(float* g, const uint4* __restrict__ d, size_t rows, int C8, int ld8, unsigned long long* fx = nullptr) {
   extern __shared__ float cs[];   // [256 / C8][8 C8]
   const int c8 = threadIdx.x % C8, rg = threadIdx.x / C8, RG = blockDim.x / C8;
   float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1326,21 +1379,25 @@ __global__ void colSumBf8K(float* g, const uint4* __restrict__ d, size_t rows, i
   for (int c = threadIdx.x; c < 8 * C8; c += blockDim.x) {
     float t = 0.f;
     for (int q = 0; q < RG; ++q) t += cs[q * 8 * C8 + c];
-    atomicAdd(&g[c], t);
+    addFx(&g[c], fx ? fx + c : nullptr, t);
   }
 }
 inline void colSumBf(float* g, const bf* d, size_t rows, int C, int ld) {   // (C, ld even; d 4-byte aligned)
   if (!g) return;   // (a frozen parameter)
   if (C % 8 == 0 && ld % 8 == 0 && ((uintptr_t)d & 15) == 0 && 256 % (C / 8) == 0) {
     const int C8 = C / 8;
-    colSumBf8K<<<432, 256, 256 / C8 * C * sizeof(float), STREAM>>>(g, reinterpret_cast<const uint4*>(d), rows, C8, ld / 8);
+    const FixedSum fs(g, C);
+    colSumBf8K<<<432, 256, 256 / C8 * C * sizeof(float), STREAM>>>(g, reinterpret_cast<const uint4*>(d), rows, C8, ld / 8, fs.fx());
+    fs.finish();
     return;
   }
   const int C2 = C / 2;
   const unsigned xb = (C2 + 31) / 32;
   // (1728 blocks: 432 left a thread ~150 dependent rows at 65,536 x 512 - 0.15 ms where the bytes are 0.05)
   dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));
-  colSumBfK<<<gr, b, 0, STREAM>>>(g, reinterpret_cast<const __nv_bfloat162*>(d), rows, C2, ld / 2);
+  const FixedSum fs(g, C);
+  colSumBfK<<<gr, b, 0, STREAM>>>(g, reinterpret_cast<const __nv_bfloat162*>(d), rows, C2, ld / 2, fs.fx());
+  fs.finish();
 }
 // batched C_b = op(A_b) op(B_b) on bf16 operands (bmm's row-major convention), C float or bf16
 template <class Y>
@@ -1373,9 +1430,10 @@ __global__ void embedK(const int* ids, const real* table, real* x, size_t rows, 
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < rows * C) x[t] = table[(size_t)ids[t / C] * C + t % C] * scale;
 }
-__global__ void embedBwdK(const int* ids, const real* dx, real* dtable, size_t rows, int C, real scale) {
+__global__ void embedBwdK(const int* ids, const real* dx, real* dtable, size_t rows, int C, real scale,
+                          unsigned long long* fx = nullptr) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < rows * C) atomicAdd(&dtable[(size_t)ids[t / C] * C + t % C], dx[t] * scale);
+  if (t < rows * C) { const size_t k = (size_t)ids[t / C] * C + t % C; addFx(&dtable[k], fx ? fx + k : nullptr, dx[t] * scale); }
 }
 // mean cross entropy over the rows with a target >= 0 (a row's target < 0 is not scored); dlogits written, the
 // loss accumulated in double
@@ -1411,7 +1469,7 @@ __global__ void reluBwdBfK(bf* d, const bf* h, size_t n) {
 }
 // the relu's backward with the first layer's bias gradient in the same pass: d[r, c] = 0 where h <= 0, and g[c] +=
 // sum over rows of the masked d (colSumBfK's layout: two columns a thread, 8 row lanes)
-__global__ void reluBwdSumBfK(__nv_bfloat162* d, const __nv_bfloat162* h, float* g, size_t rows, int C2) {
+__global__ void reluBwdSumBfK(__nv_bfloat162* d, const __nv_bfloat162* h, float* g, size_t rows, int C2, unsigned long long* fx = nullptr) {
   __shared__ float2 part[8][32];
   const int c = blockIdx.x * 32 + threadIdx.x;
   float2 s = make_float2(0.f, 0.f);
@@ -1428,7 +1486,7 @@ __global__ void reluBwdSumBfK(__nv_bfloat162* d, const __nv_bfloat162* h, float*
   __syncthreads();
   if (threadIdx.y || c >= C2 || !g) return;
   for (int y = 1; y < 8; ++y) { s.x += part[y][threadIdx.x].x; s.y += part[y][threadIdx.x].y; }
-  atomicAdd(&g[2 * c], s.x); atomicAdd(&g[2 * c + 1], s.y);
+  addFx(&g[2 * c], fx ? fx + 2 * c : nullptr, s.x); addFx(&g[2 * c + 1], fx ? fx + 2 * c + 1 : nullptr, s.y);
 }
 // BF16: the normalised input and the hidden layer in bf16, both GEMMs on bf16 operands
 template <class X>   // (X: real, or bf - a block's bf16 residual chain)
@@ -1456,8 +1514,10 @@ inline void transBackwardBf(Transition& t, const TransSave& s, const PD* dout, P
     const int C2 = t.l1.N / 2;
     const unsigned xb = (C2 + 31) / 32;
     dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 1728 / xb)));
+    const FixedSum fs(t.l1.hasBias ? t.l1.b.g : nullptr, (size_t)t.l1.N);
     reluBwdSumBfK<<<gr, b, 0, STREAM>>>(reinterpret_cast<__nv_bfloat162*>(dr), reinterpret_cast<const __nv_bfloat162*>(h),
-                                        t.l1.hasBias ? t.l1.b.g : nullptr, rows, C2);
+                                        t.l1.hasBias ? t.l1.b.g : nullptr, rows, C2, fs.fx());
+    fs.finish();
     Linear l1 = t.l1; l1.hasBias = false;   // (its bias gradient taken above)
     linearBwdBf(l1, xn, dr, dxn, rows);
   } else {

@@ -330,11 +330,11 @@ __global__ void outerSumBondBwdK(const real* d, const real* bonds, const real* o
     real a = d[((size_t)i * n + j) * C + c];
     sl += a; sr += d[((size_t)j * n + i) * C + c];
     if (dbw) sb += a * bonds[(size_t)i * n + j];
-    if (dtable) { int o = orders ? (int)orders[(size_t)i * n + j] : 0; if (o < 0 || o >= 7) o = 0; atomicAdd(&dtable[o * C + c], a); }
+    if (dtable) { int o = orders ? (int)orders[(size_t)i * n + j] : 0; if (o < 0 || o >= 7) o = 0; addFxT(&dtable[o * C + c], a); }
   }
   dl[t] = sl; dr[t] = sr;
-  if (dbw) atomicAdd(&dbw[c], sb);
-  if (dunspec) atomicAdd(&dunspec[c], sl);
+  if (dbw) addFxT(&dbw[c], sb);
+  if (dunspec) addFxT(&dunspec[c], sl);
 }
 // msa = W[code] + clip(d, 0, 1) W[32] + atan(d / 3) 2/pi W[33] (+ W[34] on the query row - or, pairedRow, on each row it
 // flags: Boltz-2's msa_paired, every row of the paired block) + fromTarget[token]
@@ -359,10 +359,10 @@ __global__ void msaEmbedBwdK(const int* rows, const real* del, const real* d, re
   for (size_t row = tok; row < count; row += n) {
     real g = d[row * C + c]; s += g;
     int code = rows[row]; real dl = del[row];
-    if (dW && code >= 0 && code < 32) atomicAdd(&dW[(size_t)code * C + c], g);
-    if (dW) atomicAdd(&dW[32 * C + c], fmin(fmax(dl, (real)0), (real)1) * g);
-    if (dW) atomicAdd(&dW[33 * C + c], atan(dl / 3) * (real)(2 / 3.14159265358979) * g);
-    if (dW && width > 34 && pairedQuery && (pairedRow ? pairedRow[row / n] != 0 : row < (size_t)n)) atomicAdd(&dW[34 * C + c], g);
+    if (dW && code >= 0 && code < 32) addFxT(&dW[(size_t)code * C + c], g);
+    if (dW) addFxT(&dW[32 * C + c], fmin(fmax(dl, (real)0), (real)1) * g);
+    if (dW) addFxT(&dW[33 * C + c], atan(dl / 3) * (real)(2 / 3.14159265358979) * g);
+    if (dW && width > 34 && pairedQuery && (pairedRow ? pairedRow[row / n] != 0 : row < (size_t)n)) addFxT(&dW[34 * C + c], g);
   }
   dft[t] = s;
 }
@@ -462,8 +462,8 @@ inline void trunkEmbedBackward(TrunkEmbedder& e, const EmbedBatch& b, const Embe
     if (dpair) {
       // the bond terms read the finished pair's gradient; z_init (outer, relative) also the recycle's through it
       real *dl = ARENA.get((size_t)n * e.C), *dr = ARENA.get((size_t)n * e.C);
-      outerSumBondBwdK<<<blocks((size_t)n * e.C), 256, 0, STREAM>>>(dpair, b.bonds, b.bondOrders, dl, dr, e.hasBond && b.bonds ? e.bondW.g : nullptr,
-          e.hasBondType ? e.bondTypeTable.g : nullptr, e.hasBondType ? e.unspecified.g : nullptr, n, e.C);
+      { FxScope fxs({{e.bondW.g, e.bondW.n}, {e.bondTypeTable.g, e.bondTypeTable.n}, {e.unspecified.g, e.unspecified.n}}); outerSumBondBwdK<<<blocks((size_t)n * e.C), 256, 0, STREAM>>>(dpair, b.bonds, b.bondOrders, dl, dr, e.hasBond && b.bonds ? e.bondW.g : nullptr,
+          e.hasBondType ? e.bondTypeTable.g : nullptr, e.hasBondType ? e.unspecified.g : nullptr, n, e.C); }
       real* dppn = ARENA.get(nn * e.C); e.prevPair.backward(s.ppn, dpair, dppn, nn);
       real* dz0 = cloneR(dpair, nn * e.C);
       if (b.firstPass) lnBackward(e.prevPairLn, s.lpp, dppn, dz0, nn, true);
@@ -482,8 +482,8 @@ inline void trunkEmbedBackward(TrunkEmbedder& e, const EmbedBatch& b, const Embe
   }
   if (dmsa) {
     real* dft = ARENA.get((size_t)n * e.Cm);
-    msaEmbedBwdK<<<blocks((size_t)n * e.Cm), 256, 0, STREAM>>>(b.msaRows, b.deletion, dmsa, e.msaW.g, dft, (size_t)b.S * n, n,
-                                                                e.Cm, e.msaWidth, e.pairedQuery, b.pairedRow);
+    { FxScope fxs({{e.msaW.g, e.msaW.n}}); msaEmbedBwdK<<<blocks((size_t)n * e.Cm), 256, 0, STREAM>>>(b.msaRows, b.deletion, dmsa, e.msaW.g, dft, (size_t)b.S * n, n,
+                                                                e.Cm, e.msaWidth, e.pairedQuery, b.pairedRow); }
     e.msaFromTarget.backward(tf, dft, dtfl, n, true);
   }
   real* dsInit = e.fromSingle ? ARENA.zeros((size_t)n * e.Cs) : nullptr;
@@ -499,8 +499,8 @@ inline void trunkEmbedBackward(TrunkEmbedder& e, const EmbedBatch& b, const Embe
     if (dprevPair) lnBackward(e.prevPairLn, s.lpp, dppn, dprevPair, nn, true);
     else { real* t = ARENA.get(nn * e.C); lnBackward(e.prevPairLn, s.lpp, dppn, t, nn, false); }
     real *dl = ARENA.get((size_t)n * e.C), *dr = ARENA.get((size_t)n * e.C);
-    outerSumBondBwdK<<<blocks((size_t)n * e.C), 256, 0, STREAM>>>(dpair, b.bonds, b.bondOrders, dl, dr, e.hasBond && b.bonds ? e.bondW.g : nullptr,
-        e.hasBondType ? e.bondTypeTable.g : nullptr, e.hasBondType ? e.unspecified.g : nullptr, n, e.C);
+    { FxScope fxs({{e.bondW.g, e.bondW.n}, {e.bondTypeTable.g, e.bondTypeTable.n}, {e.unspecified.g, e.unspecified.n}}); outerSumBondBwdK<<<blocks((size_t)n * e.C), 256, 0, STREAM>>>(dpair, b.bonds, b.bondOrders, dl, dr, e.hasBond && b.bonds ? e.bondW.g : nullptr,
+        e.hasBondType ? e.bondTypeTable.g : nullptr, e.hasBondType ? e.unspecified.g : nullptr, n, e.C); }
     real* dsrc = e.fromSingle ? dsInit : dtfl;
     e.left.backward(s.src, dl, dsrc, n, true);
     e.right.backward(s.src, dr, dsrc, n, true);

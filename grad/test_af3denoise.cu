@@ -275,7 +275,41 @@ int main(int argc, char** argv) {
       size_t k = 0; for (size_t t = 0; t < a.size(); ++t) for (size_t i = 0; i < a[t].size(); ++i) k += memcmp(&a[t][i], &b2[t][i], 4) != 0;
       return k;
     };
-    auto r1 = run(), r2 = run();
+    auto pgrads = [&](auto& list) { std::vector<g::real> all; for (auto* p : list) if (p->g) { auto h = g::host(p->g, p->n); all.insert(all.end(), h.begin(), h.end()); } return all; };
+    auto pdiff = [](const std::vector<g::real>& u, const std::vector<g::real>& v) { size_t k = 0; for (size_t i = 0; i < u.size(); ++i) k += memcmp(&u[i], &v[i], sizeof(g::real)) != 0; return k; };
+    auto r1 = run(); auto q1 = pgrads(ps.all);
+    auto r2 = run(); auto q2 = pgrads(ps.all);
+    const size_t pd = pdiff(q1, q2);
+    printf("  DETERMINISTIC: run to run %zu of %zu parameter-gradient values differ\n", pd, q1.size());
+    if (pd) { printf("  <-- NOT BITWISE\n"); ++failed; }
+    // the whole forward and backward as one CUDA graph on a stream of its own (what an XLA command buffer captures),
+    // after the launched runs above did every first call's one-off work: replayed twice, bitwise the launched run
+    size_t aCap = 0;
+    {
+      cudaStream_t own; GK(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
+      g::STREAM = own; GB(cublasSetStream(g::BLAS, own));
+      run();   // (once launched on this stream: its plans and arena are the capture's)
+      cudaGraph_t gr; cudaGraphExec_t ge;
+      for (auto [p, k] : std::vector<std::pair<g::real*, size_t>>{{dts, ns}, {dtp, np}, {dtf, nf}, {dx, nx}}) GK(cudaMemsetAsync(p, 0, k * 4, own));
+      GK(cudaStreamBeginCapture(own, cudaStreamCaptureModeThreadLocal));
+      ps.zeroGrad(); g::ARENA.reset();
+      for (auto [p, k] : std::vector<std::pair<g::real*, size_t>>{{dts, ns}, {dtp, np}, {dtf, nf}, {dx, nx}}) GK(cudaMemsetAsync(p, 0, k * 4, own));
+      {
+        auto sv = g::af3::denoiseForward(m, b, ts, tp, tf, sm, x, (g::real)sigma, ri, ti, asym, ent, sym, out);
+        g::af3::denoiseBackward(m, b, sv, ts, sm, ct, dts, dtp, dtf, dx);
+      }
+      GK(cudaStreamEndCapture(own, &gr));
+      GK(cudaGraphInstantiate(&ge, gr, 0));
+      for (int rep = 0; rep < 2; ++rep) {
+        GK(cudaGraphLaunch(ge, own)); GK(cudaStreamSynchronize(own)); GK(cudaGetLastError());
+        std::vector<std::vector<g::real>> rc = {g::host(dts, ns), g::host(dtp, np), g::host(dtf, nf), g::host(dx, nx)};
+        aCap += differ(rc, r1);
+      }
+      GK(cudaGraphExecDestroy(ge)); GK(cudaGraphDestroy(gr));
+      g::STREAM = 0; GB(cublasSetStream(g::BLAS, 0)); GK(cudaStreamDestroy(own));
+    }
+    printf("  as one CUDA graph, replayed twice: %zu input-gradient values differ from the launched run\n", aCap);
+    if (aCap) { printf("  <-- NOT BITWISE\n"); ++failed; }
     for (auto* p : ps.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
     auto r3 = run();
     const size_t a12 = differ(r1, r2), a13 = differ(r1, r3);

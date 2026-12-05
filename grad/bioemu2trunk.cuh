@@ -68,8 +68,9 @@ inline Node* inputEmbedder(Graph& g, const InputBatch& ib, int Si) {
     atomFeatK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(b.ref, b.charge, b.element, b.names, b.atomPad, wC.w, wE.w, wn[0]->w, wn[1]->w,
                                                           wn[2]->w, wn[3]->w, y->v, N, Ca);
   }, [=, wn0 = wn[0], wn1 = wn[1], wn2 = wn[2], wn3 = wn[3], pC = &wC, pE = &wE](Node* y) {
-    atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
-                                                           wn1->g, wn2->g, wn3->g, N, Ca);
+    { FxScope fxs({{pC->g, pC->n}, {pE->g, pE->n}, {wn0->g, wn0->n}, {wn1->g, wn1->n}, {wn2->g, wn2->n}, {wn3->g, wn3->n}});
+      if (pC->g) atomFeatBK<<<blocks((size_t)N * Ca), 256, 0, STREAM>>>(y->g, b.ref, b.charge, b.element, b.names, b.atomPad, pC->g, pE->g, wn0->g,
+                                                           wn1->g, wn2->g, wn3->g, N, Ca); }
   });
   const int CP = W.dim(IE + "embed_atompair_ref_pos/weight", 0);
   Param &wP = W.get(IE + "embed_atompair_ref_pos/weight"), &wD = W.get(IE + "embed_atompair_ref_dist/weight"),
@@ -77,7 +78,7 @@ inline Node* inputEmbedder(Graph& g, const InputBatch& ib, int Si) {
   Node* geo = t.custom((size_t)N * WK, CP, [&](Node* y) {
     pairGeomK<<<blocks((size_t)N * WK), 256, 0, STREAM>>>(b.ref, b.uid, b.atomPad, wP.w, wD.w, wM.w, y->v, N, CP);
   }, [=, pP = &wP, pD = &wD, pM = &wM](Node* y) {
-    pairGeomBK<<<blocks(CP, 32), 32, 0, STREAM>>>(y->g, b.ref, b.uid, b.atomPad, pP->g, pD->g, pM->g, N, CP);
+    if (pP->g) pairGeomBK<<<blocks(CP, 32), 32, 0, STREAM>>>(y->g, b.ref, b.uid, b.atomPad, pP->g, pD->g, pM->g, N, CP);
   });
   Node* rc = t.relu(c);
   Node* cq = t.linear(rc, W.get(IE + "c_to_p_trans_q_1/weight"), nullptr, CP);
@@ -86,7 +87,9 @@ inline Node* inputEmbedder(Graph& g, const InputBatch& ib, int Si) {
     pairQKAddK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(geo->v, cq->v, ck->v, y->v, N, CP);
   }, [=](Node* y) {
     tp::accK<<<blocks(y->n()), 256, 0, STREAM>>>(geo->g, y->g, y->n());
-    pairQKAddBK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(y->g, cq->g, ck->g, N, CP);
+    const FixedSum fq(cq->g, cq->n()), fk(ck->g, ck->n());
+    pairQKAddBK<<<blocks((size_t)N * WK * CP), 256, 0, STREAM>>>(y->g, cq->g, ck->g, N, CP, fq.fx(), fk.fx());
+    fq.finish(); fk.finish();
   });
   Node* h = p2;
   for (int k : {1, 3, 5}) h = t.linear(t.relu(h), W.get(IE + "p_mlp_" + std::to_string(k) + "/weight"), nullptr, CP);
@@ -248,7 +251,7 @@ __global__ void methAddK(real* s, const int* meth, const real* emb, int T, int C
 }
 __global__ void methAddBK(const real* d, const int* meth, real* g, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < (size_t)T * C) atomicAdd(&g[(size_t)meth[t / C] * C + t % C], d[t]);
+  if (t < (size_t)T * C) addFxT(&g[(size_t)meth[t / C] * C + t % C], d[t]);
 }
 // the MSA's 36 feature columns [S T, 36]: one-hot msa (33) | has_deletion | deletion_value | paired (an input)
 __global__ void msaFeatK(const int* msa, const int* hasDel, const real* delVal, const int* paired, real* F, size_t rows) {
@@ -297,12 +300,14 @@ inline void initForward(Trunk& m, const TrunkBatch& b, const real* sIn, real* sI
 inline void initBackward(Trunk& m, const TrunkBatch& b, const real* sIn, const real* dsInit, const real* dzInit, real* dsIn) {
   Scratch sc;
   const int T = b.T, C = m.C; const size_t P = (size_t)T * T;
-  methAddBK<<<blocks((size_t)T * m.Cs), 256, 0, STREAM>>>(dsInit, b.meth, m.methEmb.g, T, m.Cs);
+  { FxScope fxs({{m.methEmb.g, m.methEmb.n}});
+    if (m.methEmb.g) methAddBK<<<blocks((size_t)T * m.Cs), 256, 0, STREAM>>>(dsInit, b.meth, m.methEmb.g, T, m.Cs); }
   m.sInit.backward(sIn, dsInit, dsIn, T, true);
-  relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(dzInit, b.asym, b.ent, b.res, b.sym, m.rP.g, m.rT.g, m.rE.g, m.rC.g, T, C);
-  zInitTermsBK<<<blocks(C, 64), 64, 0, STREAM>>>(dzInit, b.meth, b.bonds, b.cls, b.thr, m.fw.w, m.fb.w, m.methPair.g, m.bondW.g,
+  { FxScope fxs({{m.rP.g, m.rP.n}, {m.rT.g, m.rT.n}, {m.rE.g, m.rE.n}, {m.rC.g, m.rC.n}});
+    if (m.rP.g) relEmbBK<<<blocks(P * C), 256, 0, STREAM>>>(dzInit, b.asym, b.ent, b.res, b.sym, m.rP.g, m.rT.g, m.rE.g, m.rC.g, T, C); }
+  if (m.methPair.g) zInitTermsBK<<<blocks(C, 64), 64, 0, STREAM>>>(dzInit, b.meth, b.bonds, b.cls, b.thr, m.fw.w, m.fb.w, m.methPair.g, m.bondW.g,
                                                  m.ccEnc.g, m.ccEncB.g, m.unspec.g, m.unsel.g, T, C);
-  zInitFourierBK<<<blocks(C, 64), 64, 0, STREAM>>>(dzInit, b.cls, b.thr, m.ccEnc.w, m.fw.w, m.fb.w, m.fw.g, m.fb.g, T, C);
+  if (m.fw.g) zInitFourierBK<<<blocks(C, 64), 64, 0, STREAM>>>(dzInit, b.cls, b.thr, m.ccEnc.w, m.fw.w, m.fb.w, m.fw.g, m.fb.g, T, C);
   real *dr = ARENA.get((size_t)T * C), *dc = ARENA.get((size_t)T * C);
   outerBK<<<blocks((size_t)T * C), 256, 0, STREAM>>>(dzInit, dr, dc, T, C);
   m.z1.backward(sIn, dr, dsIn, T, true); m.z2.backward(sIn, dc, dsIn, T, true);

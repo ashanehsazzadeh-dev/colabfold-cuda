@@ -102,14 +102,14 @@ __global__ void confPairInitBwdWK(const real* d, const int* bin, const real* sq,
       if (dWdist) sd += g * sqrt(sq[ij] + (real)1e-10);
     }
   if (c >= C) return;
-  for (int b = 0; b < bins; ++b) if (dWd && acc[b * 128 + tc] != 0) atomicAdd(&dWd[(size_t)b * C + c], acc[b * 128 + tc]);
-  if (dWdist) atomicAdd(&dWdist[c], sd);
+  for (int b = 0; b < bins; ++b) if (dWd && acc[b * 128 + tc] != 0) addFxT(&dWd[(size_t)b * C + c], acc[b * 128 + tc]);
+  if (dWdist) addFxT(&dWdist[c], sd);
 }
 inline void confPairInitBwdW(const real* d, const int* bin, const real* sq, const real* pm, real* dWd, real* dWdist, int n, int C, int bins) {
   const size_t smem = (size_t)bins * 128 * sizeof(real);
   static bool attr = false;
   if (!attr) { GK(cudaFuncSetAttribute(confPairInitBwdWK, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024)); attr = true; }
-  confPairInitBwdWK<<<dim3(432, (C + 127) / 128), 128, smem, STREAM>>>(d, bin, sq, pm, dWd, dWdist, n, C, bins);
+  { FxScope fxs({{dWd, (size_t)bins * C}, {dWdist, (size_t)C}}); confPairInitBwdWK<<<dim3(432, (C + 127) / 128), 128, smem, STREAM>>>(d, bin, sq, pm, dWd, dWdist, n, C, bins); }
 }
 __global__ void clampFwdK(const real* x, real* y, real lim, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -155,9 +155,9 @@ __global__ void reembedTermsBwdK(const real* d, const real* bonds, const real* o
     if (bonds) sb += bonds[ij] * g;
     su += g;
   }
-  for (int o = 0; o < 7; ++o) if (dwbt && acc[o][tc] != 0) atomicAdd(&dwbt[(size_t)o * C + c], acc[o][tc]);
-  if (bonds && dwb) atomicAdd(&dwb[c], sb);
-  if (dun) atomicAdd(&dun[c], su);
+  for (int o = 0; o < 7; ++o) if (dwbt && acc[o][tc] != 0) addFxT(&dwbt[(size_t)o * C + c], acc[o][tc]);
+  if (bonds && dwb) addFxT(&dwb[c], sb);
+  if (dun) addFxT(&dun[c], su);
 }
 // pair[i, j] += a[i] * b[j] (by channel), and back
 __global__ void outerRowsK(const real* a, const real* b, real* out, int n, int C) {
@@ -541,7 +541,7 @@ inline void confidenceBackward(ConfidenceHead& h, const ConfidenceSave& s, const
   confPairInitBwdLRK<<<blocks((size_t)n * h.C), 256, 0, STREAM>>>(dz, dl, dr, n, h.C);
   if (h.reembed) {
     confPairInitBwdW(dz, s.bin, s.sq, pairMask, h.distW.g, nullptr, n, h.C, h.bins);
-    reembedTermsBwdK<<<dim3(432, (h.C + 127) / 128), 128, 0, STREAM>>>(dz, cb.bonds, cb.orders, h.bondW.g, h.bondType.g, h.unspecified.g, nn, h.C);
+    { FxScope fxs({{h.bondW.g, h.bondW.n}, {h.bondType.g, h.bondType.n}, {h.unspecified.g, h.unspecified.n}}); reembedTermsBwdK<<<dim3(432, (h.C + 127) / 128), 128, 0, STREAM>>>(dz, cb.bonds, cb.orders, h.bondW.g, h.bondType.g, h.unspecified.g, nn, h.C); }
     if (cb.pairTermBackward) cb.pairTermBackward(dz);
     {
       Scratch sc;

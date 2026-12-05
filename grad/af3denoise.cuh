@@ -377,12 +377,12 @@ __global__ void perAtomBwdK(const real* pos, const real* mask, const int* elemen
   if (g == 0) return;
   real ch = rawCharge ? charge[r] : asinh(charge[r]);
   if (!dWpos) return;   // (frozen weights: these are all weight gradients)
-  for (int a = 0; a < 3; ++a) atomicAdd(&dWpos[a * C + c], g * pos[r * 3 + a]);
-  if (dbias) atomicAdd(&dbias[c], g);
-  atomicAdd(&dWmask[c], g * m);
-  int z = element[r]; if (z >= 0 && z < 128) atomicAdd(&dWelem[(size_t)z * C + c], g);
-  atomicAdd(&dWcharge[c], g * ch);
-  for (int k = 0; k < 4; ++k) { int code = name[r * 4 + k]; if (code >= 0 && code < 64) atomicAdd(&dWname[(size_t)(k * 64 + code) * C + c], g); }
+  for (int a = 0; a < 3; ++a) addFxT(&dWpos[a * C + c], g * pos[r * 3 + a]);
+  if (dbias) addFxT(&dbias[c], g);
+  addFxT(&dWmask[c], g * m);
+  int z = element[r]; if (z >= 0 && z < 128) addFxT(&dWelem[(size_t)z * C + c], g);
+  addFxT(&dWcharge[c], g * ch);
+  for (int k = 0; k < 4; ++k) { int code = name[r * 4 + k]; if (code >= 0 && code < 64) addFxT(&dWname[(size_t)(k * 64 + code) * C + c], g); }
 }
 // pair[q, k] = row[q] + col[k] + valid (offsets W + dist / (1 + |d|^2) + Wvalid) (+ the token pair, gathered)
 __global__ void atomPairFwdK(const real* row, const real* col, const real* qPos, const real* kPos, const real* qUid,
@@ -417,9 +417,9 @@ __global__ void atomPairBwdK(const real* d, const real* qPos, const real* kPos, 
   bool valid = qUid[qi] == kUid[ki] && (!maskPadded || kMask[ki] != 0);
   if (valid) {
     real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
-    if (dWoff) { atomicAdd(&dWoff[c], g * d0); atomicAdd(&dWoff[Cp + c], g * d1); atomicAdd(&dWoff[2 * Cp + c], g * d2); }
-    if (dWdist) atomicAdd(&dWdist[c], g / (1 + d0 * d0 + d1 * d1 + d2 * d2));
-    if (dWvalid) atomicAdd(&dWvalid[c], g);
+    if (dWoff) { addFxT(&dWoff[c], g * d0); addFxT(&dWoff[Cp + c], g * d1); addFxT(&dWoff[2 * Cp + c], g * d2); }
+    if (dWdist) addFxT(&dWdist[c], g / (1 + d0 * d0 + d1 * d1 + d2 * d2));
+    if (dWvalid) addFxT(&dWvalid[c], g);
   }
   if (dtp && tqM[qi] != 0 && tkM[ki] != 0) {
     const size_t k = ((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c;
@@ -534,14 +534,14 @@ __global__ void chaiPairBwdK(const real* d, const real* qPos, const real* kPos, 
   real g = d[t];
   addFx(&drow[qi * Cp + c], fxRow ? fxRow + qi * Cp + c : nullptr, g);
   addFx(&dcol[ki * Cp + c], fxCol ? fxCol + ki * Cp + c : nullptr, g);
-  if (dbf) atomicAdd(&dbf[c], g);
+  if (dbf) addFxT(&dbf[c], g);
   bool valid = qUid[qi] == kUid[ki];
   real d0 = qPos[qi * 3] - kPos[ki * 3], d1 = qPos[qi * 3 + 1] - kPos[ki * 3 + 1], d2 = qPos[qi * 3 + 2] - kPos[ki * 3 + 2];
   real sq = d0 * d0 + d1 * d1 + d2 * d2;
   if (dWf) {
-    atomicAdd(&dWf[(size_t)chaiPairBin(sq, valid) * Cp + c], g);
-    atomicAdd(&dWf[(size_t)12 * Cp + c], g / (1 + sq));
-    if (valid) atomicAdd(&dWf[(size_t)13 * Cp + c], g);
+    addFxT(&dWf[(size_t)chaiPairBin(sq, valid) * Cp + c], g);
+    addFxT(&dWf[(size_t)12 * Cp + c], g / (1 + sq));
+    if (valid) addFxT(&dWf[(size_t)13 * Cp + c], g);
   }
   if (dtp && tqM[qi] != 0 && tkM[ki] != 0) {
     const size_t k = ((size_t)tqI[qi] * tokens + tkI[ki]) * Cp + c;
@@ -775,6 +775,8 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
   real *drow = ARENA.zeros(Rq * Cp), *dcol = ARENA.zeros(Rk * Cp), *dtp = s.tp ? ARENA.zeros((size_t)n * n * Cp) : nullptr;
   {
     const FixedSum fr(drow, Rq * Cp), fc(dcol, Rk * Cp), ft(dtp, (size_t)n * n * Cp);
+    FxScope fxs(e.chai ? std::initializer_list<std::pair<real*, size_t>>{{e.wPairFeat.g, e.wPairFeat.n}, {e.pairFeatBias.g, e.pairFeatBias.n}}
+                       : std::initializer_list<std::pair<real*, size_t>>{{e.wOff.g, e.wOff.n}, {e.wDist.g, e.wDist.n}, {e.wValid.g, e.wValid.n}});
     if (e.chai)
       chaiPairBwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, drow, dcol, e.wPairFeat.g, e.pairFeatBias.g,
           dtp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, b.Q, b.K, Cp, n, fr.fx(), fc.fx(), ft.fx());
@@ -782,7 +784,7 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
       atomPairBwdK<<<blocks(rows * Cp), 256, 0, STREAM>>>(dpair, s.qPos, s.kPos, s.qUid, s.kUid, s.kMask, drow, dcol, e.wOff.g,
           e.wDist.g, e.wValid.g, dtp, b.tq.idx, b.tq.mask, b.tk.idx, b.tk.mask, b.subsets, b.Q, b.K, Cp, n, e.maskPaddedKeys,
           fr.fx(), fc.fx(), ft.fx());
-    fr.finish(); fc.finish(); ft.finish();
+    fxs.finish(); fr.finish(); fc.finish(); ft.finish();
   }
   if (s.tp) {
     const size_t nn = (size_t)n * n;
@@ -810,8 +812,8 @@ inline void encSharedBackward(DiffEncoder& e, const AtomBatch& b, const EncSave&
     else { real* t = ARENA.get((size_t)n * e.Cst); lnBackward(e.tsLn, s.lts, dtsn, t, n, false); }
   }
   real* dcond = ARENA.zeros(atoms * C); scatter(b.t2q, dqCond0, dcond, C, atoms);
-  perAtomBwdK<<<blocks(atoms * C), 256, 0, STREAM>>>(b.refPos, b.refMask, b.refElement, b.refCharge, b.nameChars, dcond, e.wPos.g,
-      e.wMask.g, e.wElem.g, e.wCharge.g, e.wName.g, e.hasBias ? e.bias.g : nullptr, (int)atoms, C, e.rawCharge);
+  { FxScope fxs({{e.wPos.g, e.wPos.n}, {e.wMask.g, e.wMask.n}, {e.wElem.g, e.wElem.n}, {e.wCharge.g, e.wCharge.n}, {e.wName.g, e.wName.n}, {e.hasBias ? e.bias.g : nullptr, e.bias.n}}); perAtomBwdK<<<blocks(atoms * C), 256, 0, STREAM>>>(b.refPos, b.refMask, b.refElement, b.refCharge, b.nameChars, dcond, e.wPos.g,
+      e.wMask.g, e.wElem.g, e.wCharge.g, e.wName.g, e.hasBias ? e.bias.g : nullptr, (int)atoms, C, e.rawCharge); }
 }
 // dtokenAct, dskip (from the decoder), dpair (from the decoder's pair logits), dqCondDec (the decoder's conditioning)
 //   -> dtrunkSingle, dcondPair, dpositions (added; may be null)

@@ -244,7 +244,11 @@ inline void towerBackward(Tower& t, Run& run, const real* dout, const int* ids, 
     blockBackward(c, t.blocks[l], s, dx, dx, R, seq, pos);
     if (dstate) dstate(l, dx);
   }
-  embedBwdK<<<blocks(R * c.C), 256, 0, STREAM>>>(ids, dx, t.embed.g, R, c.C, c.embedScale);
+  if (t.embed.g) {   // (frozen: none; DETERMINISTIC: in fixed point)
+    const FixedSum fs(t.embed.g, t.embed.n);
+    embedBwdK<<<blocks(R * c.C), 256, 0, STREAM>>>(ids, dx, t.embed.g, R, c.C, c.embedScale, fs.fx());
+    fs.finish();
+  }
   GK(cudaFreeAsync(dx, STREAM)); GK(cudaFreeAsync(scratchOut, STREAM));
 }
 

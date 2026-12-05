@@ -68,7 +68,7 @@ __global__ void gatherParentBwdK(const real* d, const int* parent, const int* ro
   if (t >= (size_t)n * C) return;
   int i = t / C, c = t % C;
   if (dsrc) { const size_t k = (size_t)parent[i] * C + c; addFx(&dsrc[k], fx ? fx + k : nullptr, d[t]); }
-  if (demb) atomicAdd(&demb[(size_t)role[i] * C + c], d[t]);
+  if (demb) addFxT(&demb[(size_t)role[i] * C + c], d[t]);
 }
 __global__ void siluFK(const real* x, real* y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -186,11 +186,14 @@ inline void expandBackward(Expander& x, const Layout& L, const ExpandSave& s, co
   const int n = L.n, Cs = x.Cs, C = x.C; const size_t pairs = (size_t)n * n;
   if (dsIn) {
     const FixedSum fs(dtf, (size_t)L.nRes * x.F);
+    FxScope fxs({{x.roleIn.g, x.roleIn.n}});
     gatherParentBwdK<<<blocks((size_t)n * x.F), 256, 0, STREAM>>>(dsIn, L.parent, L.role, dtf, x.roleIn.g, n, x.F, fs.fx());
     fs.finish();
   }
   if (dsingle) {
-    gatherParentBwdK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(dsingle, L.role, L.role, x.role.g, nullptr, n, Cs);
+    { const FixedSum fr(x.role.g, x.role.n);   // (the role embedding's gradient, scattered as dsrc: in fixed point)
+      gatherParentBwdK<<<blocks((size_t)n * Cs), 256, 0, STREAM>>>(dsingle, L.role, L.role, x.role.g, nullptr, n, Cs, fr.fx());
+      fr.finish(); }
     real* dhs = ARENA.get((size_t)n * 2 * Cs); x.split2.backward(s.hs, dsingle, dhs, n);
     siluBK<<<blocks((size_t)n * 2 * Cs), 256, 0, STREAM>>>(s.h, dhs, (size_t)n * 2 * Cs);
     real* dln = ARENA.get((size_t)n * Cs); x.split1.backward(s.ln, dhs, dln, n);

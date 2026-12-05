@@ -218,6 +218,13 @@ __device__ __forceinline__ void addFx(real* p, unsigned long long* f, real v) {
   if (f) atomicAdd(f, (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
   else atomicAdd(p, v);
 }
+#ifdef GRAD_F64
+// (a float32-only kernel - colSum4K - still compiles under -DGRAD_F64, where real is double)
+__device__ __forceinline__ void addFx(float* p, unsigned long long* f, float v) {
+  if (f) atomicAdd(f, (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
+  else atomicAdd(p, v);
+}
+#endif
 __global__ void addFromFixedK(real* g, const unsigned long long* f, size_t n) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n && f[i]) g[i] += (real)((double)(long long)f[i] / FIXED_GRAD);
@@ -231,6 +238,49 @@ struct FixedSum {
   }
   unsigned long long* fx() const { return f; }
   void finish() const { if (f) addFromFixedK<<<(unsigned)((n + 255) / 256), 256, 0, STREAM>>>(g, f, n); }
+};
+
+// The same for a kernel that adds into several parameters' gradients (an embedder's tables, a feature's weights):
+// FxScope registers each target's fixed-point copy in a device table - set by a one-thread kernel whose arguments
+// travel by value, so a CUDA graph captures it too - and the kernel adds through addFxT(p, v), which finds p's
+// range there (a float atomic when the table is empty: DETERMINISTIC off, or p not in it).
+constexpr int FX_SLOTS = 8;
+struct FxTable { real* base[FX_SLOTS]; size_t n[FX_SLOTS]; unsigned long long* f[FX_SLOTS]; int count; };
+__device__ FxTable FX_TABLE;
+__global__ void setFxTableK(FxTable t) { FX_TABLE = t; }
+__device__ __forceinline__ void addFxT(real* p, real v) {
+  const int c = FX_TABLE.count;
+  for (int i = 0; i < c; ++i) {
+    real* b = FX_TABLE.base[i];
+    if (p >= b && p < b + FX_TABLE.n[i]) {
+      atomicAdd(FX_TABLE.f[i] + (p - b), (unsigned long long)__double2ll_rn((double)v * FIXED_GRAD));
+      return;
+    }
+  }
+  atomicAdd(p, v);
+}
+struct FxScope {
+  std::vector<FixedSum> sums;
+  bool on = false;
+  explicit FxScope(std::initializer_list<std::pair<real*, size_t>> targets) {
+    if (!DETERMINISTIC) return;
+    FxTable t{};
+    for (auto [g, n] : targets) {
+      if (!g || !n) continue;
+      if (t.count == FX_SLOTS) { fprintf(stderr, "FxScope: more than %d targets\n", FX_SLOTS); exit(1); }
+      sums.emplace_back(g, n);
+      t.base[t.count] = g; t.n[t.count] = n; t.f[t.count] = sums.back().fx(); ++t.count;
+    }
+    setFxTableK<<<1, 1, 0, STREAM>>>(t);
+    on = true;
+  }
+  void finish() {
+    if (!on) return;
+    setFxTableK<<<1, 1, 0, STREAM>>>(FxTable{});
+    for (auto& s : sums) s.finish();
+    on = false;
+  }
+  ~FxScope() { finish(); }
 };
 // Scratch for the rest of a scope: everything ARENA hands out after this is returned when it ends. A module's
 // backward runs in one, so only the saves and the running gradients outlive it.
@@ -352,17 +402,17 @@ __global__ void biasK(real* y, const real* b, size_t rows, int C) {
   if (t < rows * C) y[t] += b[t % C];
 }
 // g[c] += sum over rows of d[r, c]; a block a column tile, rows strided, one atomic a column a block
-__global__ void colSumK(real* g, const real* d, size_t rows, int C, int ld) {
+__global__ void colSumK(real* g, const real* d, size_t rows, int C, int ld, unsigned long long* fx = nullptr) {
   int c = blockIdx.x * 32 + threadIdx.x;
   if (c >= C) return;
   real s = 0;
   for (size_t r = blockIdx.y * blockDim.y + threadIdx.y; r < rows; r += (size_t)gridDim.y * blockDim.y) s += d[r * ld + c];
-  atomicAdd(&g[c], s);
+  addFx(&g[c], fx ? fx + c : nullptr, s);
 }
 // the same four columns a thread (float4 loads) where C allows: a block 32 x 4 = 128 columns by 8 row lanes, the
 // row lanes summed in shared memory and one atomic a column a block (atomics from every thread onto 128 addresses
 // were 5.6 ms of a 23 ms backward)
-__global__ void colSum4K(float* g, const float* d, size_t rows, int C, int ld) {
+__global__ void colSum4K(float* g, const float* d, size_t rows, int C, int ld, unsigned long long* fx = nullptr) {
   __shared__ float4 part[8][32];
   int c = (blockIdx.x * 32 + threadIdx.x) * 4;
   float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -375,7 +425,8 @@ __global__ void colSum4K(float* g, const float* d, size_t rows, int C, int ld) {
   __syncthreads();
   if (threadIdx.y || c >= C) return;
   for (int y = 1; y < 8; ++y) { float4 v = part[y][threadIdx.x]; s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w; }
-  atomicAdd(&g[c], s.x); atomicAdd(&g[c + 1], s.y); atomicAdd(&g[c + 2], s.z); atomicAdd(&g[c + 3], s.w);
+  addFx(&g[c], fx ? fx + c : nullptr, s.x); addFx(&g[c + 1], fx ? fx + c + 1 : nullptr, s.y);
+  addFx(&g[c + 2], fx ? fx + c + 2 : nullptr, s.z); addFx(&g[c + 3], fx ? fx + c + 3 : nullptr, s.w);
 }
 // (d at row stride ld: a column block of a wider matrix)
 inline void colSum(real* g, const real* d, size_t rows, int C, int ld = 0) {
@@ -385,11 +436,15 @@ inline void colSum(real* g, const real* d, size_t rows, int C, int ld = 0) {
     const int C4 = C / 4;
     const unsigned xb = (C4 + 31) / 32;
     dim3 b(32, 8), gr(xb, (unsigned)std::min<size_t>((rows + 7) / 8, std::max(1u, 432 / xb)));
-    colSum4K<<<gr, b, 0, STREAM>>>((float*)g, (const float*)d, rows, C, ld);
+    const FixedSum fs(g, C);
+    colSum4K<<<gr, b, 0, STREAM>>>((float*)g, (const float*)d, rows, C, ld, fs.fx());
+    fs.finish();
     return;
   }
   dim3 b(32, 8), gr((C + 31) / 32, (unsigned)std::min<size_t>((rows + 7) / 8, 256));
-  colSumK<<<gr, b, 0, STREAM>>>(g, d, rows, C, ld);
+  const FixedSum fs(g, C);
+  colSumK<<<gr, b, 0, STREAM>>>(g, d, rows, C, ld, fs.fx());
+  fs.finish();
 }
 
 // ---------------------------------------------------------------- a Linear: y = x W + b, W [K, N] haiku's layout

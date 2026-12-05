@@ -446,6 +446,7 @@ run grad/test-bioemu2den
 run grad/test-bioemu2den --sigma=40
 run grad/test-bioemu2den-f64
 run grad/test-bioemu2trunk
+run grad/test-bioemu2trunk --deterministic            # (DETERMINISTIC and frozen: to the bit; test-bioemu2den always checks it)
 run grad/test-bioemu2trunk-f64
 run grad/test-rfd4p
 run grad/test-rfd4p --layer=12      # (pair updates on even layers only)

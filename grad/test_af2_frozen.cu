@@ -108,6 +108,11 @@ struct Case {
     return t[t.size() / 2];
   }
   void freeze() { for (auto& b : st.blocks) freezeParams(b.params); }
+  std::vector<float> paramGrads() {   // every parameter's gradient, concatenated
+    std::vector<float> all;
+    for (auto& b : st.blocks) for (auto* p : b.params.all) { auto h = hostv(p->g, p->n); all.insert(all.end(), h.begin(), h.end()); }
+    return all;
+  }
 };
 
 static const char* NAMES[4] = {"msa out", "pair out", "d msa (input gradient)", "d pair (input gradient)"};
@@ -126,8 +131,14 @@ int main(int argc, char** argv) {
     setDeterministic(false);
     auto a1 = c.run(), a2 = c.run();
     setDeterministic(true);
-    auto d1 = c.run(), d2 = c.run();
     char buf[160];
+    auto d1 = c.run(); auto pg1 = c.paramGrads();
+    auto d2 = c.run(); auto pg2 = c.paramGrads();
+    {
+      const size_t m = differing(pg1, pg2);
+      snprintf(buf, sizeof buf, "%zu of %zu differ", m, pg1.size());
+      check("DETERMINISTIC run to run, every parameter gradient", m == 0, buf);
+    }
     double selfDefault = 0;
     for (int k = 0; k < 4; ++k) selfDefault = std::max(selfDefault, rel(a1[k], a2[k]));
     snprintf(buf, sizeof buf, "default, run to run: worst %.2e", selfDefault);
@@ -201,7 +212,14 @@ int main(int argc, char** argv) {
     snprintf(buf, sizeof buf, "default, run to run: worst %.2e", self);
     check("(the float atomics' run-to-run difference)", true, buf);
     setDeterministic(true);
-    auto d1 = run(), d2 = run();
+    auto pgs = [&]() { std::vector<float> all; for (auto* p : ps.all) { auto h = hostv(p->g, p->n); all.insert(all.end(), h.begin(), h.end()); } return all; };
+    auto d1 = run(); auto pg1 = pgs();
+    auto d2 = run(); auto pg2 = pgs();
+    {
+      const size_t m = differing(pg1, pg2);
+      snprintf(buf, sizeof buf, "%zu of %zu differ", m, pg1.size());
+      check("DETERMINISTIC run to run, every parameter gradient", m == 0, buf);
+    }
     for (int k = 0; k < 4; ++k) {
       const size_t m = differing(d1[k], d2[k]);
       snprintf(buf, sizeof buf, "%zu of %zu differ", m, d1[k].size()); snprintf(what, sizeof what, "DETERMINISTIC run to run, %s", nm[k]);

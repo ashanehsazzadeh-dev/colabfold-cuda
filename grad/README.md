@@ -208,10 +208,17 @@ does all of it. Inside a caller's capture the stack's backward captures nothing 
 
 **The AF3 lineage** takes the same switches through the shared code. Its pairformer block is checked in
 `test-af2-frozen`, and the whole denoiser (atom encoder, transformer, decoder, conditioning) in `test-af3denoise
---deterministic`: two backwards bitwise equal and a frozen one bitwise theirs, for af3, boltz2, chai1, mol1, opendde
-and rosettafold3 (before, 640,000 of its input-gradient values differed run to run). `setDeterministic` there also
-sums the atom-level scatters (an atom's gradient into its token, a key's into its query, the atom pair's row and column
-sums, OpenDDE's structural tokens into their parents) in fixed point (`FixedSum`, core.cuh); every module's own
+--deterministic` for af3, boltz2, chai1, mol1, opendde and rosettafold3: two backwards bitwise equal, a frozen one
+bitwise theirs, and the forward and backward captured as one CUDA graph and replayed twice bitwise the launched run.
+BioEmu2's trunk and denoiser are checked the same way (`test-bioemu2trunk --deterministic`, `test-bioemu2den`).
+
+`setDeterministic` covers the **parameter** gradients too, for training as well as design: every reduction into a
+weight or an activation that more than one thread block adds to - bias and LayerNorm column sums, the atom-level
+scatters (an atom's gradient into its token, a key's into its query, the atom pair's row and column sums, OpenDDE's
+structural tokens into their parents), embedding tables, the attention-bias projections - is summed in fixed point
+(`FixedSum`, and for kernels with several weight targets the capture-safe `FxScope` table, core.cuh). Measured run to
+run: 0 of 5.5 M parameter-gradient values differ on the AF2 stack, 0 of 3.1 M on the AF3 pairformer block, 0 of
+138-280 M on each AF3-lineage denoiser, 0 of 424 M on BioEmu2's denoiser and 0 of 86 M on its trunk. Every module's
 weight-gradient kernel skips a frozen weight.
 
 Without `setDeterministic`, the flash attention backward's float atomics make two runs differ in the last bits; through 48
@@ -365,6 +372,11 @@ The gate is the developers' and expects their layout under `$HOME`:
 | `~/.boltz/boltz2_conf.ckpt` | Boltz-2's checkpoint |
 
 To run it elsewhere, create these (symbolic links work) or edit the paths at the top of `grad/run_gates.sh`.
+
+ESMFold2's tests read `model-esmfold2-f32/` (`grad/test-ef2`, the MSA-encoder arms) and `ef2/weights` with
+`ef2/data-6mrr` (the atom stack, trunk and diffusion arms): the float32 bundle comes from LocalFold's export
+(`node cuda/ef2/export_weights.mjs` in a LocalFold checkout writes `ef2/weights`; its `model-esmfold2-f32/` can be
+linked in), and `ef2/data-6mrr` is the vendor's 6MRR tensors from the same checkout. Both are git-ignored here.
 
 ## Credits
 
