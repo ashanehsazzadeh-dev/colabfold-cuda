@@ -319,7 +319,7 @@ inline void lnBackwardPairBias(LayerNorm& ln, const LnSave& s, const DY* dy, DX*
 #endif
   if (H == 4) lnBwdRegK<4, real, DY, DX, 4><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb);
   else lnBwdRegK<4, real, DY, DX, 8><<<gr, 256, sh, STREAM>>>(s.x, dy, ln.g.w, s.mean, s.rstd, dx, ln.g.g, ln.b.g, rows, accumulate, pb);
-  sumColsK<<<(n + 31) / 32, 256, 0, STREAM>>>(w.g, pb.part, (int)gr, n);
+  if (w.g) sumColsK<<<(n + 31) / 32, 256, 0, STREAM>>>(w.g, pb.part, (int)gr, n);
 }
 
 // an arena copy (af3.cuh keeps its own in its namespace)
@@ -555,6 +555,11 @@ struct Sdpa {
   // the bf16 backward's bias gradients summed in fixed point, bitwise the same on every run; off, float atomics
   // (5% of AF3's pairformer backward at n 384, where the bias is shared by 384 batch rows: 226 M atomics a call)
   bool deterministic = false;
+  // DETERMINISTIC (sdpaBackward, sdpaBackwardBf): dQ and the float32 kernels' bias gradients added in fixed point into
+  // these - dqFx laid out as dq from dqBase, biasFx[j] as bias[j].grad - and converted after the kernel
+  unsigned long long* dqFx = nullptr;
+  const real* dqBase = nullptr;
+  unsigned long long* biasFx[2] = {nullptr, nullptr};
 };
 
 __global__ void softmaxBiasK(real* __restrict__ S, Sdpa a, int b0, int nb) {
@@ -662,6 +667,37 @@ inline void sdpaForward(const Sdpa& a, const real* q, int ldq, const real* k, in
   }
 }
 // dO [B, Q, lddo] -> dq, dk, dv (written, or added where acc*), at their own leading dimensions
+#ifndef GRAD_F64
+// DETERMINISTIC: the fixed-point accumulators a flash backward adds dQ and the bias gradients into (Sdpa dqFx, biasFx;
+// the bf16 kernels' own bias path through Sdpa::deterministic), zeroed here and added into dq and the gradients by
+// finish - integer sums, so the gradients are bitwise the same on every run. Off: nothing, float atomics.
+struct DetFx {
+  unsigned long long* dq = nullptr;
+  size_t nq = 0, ext[2] = {0, 0};
+  void finish(const Sdpa& d, real* dqp) const {
+    if (dq) flash::fromFixedK<<<blocks(nq), 256, 0, STREAM>>>(dqp, dq, nq);
+    for (int j = 0; j < 2; ++j)
+      if (d.biasFx[j]) flash::fromFixedK<<<blocks(ext[j]), 256, 0, STREAM>>>(d.bias[j].grad, d.biasFx[j], ext[j]);
+  }
+};
+inline DetFx deterministicSdpa(Sdpa& d, real* dq, int lddq) {
+  DetFx f;
+  if (!DETERMINISTIC) return f;
+  d.deterministic = true;
+  f.nq = (size_t)d.B * d.Q * lddq;
+  f.dq = reinterpret_cast<unsigned long long*>(ARENA.get(2 * f.nq));
+  GK(cudaMemsetAsync(f.dq, 0, f.nq * 8, STREAM));
+  d.dqFx = f.dq; d.dqBase = dq;
+  if (!BF16)   // (the float32 kernels: the bf16 ones keep their own fixed-point bias path)
+    for (int j = 0; j < 2; ++j)
+      if (d.bias[j].grad) {
+        f.ext[j] = flash::biasExtent(d, j);
+        d.biasFx[j] = reinterpret_cast<unsigned long long*>(ARENA.get(2 * f.ext[j]));
+        GK(cudaMemsetAsync(d.biasFx[j], 0, f.ext[j] * 8, STREAM));
+      }
+  return f;
+}
+#endif
 inline void sdpaBackward(const Sdpa& a, const real* q, int ldq, const real* k, int ldk, const real* v, int ldv,
                          const real* dO, int lddo, real* dq, int lddq, real* dk, int lddk, real* dv, int lddv,
                          bool accQ = false, bool accK = false, bool accV = false, const real* o = nullptr,
@@ -682,7 +718,11 @@ inline void sdpaBackward(const Sdpa& a, const real* q, int ldq, const real* k, i
       if (lddq == H * D) GK(cudaMemsetAsync(dq, 0, (size_t)a.B * Q * H * D * sizeof(real), STREAM));
       else flash::zeroColsK<<<blocks((size_t)a.B * Q * H * D), 256, 0, STREAM>>>(dq, lddq, (size_t)a.B * Q, H * D);
     }
-    flash::runBackward(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV);
+    // (DETERMINISTIC: dQ and the bias gradients in fixed point, converted after - deterministicSdpa)
+    Sdpa d = a;
+    const DetFx fx = deterministicSdpa(d, dq, lddq);
+    flash::runBackward(d, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, accK, accV);
+    fx.finish(d, dq);
     return;
   }
 #endif
@@ -754,8 +794,12 @@ inline void sdpaBackwardBf(const Sdpa& a, const bf* q, int ldq, const bf* k, int
     }
     if (lddq == H * D) GK(cudaMemsetAsync(dq, 0, (size_t)a.B * Q * H * D * sizeof(real), STREAM));
     else flash::zeroColsK<<<blocks((size_t)a.B * Q * H * D), 256, 0, STREAM>>>(dq, lddq, (size_t)a.B * Q, H * D);
-    flash::runBackwardBfIn(a, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, false, false,
-                           dqOut, ldqOut);
+    Sdpa d = a;
+    const DetFx fx = deterministicSdpa(d, dq, lddq);   // (DETERMINISTIC: dQ narrowed after its conversion, not in the kernel)
+    flash::runBackwardBfIn(d, q, ldq, k, ldk, v, ldv, dO, lddo, lse, Di, dq, lddq, dk, lddk, dv, lddv, false, false,
+                           fx.dq ? nullptr : dqOut, ldqOut);
+    fx.finish(d, dq);
+    if (fx.dq && dqOut) flash::narrowDqK<<<blocks((size_t)a.B * Q * H * D), 256, 0, STREAM>>>(dq, lddq, dqOut, ldqOut, H * D, (size_t)a.B * Q);
     return;
   }
   const float* dOf;
@@ -956,7 +1000,7 @@ __global__ void gateBwdLdDiBf8K(const uint4* __restrict__ dog, const uint4* __re
   for (int c = threadIdx.x; c < 8 * W8; c += blockDim.x) {
     float a = 0.f;
     for (int q = 0; q < RG; ++q) a += gsum[q * 8 * W8 + c];
-    atomicAdd(gGate + c, a);
+    if (gGate) atomicAdd(gGate + c, a);
   }
 }
 // Di[b, h, q] = sum_d x o over bf16 rows [B Q, H D] (a warp a row and head)
@@ -1057,10 +1101,12 @@ inline void attnBackwardBf(Attention& a, const AttnSave& s, const real* mask, co
                    dq, HD, dqb + HD, P, dqb + 2 * HD, P, nullptr, HD, s.lse, Di, dqb, P);
   }
   if (a.gating && !gateSummed) colSumBf(a.bg.g, dqb + 3 * HD, rows, HD, P);
-  real* dW = ARENA.get((size_t)a.C * P);
-  mmATBf(xb, dqb, dW, (int)rows, a.C, P, 0.f);
-  packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,
-                                                         a.C, HD, roles, true);
+  if (a.wq.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+    real* dW = ARENA.get((size_t)a.C * P);
+    mmATBf(xb, dqb, dW, (int)rows, a.C, P, 0.f);
+    packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,
+                                                           a.C, HD, roles, true);
+  }
   mmBTBf(dqb, W, dx, (int)rows, a.C, P, accumulate ? 1.f : 0.f);
 }
 #endif
@@ -1115,10 +1161,12 @@ inline void attnBackward(Attention& a, const AttnSave& s, const real* mask, cons
   else GK(cudaMemcpyAsync(dO, dog, rows * HD * sizeof(real), cudaMemcpyDeviceToDevice, STREAM));
   sdpaBackward(af2Sdpa(a, B, Q, mask, nb, dnb), s.qkvg, P, s.qkvg + HD, P, s.qkvg + 2 * HD, P, dO, HD,
                dqkvg, P, dqkvg + HD, P, dqkvg + 2 * HD, P, false, false, false, s.o, HD, s.lse);
-  real* dW = ARENA.get((size_t)a.C * P);
-  mmAT(s.x, dqkvg, dW, (int)rows, a.C, P, 0.f);
-  packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,
-                                                         a.C, HD, roles, true);
+  if (a.wq.g) {   // (frozen weights: no q/k/v/gate weight gradient)
+    real* dW = ARENA.get((size_t)a.C * P);
+    mmAT(s.x, dqkvg, dW, (int)rows, a.C, P, 0.f);
+    packRolesK<<<blocks((size_t)a.C * P), 256, 0, STREAM>>>(dW, a.wq.g, a.wk.g, a.wv.g, a.gating ? a.wg.g : nullptr,
+                                                           a.C, HD, roles, true);
+  }
   if (a.gating) colSum(a.bg.g, dqkvg + 3 * HD, rows, HD, P);
   mmBT(dqkvg, s.W, dx, (int)rows, a.C, P, accumulate ? 1.f : 0.f);
 }
@@ -1282,6 +1330,7 @@ __global__ void colSumBf8K(float* g, const uint4* __restrict__ d, size_t rows, i
   }
 }
 inline void colSumBf(float* g, const bf* d, size_t rows, int C, int ld) {   // (C, ld even; d 4-byte aligned)
+  if (!g) return;   // (a frozen parameter)
   if (C % 8 == 0 && ld % 8 == 0 && ((uintptr_t)d & 15) == 0 && 256 % (C / 8) == 0) {
     const int C8 = C / 8;
     colSumBf8K<<<432, 256, 256 / C8 * C * sizeof(float), STREAM>>>(g, reinterpret_cast<const uint4*>(d), rows, C8, ld / 8);

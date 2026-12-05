@@ -94,6 +94,14 @@ inline void init() {
   GK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &keepAll));
 }
 inline void setBf16(bool on) { BF16 = on; }
+// DETERMINISTIC: every gradient bitwise the same run to run and process to process. The flash backward accumulates dQ
+// and the attention-bias gradients in fixed point (an integer sum is the same in any order) where it otherwise uses
+// float atomics, and gemmEx takes cuBLASLt's first heuristic algorithm instead of timing its candidates (a timed pick
+// can differ between processes, and with it the order of a GEMM's sums). Off by default: the float atomics are faster.
+// (Parameter gradients that are float atomics - the LayerNorms' scale and offset, the bias column sums - still differ
+// in the last bits; with frozen weights, allocParamFrozen, there are none.)
+inline bool DETERMINISTIC = false;
+inline void setDeterministic(bool on) { DETERMINISTIC = on; }
 inline void setTf32(bool on) {
   TF32 = on;
   if (BLAS) GB(cublasSetMathMode(BLAS, on ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -218,7 +226,7 @@ struct Param {
 struct Params {
   std::vector<Param*> all;
   void add(Param& p) { all.push_back(&p); }
-  void zeroGrad() { for (auto* p : all) GK(cudaMemsetAsync(p->g, 0, p->n * sizeof(real), STREAM)); }
+  void zeroGrad() { for (auto* p : all) if (p->g) GK(cudaMemsetAsync(p->g, 0, p->n * sizeof(real), STREAM)); }
   size_t count() const { size_t s = 0; for (auto* p : all) s += p->n; return s; }
 };
 inline void allocParam(Param& p, const std::string& name, size_t n) {
@@ -226,6 +234,18 @@ inline void allocParam(Param& p, const std::string& name, size_t n) {
   GK(cudaMalloc(&p.w, n * sizeof(real)));
   GK(cudaMalloc(&p.g, n * sizeof(real)));
   GK(cudaMemset(p.g, 0, n * sizeof(real)));
+}
+// FROZEN WEIGHTS: a parameter with no gradient (g null). Every weight-gradient kernel skips a null gradient - the
+// weight GEMMs (mmAT, mmATBf, the attention's and the triangle's fused q/k/v and projection GEMMs), the bias column
+// sums and the LayerNorms' scale and offset - so a backward through frozen weights computes its input gradients alone,
+// the same values as with gradients on, with none of the parameter-gradient work or buffers: what a design loop
+// (a sequence's gradient through a trained model) wants.
+inline void allocParamFrozen(Param& p, const std::string& name, size_t n) {
+  p.name = name; p.n = n; p.g = nullptr;
+  GK(cudaMalloc(&p.w, n * sizeof(real)));
+}
+inline void freezeParams(Params& ps) {   // (drop the gradients of parameters already allocated)
+  for (auto* p : ps.all) if (p->g) { GK(cudaFree(p->g)); p->g = nullptr; }
 }
 
 // ---------------------------------------------------------------- row-major GEMMs on cuBLAS's column-major
@@ -249,6 +269,7 @@ __global__ void sumPartialsK(real* dw, const real* p, int parts, size_t n, real 
   dw[i] = beta == 0 ? alpha * s : beta * dw[i] + alpha * s;
 }
 inline void mmAT(const real* x, const real* dy, real* dw, int M, int K, int N, real beta = 1.f, real alpha = 1.f) {
+  if (!dw) return;   // (a frozen parameter: no gradient)
   // measured on the A100 (grad/README.md): only TF32 with a one-tile output gains - 65,536 x 128 x 128 0.42 ms
   // -> 0.07 at 32 chunks - while pedantic float32's strided-batched kernels are 10-50x slower than its single GEMM
   // and a larger output already fills the device
@@ -334,7 +355,7 @@ __global__ void colSum4K(float* g, const float* d, size_t rows, int C, int ld) {
 }
 // (d at row stride ld: a column block of a wider matrix)
 inline void colSum(real* g, const real* d, size_t rows, int C, int ld = 0) {
-  if (!rows) return;
+  if (!rows || !g) return;
   if (!ld) ld = C;
   if (sizeof(real) == 4 && C % 4 == 0 && ld % 4 == 0 && ((uintptr_t)d & 15) == 0) {
     const int C4 = C / 4;
@@ -406,7 +427,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
   static std::map<std::vector<long long>, Plan> plans;
   void* ws = ltWorkspace();
   auto align = [](const void* p) { const uintptr_t u = (uintptr_t)p; return u % 16 == 0 ? 16 : u % 8 == 0 ? 8 : u % 4 == 0 ? 4 : 2; };
-  const std::vector<long long> key{a, b, m, n, k, tA, la, tB, lb, tC, lc, beta != 0.f, align(A), align(B), align(C)};
+  const std::vector<long long> key{a, b, m, n, k, tA, la, tB, lb, tC, lc, beta != 0.f, align(A), align(B), align(C), DETERMINISTIC};
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan p;
@@ -429,7 +450,7 @@ inline void gemmEx(cublasOperation_t a, cublasOperation_t b, int m, int n, int k
     cublasLtMatmulPreferenceDestroy(pr);
     if (!nh) { fprintf(stderr, "gemmEx: no cuBLASLt algorithm for %d x %d x %d\n", m, n, k); exit(1); }
     p.algo = h[0].algo;
-    if (nh > 1) {   // time them on a scratch C (offset as C is, for its alignment): two rounds, the minimum
+    if (nh > 1 && !DETERMINISTIC) {   // time them on a scratch C (offset as C is, for its alignment): two rounds, the minimum
       const size_t es = tC == CUDA_R_32F ? 4 : 2, bytes = ((size_t)lc * (n - 1) + m) * es + 16;
       char* sc; GK(cudaMallocAsync(&sc, bytes, STREAM));
       void* tc = sc + ((uintptr_t)C % 16);
@@ -467,6 +488,7 @@ template <class Y> inline void mmBTBf(const bf* dy, const bf* w, Y* dx, int M, i
 // as two CTAs, 0.8 ms a call, so it was cut into row chunks summed in a fixed order; gemmEx's timed cuBLASLt choice
 // splits K itself, its partials reduced in a workspace - 2.99 ms of GEMMs in AF2's backward against 3.11)
 inline void mmATBf(const bf* x, const bf* dy, float* dw, int M, int K, int N, float beta = 1) {
+  if (!dw) return;   // (a frozen parameter: no gradient)
   gemmEx(CUBLAS_OP_N, CUBLAS_OP_T, N, K, M, dy, CUDA_R_16BF, N, x, CUDA_R_16BF, K, beta, dw, CUDA_R_32F, N);
 }
 // y[M, N] = x[M, K] W + b, (relu), on cuBLASLt with the bias - and the relu - in the GEMM's epilogue (bindcraft2's

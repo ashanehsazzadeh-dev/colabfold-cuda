@@ -173,6 +173,24 @@ Advanced options (checks and diagnostics; `k` is an example's index):
 | `--mem` | memory after each phase of a step |
 | `--profile` | the last step's kernels by GPU time |
 
+## Gradients through a trained model (design)
+
+A design or hallucination loop differentiates a trained model with respect to its inputs: the weights stay fixed. Three
+switches serve it (shown on AlphaFold 2's main Evoformer stack, `af2::Stack`; `grad/test-af2-frozen` checks and times them):
+
+| switch | what it does | measured (8 blocks, L 256, S 128, A100) |
+|---|---|---|
+| `allocParamFrozen` / `freezeParams(Params&)` (core.cuh) | parameters with no gradient buffer: every weight-gradient kernel skips them | backward 330 -> 241 ms in float32 (1.37x), 81.5 -> 69.6 ms in BF16 (1.17x); input gradients bitwise those of the full backward |
+| `setDeterministic(true)` (core.cuh) | dQ and the attention-bias gradients summed in fixed point, cuBLASLt's algorithm not timed: every run and process gives the same bits | +6% on the float32 backward, none measurable in BF16 |
+| `af2::Stack::forwardOnly` | a pass no backward follows (a stopped recycle): nothing kept for a backward | the same time; frees what a forward keeps (16.5 GiB in float32, 9.0 GiB in BF16 here) |
+
+Without `setDeterministic`, the flash attention backward's float atomics make two runs differ in the last bits; through 48
+blocks and a whole design call that grows to a visible difference, so compare runs with it on. To judge BF16, hold it
+against float32 on the same inputs rather than against another BF16 implementation: per block, its input gradients
+are 1.6-2.6e-2 from float32 (PyTorch's bf16 autocast on the same blocks: 1.9-2.7e-2), and two different BF16 programs
+can each be that far from float32 in different directions. (A JAX float32 reference wants
+`jax.default_matmul_precision('highest')`: its default TF32 matmuls are ~0.5% off float64.)
+
 ## Output
 
 - A log line a step on standard output: the loss and its parts, the gradient norm and the step's time.

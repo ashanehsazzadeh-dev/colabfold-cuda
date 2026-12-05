@@ -904,6 +904,15 @@ struct Stack {
   }
   real *scratchM = nullptr, *scratchP = nullptr;
   // gradients of the stack's output -> of its input (dmsa, dpair: in place)
+  // FORWARD ONLY: a pass no backward follows (a stopped recycle, whose output only feeds the next): every block run in
+  // its own scratch with nothing kept - no keep tiers, no graded attention outputs - the output msaIn.back() /
+  // pairIn.back() as forward's. (A backward after it would replay every block from its saved input, as keepBytes 0.)
+  void forwardOnly(const real* msa, const real* pair, const real* msaMask, const real* pairMask, int S_, int L_) {
+    const size_t kb = keepBytes;
+    keepBytes = 0;
+    forward(msa, pair, msaMask, pairMask, S_, L_);
+    keepBytes = kb;
+  }
   void backward(const real* msaMask, const real* pairMask, real* dmsa, real* dpair) {
     GK(cudaMallocAsync(&scratchM, nm() * sizeof(real), STREAM));
     GK(cudaMallocAsync(&scratchP, np() * sizeof(real), STREAM));

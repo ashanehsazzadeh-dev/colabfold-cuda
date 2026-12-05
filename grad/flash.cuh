@@ -173,6 +173,22 @@ __device__ __forceinline__ void loadAdd(float* T, const Sdpa& a, int b, int h, i
     *reinterpret_cast<float4*>(T + r * (BC + PADK) + c4) = make_float4(v[0], v[1], v[2], v[3]);
   }
 }
+constexpr double FIXED = 1099511627776.0;   // 2^40: |a gradient| to 8e6, resolved to 1e-12
+__global__ void fromFixedK(float* g, const unsigned long long* f, size_t n) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && f[i]) g[i] += (float)((double)(long long)f[i] / FIXED);
+}
+// a gradient element added in fixed point into f where f is given (DETERMINISTIC: the same in any order), else a float
+// atomic into p
+__device__ __forceinline__ void gradAdd(float* p, unsigned long long* f, float v) {
+  if (f) atomicAdd(f, (unsigned long long)__double2ll_rn((double)v * FIXED));
+  else atomicAdd(p, v);
+}
+// the extent of bias j's gradient: what a fixed-point copy of it must cover
+inline size_t biasExtent(const Sdpa& a, int j) {
+  const Bias& B = a.bias[j];
+  return (size_t)((B.sb ? (B.bm ? B.bm : a.B) - 1 : 0) * B.sb + (B.sh ? a.H - 1 : 0) * B.sh + (long long)(a.Q - 1) * B.sq + a.K);
+}
 __device__ __forceinline__ float logit(float s, float add, const Sdpa& a) {
   if (add == -INFINITY) return -INFINITY;
   float v = s * a.scale + add;
@@ -496,8 +512,8 @@ __global__ void __launch_bounds__(THREADS, MODE == 1 ? 2 : 3) bwdK(Sdpa a, const
         float ds = T[ql * LT + kl];
         if (ds != 0.f) {
           long long qq = q0 + ql;
-          if (g0) atomicAdd(g0 + qq * a.bias[0].sq + kl, ds);
-          if (g1) atomicAdd(g1 + qq * a.bias[1].sq + kl, ds);
+          if (g0) { float* p = g0 + qq * a.bias[0].sq + kl; gradAdd(p, a.biasFx[0] ? a.biasFx[0] + (p - a.bias[0].grad) : nullptr, ds); }
+          if (g1) { float* p = g1 + qq * a.bias[1].sq + kl; gradAdd(p, a.biasFx[1] ? a.biasFx[1] + (p - a.bias[1].grad) : nullptr, ds); }
         }
       }
     // dQ for this warp's 16 queries over the block's 64 keys: A = dS (queries x keys), B = K (keys x D), staged in Os
@@ -522,7 +538,7 @@ __global__ void __launch_bounds__(THREADS, MODE == 1 ? 2 : 3) bwdK(Sdpa a, const
     __syncwarp();
     for (int i = lane; i < 16 * D; i += 32) {
       int r = i / D, d = i % D, qq = q0 + qw + r;
-      if (qq < a.Q) atomicAdd(dqb + (long long)qq * lddq + d, Os[(qw + r) * LD + d]);
+      if (qq < a.Q) { float* p = dqb + (long long)qq * lddq + d; gradAdd(p, a.dqFx ? a.dqFx + (p - a.dqBase) : nullptr, Os[(qw + r) * LD + d]); }
     }
   }
   // this warp's 16 keys of dK and dV
@@ -869,11 +885,6 @@ inline size_t fwdBfSmem() { return 2 * (4 * BC * ldBf<D>() + 2 * BR * LB) + 4 * 
 __global__ void narrowDqK(const float* x, int ldx, __nv_bfloat16* y, int ldy, int C, size_t rows) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < rows * C) y[i / C * ldy + i % C] = __float2bfloat16(x[i / C * ldx + i % C]);
-}
-constexpr double FIXED = 1099511627776.0;   // 2^40: |a gradient| to 8e6, resolved to 1e-12
-__global__ void fromFixedK(float* g, const unsigned long long* f, size_t n) {
-  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n && f[i]) g[i] += (float)((double)(long long)f[i] / FIXED);
 }
 // a thread-block cluster's rank, its barrier (split: arrive, then wait) and a 16-byte store into another CTA's shared
 // memory (sm_90 and later; bwdBf's CR > 1)
@@ -1257,8 +1268,9 @@ __global__ void __launch_bounds__(THREADS, 3) bwdBf(Sdpa a, BiasTile bt, HSrc qs
         const float c0 = dqa[n][r * 2] * a.scale, c1 = dqa[n][r * 2 + 1] * a.scale;
         const float x = __shfl_xor_sync(~0u, odd ? c0 : c1, 4);
         float* p = dqb + (long long)qe * lddq + n * 8 + 2 * t + odd;
-        if (qe < a.Q) atomicAdd(p, odd ? x : c0);
-        if (qe + 1 < a.Q) atomicAdd(p + lddq, odd ? c1 : x);
+        unsigned long long* f = a.dqFx ? a.dqFx + (p - a.dqBase) : nullptr;
+        if (qe < a.Q) gradAdd(p, f, odd ? x : c0);
+        if (qe + 1 < a.Q) gradAdd(p + lddq, f ? f + lddq : nullptr, odd ? c1 : x);
       }
     }
     __syncthreads();   // this stage is the one the next iteration's issue overwrites
@@ -2065,7 +2077,10 @@ __global__ void __launch_bounds__(THREADS, 2) bwdT(Sdpa a, const float* __restri
       for (int i = threadIdx.x; i < QT * BC; i += THREADS) {
         const int ql = i / BC, kl = i % BC;
         const float ds = Ts[ql * LT + kl];
-        if (ds != 0.f && q0 + ql < a.Q) atomicAdd(g0 + (long long)(q0 + ql) * a.bias[0].sq + kl, ds);
+        if (ds != 0.f && q0 + ql < a.Q) {
+          float* p = g0 + (long long)(q0 + ql) * a.bias[0].sq + kl;
+          gradAdd(p, a.biasFx[0] ? a.biasFx[0] + (p - a.bias[0].grad) : nullptr, ds);
+        }
       }
     {   // dQ for 16 of the tile's queries and every other n-tile, into Qs (scaled), then coalesced atomics
       const int qr = (warp & 1) * 16;
@@ -2096,7 +2111,7 @@ __global__ void __launch_bounds__(THREADS, 2) bwdT(Sdpa a, const float* __restri
     __syncthreads();
     for (int i = threadIdx.x; i < QT * D; i += THREADS) {
       const int r = i / D, d = i % D;
-      if (q0 + r < a.Q) atomicAdd(dqb + (long long)(q0 + r) * lddq + d, Qs[r * LD + d]);
+      if (q0 + r < a.Q) { float* p = dqb + (long long)(q0 + r) * lddq + d; gradAdd(p, a.dqFx ? a.dqFx + (p - a.dqBase) : nullptr, Qs[r * LD + d]); }
     }
     __syncthreads();   // (this stage is the next issue's)
   }

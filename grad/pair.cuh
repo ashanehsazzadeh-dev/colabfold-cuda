@@ -232,7 +232,7 @@ __global__ void outGateBwdLdBf8K(const uint4* __restrict__ dy, const uint4* __re
   for (int c = threadIdx.x; c < 8 * C8; c += blockDim.x) {
     float t = 0.f;
     for (int q = 0; q < RG; ++q) t += gs[q * 8 * C8 + c];
-    atomicAdd(gGating + c, t);
+    if (gGating) atomicAdd(gGating + c, t);
   }
 }
 // (gGating: the output gate's bias gradient, summed here: a block 32 columns x 8 row lanes, rows strided)
@@ -256,7 +256,7 @@ __global__ void outGateBwdLdBfK(const DY* dy, const bf* a, const bf* og, bf* da,
   __syncthreads();
   if (threadIdx.y || c >= C) return;
   for (int y = 1; y < 8; ++y) acc += part[y][threadIdx.x];
-  atomicAdd(gGating + c, acc);
+  if (gGating) atomicAdd(gGating + c, acc);
 }
 __global__ void gateSigCopyBfK(const bf* __restrict__ x, int ldx, bf* __restrict__ y, int ldy, size_t rows, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;   // y[r, c] = sigmoid(x[r, c])
@@ -537,9 +537,11 @@ inline void triMulBackwardBf(TriMul& m, const TriMulSave& s, const real* mask, c
   const Linear* roles[3] = {&m.proj, &m.gate, &m.gating};   // (their bias gradients summed in the two kernels above)
   {
     Scratch sc;
-    real* dW = ARENA.get((size_t)m.C * P);
-    mmATBf(xn, dpre, dW, (int)rows, m.C, P, 0.f);
-    unpackLinearGrads(roles, 3, dW);
+    if (m.proj.w.g) {   // (frozen weights: no projection weight gradient)
+      real* dW = ARENA.get((size_t)m.C * P);
+      mmATBf(xn, dpre, dW, (int)rows, m.C, P, 0.f);
+      unpackLinearGrads(roles, 3, dW);
+    }
   }
   bf* dxn = bfGet(rows * m.C);
   mmBTBf(dpre, W, dxn, (int)rows, m.C, P);
@@ -941,7 +943,7 @@ inline void opmBackwardBf(Opm& m, const OpmSave& s, const real* msaMask, const P
     constexpr unsigned GR = 432;
     real* part = ARENA.get((size_t)GR * m.Cz);
     divRowsBfSumK<<<GR, 256, 256 / (m.Cz / 2) * m.Cz * sizeof(real), STREAM>>>(dpair, s.norm, y, part, pr, m.Cz);
-    sumColsK<<<(m.Cz + 31) / 32, 256, 0, STREAM>>>(m.bo.g, part, (int)GR, m.Cz);
+    if (m.bo.g) sumColsK<<<(m.Cz + 31) / 32, 256, 0, STREAM>>>(m.bo.g, part, (int)GR, m.Cz);
     dab = y;
   } else {
     real* dact = ARENA.get(pr * m.Cz);
