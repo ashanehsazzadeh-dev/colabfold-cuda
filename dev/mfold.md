@@ -71,6 +71,20 @@ Every gate case is unchanged to the digit; `lp1`/`lp2` move by at most 5e-5, whi
 Neither is a kernel-tuning problem. The arithmetic was never the cost: at 400 residues the whole forward is about
 0.9 TFLOP, which this card does in milliseconds.
 
+## 🔴 The port does not beat its reference, and a single run cannot tell you whether it does
+
+It was reported here as beating the Python path - 0.834 against 0.808 on the 20 eval-test proteins - and that was
+wrong in the way this repository's notes keep warning about: both sides were ONE run. Five seeds of this port give
+0.804, 0.817, 0.822, 0.823, 0.834 (mean 0.820, sd 0.011); the reference in float32 is 0.812, inside that range. The
+0.834 was the top of the spread.
+
+What is real, measured by rerunning the reference in float32 rather than argued: **+0.004** from precision. Its
+default bfloat16 quantises the log-probabilities into steps of 0.25 - `lp1` comes back as -4.3202, -3.3202, -3.0702 -
+so pairs tie and the top L/5 orders them arbitrarily. Everything beyond that +0.004 was the realisation and noise:
+the paired difference had sd 0.062 over 20 proteins and won 11 of them.
+
+Compare a change against the same seed, and quote a mean over realisations or `--ensemble=8`.
+
 ## What is left
 
 - The **rollout** readout (100 sampled completions voted into a map). It needs an incremental decoder with a KV cache

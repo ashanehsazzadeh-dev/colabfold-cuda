@@ -83,6 +83,15 @@ numbers as a symmetric `[L][L]` matrix.
 
 ## Accuracy
 
+🔴 **ONE REALISATION IS NOT A MEASUREMENT.** The document's random start and statement order move a protein's
+precision by more than most changes worth making: over the 20 FoldBench eval-test proteins, five seeds of this port
+give 0.804, 0.817, 0.822, 0.823 and 0.834 (mean 0.820, sd 0.011), and on a single protein the spread is wider. Quote
+`--ensemble=8` or a mean over seeds, never one run — and compare a change against the same seed.
+
+With that said, the port **agrees with MarinFold's Python pairwise path, it does not beat it**: 0.820 ± 0.011 here
+against 0.812 for the reference in float32 (0.808 in its default bfloat16, whose log-probabilities quantise to steps
+of 0.25 and tie pairs that then order arbitrarily). Agreement is the whole claim.
+
 Scored with MarinFold's own metric (precision in the top L/5, L/2 and L over pairs `|i - j| >= 6`) against ConFind
 side-chain contacts, in two modes: **full** (all 18 substitutable amino acids placed at every position, ConFind's
 default) and **native** (only the residue present, MarinFold's own setting).
@@ -101,6 +110,8 @@ memorised them — beside two LLM agents given the same sequences:
 | NF7 7BPN | 114 | 0.955 | 0.591 | 0.20 | 0.14 |
 | NF8 7BQD (a knot) | 78 | 0.800 | 0.867 | 0.11 | 0.13 |
 | **mean** | | **0.877** | 0.805 | 0.494 | 0.416 |
+
+(one realisation in the ×1 column, so read it beside the spread above.)
 
 (full-mode precision in the top L/5; the agents are the mean of three sessions each, reasoning from the sequence with
 a shell and no tools.) The gate's four cases, one realisation:
