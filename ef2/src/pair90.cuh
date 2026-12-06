@@ -516,13 +516,15 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ GP
       wgmma_fence();
       chain32(ap, fx, smem_desc(sW_u + sp * G_SLOT));
       wgmma_commit();
-      // the residual from the pair tile, read under the MMAs: columns 32 b + 8 c + 2 q, chunk b / 2
+      // the residual from the pair tile, read under the MMAs in the accumulator's layout (rows g and g + 8 of this warp's 16, columns
+      // 32 b + 8 c + 2 q): two ldmatrix of four 8x8 matrices - (rows 0-7, c), (rows 8-15, c), (rows 0-7, c + 1), (rows 8-15, c + 1)
       uint32_t rA[4], rB[4];
 #pragma unroll
-      for (int c = 0; c < 4; ++c) {
-        const int col = 32 * b + 8 * c + 2 * q;
-        rA[c] = lds32(sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)rowA, (uint32_t)((col & 63) * 2)));
-        rB[c] = lds32(sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)rowB, (uint32_t)((col & 63) * 2)));
+      for (int h = 0; h < 2; ++h) {
+        const int col = 32 * b + 16 * h + 8 * (m >> 1), row = rho0 + r8 + 8 * (m & 1);
+        uint32_t r4[4];
+        ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
+        rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
       }
       wgmma_wait0();
       fence_regs(ag); fence_regs(ap);

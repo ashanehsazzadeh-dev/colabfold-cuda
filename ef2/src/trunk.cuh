@@ -214,7 +214,14 @@ template <class TA, class TP>
 inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp) {
   int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
-  half* t2 = scratch<half>("ftri.t2", plane * C);
+  // the Hopper path's planes padded to 16 tokens: cuBLAS's contraction is up to 5% faster on rows of a multiple of 32 bytes (a GH200 at
+  // 1,410 MHz: 3,000 tokens 21.64 ms a call on 3,000-wide planes, 20.50 on 3,008; 2,500: 12.43 on 2,504, 12.19 on 2,512)
+  if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
+    if (C == tri90::CZ && tri90::use(L) && !fp8Tensor()) { Lp = (L + 15) / 16 * 16; plane = (size_t)Lp * Lp; }
+  }
+  // (the Hopper path on a bf16 pair computes the output gate in its output kernel: no t2)
+  const bool hopGated = std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16> && C == tri90::CZ && tri90::use(L) && PAIR16 && !fp8Tensor();
+  half* t2 = hopGated ? nullptr : scratch<half>("ftri.t2", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // FP8 operands where the card has FP8 tensor instructions (fp8Tensor): both directions in the outgoing layout - the
     // incoming one's input kernel reading the pair transposed (RectMap's T) - through an e4m3 GEMM into the bf16 product
@@ -245,12 +252,15 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
     }
   }
   TA *a, *b;
-  bool done = false;
+  bool done = false, transposed = false;
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
     // an H100/H200 from 256 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
     if (C == tri90::CZ && tri90::use(L)) {
       a = scratch<TA>("ftri.ab90", 2 * plane * C); b = a + plane * C;
-      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, PAIR16 ? nullptr : t2, L, Lp);   // (a bf16 pair: the gate in the output kernel, no t2)
+      // (a bf16 pair: the gate in the output kernel, no t2 - and on padded planes the incoming direction read transposed, so both directions
+      //  contract in cuBLAS's faster form: 3,000 tokens at 1,410 MHz 2,406 -> 2,367 ms of incoming contractions)
+      transposed = PAIR16 && Lp != L && !outgoing;
+      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, PAIR16 ? nullptr : t2, L, Lp, transposed);
       done = true;
     }
   }
@@ -260,7 +270,18 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   }
   TP* prod = scratch<TP>("ftri.prod", plane * C);
   if constexpr (std::is_same_v<TA, __nv_bfloat16>) {   // af3's contraction, a cached plan at every size
-    triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod, true);
+    // (our incoming product is P[i][j] = sum_k b[k][i] a[k][j]: on transposed planes that is the outgoing form with a and b exchanged)
+    if (done && Lp != L) {
+      // the Hopper path's padded planes: the product over the tokens alone (m = n = k = L to 8: cuBLAS's Hopper kernels want 8-element
+      // multiples; the rows still Lp apart, so aligned) - the padded rows and columns of the product are left as they were, and the output
+      // kernel reads them for tokens it does not store. 3,000 tokens at 1,410 MHz: 4,747 -> 4,709 ms of a fold's contractions
+      const TA *A = transposed ? b : a, *B = transposed ? a : b;
+      const int Le = (L + 7) / 8 * 8;
+      if (outgoing || transposed) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, Le, Le, Le, 1.f, B, Lp, plane, A, Lp, plane, prod, Lp, plane, C);
+      else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, Le, Le, Le, 1.f, A, Lp, plane, B, Lp, plane, prod, Lp, plane, C);
+    } else {
+      triContractBf16(outgoing, Lp, plane, C, 1.f, a, b, prod, true);
+    }
   } else {
   const float one = 1.f, zero = 0.f;
   if (outgoing)
@@ -612,7 +633,11 @@ inline void trunkBlock(float* pair, const float* mask, int L, int C, const std::
   // to spare (the transitions already go a chunk of rows at a time)
   if (FAST && shortPair((size_t)L * L, C)) {
     int Lp = (L + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
-    if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
+    // (Hopper's kernels on a bf16 pair hold the a/b planes and the product alone - three plane-sized bf16 buffers, on planes padded to 16)
+    const bool hop = C == tri90::CZ && tri90::use(L) && PAIR16 && bf16Mma() && !fp8Tensor();
+    const size_t plane16 = (size_t)((L + 15) / 16 * 16) * ((L + 15) / 16 * 16);
+    if (hop ? !roomFor(3 * plane16 * C * 2, { "ftri.ab90", "ftri.prod" })
+            : !roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
       releaseScratch({ "ftri." });
       if (C == 256 && L >= fused256MinTokens() && fused256Fits() &&
           (bf16Mma() || PAIR16)) {      // (a T4: the fused blocks where its pair is 16-bit - ef2.cu, EF2_Z16)
@@ -799,9 +824,22 @@ __global__ void ef2AddBf16K(float* __restrict__ y, const __nv_bfloat16* __restri
   }
   if (i < n) y[i] += __bfloat162float(x[i]);
 }
+// Whether the room takes the f32 pair `times` over (shortPair's own measure of the room, at another multiple)
+inline bool pairFitsTimes(size_t pairs, int C, double times) {
+  const double was = SHORT_PAIR_TIMES;
+  SHORT_PAIR_TIMES = times;
+  const bool short_ = shortPair(pairs, C);
+  SHORT_PAIR_TIMES = was;
+  return !short_;
+}
+// The trunk's pair held bf16. On Hopper (its pair-stack kernels: triin90.cuh, pair90.cuh) by the bf16 trunk's own footprint, 6x the f32
+// pair (5.5-6.2x measured beside the weights at 3,000-3,500 tokens; 8x sent a warm server's 3,000-token job, and every 3,500-token one, down the f32 paths): measured on a GH200 with the pair f32 and bf16 alike, 45.2 GB at 2,500 tokens and 61.3 at 3,000 (6.7x a 9.2 GB pair, weights
+// included - the f32 pair is held either way), where the 18x of the short-of-room paths (ef2.cu) kept 2,500 tokens and up f32 and off
+// those kernels: the trunk 9.54 -> 8.24 s at 2,500, 14.43 -> 12.48 s at 3,000, pLDDT 24.75 / 24.74, 25.54 / 25.52 (2026-12-06)
 inline bool ef2Pair16(int L, int C) {
-  return FAST && C == 256 && L >= fused256MinTokens() && fused256Big() && bf16Mma() &&
-         !shortPair((size_t)L * L, C);
+  if (!(FAST && C == 256 && L >= fused256MinTokens() && fused256Big() && bf16Mma())) return false;
+  static const bool hopper = ccOf() == 90;
+  return hopper ? pairFitsTimes((size_t)L * L, C, 6) : !shortPair((size_t)L * L, C);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,
                         bool p16In = false, bool p16Out = true, const char* buf = "ef2.p16") {

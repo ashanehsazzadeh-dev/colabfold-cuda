@@ -182,17 +182,22 @@ sample, the checkpoint's own step count, the same targets on both sides. Seconds
 On an H100 (a GH200's), against `esm` 3.5.1's `fast` backend, which there runs opt_core's Hopper kernels (and flash-attn): ESMFold2.1-Fast
 and ESMFold2.1, random single chains, 68 steps, 3 recycles, warm. Seconds, `cf-ef2` / `esm`:
 
-| | 750 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 |
-|---|---:|---:|---:|---:|---:|---:|
-| ESMFold2.1-Fast | 0.76 / 1.36 | 1.29 / 2.17 | 2.88 / 4.58 | 5.33 / 7.58 | 10.4 / 12.4 | 15.5 / 15.8 |
-| ESMFold2.1 | 1.29 / 2.12 | 2.25 / 3.28 | 5.19 / 7.25 | 9.69 / 12.6 | 18.9 / 21.4 | 28.3 / 30.3 |
+| | 750 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 | 3,500 | 4,000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ESMFold2.1-Fast | 0.75 / 1.36 | 1.29 / 2.17 | 2.89 / 4.58 | 5.36 / 7.58 | 8.88 / 12.4 | 13.3 / 15.8 | 19.2 / 23.1* | 40.2 / - |
+| ESMFold2.1 | 1.28 / 2.12 | 2.26 / 3.28 | 5.20 / 7.25 | 9.75 / 12.6 | 16.2 / 21.4 | 24.3 / 30.3 | 35.1 / - | 73.6 / - |
+
+\* `esm`'s `big` memory mode: its default runs out of the card's 96 GB from 3,500 residues, `big` from 4,000. `cf-ef2` keeps its Hopper
+kernels to about 3,700 residues there (the bf16 trunk's footprint, 6x the f32 pair, against the room a fold starts with) and folds longer
+chains on its short-of-room paths (5,000 residues: 140 s).
 
 On a Hopper card (from 256 tokens) the pair stack's kernels are its own (`src/triin90.cuh`, `src/pair90.cuh`): persistent warpgroups,
 TMA, `wgmma`. The triangle's input kernel writes the gated a/b planes; its output kernel reads the pair tile once for the output gate's
 LayerNorm and projection and for the residual; the pair transition keeps its 1,024-wide hidden rows on the multiprocessor. At 2,000 residues,
 the GPU held at 1,410 MHz for both sides (this GH200 power-caps a long fold to about that; at boost clocks each side's own power draw moves
-the other's timings), the four pair-stack kernels against esm 3.5.1's: triangle input 994 / 1,016 ms, output 833 / 855, transition 1,343 /
-1,443, contraction (cuBLAS) 1,471 / 1,475. Measured 2026-12-06.
+the other's timings), the four pair-stack kernels against esm 3.5.1's (three rounds): triangle input 988-994 / 1,017 ms, output 821-827 / 856, transition
+1,348-1,355 / 1,442, contraction (cuBLAS on both sides) 1,472-1,481 / 1,465; at 3,000 residues 2,220-2,236 / 2,233, 1,850-1,860 / 1,878,
+3,043-3,062 / 3,253 and 4,709-4,727 / 4,738. Measured 2026-12-06.
 
 ## Limits and errors
 

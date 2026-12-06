@@ -165,7 +165,10 @@ static int foldInput(const Opts& o, bool warm) {
   }
   // (several GPUs: streamed for every model - the released models' recycle makes the language model's pair a block of
   // rows at a time there too)
-  const bool streamZ = !check && (mg::WORLD > 1 || (!parcae && shortPair((size_t)T * T, e.pair)));
+  // (the fold's room measured here, before its own pair buffers: a served job of a released model first asked after allocating z and
+  //  z_init - 37.6 GB at 3,500 tokens - and so judged its paths by 50 GB of room where the same fold run alone had 88)
+  const bool shortHere = shortPair((size_t)T * T, e.pair);
+  const bool streamZ = !check && (mg::WORLD > 1 || (!parcae && shortHere));
   float* lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
   auto t0 = std::chrono::steady_clock::now();
   if (residentTower && M.residentParked()) {      // (the last fold parked the tower: back from its shards)

@@ -48,6 +48,7 @@ struct Params {
   const float* mask;     // [n][n] f32 or null
   const float* gamma; const float* beta;
   int nr, nc, tiles_j, num_tiles;   // the pair as nr rows of nc tokens (n x n, or flat: n * n / 64 rows of 64 - host's grid())
+  int mt;                            // the pair read transposed (the incoming direction's planes): the mask then at [j][i]
   float eps;
 };
 
@@ -106,6 +107,7 @@ T90_DEVI void wgmma_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "me
 T90_DEVI void wgmma_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 T90_DEVI void wgmma_wait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
 T90_DEVI void wgmma_wait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
+T90_DEVI void wgmma_wait2() { asm volatile("wgmma.wait_group.sync.aligned 2;\n" ::: "memory"); }
 T90_DEVI void fence_reg(float& r) { asm volatile("" : "+f"(r) :: "memory"); }
 T90_DEVI void fence_reg(uint32_t& r) { asm volatile("" : "+r"(r) :: "memory"); }
 template <int N> T90_DEVI void fence_regs(float (&a)[N]) {
@@ -345,8 +347,8 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
     const bool vA = iA < p.nr && jA < p.nc, vB = iB < p.nr && jB < p.nc;
     float mA = vA ? 1.f : 0.f, mB = vB ? 1.f : 0.f;
     if (HAS_MASK) {
-      if (vA) mA = __ldg(p.mask + (size_t)iA * p.nc + jA);
-      if (vB) mB = __ldg(p.mask + (size_t)iB * p.nc + jB);
+      if (vA) mA = __ldg(p.mask + (p.mt ? (size_t)jA * p.nc + iA : (size_t)iA * p.nc + jA));
+      if (vB) mB = __ldg(p.mask + (p.mt ? (size_t)jB * p.nc + iB : (size_t)iB * p.nc + jB));
     }
     const int iw = i0 + cw, jw = j0;
     mbar_wait(aFull, t & 1);
@@ -393,8 +395,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
         for (int q = 0; q < 4; ++q) {
           float a0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 0]), acc[4 * (q + 4) + 0]), mA), a1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 1]), acc[4 * (q + 4) + 1]), mA);
           float b0 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 2]), acc[4 * (q + 4) + 2]), mB), b1 = __fmul_rn(__fmul_rn(sigm(acc[4 * q + 3]), acc[4 * (q + 4) + 3]), mB);
-          if (!vA) { a0 = 0.f; a1 = 0.f; }
-          if (!vB) { b0 = 0.f; b1 = 0.f; }
+          // (a token past the chain: mA, mB are 0 there, and its LayerNormed zeros project to finite values)
           pk[q][0] = pack_bf16(a0, a1); pk[q][1] = pack_bf16(b0, b1);
         }
         stsm_x4_t(sbuf + sts0, pk[0][0], pk[0][1], pk[1][0], pk[1][1]);
@@ -487,7 +488,10 @@ inline bool use(int L) {
   return hopper && L >= 256;
 }
 // ab: a's CZ planes then b's (each np * np, channel-major bf16); t2: [np * np][CZ] f16. Every plane row is written, the pad with zeros.
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, __nv_bfloat16* ab, half* t2, int n, int np) {
+// transpose: the pair read with its token axes swapped (the planes then hold a[k][i] at [i][k]: the incoming direction contracts in the
+// outgoing one's form, cuBLAS's faster of the two - esm's trimul_native does the same); square grid only, and no t2 (it would be transposed)
+inline void triIn(const float* pair, const float* mask, const std::string& Tn, __nv_bfloat16* ab, half* t2, int n, int np, bool transpose = false) {
+  if (transpose && (t2 || grid(n, np).nc == 64)) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
   static std::map<std::string, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -504,13 +508,14 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, _
   Params p;
   const bool z16 = PAIR16;
   const uint64_t es = z16 ? 2 : 4;
-  p.tm_z = map3p(z16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * es, gd.nc * CZ * es},
+  const uint64_t sFast = transpose ? gd.nc * CZ * es : (uint64_t)CZ * es, sSlow = transpose ? (uint64_t)CZ * es : gd.nc * CZ * es;
+  p.tm_z = map3p(z16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {sFast, sSlow},
                  {(uint32_t)(128 / es), BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, wp, {(uint64_t)CZ, (uint64_t)NBLK * 64, 1}, {(uint64_t)CZ * 2, (uint64_t)NBLK * 64 * CZ * 2},
                 {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_ab = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, ab, {gd.pc, gd.pr, (uint64_t)2 * CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 32}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_t2 = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, t2, {(uint64_t)CZ, gd.pc, gd.pr}, {(uint64_t)CZ * 2, gd.pc * CZ * 2}, {64, 64, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  p.mask = mask; p.gamma = F(Tn + "leftNormInputScale"); p.beta = F(Tn + "leftNormInputOffset");
+  p.mask = mask; p.mt = transpose; p.gamma = F(Tn + "leftNormInputScale"); p.beta = F(Tn + "leftNormInputOffset");
   p.nr = (int)gd.nr; p.nc = (int)gd.nc; p.tiles_j = (int)((gd.pc + BJ - 1) / BJ); p.num_tiles = (int)((gd.pr + BI - 1) / BI) * p.tiles_j; p.eps = 1e-5f;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const unsigned grid = (unsigned)std::min(p.num_tiles, sms);
