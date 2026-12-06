@@ -250,7 +250,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
     // an H100/H200 from 256 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
     if (C == tri90::CZ && tri90::use(L)) {
       a = scratch<TA>("ftri.ab90", 2 * plane * C); b = a + plane * C;
-      tri90::triIn(pair, mask, Tn, a, t2, L, Lp);
+      tri90::triIn(pair, mask == tri90::ONES_MASK ? nullptr : mask, Tn, a, PAIR16 ? nullptr : t2, L, Lp);   // (a bf16 pair: the gate in the output kernel, no t2)
       done = true;
     }
   }
@@ -271,7 +271,11 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
                                   plane, &zero, prod, tp, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
   if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
-    if (done) { tri90::triOut(prod, t2, pair, L, Lp, Tn); return; }
+    if (done) {
+      if (PAIR16) tri90::triOutGated(prod, pair, L, Lp, Tn);
+      else tri90::triOut(prod, t2, pair, L, Lp, Tn);
+      return;
+    }
   }
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
 }
@@ -832,6 +836,7 @@ inline void foldingTrunk(int T, int C, const float* zInitP, float* z, int loops,
   size_t P = (size_t)T * T;
   float* mask = scratch<float>("trunk.mask", P);
   fillK<<<blocks(P), 256, 0, STREAM>>>(mask, 1.f, P);      // every token is real (the token mask is all ones)
+  tri90::ONES_MASK = mask;                                 // (the Hopper input kernel then reads no mask: times 1 is exact)
   if (parcaeRecycle()) {
     // the released models (ESMFold2, ESMFold2-Fast): z starts as noise; each pass refines a dropped-out copy of
     // the language model's pair through its own pair-only blocks, injects z_init plus that, LayerNorm'd and

@@ -184,13 +184,15 @@ and ESMFold2.1, random single chains, 68 steps, 3 recycles, warm. Seconds, `cf-e
 
 | | 750 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 |
 |---|---:|---:|---:|---:|---:|---:|
-| ESMFold2.1-Fast | 0.84 / 1.36 | 1.47 / 2.17 | 3.30 / 4.58 | 6.12 / 7.58 | 10.6 / 12.4 | 15.8 / 15.8 |
-| ESMFold2.1 | 1.44 / 2.12 | 2.59 / 3.28 | 5.93 / 7.25 | 11.1 / 12.6 | 19.3 / 21.4 | 28.8 / 30.3 |
+| ESMFold2.1-Fast | 0.76 / 1.36 | 1.29 / 2.17 | 2.88 / 4.58 | 5.33 / 7.58 | 10.4 / 12.4 | 15.5 / 15.8 |
+| ESMFold2.1 | 1.29 / 2.12 | 2.25 / 3.28 | 5.19 / 7.25 | 9.69 / 12.6 | 18.9 / 21.4 | 28.3 / 30.3 |
 
-On a Hopper card (from 256 tokens) the pair stack's three kernels are its own: the triangle's input and output kernels and the
-pair transition (`src/triin90.cuh`, `src/pair90.cuh`) - persistent warpgroups, TMA, `wgmma`, the transition's 1,024-wide hidden rows
-kept on the multiprocessor. At 2,000 residues they take 1,281 / 974 / 1,654 ms of the fold where the Ampere kernels took 2,075 /
-1,444 / 2,291; folds are 19-23% faster from 750 to 3,000 residues. Measured 2026-12-06.
+On a Hopper card (from 256 tokens) the pair stack's kernels are its own (`src/triin90.cuh`, `src/pair90.cuh`): persistent warpgroups,
+TMA, `wgmma`. The triangle's input kernel writes the gated a/b planes; its output kernel reads the pair tile once for the output gate's
+LayerNorm and projection and for the residual; the pair transition keeps its 1,024-wide hidden rows on the multiprocessor. At 2,000 residues,
+the GPU held at 1,410 MHz for both sides (this GH200 power-caps a long fold to about that; at boost clocks each side's own power draw moves
+the other's timings), the four pair-stack kernels against esm 3.5.1's: triangle input 994 / 1,016 ms, output 833 / 855, transition 1,343 /
+1,443, contraction (cuBLAS) 1,471 / 1,475. Measured 2026-12-06.
 
 ## Limits and errors
 
