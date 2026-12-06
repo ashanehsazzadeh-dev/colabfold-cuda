@@ -45,9 +45,11 @@ for port in "${ports[@]}"; do      # (named before anything is forked: a typo mu
 done
 cc="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')"
 arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific target, which carries the tcgen05 kernels)
+[ "$cc" = 90 ] && arch=sm_90a     # (an H100/H200: the arch-specific target, which carries the wgmma kernels - ef2/src/triin90.cuh)
 archflags="-arch=$arch"
 if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
-  archflags="--threads 0"; for a in $archs; do archflags+=" -gencode arch=compute_$a,code=sm_$a"; done
+  # (90 as sm_90a: the wgmma kernels; the PTX for newer cards below stays plain compute_<last>, which a 9.0-only kernel is never launched from)
+  archflags="--threads 0"; for a in $archs; do t=$a; [ "$a" = 90 ] && t=90a; archflags+=" -gencode arch=compute_$t,code=sm_$t"; done
   archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
   arch="sm_${archs// /,sm_}"; cc="multi"
 fi

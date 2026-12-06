@@ -179,6 +179,18 @@ sample, the checkpoint's own step count, the same targets on both sides. Seconds
 
 `cf-ef2` measured on 2026-11-30, `esm` in November 2026.
 
+On an H100 (a GH200's), against `esm` 3.5.1's `fast` backend, which there runs opt_core's Hopper kernels (and flash-attn): ESMFold2.1-Fast
+and ESMFold2.1, random single chains, 68 steps, 3 recycles, warm. Seconds, `cf-ef2` / `esm`:
+
+| | 750 | 1,000 | 1,500 | 2,000 | 2,500 | 3,000 |
+|---|---:|---:|---:|---:|---:|---:|
+| ESMFold2.1-Fast | 0.99 / 1.36 | 1.73 / 2.17 | 3.87 / 4.58 | 7.24 / 7.58 | 12.4 / 12.4 | 18.6 / 15.8 |
+| ESMFold2.1 | 1.72 / 2.12 | 3.08 / 3.28 | 6.99 / 7.25 | 13.1 / 12.6 | 22.7 / 21.4 | 34.0 / 30.3 |
+
+On a Hopper card the triangle's input kernel is `src/triin90.cuh` (from 256 tokens): persistent warpgroups, TMA loads and stores,
+`wgmma`, after opt_core's trimul_native K1 (Apache-2.0, `third_party/opt_core-LICENSE`) - 1.6x the Ampere kernel it replaces there
+(2,075 -> 1,287 ms of a 2,000-residue fold), the trunk 5-8% faster. Measured 2026-12-06.
+
 ## Limits and errors
 
 - ESMFold2 keeps two 256-channel pair representations, so per token it needs more memory than af3 or af2; large
