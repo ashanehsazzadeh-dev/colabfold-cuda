@@ -82,8 +82,10 @@ inline void msaOuterProductMean(float* pair, const float* m, const float* mask, 
   }
 }
 // w[h][i][j] = softmax over j of flat[(i j)][h] (every token is real: no mask)
-__global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads) {
-  size_t rowId = blockIdx.x; int h = (int)(rowId / T), i = (int)(rowId % T);
+// (Tr: the rows i held - a share of them on several GPUs, flat and w those rows alone; 0 for all T)
+__global__ void pwaSoftmaxK(const float* flat, float* w, int T, int heads, int Tr = 0) {
+  const int Rn = Tr ? Tr : T;
+  size_t rowId = blockIdx.x; int h = (int)(rowId / Rn), i = (int)(rowId % Rn);
   float* out = w + rowId * T;
   __shared__ float red[32];
   float mx = -INFINITY;
@@ -367,9 +369,10 @@ inline bool msaDrawFlag(const char* f) {
 // loop)"), so the row draw is the pass's own and the column mask the fold's - the same for every pass. This port
 // encoded once and reused that one draw for every pass until 2026-12-03 (ef2.cu, EF2_PASS_MSA)
 inline uint64_t msaPassSeed(uint64_t seed, int pass) { return seed ^ 0x4d5341ull ^ ((uint64_t)pass * 0x9e3779b97f4a7c15ull); }
-inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false,
-                      int pass = 0) {
-  const int depth = (int)M.meta("meta/msa_depth"), Cm = (int)M.meta("meta/msaChannels");
+// the pass's rows of the alignment as the encoder reads them: the row draw, the slot fill and the column mask
+struct MsaDraw { int S; std::vector<int> rows; std::vector<float> del, mask; };
+inline MsaDraw msaDraw(int T, uint64_t seed, bool deterministic, int pass) {
+  const int depth = (int)M.meta("meta/msa_depth");
   const int maxDepth = (int)M.meta("meta/msaMaxDepth");
   const float rate = deterministic ? 0.f : (float)M.meta("meta/msaColumnMaskRate");
   std::mt19937_64 rng(msaPassSeed(seed, pass));          // the pass's row draw
@@ -419,6 +422,13 @@ inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uin
     for (int t = 0; t < T; ++t)
       if (u(colRng) < rate) for (int s = 1; s < S; ++s) mask[(size_t)s * T + t] = 0.f;
   }
+  return { S, std::move(rows), std::move(del), std::move(mask) };
+}
+inline void msaEncode(float* zi, const float* sInputs, int T, int C, int Si, uint64_t seed, bool deterministic = false,
+                      int pass = 0) {
+  const int Cm = (int)M.meta("meta/msaChannels");
+  MsaDraw dr = msaDraw(T, seed, deterministic, pass);
+  const int S = dr.S; const std::vector<int>& rows = dr.rows; const std::vector<float>& del = dr.del; const std::vector<float>& mask = dr.mask;
   size_t R = (size_t)S * T, P = (size_t)T * T;
   // 🔴 msak.: the encoder's state, live around every block's trunkBlock - so never in a shared family ("msa." is one,
   // and its slots are the trunk's too: with msa.m there, ftr./ftri. wrote over the MSA between blocks, and at 1,211

@@ -102,7 +102,7 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
     setLevel(d, (float)t);
     // the first step runs as it is (every scratch buffer and cuBLAS plan made), the second is captured
     // and every later one replays it: ~350 launches a step become one (one GPU: on several a fence cannot be in a graph)
-    if (i == 0 || mg::WORLD > 1) denoiseAtLevel(d, dx, dd);
+    if (i == 0 || EF2_SPLIT) denoiseAtLevel(d, dx, dd);
     else {
       if (!graph) {
         cudaGraph_t g;

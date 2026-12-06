@@ -6,6 +6,7 @@
 // triangles exchange. After the last pass the pair goes onto rank 0, which folds on alone as one GPU does (the others
 // leave): the trunk is the fold's time and, on one card, its memory.
 #include "trunk.cuh"
+#include "msa.cuh"
 #include "../../af3/src/multigpu.cuh"
 #include "../../af3/src/sharded.cuh"
 
@@ -40,6 +41,169 @@ inline void shardedBlocksEf2(mg::Shared& S, size_t held, int T, int C, const std
   PAIR16 = false;
 }
 
+// ---- the full ESMFold2's alignment encoder across the ranks (msa.cuh's msaEncode, the pair sharded) ----
+// The alignment's own state m [S][T][Cm] is small beside the pair (1,024 rows at most) and every rank holds it whole,
+// computing the same m; the pair is this rank's rows (bf16). A block: the outer product mean onto this rank's rows (m is
+// all it reads); the pair-weighted averaging of this rank's TOKENS (their rows of the pair give their weights over every
+// j), those tokens' new m all-gathered so every rank has the whole m again, the MSA transition on it; the pair block
+// as the trunk's (the sharded triangles, the transition on own rows).
+inline const float* EF2_MG_SINPUTS = nullptr;
+inline int EF2_MG_SI = 0;
+inline B16Host EF2_ZI_HOST{};                 // this rank's rows of the encoder's pair, pinned: added into the injection every pass
+__global__ void opmAddClamped16K(__nv_bfloat16* pair, const float* X, const float* b, const float* count, int bi, int T, int C) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)bi * T * C) return;
+  int c = (int)(t % C); size_t ij = t / C;
+  pair[t] = __float2bfloat16(__bfloat162float(pair[t]) + (X[t] + b[c]) / fmaxf(count[ij], 1.f));
+}
+// o [h][il][s][e] (this rank's tokens lo + il), gate [s][T][Wd] -> out [s][il][h d + e], times sigmoid(gate)
+__global__ void pwaFromHeadsRowsK(const float* o, const float* gate, float* out, int S, int T, int lo, int rowsN, int heads, int d) {
+  const int Wd = heads * d;
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)S * rowsN * Wd) return;
+  int c = (int)(t % Wd); size_t si = t / Wd; int il = (int)(si % rowsN), s = (int)(si / rowsN);
+  int h = c / d, e = c % d;
+  out[t] = o[(((size_t)h * rowsN + il) * S + s) * d + e] / (1.f + expf(-gate[((size_t)s * T + lo + il) * Wd + c]));
+}
+// G [token][s][c] = m [s][token][c] + delta [s][il][c], this rank's tokens
+__global__ void pwaScatterK(const float* m, const float* delta, float* G, int s0, int sc, int S, int T, int lo, int rowsN, int Cm) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)sc * rowsN * Cm) return;
+  int c = (int)(t % Cm); size_t si = t / Cm; int il = (int)(si % rowsN), s = (int)(si / rowsN);
+  G[((size_t)(lo + il) * S + s0 + s) * Cm + c] = m[((size_t)(s0 + s) * T + lo + il) * Cm + c] + delta[t];
+}
+__global__ void msaFromGatherK(const float* G, float* m, int S, int T, int Cm) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= (size_t)S * T * Cm) return;
+  int c = (int)(t % Cm); size_t st = t / Cm; int tok = (int)(st % T), s = (int)(st / T);
+  m[t] = G[((size_t)tok * S + s) * Cm + c];
+}
+__global__ void addBf16K(__nv_bfloat16* x, const __nv_bfloat16* y, size_t n) {
+  size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) x[t] = __float2bfloat16(__bfloat162float(x[t]) + __bfloat162float(y[t]));
+}
+// msaOuterProductMean's, onto this rank's rows [lo, lo + rowsN) of the bf16 pair (pl: those rows)
+inline void msaOuterProductMeanShare(__nv_bfloat16* pl, const float* m, const float* mask, int S, int T, int Cm, int C,
+                                     int lo, int rowsN, const std::string& Bn) {
+  const int Hh = (int)M.meta("meta/opmHidden");
+  size_t rows = (size_t)S * T;
+  float* ln = scratch<float>("msa.ln", rows * Cm);
+  layerNorm(m, ln, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
+  float* x = scratch<float>("msa.opmx", rows * 2 * Hh);
+  gemm(ln, F(Bn + "projection"), x, rows, Cm, 2 * Hh);
+  float* a = scratch<float>("msa.opma", rows * Hh); float* b = scratch<float>("msa.opmb", rows * Hh);
+  opmSplitK<<<blocks(rows * Hh), 256, 0, STREAM>>>(x, mask, a, b, rows, Hh);
+  const float one = 1.f, zero = 0.f;
+  size_t per = (size_t)T * (2 * Hh * Hh + C) * 4;
+  int Bi = (int)std::max<size_t>(1, std::min<size_t>(T, ((size_t)256 << 20) / per));
+  float* count = scratch<float>("msa.count", (size_t)Bi * T);      // count[i][j] = sum_s mask[s][i] mask[s][j], a block of i
+  float* P = scratch<float>("msa.opmP", (size_t)Bi * T * Hh * Hh);
+  float* Pp = scratch<float>("msa.opmPp", (size_t)Bi * T * Hh * Hh);
+  float* X = scratch<float>("msa.opmX", (size_t)Bi * T * C);
+  for (int i0 = lo; i0 < lo + rowsN; i0 += Bi) {
+    int bi = std::min(Bi, lo + rowsN - i0);
+    CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T, bi, S, &one, mask, T, mask + i0, T, &zero, count, T));
+    CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, T * Hh, bi * Hh, S, &one, b, T * Hh, a + (size_t)i0 * Hh, T * Hh, &zero,
+                   P, T * Hh));
+    opmPermuteEf2K<<<blocks((size_t)bi * T * Hh * Hh), 256, 0, STREAM>>>(P, Pp, bi, T, Hh);
+    gemm(Pp, F(Bn + "output"), X, (size_t)bi * T, Hh * Hh, C);
+    opmAddClamped16K<<<blocks((size_t)bi * T * C), 256, 0, STREAM>>>(pl + (size_t)(i0 - lo) * T * C, X, F(Bn + "outputBias"), count, bi, T, C);
+  }
+}
+// msaPairWeightedAveraging's for this rank's tokens: their new m rows into G [token][s][c] (the caller gathers it)
+inline void msaPairWeightedAveragingShare(const float* m, const __nv_bfloat16* pl, float* G, int S, int T, int Cm, int C,
+                                          int lo, int rowsN, const std::string& Bn) {
+  const int heads = (int)M.meta("meta/msaHeads"), d = (int)M.meta("meta/msaHeadWidth"), Wd = heads * d;
+  size_t rows = (size_t)S * T, held = (size_t)rowsN * T;
+  float* ln = scratch<float>("msa.ln", rows * Cm);
+  layerNorm(m, ln, rows, Cm, F(Bn + "normScale"), F(Bn + "normOffset"));
+  float* flat = scratch<float>("msa.flat", held * heads);
+  size_t chunk = std::min<size_t>(held, ((size_t)64 << 20) / (4 * (size_t)C));
+  float* pc = scratch<float>("msa.pc", chunk * C); float* pln = scratch<float>("msa.pln", chunk * C);
+  for (size_t r0 = 0; r0 < held; r0 += chunk) {
+    size_t r = std::min(chunk, held - r0);
+    ef2FromBf16K<<<blocks(r * C), 256, 0, STREAM>>>(pl + r0 * C, pc, r * C);
+    layerNorm(pc, pln, r, C, F(Bn + "pairNormScale"), F(Bn + "pairNormOffset"));
+    gemm(pln, F(Bn + "pairLogits"), flat + r0 * heads, r, C, heads);
+  }
+  float* w = scratch<float>("msa.w", (size_t)heads * held);
+  pwaSoftmaxK<<<(unsigned)(heads * rowsN), 128, 0, STREAM>>>(flat, w, T, heads, rowsN);
+  int Sc = (int)std::max<size_t>(1, std::min<size_t>(S, ((size_t)128 << 20) / ((size_t)T * Wd * 4)));
+  float* v = scratch<float>("msa.v", (size_t)Sc * T * Wd); float* vh = scratch<float>("msa.vh", (size_t)Sc * T * Wd);
+  float* oh = scratch<float>("msa.oh", (size_t)Sc * rowsN * Wd); float* g = scratch<float>("msa.g", (size_t)Sc * T * Wd);
+  float* vo = scratch<float>("msa.vo", (size_t)Sc * rowsN * Wd); float* dm = scratch<float>("msa.dm", (size_t)Sc * rowsN * Cm);
+  const float one = 1.f, zero = 0.f;
+  for (int s0 = 0; s0 < S; s0 += Sc) {
+    int sc = std::min(Sc, S - s0); size_t cr = (size_t)sc * T, co = (size_t)sc * rowsN;
+    const float* lnc = ln + (size_t)s0 * T * Cm;
+    gemm(lnc, F(Bn + "value"), v, cr, Cm, Wd);
+    pwaToHeadsK<<<blocks(cr * Wd), 256, 0, STREAM>>>(v, vh, sc, T, heads, d);
+    // per head: O_h (rowsN x sc d) = W_h (rowsN x T) V_h (T x sc d); col-major O^T = V^T W^T
+    CB(cublasSgemmStridedBatched(H, CUBLAS_OP_N, CUBLAS_OP_N, sc * d, rowsN, T, &one, vh, sc * d, (long long)T * sc * d, w, T,
+                                 (long long)held, &zero, oh, sc * d, (long long)rowsN * sc * d, heads));
+    gemm(lnc, F(Bn + "gate"), g, cr, Cm, Wd);
+    pwaFromHeadsRowsK<<<blocks(co * Wd), 256, 0, STREAM>>>(oh, g, vo, sc, T, lo, rowsN, heads, d);
+    gemm(vo, F(Bn + "output"), dm, co, Wd, Cm);
+    pwaScatterK<<<blocks(co * Cm), 256, 0, STREAM>>>(m, dm, G, s0, sc, S, T, lo, rowsN, Cm);
+  }
+}
+// z_init through the encoder on this rank's rows, in the shared buffer eS (the injection's, free at a pass's start); the
+// result left in this rank's pinned host buffer (EF2_ZI_HOST)
+inline void shardedMsaEncodeEf2(mg::Shared& eS, int T, int C, uint64_t seed, int pass) {
+  using B16 = __nv_bfloat16;
+  int lo, hi; sh::rowsOf(T, mg::RANK, lo, hi);
+  const int rowsN = sh::storedRows(T, mg::RANK);
+  const size_t held = (size_t)rowsN * T, off = (size_t)lo * T * C, heldBytes = held * C * 2;
+  const ZInitStream& zs = ZINIT_STREAM;
+  const int Cm = (int)M.meta("meta/msaChannels"), Si = EF2_MG_SI;
+  B16* el = (B16*)eS.local;
+  if (held) CK(cudaMemsetAsync(el, 0, heldBytes, STREAM));
+  const int bi = lmPairBlock(T, C);
+  for (int i0 = lo; i0 < lo + rowsN; i0 += bi) {       // z_init, without the language model's term
+    const int b = std::min(bi, lo + rowsN - i0); const size_t cells = (size_t)b * T;
+    zInitAddRowsK<<<blocks(cells * C), 256, 0, STREAM>>>(el - off, zs.rows, zs.cols, relIdx(), BONDS,
+                                                         F("featuriser/tokenBonds"), (const float*)nullptr, T, C, (size_t)i0 * T, cells);
+  }
+  MsaDraw dr = msaDraw(T, seed, false, pass);
+  const int S = dr.S; const size_t R = (size_t)S * T;
+  int* rowsD = scratch<int>("msak.rows", R); float* delD = scratch<float>("msak.del", R); float* maskD = scratch<float>("msak.mask", R);
+  CK(cudaMemcpyAsync(rowsD, dr.rows.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(delD, dr.del.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(maskD, dr.mask.data(), R * 4, cudaMemcpyHostToDevice, STREAM));
+  CK(cudaStreamSynchronize(STREAM));                 // (dr's vectors are this call's)
+  float* fromInputs = scratch<float>("msak.fromInputs", (size_t)T * Cm);
+  gemm(EF2_MG_SINPUTS, F("msaEncoder/projectInputs"), fromInputs, T, Si, Cm);
+  float* m = scratch<float>("msak.m", R * Cm);
+  msaEmbedEf2K<<<blocks(R * Cm), 256, 0, STREAM>>>(rowsD, delD, maskD, F("msaEncoder/embed"), fromInputs, m, R, T, Cm);
+  mg::Shared& gS = mg::shared("ef2.msa.g", std::max<size_t>((size_t)sh::padded(T) * S * Cm * 4, 16));
+  float* G = (float*)gS.local;
+  const int blocksN = (int)M.meta("meta/msaBlocks");
+  for (int b = 0; b < blocksN; ++b) {
+    std::string Bn = "msaEncoder/blocks/" + std::to_string(b) + "/";
+    if (rowsN) msaOuterProductMeanShare(el, m, maskD, S, T, Cm, C, lo, rowsN, Bn + "outerProductMean/");
+    if (M.has("f/" + Bn + "pairWeightedAveraging/value")) {
+      if (rowsN) msaPairWeightedAveragingShare(m, el, G, S, T, Cm, C, lo, rowsN, Bn + "pairWeightedAveraging/");
+      mg::allGather(gS, (size_t)lo * S * Cm * 4, (size_t)rowsN * S * Cm * 4);
+      mg::fence();                                   // (every rank's tokens of G written)
+      msaFromGatherK<<<blocks(R * Cm), 256, 0, STREAM>>>(G, m, S, T, Cm);
+      rowsTransition(m, R, Cm, Bn + "msaTransition/");
+    }
+    mg::fence();                                     // (every rank's rows of the pair written: the triangle reads them all)
+    shardedBlocksEf2(eS, held, T, C, "msaEncoder/blocks", b, b + 1);
+  }
+  mg::release({ "ef2.msa.g" }, mg::FREE);
+  releaseScratch({ "msa.", "msak." });
+  if (EF2_ZI_HOST.have < heldBytes) {
+    if (EF2_ZI_HOST.p) CK(cudaFreeHost(EF2_ZI_HOST.p));
+    if (cudaMallocHost(&EF2_ZI_HOST.p, std::max<size_t>(heldBytes, 1)) != cudaSuccess) {
+      fprintf(stderr, "cannot pin %.2f GB of host memory for this GPU's rows of the alignment encoder's pair\n", heldBytes / 1e9); lfExit(1);
+    }
+    EF2_ZI_HOST.have = heldBytes;
+  }
+  if (heldBytes) CK(cudaMemcpyAsync(EF2_ZI_HOST.p, el, heldBytes, cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaStreamSynchronize(STREAM));
+}
+
 // The released models' recycle (trunk.cuh's foldingTrunk, its parcae branch) on this rank's rows: z starts as the same
 // truncated noise one GPU draws there; each pass the language model's pair - made a block of rows at a time from the
 // per-token states, as the streamed z_init makes it - is dropped out (the same draws) into a second share, the
@@ -65,9 +229,20 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
   const int bi = lmPairBlock(T, C);
   const size_t chunk = std::min<size_t>(std::max<size_t>(held, 1), ((size_t)64 << 20) / (4 * (size_t)C));
   float* xn = scratch<float>("trunk.xn", chunk * C); float* y = scratch<float>("trunk.y", chunk * C);
+  // the full model: the alignment encoder's pair, made before the first pass (and every pass, where the alignment is
+  // deeper than a draw - each pass's own rows, as EF2_PASS_MSA on one GPU) and added into the injection from host memory
+  const bool msa = hasMsaEncoder();
+  const bool msaEveryPass = msa && (int)M.meta("meta/msa_depth") > (int)M.meta("meta/msaMaxDepth");
   for (int loop = 0; loop < loops; ++loop) {
+    size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
+    const bool park = !mg::everyRankHas(shareBytes + sh::wholeFormBytes(T, C, 2) + t / 16);
+    if (park) {                                        // z waits in host memory through the encoders' blocks
+      if (heldBytes) CK(cudaMemcpyAsync(shareHost(heldBytes), zl, heldBytes, cudaMemcpyDeviceToHost, STREAM));
+      mg::release({ "sh.z" }, mg::FREE);
+    }
     mg::Shared& iS = mg::shared("sh.inj", shareBytes);
     B16* il = (B16*)iS.local;
+    if (msa && (loop == 0 || msaEveryPass)) shardedMsaEncodeEf2(iS, T, C, seed, loop);
     // 🔴 ASKED FOR EVERY PASS, NEVER HELD ACROSS THE BLOCKS: zi. is a shared scratch family, so its slot is the other
     // modules' too, and one of them growing it frees these bytes - a pointer kept from the pass before writes into
     // whatever the pool gave them next (a cached bf16 weight: 1BRS on 2 ranks folded to NaN)
@@ -77,17 +252,23 @@ inline void shardedParcaeEf2(int T, int C, int loops, uint64_t seed) {
       lmPairRows(zs.s, T, C, i0, b, lm);
       dropoutK<B16><<<blocks(cells * C), 256, 0, STREAM>>>(lm, il + at, cells * C, p, seed, 1000 + loop, (size_t)i0 * T * C);
     }
-    size_t f = 0, t = 0; CK(cudaMemGetInfo(&f, &t));
-    const bool park = !mg::everyRankHas(sh::wholeFormBytes(T, C, 2) + t / 16);
-    if (park) {                                        // z waits in host memory through the language model's blocks
-      if (heldBytes) CK(cudaMemcpyAsync(shareHost(heldBytes), zl, heldBytes, cudaMemcpyDeviceToHost, STREAM));
-      mg::release({ "sh.z" }, mg::FREE);
-    }
     shardedBlocksEf2(iS, held, T, C, "lmEncoder/blocks", 0, lmBlocks);
     if (park) {
+      // (the triangle's product share and slots given back first: beside the injection they left no room for z - three
+      //  shares a rank, 25.8 GB each at 20,000 tokens on 8 x 80 GB, where two and the slots fit; the trunk's blocks make them again)
+      mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.bias", "sh.bg", "sh.zTc" }, mg::FREE);
+      releaseScratch({ "trib.", "ftr.", "ftri." });
       zl = (B16*)mg::shared("sh.z", shareBytes).local;
       if (heldBytes) CK(cudaMemcpyAsync(zl, EF2_SHARE_HOST.p, heldBytes, cudaMemcpyHostToDevice, STREAM));
     }
+    if (msa) {                                         // + the alignment encoder's pair (z_init through it), from host memory
+      B16* zh = scratch<B16>("trunk.zih", chunk * C);
+      for (size_t r0 = 0; r0 < held; r0 += chunk) {
+        const size_t r = std::min(chunk, held - r0);
+        CK(cudaMemcpyAsync(zh, (const B16*)EF2_ZI_HOST.p + r0 * C, r * C * 2, cudaMemcpyHostToDevice, STREAM));
+        addBf16K<<<blocks(r * C), 256, 0, STREAM>>>(il + r0 * C, zh, r * C);
+      }
+    } else
     for (int i0 = lo; i0 < lo + rows; i0 += bi) {      // + z_init (its language-model term is the injection's own)
       const int b = std::min(bi, lo + rows - i0); const size_t cells = (size_t)b * T;
       zInitAddRowsK<<<blocks(cells * C), 256, 0, STREAM>>>(il - off, zs.rows, zs.cols, relIdx(), BONDS,

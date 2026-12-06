@@ -135,11 +135,22 @@ static int foldInput(const Opts& o, bool warm) {
   // on a card short of room z_init is streamed (ZINIT_STREAM): the language model's pair is never made whole
   const bool parcae = parcaeRecycle();           // (the released models keep the language model's pair: their loop reads it)
   if (mg::WORLD > 1 && warm) return 0;          // (no warm-up fold: the ranks meet at every collective of the real one)
+  // ONE card short of room for a released model's pairs whole (z, z_init and the injection f32: 93 GB at 5,500 tokens)
+  // folds as a single rank of the several-GPU form - the pair bf16, z_init streamed, the injection a share beside z or
+  // z parked on the host - where it ran the trunk's blocked forms on three f32 pairs and stopped at ~5,000 on 96 GB
+#ifdef LF_EF2_SPLIT_ALWAYS      // (a test build: every fold of a released model through the one-rank form, to hold it to the ordinary fold)
+  const bool splitOne = mg::WORLD == 1 && parcae && !check && !warm;
+#else
+  const bool splitOne = false;     // (not yet taken on its own: being held to the ordinary fold first)
+#endif
+  const bool split = mg::WORLD > 1 || splitOne;
+  EF2_SPLIT = split;
+  if (splitOne) say("one card short of room for the whole pairs: the row-split form on its one rank\n");
   if (mg::WORLD > 1) {
     // several GPUs: the trunk sharded by rows (mgtrunk.cuh) - with the streamed z_init, and one room for every rank's
     // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph: sampler.cuh)
-    if (hasMsaEncoder() || check) {
-      fprintf(stderr, "several GPUs fold ESMFold2's single-sequence models and ESMFold2-Fast (not the alignment encoder's ESMFold2, not an oracle check) yet\n");
+    if (check || (hasMsaEncoder() && !parcae)) {
+      fprintf(stderr, "several GPUs fold ESMFold2's released and single-sequence models (not an oracle check) yet\n");
       return 1;
     }
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
@@ -150,7 +161,7 @@ static int foldInput(const Opts& o, bool warm) {
   // at 39.2 GB, 7,000 did not). Without the question a fold past it ran out partway - 6,144 residues "slot.1
   // (atom.mod trib.bbf) wants 19.33 GB" with 19.48 free (2026-12-01) - where cf-af3 refuses at once with the longest
   // the card takes
-  if (mg::WORLD == 1 && !check && !warm) {
+  if (!split && !check && !warm) {
     size_t f, tt; deviceMemInfo(&f, &tt);
     for (auto& [name, slot] : SCRATCH) f += slot.second;
     const double perPair = 4.0 * e.pair;
@@ -168,10 +179,11 @@ static int foldInput(const Opts& o, bool warm) {
   // (the fold's room measured here, before its own pair buffers: a served job of a released model first asked after allocating z and
   //  z_init - 37.6 GB at 3,500 tokens - and so judged its paths by 50 GB of room where the same fold run alone had 88)
   const bool shortHere = shortPair((size_t)T * T, e.pair);
-  const bool streamZ = !check && (mg::WORLD > 1 || (!parcae && shortHere));
+  const bool streamZ = !check && (split || (!parcae && shortHere));
   float* lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
   auto t0 = std::chrono::steady_clock::now();
-  if (residentTower && M.residentParked()) {      // (the last fold parked the tower: back from its shards)
+  const bool towerCodes = residentTower || towerResident("blocks/0/fc2/weights");   // (the tower held as int8 codes: the export's or the blob's)
+  if (towerCodes && M.residentParked()) {      // (the last fold parked the tower: back from its shards)
     M.unparkResident();
     say("tower back on the device in %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     t0 = std::chrono::steady_clock::now();
@@ -203,7 +215,10 @@ static int foldInput(const Opts& o, bool warm) {
     deviceMemInfo(&f1, &t);
     say("tower's matrices off the device: %.2f GB\n", (f1 - f0) / 1e9);
   }
-  if (residentTower && !warm && !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" })) {
+  // (af3-any-model's tower blob is resident codes too - 6.4 GB under other names than the exported tower's, so this
+  //  rule never saw it: it sat idle through the trunk, on one card and on every rank of several, where 23,000 tokens
+  //  on 8 x 80 GB ran out 0.13 GB short. Several GPUs fold once and always give it back)
+  if (towerCodes && !warm && (split || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)
     say("tower parked off the device: %.2f GB\n", M.parkResident() / 1e9);
@@ -272,22 +287,23 @@ static int foldInput(const Opts& o, bool warm) {
   // instruction, and the f32 pair was the largest thing a T4 held: 2,400 residues folded and 2,800 ran out, where
   // 3,000 fold now (Colab T4, measured) - and the big-input trunk is 1.5x faster for taking the fused blocks
   // (1,000 residues 51.4 -> 33.0 s). 5CAJ 0.015 A from the f32 pair's fold, 2.055 against 2.053 A from its crystal.
-  if (mg::WORLD > 1) EF2_Z16 = true;            // (the sharded trunk's pair is bf16, and rank 0's whole one after it)
-  z = mg::WORLD > 1 ? nullptr : EF2_Z16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)T * T * C)) : dalloc((size_t)T * T * C);
+  if (split) EF2_Z16 = true;            // (the sharded trunk's pair is bf16, and rank 0's whole one after it)
+  z = split ? nullptr : EF2_Z16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)T * T * C)) : dalloc((size_t)T * T * C);
   bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   if (tight) releaseScratch();
   t0 = std::chrono::steady_clock::now();
   // --profile times the trunk's kernels
   if (profile) { prof::init(); prof::start(); }
   const int passes = o.passes > 0 ? o.passes : M.has("meta/loops") ? (int)M.meta("meta/loops") + 1 : 4;
-  if (mg::WORLD > 1) {
+  if (split) {
     const int world = mg::WORLD;
     // (the language model's freed scratch handed back to the device first: its attention scores, 20 GB at 16,549 tokens,
     // sat idle in the scratch pool where the trunk's shared buffers could not have them)
     releaseScratch(); trimPool();
     mem("before the sharded trunk"); mg::segmentReport("before the sharded trunk");
+    EF2_MG_SINPUTS = sInputs; EF2_MG_SI = Si;      // (the full model's alignment encoder: mgtrunk.cuh)
     z = shardedTrunkEf2(T, C, passes, seed);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
-    say("trunk across %d GPUs\n", world);
+    if (world > 1) say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check);   // (an oracle check: zero start, no dropout)
   EF2_PASS_MSA = nullptr;
   if (lmZ) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(lmZ)); lmZ = nullptr; }
@@ -413,7 +429,7 @@ static int foldInput(const Opts& o, bool warm) {
   freeDenoiser(dn); if (tight) releaseScratch();
   // (the sampler's gathered attention rows given back: a small buffer that alone held a 1 GB shared segment through
   // the sharded confidence head, which was 0.6 GB short at 16,549 tokens on 8 x 40 GB)
-  if (mg::WORLD > 1) mg::release({ "ef2.tok.oh" }, mg::FREE);
+  if (split) mg::release({ "ef2.tok.oh" }, mg::FREE);
   say("sampler %.1f ms (%d steps)\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), stepsRun);
   if (!M.has("f/confidence/pae")) {
     fprintf(stderr, "the weights carry no confidence head: export them from model-esmfold2-conf-f32 (see dev/ef2.md)\n");
@@ -426,13 +442,13 @@ static int foldInput(const Opts& o, bool warm) {
   t0 = std::chrono::steady_clock::now();
   float* xd = upload(coords.data(), (size_t)A * 3);
   Confidence conf;
-  if (mg::WORLD > 1) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
+  if (split) {                          // (several GPUs: the head sharded as the trunk is - mgtrunk.cuh - then the others leave)
     unparkShareEf2(T, C, shareKept);
     conf = confidenceHeadSharded(T, A, sInputs, Si, xd, shareKept);
     mg::release({ "" }, mg::FINAL);
     if (mg::RANK != 0) mg::leave();
     mg::finish();
-    mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr;
+    mg::WORLD = 1; SHORT_PAIR_SHARE = 1; EF2_QLO = EF2_QROWS = 0; EF2_ZS = nullptr; EF2_SPLIT = false;
   } else {
     if (EF2_Z16) releaseScratch();              // (the head reads the parked bf16 pair itself: zTrunk null)
     conf = confidenceHead(T, A, EF2_Z16 ? nullptr : z, sInputs, Si, xd, false, true, z16Kept);   // (z is read by nothing after)

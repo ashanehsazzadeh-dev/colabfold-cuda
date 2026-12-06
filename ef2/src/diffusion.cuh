@@ -453,6 +453,9 @@ __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size
 // its biases those rows alone, made from its rows of the pair; the attention's output rows all-gathered after each
 // block. 0: every query (one GPU)
 inline int EF2_QLO = 0, EF2_QROWS = 0;
+// the row-split paths taken this fold: several GPUs - or ONE card short of room for a released model's whole pairs,
+// which folds as a single rank of them (ef2.cu)
+inline bool EF2_SPLIT = false;
 // [T * T, H] -> the flash kernel's [H, T, stride] f16, log2(e)-scaled (the padding columns stay as cleared)
 __global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int stride) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
