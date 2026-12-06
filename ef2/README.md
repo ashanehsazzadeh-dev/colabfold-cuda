@@ -205,7 +205,7 @@ the other's timings), the four pair-stack kernels against esm 3.5.1's (three rou
   inputs take memory-saving paths on their own. From a single sequence the default model folds up to about 3,000
   residues on a T4 (15 GB; 3,200 does not) and 6,000 on a 40 GB A100 (7,000 does not). Across 8 x 40 GB
   (`--gpus=8`) 16,549 tokens fit (estimated from one GPU's share). Measured on 8 x H100 80 GB (2026-12-06, ESMFold2.1-Fast,
-  single sequence): 4,500 tokens on one card, 11,000 on two, 16,000 on four and 22,000 on eight (565 s); the released
+  single sequence): 8,500 tokens on one card (9,000 on a 96 GB one), 12,000 on two, 16,000 on four and 23,000 on eight (616 s); the released
   ESMFold2 and ESMFold2.1 with their alignment encoder fold across GPUs too. Past its limit a fold ends in "out
   of device memory" rather than being refused up front.
 - A refusal is one sentence, `Error: ...`, and a nonzero exit.

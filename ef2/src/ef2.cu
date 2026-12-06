@@ -135,13 +135,34 @@ static int foldInput(const Opts& o, bool warm) {
   // on a card short of room z_init is streamed (ZINIT_STREAM): the language model's pair is never made whole
   const bool parcae = parcaeRecycle();           // (the released models keep the language model's pair: their loop reads it)
   if (mg::WORLD > 1 && warm) return 0;          // (no warm-up fold: the ranks meet at every collective of the real one)
+  // The idle tower's bytes are room the fold may have. Held as codes (6.35 GB of ESM-C 6B) it is read by nothing once the
+  // language model has run, so where the fast bf16 trunk's footprint (6x the f32 pair: ef2Pair16) misses the room by less
+  // than that, the fold counts them and the tower leaves the card after the language model (read back at the next fold's
+  // start, as a tower parked for want of room is). Hopper alone: the footprint was measured there
+  bool towerLent = false;
+  size_t towerBytes = 0;
+  for (auto& sg : M.segs) towerBytes += sg.residentBytes;
+  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && ccOf() == 90) {
+    // (a tower the last fold parked comes back before the language model: the room as it will be with it on the card,
+    //  so a served job judges its paths as the same fold run alone does)
+    size_t own = shortPairRoomHere();
+    if (M.residentParked()) { own = own > towerBytes ? own - towerBytes : 0; SHORT_PAIR_OWN = std::max<size_t>(own, 1); }
+    const double want = 6.0 * T * T * e.pair * 4;
+    if (want > (double)own && want <= (double)(own + towerBytes)) {
+      SHORT_PAIR_OWN = own + towerBytes; towerLent = true;
+      say("the tower's %.2f GB counted as room: it leaves the card after the language model\n", towerBytes / 1e9);
+    }
+  }
   // ONE card short of room for a released model's pairs whole (z, z_init and the injection f32: 93 GB at 5,500 tokens)
   // folds as a single rank of the several-GPU form - the pair bf16, z_init streamed, the injection a share beside z or
   // z parked on the host - where it ran the trunk's blocked forms on three f32 pairs and stopped at ~5,000 on 96 GB
 #ifdef LF_EF2_SPLIT_ALWAYS      // (a test build: every fold of a released model through the one-rank form, to hold it to the ordinary fold)
   const bool splitOne = mg::WORLD == 1 && parcae && !check && !warm;
 #else
-  const bool splitOne = false;     // (not yet taken on its own: being held to the ordinary fold first)
+  // (where the fast bf16 trunk does not fit - ef2Pair16, Hopper's 6x rule - and the fold is short of room. On a GH200's
+  //  96 GB H100, ESMFold2.1-Fast: 5,000 tokens 139 -> 64 s, and 9,000 fold where 5,500 ran out; the 1TIM dimer through it
+  //  in a test build 1.361 / 1.445 A against 1.361 / 1.446)
+  const bool splitOne = mg::WORLD == 1 && parcae && !check && !warm && shortPair((size_t)T * T, e.pair) && !ef2Pair16(T, e.pair);
 #endif
   const bool split = mg::WORLD > 1 || splitOne;
   EF2_SPLIT = split;
@@ -164,6 +185,7 @@ static int foldInput(const Opts& o, bool warm) {
   if (!split && !check && !warm) {
     size_t f, tt; deviceMemInfo(&f, &tt);
     for (auto& [name, slot] : SCRATCH) f += slot.second;
+    if (!M.residentParked()) f += towerBytes;    // (the tower leaves the card where the fold is short of room)
     const double perPair = 4.0 * e.pair;
     const size_t keep = spareKept(tt, 20);
     const double need = perPair * T * T + keep;
@@ -218,7 +240,7 @@ static int foldInput(const Opts& o, bool warm) {
   // (af3-any-model's tower blob is resident codes too - 6.4 GB under other names than the exported tower's, so this
   //  rule never saw it: it sat idle through the trunk, on one card and on every rank of several, where 23,000 tokens
   //  on 8 x 80 GB ran out 0.13 GB short. Several GPUs fold once and always give it back)
-  if (towerCodes && !warm && (split || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
+  if (towerCodes && !warm && (split || towerLent || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)
     say("tower parked off the device: %.2f GB\n", M.parkResident() / 1e9);
