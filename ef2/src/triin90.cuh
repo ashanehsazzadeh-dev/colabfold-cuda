@@ -1,16 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
-// triin90.cuh - ESMFold2's triangle input kernel on Hopper (sm_90a): LayerNorm of the f32 pair, the a/b projections and their gates
-// (a = sigmoid(x Wag) (x Wap) mask, b likewise) into the channel-major bf16 planes the contraction reads, and the output gate's raw
-// projection t2 = x Wog into [Lp][Lp][C] f16 rows - the contract of triIn256K (af3/src/fused256.cuh), which this replaces on an H100/H200.
-//
-// Adapted from opt_core's trimul_native K1 (opt_core/kernels/trimul/native/pkg/v5/csrc/tmn_kernels.cuh, tmn_ptx.cuh, common/tmn_math.cuh;
-// Copyright 2026 Anthropic, PBC; Apache License 2.0, its text in third_party/opt_core-LICENSE), the sm_90a K1 biohub's ESMFold2 2.1 "fast" backend runs. Its design is kept: persistent
-// CTAs of three warpgroups - warpgroup 0 the producer (TMA bulk-tensor loads of the pair tile and a weight ring, mbarriers), warpgroups 1-2 the
-// consumers (fp32 LayerNorm of the tile in registers, wgmma m64n64k16 with A from registers and the weight chunk from 128B-swizzled shared
-// memory, the plane rows written by TMA from a transposed stmatrix staging buffer). Changed here (2026-12-05): f16 LayerNorm output and f16
-// weights (our triIn256K's operand precision; theirs is bf16), the pair read as bf16 (the fused trunk's, PAIR16) or fp32 (a long chain's, where the trunk keeps it f32), one schedule (theirs
-// `SCHED 1`), and four more weight
-// blocks after the sixteen a/b ones: the output gate's projection, staged token-major and stored as t2 (their K3 recomputes it; ours reads it).
+// triin90.cuh - ESMFold2's triangle input kernel on Hopper (sm_90a), for an H100/H200 in place of triIn256K (af3/src/fused256.cuh), with its
+// contract: the pair (bf16, the fused trunk's PAIR16, or f32) LayerNormed, the a and b projections gated and masked into the channel-major
+// bf16 planes the contraction reads (a = sigmoid(x Wag) (x Wap) mask, b likewise), and the output gate's raw projection x Wog into t2,
+// [Lp][Lp][C] f16 rows. Persistent CTAs of three warpgroups: one producer issuing TMA (the 128-token pair tile, then a 4-slot ring of the
+// weight blocks), two consumers of 64 tokens each (LayerNorm into f16 A fragments in registers, wgmma m64n64k16 against the weight block in
+// shared memory, the epilogue staged by stmatrix and stored by TMA). 20 weight blocks of 64 outputs: 16 for the a/b planes (32 gates, then
+// the 32 projections they gate), 4 for t2. The design follows biohub's esm 3.5.1 "fast" Hopper kernels (opt_core's trimul_native K1).
 #pragma once
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -102,6 +96,7 @@ T90_DEVI uint64_t smem_desc(uint32_t a) {        // K-major, 128B swizzle: leadi
 T90_DEVI void wgmma_fence() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
 T90_DEVI void wgmma_commit() { asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory"); }
 T90_DEVI void wgmma_wait0() { asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory"); }
+T90_DEVI void wgmma_wait1() { asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); }
 T90_DEVI void fence_reg(float& r) { asm volatile("" : "+f"(r) :: "memory"); }
 T90_DEVI void fence_reg(uint32_t& r) { asm volatile("" : "+r"(r) :: "memory"); }
 template <int N> T90_DEVI void fence_regs(float (&a)[N]) {
@@ -112,30 +107,34 @@ template <int N> T90_DEVI void fence_regs(uint32_t (&a)[N]) {
 #pragma unroll
   for (int i = 0; i < N; ++i) fence_reg(a[i]);
 }
-// D[64x64 f32] (+)= A[64x16 f16, registers] B[16x64 f16, smem descriptor + an immediate byte offset]
-template <int OFF>
-T90_DEVI void wgmma_f16(float (&d)[32], const uint32_t (&a)[4], uint32_t lo, uint32_t hi, int scale_d) {
+// D[64x256 f32] (+)= A[64x16 f16, registers] B[16x256 f16, smem descriptor]
+T90_DEVI void wgmma_rs_n256(float (&d)[128], const uint32_t (&a)[4], uint64_t desc, int scale_d) {
   asm volatile(
-    "{\n.reg .pred p;\n.reg .b32 l;\n.reg .b64 dsc;\n"
-    "setp.ne.b32 p, %38, 0;\nadd.u32 l, %36, %39;\nmov.b64 dsc, {l, %37};\n"
+    "{\n.reg .pred p;\nsetp.ne.b32 p, %133, 0;\n"
+    "wgmma.mma_async.sync.aligned.m64n256k16.f32.f16.f16 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31, %32, %33, %34, %35, %36, %37, %38, %39, %40, %41, %42, %43, %44, %45, %46, %47, %48, %49, %50, %51, %52, %53, %54, %55, %56, %57, %58, %59, %60, %61, %62, %63, %64, %65, %66, %67, %68, %69, %70, %71, %72, %73, %74, %75, %76, %77, %78, %79, %80, %81, %82, %83, %84, %85, %86, %87, %88, %89, %90, %91, %92, %93, %94, %95, %96, %97, %98, %99, %100, %101, %102, %103, %104, %105, %106, %107, %108, %109, %110, %111, %112, %113, %114, %115, %116, %117, %118, %119, %120, %121, %122, %123, %124, %125, %126, %127}, {%128, %129, %130, %131}, %132, p, 1, 1, 0;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31]), "+f"(d[32]), "+f"(d[33]), "+f"(d[34]), "+f"(d[35]), "+f"(d[36]), "+f"(d[37]), "+f"(d[38]), "+f"(d[39]), "+f"(d[40]), "+f"(d[41]), "+f"(d[42]), "+f"(d[43]), "+f"(d[44]), "+f"(d[45]), "+f"(d[46]), "+f"(d[47]), "+f"(d[48]), "+f"(d[49]), "+f"(d[50]), "+f"(d[51]), "+f"(d[52]), "+f"(d[53]), "+f"(d[54]), "+f"(d[55]), "+f"(d[56]), "+f"(d[57]), "+f"(d[58]), "+f"(d[59]), "+f"(d[60]), "+f"(d[61]), "+f"(d[62]), "+f"(d[63]), "+f"(d[64]), "+f"(d[65]), "+f"(d[66]), "+f"(d[67]), "+f"(d[68]), "+f"(d[69]), "+f"(d[70]), "+f"(d[71]), "+f"(d[72]), "+f"(d[73]), "+f"(d[74]), "+f"(d[75]), "+f"(d[76]), "+f"(d[77]), "+f"(d[78]), "+f"(d[79]), "+f"(d[80]), "+f"(d[81]), "+f"(d[82]), "+f"(d[83]), "+f"(d[84]), "+f"(d[85]), "+f"(d[86]), "+f"(d[87]), "+f"(d[88]), "+f"(d[89]), "+f"(d[90]), "+f"(d[91]), "+f"(d[92]), "+f"(d[93]), "+f"(d[94]), "+f"(d[95]), "+f"(d[96]), "+f"(d[97]), "+f"(d[98]), "+f"(d[99]), "+f"(d[100]), "+f"(d[101]), "+f"(d[102]), "+f"(d[103]), "+f"(d[104]), "+f"(d[105]), "+f"(d[106]), "+f"(d[107]), "+f"(d[108]), "+f"(d[109]), "+f"(d[110]), "+f"(d[111]), "+f"(d[112]), "+f"(d[113]), "+f"(d[114]), "+f"(d[115]), "+f"(d[116]), "+f"(d[117]), "+f"(d[118]), "+f"(d[119]), "+f"(d[120]), "+f"(d[121]), "+f"(d[122]), "+f"(d[123]), "+f"(d[124]), "+f"(d[125]), "+f"(d[126]), "+f"(d[127])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc), "r"(scale_d));
+}
+// D[64x64 f32] (+)= A[64x16 f16, registers] B[16x64 f16, smem descriptor]
+T90_DEVI void wgmma_rs_n64d(float (&d)[32], const uint32_t (&a)[4], uint64_t desc, int scale_d) {
+  asm volatile(
+    "{\n.reg .pred p;\nsetp.ne.b32 p, %37, 0;\n"
     "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
-    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
-    " %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31},"
-    "{%32, %33, %34, %35}, dsc, p, 1, 1, 0;\n}\n"
-    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
-      "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
-      "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
-      "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
-    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi), "r"(scale_d), "n"(OFF >> 4));
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, {%32, %33, %34, %35}, %36, p, 1, 1, 0;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "l"(desc), "r"(scale_d));
 }
-// the k-steps [8 J, 8 J + 8) of a block: ring slot J's two k-chunks (8 KB apart), 32 bytes a k-step inside a 128-byte row
-template <int J, int... Is>
-T90_DEVI void mma_slot_(float (&acc)[32], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi, std::integer_sequence<int, Is...>) {
-  (wgmma_f16<((Is >> 2) * 8192 + (Is & 3) * 32)>(acc, f[4 * SKCH * J + Is], lo, hi, (4 * SKCH * J + Is) > 0 ? 1 : 0), ...);
+// D[64x64 f32] (+)= A[64x16 f16, smem descriptor] B[16x64 f16, smem descriptor]
+T90_DEVI void wgmma_ss_n64(float (&d)[32], uint64_t da, uint64_t db, int scale_d) {
+  asm volatile(
+    "{\n.reg .pred p;\nsetp.ne.b32 p, %34, 0;\n"
+    "wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 "
+    "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, %32, %33, p, 1, 1, 0, 0;\n}\n"
+    : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]), "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]), "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]), "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
+    : "l"(da), "l"(db), "r"(scale_d));
 }
-template <int J> T90_DEVI void mma_slot(float (&acc)[32], const uint32_t (&f)[KS][4], uint32_t lo, uint32_t hi) {
-  mma_slot_<J>(acc, f, lo, hi, std::make_integer_sequence<int, 4 * SKCH>{});
-}
+
 T90_DEVI uint32_t swz128(uint32_t row, uint32_t col_byte) { return row * 128u + ((((col_byte >> 4) ^ (row & 7u)) << 4) | (col_byte & 15u)); }
 T90_DEVI float quad_sum(float v) { v += __shfl_xor_sync(0xffffffffu, v, 1); v += __shfl_xor_sync(0xffffffffu, v, 2); return v; }
 
@@ -145,11 +144,17 @@ T90_DEVI void ldsm_x4(uint32_t (&r)[4], uint32_t a) {
 T90_DEVI float bflo(uint32_t v) { return __uint_as_float(v << 16); }
 T90_DEVI float bfhi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
 // this warp's 16 rows of the bf16 tile as the m64k256 A fragment (k = 16 ks + 2 q (+1) (+8); [0] row A, [1] row B, [2] A + 8 k, [3] B + 8 k),
-// then their LayerNorm in registers (fp32 statistics, two passes, centred variance), the output rounded once to f16 in place
+// then the LayerNorm in registers (fp32 statistics, two passes, centred variance), the output rounded once to f16 in place
+T90_DEVI void ln_regs(uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps);
 T90_DEVI void ln_frag(uint32_t (&fa)[KS][4], uint32_t sA, int rho0, const float* sG, const float* sB, int lane, float eps) {
-  const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0), q = lane & 3;
+  const int mat = lane >> 3, r8 = lane & 7, row = rho0 + r8 + ((mat & 1) ? 8 : 0);
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) ldsm_x4(fa[ks], sA + (uint32_t)(ks >> 2) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)(((ks & 3) * 16 + ((mat & 2) ? 8 : 0)) * 2)));
+  ln_regs(fa, sG, sB, lane, eps);
+}
+// the LayerNorm of a bf16 A fragment already in registers (pair90.cuh's output kernel takes its fragments by ldmatrix.trans)
+T90_DEVI void ln_regs(uint32_t (&fa)[KS][4], const float* sG, const float* sB, int lane, float eps) {
+  const int q = lane & 3;
   float sa = 0.f, sb = 0.f;
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
@@ -272,9 +277,11 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
   const int cw = wg - 1, wiw = warp & 3;
   const uint32_t sA_u = smem_u32(sA), sW_u = smem_u32(sW), stage_u = smem_u32(sStage) + (uint32_t)(cw * STAGE_WG);
   const int rho0 = 64 * cw + 16 * wiw, rowA = rho0 + (lane >> 2), rowB = rowA + 8;
-  // a/b staging, transposed stmatrix: lane -> matrix idx, row rr; channel 16 hq + 8 (idx >> 1) + rr, token granule 2 wiw + (idx & 1)
-  const int idx = lane >> 3, rr = lane & 7, chq = 8 * (idx >> 1) + rr;
-  const uint32_t sts0 = (uint32_t)chq * 128 + (uint32_t)(((2 * wiw + (idx & 1)) ^ (chq & 7)) * 16), sts1 = sts0 + 16 * 128;
+  // the a/b staging buffer is [32 channels][64 tokens] bf16 (128-byte rows, swizzled): the accumulators' (token, channel) pairs go in
+  // transposed by stmatrix.trans - this lane addresses row r8 of 8x8 matrix mi, i.e. channel 8 (mi / 2) + r8 (+16 for the second
+  // store), tokens of granule 2 wiw + mi % 2
+  const int idx = lane >> 3, rr = lane & 7, chRow = 8 * (idx >> 1) + rr, tokGran = 2 * wiw + (idx & 1);
+  const uint32_t sts0 = swz128((uint32_t)chRow, (uint32_t)tokGran * 16), sts1 = swz128((uint32_t)chRow + 16, (uint32_t)tokGran * 16);
   // t2 staging, plain stmatrix ([64 tok][64 ch] f16 rows of 128 B): matrix idx = (row half idx & 1, column granule pair idx >> 1)
   const int tRow = 16 * wiw + 8 * (idx & 1) + rr;
   const int bar = 1 + cw;
@@ -305,14 +312,20 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90K(const __grid_constant__ Para
       // the block's two slots, each waited for right before its k-steps; then retired and both released before the epilogue
       {
         const int s0 = w % NSLOT; mbar_wait(wFull + s0, (w / NSLOT) & 1);
-        const uint64_t d = smem_desc(sW_u + s0 * SLOT_BYTES);
+        const uint32_t w0 = sW_u + s0 * SLOT_BYTES;
 #pragma unroll
         for (int i = 0; i < 32; ++i) acc[i] = 0.f;
         fence_regs(acc);
-        wgmma_fence(); mma_slot<0>(acc, fa, (uint32_t)d, (uint32_t)(d >> 32)); wgmma_commit();
+        wgmma_fence();                    // k-steps 0-7 from the block's first slot: k-chunk ks / 4 (8 KB apart), 32 bytes a k-step inside it
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) wgmma_rs_n64d(acc, fa[ks], smem_desc(w0 + (ks >> 2) * 8192 + (ks & 3) * 32), 1);
+        wgmma_commit();
         const int s1 = (w + 1) % NSLOT; mbar_wait(wFull + s1, ((w + 1) / NSLOT) & 1);
-        const uint64_t e = smem_desc(sW_u + s1 * SLOT_BYTES);
-        wgmma_fence(); mma_slot<1>(acc, fa, (uint32_t)e, (uint32_t)(e >> 32)); wgmma_commit();
+        const uint32_t w1 = sW_u + s1 * SLOT_BYTES;
+        wgmma_fence();                    // ...and 8-15 from its second
+#pragma unroll
+        for (int ks = 8; ks < 16; ++ks) wgmma_rs_n64d(acc, fa[ks], smem_desc(w1 + ((ks - 8) >> 2) * 8192 + (ks & 3) * 32), 1);
+        wgmma_commit();
       }
       wgmma_wait0();
       __syncwarp(); if (lane == 0) mbar_arrive(wEmpty + w % NSLOT);

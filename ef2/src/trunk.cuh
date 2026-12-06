@@ -209,7 +209,7 @@ inline void pairTransition(float* pair, int L, int C, const std::string& Tn) { r
 // and transitionUpK -> the second GEMM (cuBLASLt, the residual as beta)
 #include "../../af3/src/tricontract.cuh"
 #include "fp8tri.cuh"
-#include "triin90.cuh"     // (Hopper: the input kernel on wgmma and TMA, after opt_core's trimul_native K1)
+#include "pair90.cuh"      // (Hopper: the triangle's input and output kernels and the pair transition on wgmma and TMA)
 template <class TA, class TP>
 inline void triangle256As(float* pair, const float* mask, int L, int C, const std::string& Tn, bool outgoing,
                           cudaDataType ta, cudaDataType tp) {
@@ -247,7 +247,7 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   TA *a, *b;
   bool done = false;
   if constexpr (std::is_same_v<TA, __nv_bfloat16> && std::is_same_v<TP, __nv_bfloat16>) {
-    // an H100/H200 from 256 tokens: the input kernel on wgmma, a and b in one allocation (triin90.cuh)
+    // an H100/H200 from 256 tokens: the input and output kernels on wgmma, a and b in one allocation (triin90.cuh, pair90.cuh)
     if (C == tri90::CZ && tri90::use(L)) {
       a = scratch<TA>("ftri.ab90", 2 * plane * C); b = a + plane * C;
       tri90::triIn(pair, mask, Tn, a, t2, L, Lp);
@@ -269,6 +269,9 @@ inline void triangle256As(float* pair, const float* mask, int L, int C, const st
   else
     CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, Lp, Lp, Lp, &one, a, ta, Lp, plane, b, ta, Lp,
                                   plane, &zero, prod, tp, Lp, plane, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+  }
+  if constexpr (std::is_same_v<TP, __nv_bfloat16>) {
+    if (done) { tri90::triOut(prod, t2, pair, L, Lp, Tn); return; }
   }
   triangleOut<4>(prod, F(Tn + "centerNormScale"), F(Tn + "centerNormOffset"), Fh(Tn + "outputProjection"), t2, pair, L, Lp);
 }
@@ -295,6 +298,8 @@ __global__ void addIntoBf16K(const float4* __restrict__ x, uint2* __restrict__ p
 }
 inline void transition256(float* pair, size_t P, int C, const std::string& Tn) {
   int I = (int)dimOf("f/" + Tn + "transition2", 0);
+  // an H100/H200 from 256 x 256 rows: the whole transition in one kernel, its hidden rows never written (pair90.cuh)
+  if (C == tri90::CZ && tri90::useTrans(P, I)) { tri90::transition(pair, P, Tn); return; }
   // whole waves of transitionUpK within ~64 MB of widened rows (see transitionUpWaveRows) - or 1 GB where the card
   // has the room: fewer, larger down-projection GEMMs, which cuBLAS runs on a faster kernel past ~100k rows. The
   // trunk at 988 tokens 2556 -> 2485 ms (-2.8%), at 494 601 -> 598, at 261 194 -> 193, byte-identical on all three
