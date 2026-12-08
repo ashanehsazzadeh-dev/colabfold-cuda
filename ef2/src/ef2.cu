@@ -560,6 +560,9 @@ static int foldMain(int argc, char** argv) {
     else {
       std::string base = blob.substr(blob.rfind('/') + 1);
       base.resize(base.size() - 8);
+      // (af3-any-model's int8 form of a blob - <name>.int8.bin.zst, as the AF3 lineage's - holds the same records
+      // quantised with a scale each, which the loader decodes on the device: the same walk)
+      if (base.size() > 5 && !base.compare(base.size() - 5, 5, ".int8")) base.resize(base.size() - 5);
       // (ESMFold2.1's blobs are 2.0's records with a retrained confidence head, so they read through 2.0's walks)
       const std::vector<std::string>* walk = base == "esmfold2" || base == "esmfold2_1" ? &walk_esmfold2()
                                            : base == "esmfold2_fast" || base == "esmfold2_1_fast" ? &walk_esmfold2_fast() : nullptr;
