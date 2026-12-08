@@ -49,6 +49,8 @@ arch="sm_$cc"; [ "$cc" = 100 ] && arch=sm_100a   # (a B200: the arch-specific ta
 archflags="-arch=$arch"
 if [ -n "$archs" ]; then           # every listed card's SASS, and the newest's PTX for a card newer still
   # (90 as sm_90a: the wgmma kernels; the PTX for newer cards below stays plain compute_<last>, which a 9.0-only kernel is never launched from)
+  # (--threads 0 compiles the architectures in parallel; the LINK goes without it, because CUDA 13.0's parallel device
+  # link of more than one object loses its own temp file: "nvlink fatal: Could not read file ..._dlink.reg.c")
   archflags="--threads 0"; for a in $archs; do t=$a; [ "$a" = 90 ] && t=90a; archflags+=" -gencode arch=compute_$t,code=sm_$t"; done
   archflags+=" -gencode arch=compute_${archs##* },code=compute_${archs##* }"
   arch="sm_${archs// /,sm_}"; cc="multi"
@@ -178,7 +180,7 @@ for port in "${ports[@]}"; do
          [ "$(cat "$linkstamp" 2>/dev/null)" != failed ] || { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          grep -q "FAILED rfd4p-featurise" "$log" 2>/dev/null && [ "$port" = rfd4p ] && { echo "FAILED $port: no featuriser object" >> "$log"; exit 1; }
          sleep 1; done \
-    && nvcc $archflags "$out.o" $(for x in ${others[@]+"${others[@]}"}; do printf '%s ' "$out.$(basename "$x" .cu).o"; done) "${link[@]}" -lcublas -lcublasLt -ldl "${rpath[@]}" -o "$out.building" >> "$log" 2>&1 \
+    && nvcc ${archflags/--threads 0/} "$out.o" $(for x in ${others[@]+"${others[@]}"}; do printf '%s ' "$out.$(basename "$x" .cu).o"; done) "${link[@]}" -lcublas -lcublasLt -ldl "${rpath[@]}" -o "$out.building" >> "$log" 2>&1 \
     && rm -f "$out.o" "$out".*.o && mv "$out.building" "$out" && echo "$stamp" > "$out.arch" && echo "built $port for $arch" >> "$log" \
     || { echo "FAILED $port for $arch" >> "$log"; exit 1; } ) &
   pids+=($!)
