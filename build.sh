@@ -109,7 +109,7 @@ if [ ! -x "$rfbin" ] || [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; t
       -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1; \
     g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
       -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1; \
-    g++ -std=c++17 -O2 -ffp-contract=off "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfbin.building" \
+    g++ -std=c++17 -O2 -ffp-contract=off "$here/cpp/rfd4p/featurise/featurise.cpp" -ldl -o "$rfbin.building" \
       >> "$log" 2>&1 \
     && g++ -std=c++17 -O2 -ffp-contract=off -DRFD4P_FEATURISE_NO_MAIN \
          -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$here/cpp/rfd4p/featurise/featurise.o" \
