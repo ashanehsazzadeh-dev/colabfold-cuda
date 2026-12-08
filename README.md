@@ -9,9 +9,10 @@ in one process. Nothing else needs installing: no Python, no Node, no PyTorch or
 These are the native backends of [LocalFold](https://github.com/sokrypton/localfold), whose web page and Colab
 notebook fold through them. This repository also stands alone.
 
-Implementing everything in standalone C++ and CUDA, dropping Python, JAX and PyTorch altogether, was
-[Christian Dallago](https://github.com/sacdallago)'s idea. His own CUDA implementations then set the daily targets this
-one was pushed against.
+Implementing everything in standalone C++ and CUDA, dropping Python, JAX and PyTorch altogether, grew out of
+discussions with [Milot Mirdita](https://github.com/milot-mirdita) and
+[Christian Dallago](https://github.com/sacdallago), and we all converged on it. Their own Pallas and CUDA
+implementations then set the daily targets this one was pushed against.
 
 ## What is here
 
