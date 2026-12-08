@@ -21,11 +21,20 @@ constexpr int SMEM = STAGES * STAGE_ELEMS * 2;          // the [rows][k] and [co
 
 #define G80_DEVI __device__ __forceinline__
 G80_DEVI uint32_t su32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
+// 🔴 cp.async IS sm_80's: the helpers are guarded like flash.cuh's, or every build that includes this file for a T4
+// (sm_75 - the wheel, Colab's T4) dies in ptxas. glu80::use() never launches this kernel below cc 8, so the T4 branch
+// traps rather than emulating.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 G80_DEVI void cp16(uint32_t dst, const void* src, bool valid) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(valid ? 16 : 0) : "memory");
 }
 G80_DEVI void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N> G80_DEVI void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+#else
+G80_DEVI void cp16(uint32_t, const void*, bool) { __trap(); }
+G80_DEVI void cp_commit() {}
+template <int N> G80_DEVI void cp_wait() {}
+#endif
 G80_DEVI void ldsm4(uint32_t (&r)[4], uint32_t a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
