@@ -13,7 +13,7 @@ notebook fold through them. This repository also stands alone.
 
 | Command | What it runs | Source and reference |
 |---|---|---|
-| `./cf-af3` | AlphaFold 3 and eight models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1. Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
+| `./cf-af3` | AlphaFold 3 and nine models built on it: Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1. Proteins, DNA, RNA, ligands (CCD or SMILES), glycans, modified residues, covalent bonds, templates | [`af3/`](af3/README.md) |
 | `./cf-af2` | AlphaFold 2: the five monomer models and the five multimer models | [`af2/`](af2/README.md) |
 | `./cf-ef2` | ESMFold2: a fold from the sequence alone, no alignment (fast models on ESM-C 600M and 300M, and the released models on ESM-C 6B) | [`ef2/`](ef2/README.md) |
 | `./cf-bioemu2` | BioEmu2: an ensemble of structures rather than one | [`bioemu2/`](bioemu2/README.md) |
@@ -127,6 +127,10 @@ research:
 - **RFD4-Proteina**'s weights are [BSD 3-Clause](https://huggingface.co/nvidia/RFD4-Proteina/blob/main/LICENSE) (the Institute for Protein Design, University of
   Washington; released by NVIDIA). It reads LocalFold's published int8 bundle (fetched the first time, or
   `--int8=`) or float32 weights exported from NVIDIA's checkpoint. See [`rfd4p/README.md`](rfd4p/README.md).
+- **OpenDDE-v2** (`--model=opendde_v2`) is Aureka's, under the
+  [OpenDDE-v2 Community License](https://huggingface.co/sokrypton/af3-any-model/blob/main/opendde/LICENSE-OpenDDE-v2.md):
+  free for research and internal use; **running it as a service for others needs prior notice to Aureka**
+  (ai@aureka.com). Its converted weights carry that licence and a notice of what the conversion changed.
 - **BioEmu2** is Microsoft's (MIT), and **MSA Pairformer** its authors' (a modified MIT licence; its weights are not
   redistributed: you export them, see [`msap/README.md`](msap/README.md)).
 - **The other models** - Boltz-2, Chai-1, Protenix-2, IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0, Mol-1,
@@ -140,7 +144,7 @@ it folds a fixed set of cases, scores them against the deposited crystal structu
 to a recorded baseline.
 
 ```
-python3 af3/gate.py       # eight of the nine AF3-lineage models (not Chai-1), ligands, nucleic acids, templates, a complex
+python3 af3/gate.py       # nine of the ten AF3-lineage models (not Chai-1), ligands, nucleic acids, templates, a complex
 python3 af2/gate.py
 python3 ef2/gate.py
 python3 bioemu2/gate.py

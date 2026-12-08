@@ -61,22 +61,25 @@ static void pairOntoRank0(Trunk& t) {
 }
 
 // OpenDDE folds past its trunk on its structural tokens, ~2 a residue, and that is the fold's peak, so it is asked
-// too, before the trunk runs: the structural f32 pair and the refiner triangle's bf16 b (6 bytes a channel a
-// structural pair) beside the trunk's f32 pair and its recycled bf16 one (6 a residue pair). Measured on a 40 GB A100:
-// 1,836 residues (3,510 structural tokens) passed the trunk's own check and ran out in the refiner's triangle with
-// 29.6 GB held outside the scratch - the structural pair 18.9, the trunk's two 7.8
-// (asked twice: before the atom encoder, where a probe far past the card must be refused rather than run out, and
-// before the trunk, with what the encoder left free)
-static bool openddeFits(int tokens) {
+// too, before the trunk runs (twice: before the atom encoder, where a probe far past the card must be refused rather
+// than run out, and before the trunk, with what the encoder left free). The trunk's own pair is not counted: short of
+// room it waits in host memory from the expander to the confidence head (structural.cuh), read by nothing between.
+// What the structural stage needs beyond what is in use here - its pair, the refiner triangle's b, the diffusion's
+// conditioning at the least the levers allow - measured as the smallest --memory a fold completes in, with this check
+// off, OpenDDE-v2 (512 channels) on CASP17, 2026-12-08. With the structural pair in f32 (the --exact path): 9yw4 (836
+// residues, 1,620 structural tokens) 17-18 GB, 11ag (1,036, 2,072) 23-24 - ~7.0 bytes a channel a structural pair over
+// an 8.1 GB base, 7.5 here. With it in bf16 (the fast path, structural.cuh): 9yw4 15-16, 11ag 18-19, 9oef (1,446,
+// 2,776) 28-29, which runs out in the refiner's triangle - ~5.2 bytes, 5.5 here. It was 10.7 with the trunk's pairs on
+// top while the confidence head ran on the structural tokens (an f32 copy of their pair, 1,728 residues out of a 40 GB
+// A100 in dc.pair, 2026-12-01): that refused OpenDDE-v2's CASP17 9yrq and 9yrb (2,234 and 2,224 residues) on a 96 GB
+// card, which fit
+static bool openddeFits(int tokens, bool fast) {
   if (M.flag("trunk.dialect.structuralTokens") && M.has("sbatch.tokens")) {
     const int ns = (int)M.meta("sbatch.tokens");
     const double C = M.meta("trunk.embedder.pairChannels");
     size_t f, t; deviceMemInfo(&f, &t);
     for (auto& [name, slot] : SCRATCH) f += slot.second;
-    // (and its confidence head, which makes an f32 copy of the structural pair beside the refined one and what the
-    // diffusion leaves: ~10.7 bytes a channel a structural pair, measured - 1,728 residues, 3,359 structural tokens,
-    // ran out there on a 40 GB A100 with 28.8 GB held and dc.pair wanting 17.3, under the refiner-only 6, 2026-12-01)
-    const double pairs = 10.7 * C * (double)ns * ns + 6 * C * (double)tokens * tokens, spare = (double)spareKept(t, 20);
+    const double pairs = (fast ? 5.5 : 7.5) * C * (double)ns * ns, spare = (double)spareKept(t, 20);
     if (pairs + spare > (double)f) {
       const int most = (double)f > spare ? (int)(tokens * std::sqrt(((double)f - spare) / pairs)) : 0;
       fprintf(stderr, "%d tokens do not fit this card: OpenDDE folds them on %d structural tokens, which needs ~%.1f GB "
@@ -416,7 +419,7 @@ static int foldMain(int argc, char** argv) {
   // input far past the card ran out in them instead of being refused - OpenDDE and chai-1 at 20,000 tokens on an A100)
   // (OpenDDE's own first: its structural tokens, ~2 a residue, are its peak, and asked second a probe past the card
   // was told the residues' limit, 3,562 on a 40 GB A100, where 3,392 is then refused by this one at ~1,829)
-  if (mg::WORLD == 1 && !openddeFits(tokens)) return 1;
+  if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                   pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
@@ -448,7 +451,7 @@ static int foldMain(int argc, char** argv) {
   if (repl) sh::ON = false;
   if (!(mg::WORLD > 1 && sh::ON) && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                 pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
-  if (!openddeFits(tokens)) return 1;
+  if (!openddeFits(tokens, fast)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one
   // of them (asked before anything is allocated, so every rank answers alike) AND it is short or batches several
   // samples; else sharded - its tokens split over the ranks with one sample (diffusionTransformer), which on fences
@@ -759,7 +762,7 @@ static int foldMain(int argc, char** argv) {
       // residue - takes two f32 [pairs, C] buffers of its own, 6.8 GB each at 1080 residues, which beside the trunk's
       // ordinary-path scratch ran out of a 40 GB card)
       releaseScratch();
-      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast);
+      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
       swapBatch();
       dS = st.single; dP = st.pair; dTf = st.targetFeat; dSeq = st.seqMask; nD = st.n;
       DIFF_EXTRA_BIAS = st.bias;     // (every diffusion transformer block reads it: diffusion.cuh)
@@ -802,7 +805,7 @@ static int foldMain(int argc, char** argv) {
     DiffusionFold df;
     const bool pairParked = !structural && dP == nullptr;
     auto prepare = [&] {
-    df = prepareDiffusion(dS, dP, dTf, dSeq, nD);
+    df = prepareDiffusion(dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16);
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
     // confidence head reads this rank's slab - so it goes now, not parked to the host where the card is short: on 8
     // ranks that was 8 x 9 GB pinned at once at 5928 tokens)
@@ -823,7 +826,8 @@ static int foldMain(int argc, char** argv) {
       // ...the preparation's chunk buffers (a fixed cost that matters only here), and the trunk's pair: the
       // sampler never reads it, so on a card short of room it waits in host memory for the confidence head
       releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj", "pt." });
-      if (!structural && !sharded(t) && keptLo < 0 && t.pair && parkWorthIt("diff.pairOnCardAfter", pairs * t.C * (TRUNK_PAIR16 ? 2 : 4))) {
+      // (OpenDDE's too: its diffusion reads the structural pair, and its confidence head unparks the residue one)
+      if (!sharded(t) && keptLo < 0 && t.pair && parkWorthIt("diff.pairOnCardAfter", pairs * t.C * (TRUNK_PAIR16 ? 2 : 4))) {
         parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4)); df.trunkPair = nullptr;
       }
     }
@@ -839,10 +843,15 @@ static int foldMain(int argc, char** argv) {
     std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ext ? out.substr(0, out.size() - 4) : out;
     bool many = seedList.size() > 1 || samples > 1;
     // every (seed, sample) through the denoiser together, up to ten a batch: a batch's GEMMs cost far
-    // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens)
+    // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens) - and all of them in one batch where the
+    // card has room for their rows (~4.7 KB an atom slot a run, measured; 8 asked): OpenDDE's own 5 seeds x 5 samples
+    // at 518 residues on an A100, diffusion 20.7 -> 19.3 s, the preparation made once rather than three times
     std::vector<std::pair<uint64_t, int>> runs;
     for (uint64_t s : seedGroups[gi]) for (int k = 0; k < samples; ++k) runs.push_back({ s, k });
-    const size_t perBatch = std::max<size_t>(samples, 10);
+    size_t perBatch = std::max<size_t>(samples, 10);
+    if (runs.size() > perBatch && !sharded(t) && mg::WORLD == 1 &&
+        lever("diff.batchAll", (runs.size() - perBatch) * (size_t)8192 * nD * dense))
+      perBatch = runs.size();
     if (sharded(t) && runs.size() > 10) { fprintf(stderr, "a sharded pair: ten seed x sample runs at most yet\n"); return 1; }
     for (size_t c0 = 0; c0 < runs.size(); c0 += perBatch) {
     const size_t cn = std::min(perBatch, runs.size() - c0);

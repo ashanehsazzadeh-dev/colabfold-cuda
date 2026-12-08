@@ -241,9 +241,10 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     // each chunk copied up, and `trunkPair` a base the chunk's own row offsets land inside
     const bool fromHost = streamed && !trunkPair;
     if (fromHost && !PARK_HOST) { fprintf(stderr, "the conditioning has no trunk pair\n"); lfExit(1); }
-    // ...and a bf16 one (TRUNK_PAIR16), parked or on the device, is widened a chunk of rows at a time
-    if (TRUNK_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
-    const bool rows16 = streamed && TRUNK_PAIR16;
+    // ...and a bf16 one (DIFF_PAIR16: the trunk's, or OpenDDE's structural pair), parked or on the device, is widened a
+    // chunk of rows at a time
+    if (DIFF_PAIR16 && !streamed) { fprintf(stderr, "the conditioning reads a bf16 trunk pair only streamed\n"); lfExit(1); }
+    const bool rows16 = streamed && DIFF_PAIR16;
     const __nv_bfloat16* dev16 = rows16 && trunkPair ? reinterpret_cast<const __nv_bfloat16*>(trunkPair) : nullptr;
     float* trunkRows = fromHost || rows16 ? scratch<float>("dc.trunkRows", per * Czt) : nullptr;
     __nv_bfloat16* stage16 = rows16 && fromHost ? scratch<__nv_bfloat16>("dc.trunkRows16", per * Czt) : nullptr;
@@ -1747,7 +1748,8 @@ inline size_t diffusionBiasBytes(size_t n) {
   return nSB * perSuper * heads * n * ((n + 7) / 8 * 8) * 2;
 }
 inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* trunkPair, const float* targetFeat,
-                                      const float* seqMask, int n) {
+                                      const float* seqMask, int n, bool pair16 = TRUNK_PAIR16) {
+  DIFF_PAIR16 = pair16;     // (the pair's storage, for the conditioning: diffusionConditioning)
   DiffusionFold f{ trunkSingle, trunkPair, targetFeat, seqMask, n, {}, {} };
   DCACHE.ready = false;
   setNoise(SIGMA_DATA);
@@ -1758,8 +1760,8 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
   if (shardedPair && !(DIFF_HALF && hasW(E + ".embedTrunkPairCond"))) {
     fprintf(stderr, "a sharded pair's diffusion streams its conditioning (the f16 path, an encoder taking the pair)\n"); lfExit(1);
   }
-  // (and always for a bf16 trunk pair - TRUNK_PAIR16 - which the conditioning reads only streamed)
-  if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || TRUNK_PAIR16) && hasW(E + ".embedTrunkPairCond")) {
+  // (and always for a bf16 pair - pair16 - which the conditioning reads only streamed)
+  if (DIFF_HALF && (shortPair(pairs, Cz) || shardedPair || pair16) && hasW(E + ".embedTrunkPairCond")) {
     // a card short of room: the conditioning pair streamed - each chunk of rows straight into the
     // encoder's pair projection and the transformer's f16 LayerNorm'd pair, never the f32 pair whole
     // (9 GB at 4192 tokens, beside the trunk's)

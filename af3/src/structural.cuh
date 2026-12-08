@@ -48,6 +48,7 @@ struct Structural {
   int n = 0;
   float *single = nullptr, *pair = nullptr, *targetFeat = nullptr, *bias = nullptr;
   float *seqMask = nullptr, *pairMask = nullptr;
+  bool pair16 = false;          // `pair` bf16 (the fast path), its readers told so: the refiner's PAIR16, prepareDiffusion
 };
 
 // targetFeat[parent] + role embedding (the expander's s_inputs), or the parent's single
@@ -88,7 +89,8 @@ __global__ void gatherPairSortedK(const float* pair, const int* order, const int
   out[t] = pair[((size_t)parent[i] * nRes + parent[j]) * C + c];
 }
 // pair[ij] = gathered + projected + the five boolean-feature embeddings (the false row counts)
-__global__ void scatterPairK(float* pair, const float* gathered, const float* projected, const int* order,
+template <class PT>
+__global__ void scatterPairK(PT* pair, const float* gathered, const float* projected, const int* order,
                              const int* sameParent, const int* twin, const int* prev, const int* next, const int* type,
                              const float* eSame, const float* eTwin, const float* ePrev, const float* eNext,
                              const float* eType, int n, int C, size_t rows) {
@@ -104,19 +106,23 @@ __global__ void scatterPairK(float* pair, const float* gathered, const float* pr
     float4 ep = *reinterpret_cast<const float4*>(ePrev + prev[ij] * C + c);
     float4 en = *reinterpret_cast<const float4*>(eNext + next[ij] * C + c);
     float4 ey = *reinterpret_cast<const float4*>(eType + type[ij] * C + c);
-    *reinterpret_cast<float4*>(pair + (size_t)ij * C + c) = make_float4(
-      g.x + p.x + es.x + et.x + ep.x + en.x + ey.x,
-      g.y + p.y + es.y + et.y + ep.y + en.y + ey.y,
-      g.z + p.z + es.z + et.z + ep.z + en.z + ey.z,
-      g.w + p.w + es.w + et.w + ep.w + en.w + ey.w);
+    const float4 v = make_float4(g.x + p.x + es.x + et.x + ep.x + en.x + ey.x, g.y + p.y + es.y + et.y + ep.y + en.y + ey.y,
+                                 g.z + p.z + es.z + et.z + ep.z + en.z + ey.z, g.w + p.w + es.w + et.w + ep.w + en.w + ey.w);
+    if constexpr (std::is_same_v<PT, float>) {
+      *reinterpret_cast<float4*>(pair + (size_t)ij * C + c) = v;
+    } else {
+      __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y), hi = __floats2bfloat162_rn(v.z, v.w);
+      uint2 w; w.x = *reinterpret_cast<uint32_t*>(&lo); w.y = *reinterpret_cast<uint32_t*>(&hi);
+      *reinterpret_cast<uint2*>(pair + (size_t)ij * C + c) = w;
+    }
     return;
   }
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   size_t r = t / C; int c = (int)(t % C);
   int ij = order[r];
-  pair[(size_t)ij * C + c] = gathered[t] + projected[t] + eSame[sameParent[ij] * C + c] + eTwin[twin[ij] * C + c]
-                           + ePrev[prev[ij] * C + c] + eNext[next[ij] * C + c] + eType[type[ij] * C + c];
+  pair[(size_t)ij * C + c] = (PT)(gathered[t] + projected[t] + eSame[sameParent[ij] * C + c] + eTwin[twin[ij] * C + c]
+                                + ePrev[prev[ij] * C + c] + eNext[next[ij] * C + c] + eType[type[ij] * C + c]);
 }
 __global__ void attentionBiasK(float* bias, const int* sameParent, const int* twin, const int* prev, const int* next,
                                const int* type, const float* bSame, const float* bTwin, const float* bPrev,
@@ -128,8 +134,10 @@ __global__ void attentionBiasK(float* bias, const int* sameParent, const int* tw
 }
 
 // The expander and the refiner. Reads the residue batch (call before swapBatch).
+// parkTrunk: the residue trunk's pair (parkBytes long) - read by the expander alone. The refiner, the diffusion and the
+// sampler run on the structural pair, and the confidence head (af3.cu) brings it back where it finds it parked
 inline Structural expandStructural(const float* trunkSingle, const float* trunkPair, const float* targetFeat, int nRes,
-                                   bool fast) {
+                                   bool fast, float** parkTrunk = nullptr, size_t parkBytes = 0) {
   const std::string E = "expander.";
   Structural s;
   s.n = (int)M.meta("sbatch.tokens");
@@ -168,7 +176,10 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   int* dOrder = scratch<int>("st.order", pairs);
   CK(cudaMemcpyAsync(dOrder, order.data(), pairs * sizeof(int), cudaMemcpyHostToDevice, STREAM));
   if (lenW(E + "pairBlockProj") != (size_t)DDE_ROLES * DDE_ROLES * C * C) { fprintf(stderr, "pairBlockProj is not 49 x C x C\n"); lfExit(1); }
-  s.pair = dalloc(pairs * C);
+  // the structural pair in bf16 on the fast path, as the trunk's (PAIR16): half the bytes of the stage's largest tensor -
+  // 18 GB of 36 at 4,204 structural tokens (OpenDDE-v2's CASP17 9yrq) - and the refiner's blocks on their bf16 forms
+  s.pair16 = fast;
+  s.pair = dalloc(fast ? (pairs * C + 1) / 2 : pairs * C);
   const int *sp = Idev("structural.sameParent"), *tw = Idev("structural.twin"), *pv = Idev("structural.prevBackbone"),
             *nx = Idev("structural.nextBackbone"), *ty = Idev("structural.rolePairType");
   // the sorted pairs whole, or - where two f32 [pairs, C] work buffers do not fit beside the pair they build (12.2 GB
@@ -187,9 +198,12 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
       if (!WF.count(w)) deviceWeight(w, (float*)W(E + "pairBlockProj") + (size_t)k * C * C, (size_t)C * C);
       linear<float, float>(gathered + (lo - a) * C, projected + (lo - a) * C, hi - lo, C, C, w);
     }
-    scatterPairK<<<blocks((C & 3) == 0 ? (cnt * (C >> 2)) : (cnt * C)), 256, 0, STREAM>>>(s.pair, gathered, projected, dOrder + a, sp, tw, pv, nx, ty,
-      W(E + "sameParentEmbedding"), W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"),
-      W(E + "nextBbChainEmbedding"), W(E + "rolePairTypeEmbedding"), n, C, cnt);
+    auto scatter = [&](auto* out) {
+      scatterPairK<<<blocks((C & 3) == 0 ? (cnt * (C >> 2)) : (cnt * C)), 256, 0, STREAM>>>(out, gathered, projected, dOrder + a, sp, tw, pv, nx, ty,
+        W(E + "sameParentEmbedding"), W(E + "sameResidueTwinEmbedding"), W(E + "prevBbChainEmbedding"),
+        W(E + "nextBbChainEmbedding"), W(E + "rolePairTypeEmbedding"), n, C, cnt);
+    };
+    if (s.pair16) scatter(reinterpret_cast<__nv_bfloat16*>(s.pair)); else scatter(s.pair);
   }
   s.bias = dalloc(pairs);
   attentionBiasK<<<blocks(pairs), 256, 0, STREAM>>>(s.bias, sp, tw, pv, nx, ty, W(E + "attnBiasSameParent"),
@@ -200,6 +214,10 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   // pairformer blocks over the same structural pair need the room (9.8 GB each at 1300 residues, 2530 subtokens,
   // which is what the refiner's triangle ran out beside) - cheap through the scratch pool
   releaseScratch({ "st.gathered", "st.projected", "st.order" });
+  // ...and on a card short of room the residue trunk's pair waits in host memory from here to the confidence head:
+  // read by nothing until then, it sat beside the refiner's structural pair - 5.1 GB of bf16 at 2,234 residues,
+  // OpenDDE-v2's widest, where the structural pair and the refiner's triangle are the fold's peak
+  if (parkTrunk && *parkTrunk && parkWorthIt("struct.trunkPairOnCard", parkBytes)) parkToHost(*parkTrunk, parkBytes);
   // the masks, from the structural batch's own seq mask
   s.seqMask = dalloc(n); s.pairMask = dalloc(pairs);
   CK(cudaMemcpyAsync(s.seqMask, M.f("sbatch.seqMask"), n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -207,6 +225,8 @@ inline Structural expandStructural(const float* trunkSingle, const float* trunkP
   stage("structural.expand");
   // the refiner: four pairformer blocks, each adding the expander's attention bias
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
+  struct Pair16Scope { bool was; explicit Pair16Scope(bool on) : was(PAIR16) { PAIR16 = on; } ~Pair16Scope() { PAIR16 = was; } };
+  Pair16Scope p16(s.pair16);
   for (int k = 0; M.has("refiner.blocks." + std::to_string(k) + ".singleChannels"); ++k) {
     std::string B = "refiner.blocks." + std::to_string(k);
     if (fast) pairformerBlockAt<half>(s.pair, s.single, s.pairMask, s.seqMask, n, C, Cs, B, swap, divide, s.bias);

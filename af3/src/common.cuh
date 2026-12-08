@@ -1754,6 +1754,9 @@ inline LF_TLS float* PARK_HOST = nullptr; inline LF_TLS size_t PARK_HAVE = 0;
 // the trunk's pair kept in bf16 past the trunk (af3.cu, a card short of room): wherever it is - on the device or
 // parked - its readers take bf16 rows, so the f32 pair (51 GB at 10,000 tokens) never exists
 inline LF_TLS bool TRUNK_PAIR16 = false;
+// ...and the pair handed to the diffusion's preparation (prepareDiffusion's pair16): the trunk's under TRUNK_PAIR16, or
+// OpenDDE's structural pair, held in bf16 on the fast path (structural.cuh) - read by the conditioning a chunk at a time
+inline LF_TLS bool DIFF_PAIR16 = false;
 inline bool parkWorthIt(const char* name, size_t bytes) { return !lever(name, bytes); }   // (kept on the card: the lever's yes)
 inline void parkToHost(float*& dev, size_t bytes) {
   if (PARK_HAVE < bytes) {

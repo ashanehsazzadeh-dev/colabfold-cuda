@@ -1,7 +1,7 @@
 # AlphaFold 3 in CUDA
 
 `cf-af3` runs AlphaFold 3 natively on an NVIDIA GPU, and also eight models built on it: Boltz-2, Chai-1, Protenix-2,
-IntelliFold-2, RoseTTAFold3, OpenDDE, OpenBind-0 and Mol-1. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
+IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0 and Mol-1. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
 or sequences with alignments. That covers proteins, DNA, RNA, ligands (by CCD code or SMILES), ions, glycans,
 modified residues and bases, covalent bonds, templates, crosslinks, and several seeds and samples. It writes what
 AlphaFold 3 writes: the structure and its confidence scores.
@@ -37,6 +37,7 @@ search). See the [top README](../README.md#what-you-need).
 | `intellifold2` | IntelliFold-2 | 800 MB | wider pair: fewer tokens fit on a card |
 | `rosettafold3` | RoseTTAFold3 | 352 MB | diffusion sampler only |
 | `opendde` | OpenDDE | 541 MB | wider pair: fewer tokens fit on a card; no `--gpus` |
+| `opendde_v2` | OpenDDE-v2 (OpenDDE 2.0.0; Aureka's OpenDDE-v2 Community License: a service for others needs notice to Aureka) | 749 MB | OpenDDE's network at 512 channels, 2.0.0's featurisation (every empty template slot GAP; an unknown residue a masked position); widest pair: fewest tokens fit; no `--gpus` |
 | `openbind0` | OpenBind-0 | 351 MB | |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
 
@@ -224,6 +225,7 @@ structures. The table gives the relative error of the trunk's pair output agains
 | RoseTTAFold3 | 4.85e-2 (measured on a quantised copy) | 1.014 Å |
 | OpenBind-0 | 5.4e-7 | 1.718 Å |
 | OpenDDE | 9.6e-7 | 0.821 Å |
+| OpenDDE-v2 | 1.05e-6 | 1.869 Å |
 | Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
 | Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
 
@@ -246,16 +248,19 @@ and Chai-1 pad their input up to a size bucket, so their cells are only at lengt
 | RoseTTAFold3 | 0.34 / 14.07 · 41x | 0.70 / 16.85 · 24x | 1.15 / 22.59 · 20x | 1.75 / 31.15 · 18x |
 | Chai-1 |  | 0.74 / 17.41 · 23x | 1.37 / 30.94 · 23x | 2.27 / 50.42 · 22x |
 | OpenDDE | 0.53 / 9.24 · 18x | 1.97 / 11.56 · 5.9x | 3.89 / 16.88 · 4.3x | 6.66 / 27.4 · 4.1x |
+| OpenDDE-v2 (with opendde-kernel and cuEquivariance) | 0.58 / 9.82 · 17x | 2.56 / 13.02 · 5.1x | 5.22 / 22.85 · 4.4x | 9.20 / 38.19 · 4.2x |
 | Mol-1 | 0.45 / 8.51 · 19x | 1.80 / 10.46 · 5.8x | 3.58 / 13.35 · 3.7x | 6.13 / 19.31 · 3.1x |
 | OpenBind-0 | 0.35 / 13.22 · 38x | 0.72 / 12.8 · 18x | 1.15 / 14.24 · 12x | 1.74 / 18.79 · 11x |
 
 With an alignment (5CAJ, 261 residues, 7,907 rows): Boltz-2 0.92 / 10.6 (12x), Protenix-2 1.40 / 10.98 (7.8x), IntelliFold-2 2.46 / 105.9 (43x), RoseTTAFold3 0.82 / 17.4 (21x), OpenDDE 2.11 / 12.12 (5.8x), Mol-1 2.39 / 10.81 (4.5x), OpenBind-0 0.81 / 12.82 (16x); AlphaFold 3 and Chai-1 pad 261 to 384.
 
 The references: AlphaFold 3 through af3-any-model's JAX with DeepMind's weights, Boltz 2.2.1, Protenix-v2 (Protenix-2), IntelliFold-2
-(v2), RoseTTAFold3 (foundry), Chai-1 0.6.1 with ESM2 3B, OpenDDE 1.1.0, Mol-1, and OpenBind-0 through OpenFold3 0.5.0
+(v2), RoseTTAFold3 (foundry), Chai-1 0.6.1 with ESM2 3B, OpenDDE 1.1.0, OpenDDE-v2 on OpenDDE 2.0.0 (with its opendde-kernel
+and cuEquivariance, its fastest supported setup; 2.0.0 logs featurisation and forward as one time, so its forward pass,
+`InferenceRunner.predict`, is timed alone), Mol-1, and OpenBind-0 through OpenFold3 0.5.0
 with its `of3-ob` checkpoint, each in bf16 where it offers it. A first fold in a fresh process is within about 10% of a
 warm one; JAX AlphaFold 3's first call adds a minute or more of compilation, and OpenFold3's first adds 4-10 s of Triton
-compilation. `cf-af3` was measured on 2026-11-30 and the references in November 2026.
+compilation. `cf-af3` was measured on 2026-11-30 and the references in November 2026; the OpenDDE-v2 row, both sides, on 2026-12-08.
 
 ## Limits and errors
 
