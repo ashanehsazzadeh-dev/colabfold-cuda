@@ -243,6 +243,8 @@ static int foldMain(int argc, char** argv) {
   uint64_t seedNow = seedArg;
   const std::string seedsArg0 = seedsArg;
   std::vector<uint64_t> seedList;
+  // several GPUs on OpenDDE: its seeds DEALT (below) - every seed of the job, the world they were dealt over (0: not dealt)
+  std::vector<uint64_t> allSeeds; int dealtWorld = 0;
   if (profile) prof::init();
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
@@ -412,6 +414,26 @@ static int foldMain(int argc, char** argv) {
     for (float* p : {s.single, s.pair, s.targetFeat, s.bias, s.seqMask, s.pairMask, single, pair, tf}) CK(cudaFree(p));
   }
 
+  // several GPUs on OpenDDE: its SEEDS DEALT - rank r folds the job's seeds k % N == r through the one-GPU path, each
+  // exactly as one GPU folds it (its own trunk where its MSA rows are drawn), and rank 0 ranks them all at the end and
+  // writes the best (dealtWorld). OpenDDE has no form split across GPUs - its structural stage - so it is this or one
+  // GPU: a job of one seed, or a fold too large for one of the cards, is refused by name
+  allSeeds = seedList; dealtWorld = 0;
+  if (mg::WORLD > 1 && M.flag("trunk.dialect.structuralTokens")) {
+    if (seedList.size() < 2) {
+      fprintf(stderr, "OpenDDE on several GPUs folds its seeds one a GPU: give it several (--seeds, or the job's modelSeeds), "
+                      "or fold on one GPU\n");
+      return 1;
+    }
+    if (!framesDir.empty()) { fprintf(stderr, "OpenDDE on several GPUs: no --frames\n"); return 1; }
+    dealtWorld = (int)std::min<size_t>(mg::WORLD, seedList.size());
+    if (mg::RANK >= dealtWorld) mg::leave();         // (more GPUs than seeds: these have none)
+    std::vector<uint64_t> mine;
+    for (size_t k = 0; k < seedList.size(); ++k) if ((int)(k % dealtWorld) == mg::RANK) mine.push_back(seedList[k]);
+    seedList = mine;
+    if (mg::RANK == 0) printf("several GPUs: OpenDDE's %zu seeds dealt over %d GPUs\n", allSeeds.size(), dealtWorld);
+    mg::WORLD = 1; SHORT_PAIR_SHARE = 1; sh::ON = false;     // (each rank a one-GPU fold from here; the world back to gather)
+  }
   // target_feat from the batch: per-atom conditioning and the atom cross-attention encoder.
   int tokens = (int)M.meta("batch.tokens");
   FOLD_CACHE_BYTES = familyCacheBytes();      // (before anything asks the room: trunk.cuh)
@@ -534,6 +556,7 @@ static int foldMain(int argc, char** argv) {
   auto foldStart = std::chrono::steady_clock::now();
   // what a fold's seed groups add up to: the ranking, the best sample (and its trunk's contact map), the times
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
+  std::string bestPath;            // (its file: several GPUs dealing seeds copy the best of them all to --out)
   StructureScores bestSS{ false, 0.0 };
   ConfidenceOut conf;
   std::vector<float> x, bestContact;
@@ -547,6 +570,7 @@ static int foldMain(int argc, char** argv) {
     if (gi == 0) {
       foldStart = std::chrono::steady_clock::now();
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
+      bestPath.clear();
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
     }
     if (gi > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
@@ -841,7 +865,7 @@ static int foldMain(int argc, char** argv) {
     // seeds), and the scores to <out>_ranking_scores.csv.
     std::string ext = cifPath(out) ? ".cif" : ".pdb";     // --out=*.cif: mmCIF, as AlphaFold 3 writes
     std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ext ? out.substr(0, out.size() - 4) : out;
-    bool many = seedList.size() > 1 || samples > 1;
+    bool many = allSeeds.size() > 1 || samples > 1;
     // every (seed, sample) through the denoiser together, up to ten a batch: a batch's GEMMs cost far
     // less than its rows (five samples' diffusion is 1.6x one's at 68 tokens) - and all of them in one batch where the
     // card has room for their rows (~4.7 KB an atom slot a run, measured; 8 asked): OpenDDE's own 5 seeds x 5 samples
@@ -1171,7 +1195,7 @@ static int foldMain(int argc, char** argv) {
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
       if (many) {
-        std::string tag = (seedList.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk);
+        std::string tag = (allSeeds.size() > 1 ? "_seed" + std::to_string(sd) : std::string()) + "_sample" + std::to_string(sk);
         d->path = out == "/dev/null" ? out : stem + tag + ext;
       }
       SampleDone* dp = d.get(); done.push_back(std::move(d));
@@ -1198,6 +1222,7 @@ static int foldMain(int argc, char** argv) {
       if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
       if (dp->score > bestScore || x.empty()) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
+        bestPath = dp->path;
         bestContact = contact;           // (its own trunk's: one a seed)
       }
     }
@@ -1206,6 +1231,58 @@ static int foldMain(int argc, char** argv) {
     if (lastGroup && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);
+    }
+    // several GPUs dealing OpenDDE's seeds: every rank's ranking lines and its best to rank 0 through host memory; rank
+    // 0 writes the ranking of them all and copies the best sample's files to --out (each rank wrote its own samples')
+    if (lastGroup && dealtWorld > 1) {
+      mg::WORLD = dealtWorld;
+      struct Best { double score, plddt, ptm, iptm; uint64_t seed; int sample, rows; char path[1024]; };
+      const size_t rowBytes = 96, slot = sizeof(Best) + rowBytes * allSeeds.size() * samples;
+      mg::HostSlots hs = mg::hostSlots("seeds", dealtWorld * slot);
+      {
+        char* b = hs.base + mg::RANK * slot;
+        Best mine{ bestScore, conf.meanPlddt, conf.ptm, conf.iptm, bestSeed, best, (int)ranking.size(), {} };
+        snprintf(mine.path, sizeof mine.path, "%s", bestPath.c_str());
+        memcpy(b, &mine, sizeof mine);
+        for (size_t r = 0; r < ranking.size(); ++r) snprintf(b + sizeof(Best) + r * rowBytes, rowBytes, "%s", ranking[r].c_str());
+      }
+      mg::barrier();                        // (every rank's in its slot)
+      if (mg::RANK == 0) {
+        ranking.clear(); Best top{}; top.score = -1e30;
+        for (int r = 0; r < dealtWorld; ++r) {
+          const char* b = hs.base + r * slot; Best br; memcpy(&br, b, sizeof br);
+          for (int k = 0; k < br.rows; ++k) ranking.push_back(b + sizeof(Best) + k * rowBytes);
+          if (br.score > top.score) top = br;
+        }
+        // (AlphaFold 3's order: the job's seeds as given, each one's samples)
+        auto seedIndex = [&](const std::string& row) {
+          const uint64_t sd = strtoull(row.c_str(), nullptr, 10);
+          return std::find(allSeeds.begin(), allSeeds.end(), sd) - allSeeds.begin();
+        };
+        std::stable_sort(ranking.begin(), ranking.end(), [&](const std::string& a, const std::string& b) {
+          const auto ia = seedIndex(a), ib = seedIndex(b);
+          return ia != ib ? ia < ib : atoi(a.c_str() + a.find(',') + 1) < atoi(b.c_str() + b.find(',') + 1);
+        });
+        bestScore = top.score; bestSeed = top.seed; best = top.sample; bestPath = top.path;
+        conf.meanPlddt = top.plddt; conf.ptm = top.ptm; conf.iptm = top.iptm;
+        if (out != "/dev/null" && bestPath != "/dev/null") {
+          auto stemOf = [](const std::string& p) {
+            const bool ext4 = p.size() > 4 && (p.substr(p.size() - 4) == ".pdb" || p.substr(p.size() - 4) == ".cif");
+            return ext4 ? p.substr(0, p.size() - 4) : p;
+          };
+          auto copy = [](const std::string& from, const std::string& to) {
+            std::ifstream in(from, std::ios::binary); std::ofstream o(to, std::ios::binary);
+            if (!in || !o) { fprintf(stderr, "several GPUs: cannot copy %s to %s\n", from.c_str(), to.c_str()); lfExit(1); }
+            o << in.rdbuf();
+          };
+          copy(bestPath, out);
+          for (const char* f : { "_confidences.json", "_summary_confidences.json" }) copy(stemOf(bestPath) + f, stemOf(out) + f);
+        }
+      }
+      mg::barrier();                        // (rank 0 has read them)
+      mg::freeHostSlots(hs);
+      if (mg::RANK != 0) mg::leave();
+      mg::finish(); mg::WORLD = 1;
     }
     if (lastGroup && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
       FILE* rf = fopen((stem + "_ranking_scores.csv").c_str(), "w");
@@ -1220,9 +1297,11 @@ static int foldMain(int argc, char** argv) {
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup) {      // (the fold's outputs, once its every seed has run)
+    if (!dealtWorld) {      // (dealt seeds: the best sample's files, copied above)
     auto order = writeStructure(out, x, conf.plddt.data());     // per-atom pLDDT in the B-factor column
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
+    }
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
     if (STAGES) {
       double total = 0; for (auto& [k, v] : STAGE_MS) total += v;
@@ -1234,7 +1313,8 @@ static int foldMain(int argc, char** argv) {
     }
     printf("fold 1: trunk %.1f ms (%d passes%s), diffusion %.1f ms (%d steps x %d%s), confidence %.1f ms, total %.1f ms\n",
            trunkMs, passesRun, G > 1 ? (" x " + std::to_string(G) + " trunks").c_str() : "", diffMs, steps, samples,
-           seedList.size() > 1 ? (" x " + std::to_string(seedList.size()) + " seeds").c_str() : "", confMs, ms(foldStart, f3));
+           allSeeds.size() > 1 ? (" x " + std::to_string(allSeeds.size()) + " seeds" + (dealtWorld ? " over " + std::to_string(dealtWorld) + " GPUs" : std::string())).c_str() : "",
+           confMs, ms(foldStart, f3));
     if (profiling) prof::stop(40);
     }
     if (df.graph) CK(cudaGraphExecDestroy(df.graph));
