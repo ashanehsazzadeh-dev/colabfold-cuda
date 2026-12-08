@@ -175,8 +175,7 @@ The code is [Beerware](LICENSE). It grew inside LocalFold, so its history and it
 
 Implementing everything in standalone C++ and CUDA, dropping Python, JAX and PyTorch altogether, was
 [Christian Dallago](https://github.com/sacdallago)'s idea (NVIDIA). His own CUDA implementations then set the daily
-targets this one was pushed against. The story is told in the
-[agentic transpilation case study](https://github.com/sacdallago/agent_transpile_page).
+targets this one was pushed against.
 
 The models are their authors'. The ports were checked against
 [af3-any-model](https://github.com/sokrypton/alphafold3), which runs these models on one JAX code base, and against
