@@ -9,6 +9,10 @@ in one process. Nothing else needs installing: no Python, no Node, no PyTorch or
 These are the native backends of [LocalFold](https://github.com/sokrypton/localfold), whose web page and Colab
 notebook fold through them. This repository also stands alone.
 
+Implementing everything in standalone C++ and CUDA, dropping Python, JAX and PyTorch altogether, was
+[Christian Dallago](https://github.com/sacdallago)'s idea. His own CUDA implementations then set the daily targets this
+one was pushed against.
+
 ## What is here
 
 | Command | What it runs | Source and reference |
@@ -172,10 +176,6 @@ bash grad/run_gates.sh    # the training graph (hours; needs the reference envir
 ## Credits and licence
 
 The code is [Beerware](LICENSE). It grew inside LocalFold, so its history and its authors are LocalFold's.
-
-Implementing everything in standalone C++ and CUDA, dropping Python, JAX and PyTorch altogether, was
-[Christian Dallago](https://github.com/sacdallago)'s idea (NVIDIA). His own CUDA implementations then set the daily
-targets this one was pushed against.
 
 The models are their authors'. The ports were checked against
 [af3-any-model](https://github.com/sokrypton/alphafold3), which runs these models on one JAX code base, and against
