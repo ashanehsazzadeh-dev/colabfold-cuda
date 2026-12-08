@@ -1323,6 +1323,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 // ---------------------------------------------------------------- transition
 #include "fusedtransition.cuh"
 #include "glu90.cuh"
+#include "glu80.cuh"
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -1427,6 +1428,23 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // (a T4's form of it - transitionUpK<256, 16, 16, 8>, rows normed in rounds, ~49 KB - is what ESMFold2 takes
     // there; here it measured LEVEL on a Colab T4: protenix2's fused transition 1083 ms against the LN, GEMM and
     // SwiGLU passes' ~1100, the folds within the card's drift. Not taken.)
+  }
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && rows >= 16384 && glu80::use(C, I)) {
+    // a width none of the fused kernels above is built for (Mol-1's 448): the widening as one GEMM at any width a multiple of 64, the
+    // LayerNorm folded into it (glu80.cuh), from the pair as it is held - then the second GEMM into the pair as below
+    // (rows a pass as the wide path sizes them: every row at once inside a 512M-element budget where the card has the room)
+    const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
+    const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated"}))
+                        ? full : CHUNK / 2;
+    const size_t rowsPer = std::max<size_t>(glu80::BM, std::min<size_t>(rows, budget / I) / glu80::BM * glu80::BM);
+    T* gated = scratch<T>("tr.gated", std::min(rowsPer, rows) * I);
+    for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+      size_t r = std::min(rowsPer, rows - r0);
+      if (PAIR16) glu80::up(reinterpret_cast<const __nv_bfloat16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      else glu80::up(static_cast<const float*>(x + r0 * C), r, C, I, pre, gated);
+      linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2");
+    }
+    return;
   }
   // every row in one pass where the card has the room (OpenDDE at 255 tokens: the trunk's transitions 370 -> 353
   // ms for 0.6 GB; chunks of 1-8k rows, small enough for L2 to hold the widening, are 397-615 - the GEMMs lose more)
@@ -2030,7 +2048,10 @@ inline bool pairBf16Ok(int n, int C, const std::string& B0) {
   // (Ampere on: on a Colab T4, which has no f32 -> bf16 conversion instruction, it was level or slower - protenix2's
   // trunk 5654/6045/6589 -> 5725/6102/6602 ms, OpenDDE's 14811/14693 -> 14603/14694 - where the 128-channel track's
   // was 2.7% faster)
-  if (C != 128) return (C == 256 || C == 384 || C == 512) && bf16Tensor();
+  // (any width a multiple of 64 since glu80.cuh: Mol-1's 448 took its pair in f32 for being none of 256, 384 or 512, though every
+  // update there - the unfused triangle and grid attention, the generic transition - takes a bf16 pair. Mol-1 at 512 tokens:
+  // A100 6.08 -> 5.79 s, GH200 2.69 -> 2.47, RTX PRO 6000 4.63 -> 4.24; its 5CAJ fold 0.118 A from the f32 pair's)
+  if (C != 128) return C % 64 == 0 && bf16Tensor();
   bool narrow = triFusedFits<__nv_bfloat16>();
   bool wide = n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(128));
   std::string A = B0 + ".pairAttention1";
