@@ -1322,6 +1322,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 
 // ---------------------------------------------------------------- transition
 #include "fusedtransition.cuh"
+#include "glu90.cuh"
 template <class T>
 // rowsMost: the most rows this call site is ever handed (an MSA's trunk.Smax x tokens) - its whole-rows levers are
 // decided against that, so a pass with few rows cannot take room a later pass with more needs elsewhere; NEVER_WHOLE
@@ -1338,6 +1339,19 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
   // (an FP8 card at 128 channels: the transition on e4m3 MMAs, fp8host.cuh's SwiGLU form, else the f16 fused kernel)
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && f8a::transition8(x, rows, C, I, pre)) return;
   if constexpr (std::is_same_v<T, half>) if (!xnGiven && !RESIDUAL_INTO && fusedTransition(x, rows, C, I, pre)) return;
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && C >= 256 && glu90::use(C, I, rows)) {
+    // Hopper, a bf16 pair: the widening as a wgmma GEMM with the LayerNorm folded into it (glu90.cuh), then the second GEMM into the
+    // pair as below. Rows a chunk within the same 512M-element budget for the [rows, I] gated activation
+    using B16 = __nv_bfloat16;
+    const size_t rowsPer = std::max<size_t>(glu90::BM, std::min<size_t>(rows, ((size_t)1 << 29) / I) / glu90::BM * glu90::BM);
+    B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
+    for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
+      size_t r = std::min(rowsPer, rows - r0);
+      glu90::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
+    }
+    return;
+  }
   if constexpr (std::is_same_v<T, half>) {
     // 256 channels: LN, the widening and SwiGLU in one kernel (fused256.cuh), then the second GEMM with the
     // residual as its beta - the [rows, 2I] widening never written
