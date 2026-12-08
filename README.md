@@ -173,6 +173,11 @@ bash grad/run_gates.sh    # the training graph (hours; needs the reference envir
 
 The code is [Beerware](LICENSE). It grew inside LocalFold, so its history and its authors are LocalFold's.
 
+The native port began with a conversation with [Christian Dallago](https://github.com/sacdallago) (NVIDIA) about
+dropping Python, JAX and PyTorch altogether in favour of standalone C++ and CUDA. His own CUDA implementations then set
+the daily targets this one was pushed against. The story is told in the
+[agentic transpilation case study](https://github.com/sacdallago/agent_transpile_page).
+
 The models are their authors'. The ports were checked against
 [af3-any-model](https://github.com/sokrypton/alphafold3), which runs these models on one JAX code base, and against
 each model's own released code. For the method, cite the original publications, starting with AlphaFold:
