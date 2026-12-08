@@ -1429,20 +1429,20 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     // there; here it measured LEVEL on a Colab T4: protenix2's fused transition 1083 ms against the LN, GEMM and
     // SwiGLU passes' ~1100, the folds within the card's drift. Not taken.)
   }
-  if constexpr (std::is_same_v<T, half>) if (!xnGiven && rows >= 16384 && glu80::use(C, I)) {
-    // a width none of the fused kernels above is built for (Mol-1's 448): the widening as one GEMM at any width a multiple of 64, the
-    // LayerNorm folded into it (glu80.cuh), from the pair as it is held - then the second GEMM into the pair as below
-    // (rows a pass as the wide path sizes them: every row at once inside a 512M-element budget where the card has the room)
+  if constexpr (std::is_same_v<T, half>) if (!xnGiven && PAIR16 && rows >= 16384 && glu80::use(C, I)) {
+    // a width the per-width kernels above are not built for (Mol-1's 448), off Hopper: the widening as one GEMM at any width a multiple
+    // of 64, the LayerNorm folded into it (glu80.cuh), then the second GEMM into the pair. (Hopper takes glu90.cuh at every width; here
+    // the per-width kernels stay where they exist, glu80 measuring 6-7% slower than them on an A100 and 2-14% on an RTX PRO 6000.)
+    using B16 = __nv_bfloat16;
     const size_t full = std::min<size_t>(std::max(rows, rowsMost) * I, (size_t)1 << 29);
-    const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gated"}))
+    const size_t budget = (!neverWhole && !shortPair(rows, C) && lever(rowsMost ? "tr.upWhole.msa" : "tr.upWhole", full * 2, {"tr.gatedbf"}))
                         ? full : CHUNK / 2;
     const size_t rowsPer = std::max<size_t>(glu80::BM, std::min<size_t>(rows, budget / I) / glu80::BM * glu80::BM);
-    T* gated = scratch<T>("tr.gated", std::min(rowsPer, rows) * I);
+    B16* gated = scratch<B16>("tr.gatedbf", std::min(rowsPer, rows) * I);
     for (size_t r0 = 0; r0 < rows; r0 += rowsPer) {
       size_t r = std::min(rowsPer, rows - r0);
-      if (PAIR16) glu80::up(reinterpret_cast<const __nv_bfloat16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
-      else glu80::up(static_cast<const float*>(x + r0 * C), r, C, I, pre, gated);
-      linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2");
+      glu80::up(reinterpret_cast<const B16*>(pairRow(x, r0, C)), r, C, I, pre, gated);
+      linear<B16, B16>(gated, reinterpret_cast<B16*>(pairRow(into(x), r0, C)), r, I, C, pre + ".transition2", false, 1.f);
     }
     return;
   }
