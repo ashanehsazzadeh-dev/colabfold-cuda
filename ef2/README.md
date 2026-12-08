@@ -69,7 +69,9 @@ and mean deletion as input. ESMFold2 also has 48 trunk blocks (against 24) and a
   |---|---:|---:|---:|
   | ESMFold2 | 71.6 -> 77.3 | 79.0 -> 74.0 | 97.0 -> 92.0 |
   | ESMFold2-Fast | 74.9 -> 82.0 | 46.7 -> 45.4 | 93.1 -> 92.3 |
-- On a T4, ESMFold2 folds up to about 1,750 tokens.
+- On a T4 (15 GB), ESMFold2.1 folds from a single sequence up to at least 3,000 residues for ESMFold2.1-Fast (2,500 in
+  22 min, 3,000 in 31) and 2,500 for ESMFold2.1 (2,000 in 18 min, 2,500 in 33); an alignment takes more. Measured
+  2026-12-08 on Colab. The first fold downloads ESM-C 6B (5.5 GB) and the trunk (int8: 225 MB, 181 MB for -Fast).
 
 ## Input
 
