@@ -2255,3 +2255,62 @@ pairing 0.756, against 0.765). Memory: a deep chai alignment's trunk scratch is 
 MSA outweighs the pair, and the grouped outer product's two whole buffers are a lever, so 9oeg (1,456 tokens, 10,000
 rows) folds on a 40 GB A100 (it ran out twice: the distogram after the trunk, and the transition's whole-rows lever
 taking the outer product's room).
+
+## OpenDDE-v2: the port, its memory, and CASP17 (2026-12-08)
+
+OpenDDE-v2 (Aureka, OpenDDE 2.0.0, the OpenDDE-v2 Community License) is OpenDDE's network at c_s = c_z = 512 -
+triangle heads 16, the diffusion's pair 256, 1,021 M parameters. It is a variant of OpenDDE (cpp/featurise/variants.h):
+the same network and dialect but for two of 2.0.0's featurisation changes, `emptyTemplateGapAll` (no template anywhere:
+every empty slot GAP, where 1.1.0 gaps the first and zero-pads the rest) and `unknownMasked` (an unknown polymer
+residue a masked design position - its MSA rows GAP but the query's, its profile from that, no deletions or template
+atoms). Its widths are the blob's (af3-any-model 73fab36, `opendde/opendde_v2.int8.bin.zst`); one hard-coded width
+was in the way, the atom encoder's trunk single (384, now off its LayerNorm).
+
+**Parity.** colabfold-jax's opendde_v2 (355a543) against genuine OpenDDE 2.0.0: all 23 input cases of its vendor
+harness at <= 2.4e-4. This port against colabfold-jax's oracles on 6MRR, `--exact`: target_feat 2.3e-8, z_init 1.4e-7,
+z_after_template 1.1e-7, z_after_msa 1.9e-7, trunk_out_pair 1.05e-6, single 3.8e-7, the expander and refiner on the
+oracle's inputs 0 to 1.6e-7, denoise 2.4e-6, confidence 1.6e-7 to 3.9e-7. The oracles came from LocalFold's dumpers
+(dump_af3_trunk_taps / denoise, and copies of the OpenDDE structural and confidence dumpers taking MODEL and MODEL_DIR)
+and its export-model.mjs --oracle; the JS dialect there has no v2, so the exported template passes were set to v2's
+(template.0.repeat 4) by hand - without that, z_after_template read 4.1e-2, which is the GAP-slot convention alone.
+
+**Memory: what an OpenDDE fold needs, measured.** The fit check said 10.7 bytes a channel a structural pair plus the
+trunk's pairs, from when the confidence head ran on the structural tokens; it refused CASP17 9yrq and 9yrb (2,234 and
+2,224 residues, ~4,200 structural tokens) on a 96 GB card. Measured as the smallest --memory a fold completes in with
+the check off (a throwaway build): with the structural pair in f32, 9yw4 17-18 GB and 11ag 23-24 GB (~7.0 bytes over
+an 8.1 GB base). Then the structural pair went bf16 on the fast path (the expander writes it, the refiner runs on
+PAIR16, prepareDiffusion is told: DIFF_PAIR16, apart from TRUNK_PAIR16) and the residue trunk's pair parks in host
+memory from the expander to the confidence head: 9yw4 15-16, 11ag 18-19, 9oef (1,446 residues, 2,776 structural
+tokens) 28-29 GB, running out in the refiner's triangle (~5.2 bytes). The check asks 5.5 (fast) / 7.5 (--exact). 9oef
+folds on a 40 GB A100; a 96 GB card takes ~2,900 residues. 11ag's five seeds with the bf16 pair: pLDDT unchanged to
+two decimals; the gate's opendde_v2-6mrr 1.869 -> 1.876 A.
+
+**Speed.** Against OpenDDE 2.0.0 in its fastest supported setup (opendde-kernel and cuEquivariance; 2.0.0 times
+featurisation and forward together, so InferenceRunner.predict is timed alone), warm, one sample, 4 passes, 200 steps,
+A100: 68 tokens 0.58 / 9.82 s (17x), 256 2.56 / 13.02 (5.1x), 384 5.22 / 22.85 (4.4x), 512 9.20 / 38.19 (4.2x);
+colabfold-jax 7.41 / 15.19 / 25.80 at 256 / 384 / 512. On CASP17 at OpenDDE's own settings (5 seeds x 5 samples, 10
+passes, 200 steps, whole job wall time): RTX PRO 6000 against 2.0.0 with opendde-kernel 1.86-2.0x (9yv2 159 / 296 s,
+9zcl 235 / 437, 12es 313 / 588, 37mf 499 / 978, 9oef 745 / 1506); GH200 against 2.0.0 with cuEquivariance (no
+opendde-kernel on aarch64) 7-20x (11eh 22 / 412, 9yw4 171 / 1219, 12er 220 / 1750). The diffusion now takes all of a
+job's seed x sample runs in one batch where the lever allows: OpenDDE's 25 at 518 residues, 20.7 -> 19.3 s (A100).
+Where the rest goes at 1,036 tokens: grid attention 46% of a trunk pass (its flash core grows as n^3; it already
+takes its exponentials two to an instruction), the transition 19%, the triangles 16% each.
+
+**CASP17** (`~/benchmark`, OpenStructure's compare-structures / compare-ligand-structures against the deposited
+assemblies). Over 13 cases where all three finished, top-ranked prediction: the package's own OpenDDE-v2 predictions
+lDDT 0.753, TM 0.649, DockQ 0.520, ligand within 2 A 0.347; genuine 2.0.0 rerun on the RTX and GH200 from the
+package's inputs 0.747, 0.664, 0.521, 0.369 (it reproduces the package); this port 0.774, 0.652, 0.582, 0.369. The
+means of 25 agree case by case but on 9oef and 9oeg, where this port is far better in every sample (9oef mean lDDT
+0.79 against genuine's 0.42 from the package's inputs): its job is the ColabFold-form alignment (6,855 row-paired rows
+a chain) where the package pairs by species (13,084 / 9,307 / 1 rows) - the input, not the port.
+Over the 19 cases this port has folded, top-ranked: lDDT 0.752 against the package's 0.726, TM 0.657 / 0.643, DockQ
+0.470 / 0.398, ligand within 2 A 0.397 / 0.456 (the means of 25 agree; the top-1 pick differs on a few ligand cases).
+9yrb (2,224 residues, 4,184 structural tokens) folds on the RTX PRO 6000 in 2,044 s, its five trunks 1,800 of them, mean
+lDDT 0.79 as the package's; OpenDDE 2.0.0 with opendde-kernel ran out of memory on every seed on the same card (it
+asked for 16.8 GiB more with 78 GiB held).
+
+**Genuine OpenDDE 2.0.0 needed two things to fold CASP17.** Its CCD cache lacks A1CZA, A1DPN, A1J75, A1J76 and
+A1J91 (the CASP17 ligands): their RCSB definitions appended to a copy of components.cif and their molecules built with
+Protenix's gen_ccd_cache routine into a copy of the RDKit pickle, given as OPENDDE_ROOT_DIR. And installing
+opendde-kernel downgrades rdkit to 2025.9.6, which cannot read that pickle ("attempt to add self-bond", on every job):
+rdkit 2026.9.3 restored.

@@ -268,7 +268,10 @@ compilation. `cf-af3` was measured on 2026-11-30 and the references in November 
   and about 10,900 on an 80 GB card by the same rule; 10,127 tokens folded on a 96 GB RTX PRO 6000 in 7.4 minutes at
   one pass and 100 steps. The memory-saving paths for large inputs take over automatically when the card is short of
   room. A fold that would not fit is refused before anything is allocated, with the longest this card takes. The
-  figures are AlphaFold 3's; OpenDDE and IntelliFold-2, whose pairs are 3-4x wider, take fewer tokens.
+  figures are AlphaFold 3's; OpenDDE and IntelliFold-2, whose pairs are 3-4x wider, take fewer tokens. OpenDDE folds
+  past its trunk on ~2 structural tokens a residue: OpenDDE-v2 takes about 1,450 residues on a 40 GB A100 (CASP17 9oef)
+  and about 2,900 on a 96 GB card - CASP17 9yrb (2,224 residues, 4,184 structural tokens) folded on an RTX PRO 6000 in
+  34 minutes at OpenDDE's own settings (5 seeds x 5 samples), where OpenDDE 2.0.0 runs out of memory on the same card.
 - For large folds, use 100 diffusion steps: at 25 the sampler is not converged past ~2,000 tokens.
 - A refusal is one line, `Error: ...`, and a nonzero exit: an unknown model or flag, a job the reader cannot take, a
   flag the input cannot use.
