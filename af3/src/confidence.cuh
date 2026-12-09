@@ -525,6 +525,9 @@ inline void foldDualOutputs() {
       if (!hasW(G + ".outputProjectionTransposed")) continue;
       addInPlaceK<<<blocks(lenW(G + ".outputProjection")), 256, 0, STREAM>>>(const_cast<float*>(W(G + ".outputProjection")),
         W(G + ".outputProjectionTransposed"), lenW(G + ".outputProjection"));
+      // (and its f16 mirror, which the fast head reads: warmSegmentHalf made it at start-up, before this sum)
+      if (CONF_HALF) toHalfK<<<blocks(lenW(G + ".outputProjection")), 256, 0, STREAM>>>(W(G + ".outputProjection"),
+        const_cast<half*>(Wh(G + ".outputProjection")), lenW(G + ".outputProjection"));
       any = true;
     }
   if (any) CK(cudaStreamSynchronize(STREAM));
