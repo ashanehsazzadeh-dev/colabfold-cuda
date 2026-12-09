@@ -251,6 +251,7 @@ on a short job. The A100 row was measured on 2026-11-30; the RTX PRO 6000 and L4
   `motif_scaffold_refolding` with `--refold=af2`.
 - `motif_rmsd_filter` and `insertion_rmsd_filter` read keys no upstream metric produces, so they are indeterminate.
 - The terminus flags (`C_NTR`, `C_CTR`) are accepted and reach nothing this checkpoint reads.
+- Unlike upstream's, a design's mmCIF does not carry the job's conditions, so a job that refines it must state them again.
 
 ## Checking it
 
