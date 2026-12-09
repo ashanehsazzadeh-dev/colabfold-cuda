@@ -469,6 +469,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
     else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes);
+    if (tight) releaseScratch({ "tmpl.", "mtmpl." });      // (the triangle, attention and transition buffers cannot reuse these slots)
     if (t.T > 0) {
       templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, const_cast<float*>(t.msaMask) + (size_t)t.N * L);
       if (check && !multimer) {
@@ -733,6 +734,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto release = [&] {
     for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
     if (graph) CK(cudaGraphExecDestroy(graph));
+    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
   };
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
@@ -953,7 +955,7 @@ static int foldMain(int argc, char** argv) {
     SHARED_FAMILIES = { "sm.", "ftri.", "emb.", "tri.", "head.", "fatt.", "opm.", "gcol.", "fopm.", "tmpl.", "tatt.", "row.", "att.",
                         "fbias.", "col.", "mtmpl.", "tr.", "trib.", "ftatt.", "trow.", "fcol.", "fa.", "ftr.", "frow.", "p16." };
     for (const char* outer : { "tmpl.", "mtmpl." })
-      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "fbias.", "ftatt.", "ftr." }) SHARED_NESTED.push_back({ outer, inner });
+      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "trib.", "fbias.", "ftatt.", "ftr." }) SHARED_NESTED.push_back({ outer, inner });
     for (auto& p : std::vector<std::pair<std::string, std::string>>{ { "head.", "sm." }, { "fcol.", "fatt." }, { "frow.", "fatt." },
                                                                        { "fbias.", "fatt." }, { "frow.", "fbias." }, { "ftatt.", "fatt." },
                                                                        { "tatt.", "ftatt." }, { "ftatt.", "fbias." } })
