@@ -187,8 +187,9 @@ stage. Those are development arms, described in [`dev/rfd4p.md`](../dev/rfd4p.md
 
 ## Output
 
-- The design, PDB or mmCIF. Anything kept from the input keeps the input's own chain letters and residue numbering,
-  and the design is aligned onto the input's frame where the job conditions coordinates. A multi-chain design is
+- The design, PDB or mmCIF. Anything kept from the input keeps its chain letter. A contig numbers each chain from 1,
+  as upstream does (`A17-131` becomes 1-115); without one, the numbers are the input's, shifted after a new segment.
+  The design is aligned onto the input's frame where the job conditions coordinates. A multi-chain design is
   written as chains. Only generated and indexed residues are written; an unindexed motif's context tokens are not.
 - One line per design: residues, atoms, steps and trunk passes, and the sampling time.
 - With `--metrics=<file.json>`, upstream's design metrics for each design, keyed as upstream keys them
