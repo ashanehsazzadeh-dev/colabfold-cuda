@@ -1059,6 +1059,7 @@ static int foldMain(int argc, char** argv) {
     diffMs += ms(s0, clock());
     MEM_PHASE = "confidence";
     releaseScratch();
+    CHIRALITY = Chirality{};     // (rf3's index was scratch: the next batch of samples builds it again)
     size_t atoms3 = mask.size() * 3;
     // the confidence head reads the pseudo-beta of the token space it runs in
     std::vector<int> pbIdx(M.i("batch.tokenAtomsToPseudoBeta.indices"), M.i("batch.tokenAtomsToPseudoBeta.indices") + nD);
