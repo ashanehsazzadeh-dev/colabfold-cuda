@@ -413,6 +413,10 @@ def main():
     if a.distillation:
         a.set, a.whole = a.distillation, True
         if a.af3_filters or a.rcsb_templates: sys.exit("--distillation: a predicted model takes no AF3 filters and no RCSB templates")
+    # (these recipes draw no template, and train on the padding that only an input without templates carries)
+    if a.rcsb_templates and a.family in ("mol1", "rosettafold3"):
+        print(f"--rcsb-templates: none fetched, as {a.family}'s recipe trains without templates")
+        a.rcsb_templates = False
 
     st = gemmi.read_structure(a.cif)
     # (--rcsb-templates: the cutoff, the entry's first release less 60 days)

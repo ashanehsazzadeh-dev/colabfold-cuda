@@ -291,9 +291,10 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
       auto& s = e.slots[k];
       s.repeat = M.meta(S_ + "repeat");
       s.aatype = copyOf(M.i(S_ + "aatype"), n);
-      if (M.has(S_ + "featuresIdx")) {          // (fused: a slot that weighs is a template, the rest padding)
-        s.K = (int)M.meta(S_ + "featuresK"); s.geo = s.repeat > 0;
+      if (M.has(S_ + "featuresIdx")) {          // (fused: padding can weigh too, but sets the same columns for every pair)
+        s.K = (int)M.meta(S_ + "featuresK");
         s.fidx = copyOf(M.i(S_ + "featuresIdx"), nn * s.K); s.fval = copyOf(M.f(S_ + "featuresVal"), nn * s.K);
+        s.geo = s.repeat > 0 && !std::equal(s.fidx.begin() + s.K, s.fidx.end(), s.fidx.begin());
         e.featureWidth = (int)M.meta("template.featureWidth");
       } else if (M.has(S_ + "distogramBin")) {
         s.geo = true;
@@ -557,7 +558,7 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
     const std::vector<int> pick = draw((int)real.size(), n, rng);
     std::vector<char> kept(real.size(), 0); for (int i : pick) kept[i] = 1;
     for (size_t j = 0; j < real.size(); ++j) if (!kept[j]) e.slots[real[j]].repeat = 0;
-    e.templates = (int)pick.size();
+    e.templates = 0; for (const auto& s : e.slots) e.templates += (int)std::lround(s.repeat);   // (with the padding that weighs)
     return;
   }
   std::vector<int> concrete;                 // each of the e.templates slots -> its pass
@@ -1297,6 +1298,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     std::vector<Example> kept;
     for (auto& e : examples) {
       if (!rec.prepare(e)) continue;
+      if (rec.paddingOnly && std::any_of(e.slots.begin(), e.slots.end(), [](const auto& s) { return s.geo; }))
+        fprintf(stderr, "warning: %s has templates, which leave %s's template term wrong: rebuild it without them\n", e.input.c_str(), PROG);
       if (rec.mirrorProb(e) > 0) {
         if (e.mirrorPath.empty()) {
           fprintf(stderr, "%s: %s: the recipe mirrors %.0f%% of its draws and the line has no mirror= (make_of3_example.py --mirror)\n",

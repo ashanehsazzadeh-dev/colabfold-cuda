@@ -194,4 +194,5 @@ struct Of3Recipe {
   bool atomizes(const Example&) const { return false; }
   std::string atomizeDraw(const Example&, std::mt19937_64&) const { return ""; }
   bool prepare(Example&) const { return true; }
+  static constexpr bool paddingOnly = false;   // (true: it trains on the template padding of an input without templates)
 };

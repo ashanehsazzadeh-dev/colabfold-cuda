@@ -432,6 +432,7 @@ struct Boltz2Recipe {
   bool atomizes(const Example&) const { return false; }
   std::string atomizeDraw(const Example&, std::mt19937_64&) const { return ""; }
   bool prepare(Example&) const { return true; }
+  static constexpr bool paddingOnly = false;   // (true: it trains on the template padding of an input without templates)
   int smokeEnd(double before, double after) {
     if (!confidence) return -1;
     const bool held = heldDigest() == heldBefore, fell = after < 0.9 * before;

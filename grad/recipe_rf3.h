@@ -225,6 +225,7 @@ struct Rf3Recipe : Of3Recipe {
     p.resize(std::min(S, e.P)); return p;
   }
   std::vector<int> templateDraw(int, int, std::mt19937_64&) const { return {}; }
+  static constexpr bool paddingOnly = true;
   Ex begin(const Example& full, const Example& e, const of3::Layout& Lay, std::mt19937_64& gen, bool draw) const {
     Ex x = Of3Recipe::begin(full, e, Lay, gen, draw); x.confOn = confidence; x.lossAtom.clear(); return x;
   }

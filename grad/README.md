@@ -93,7 +93,7 @@ grad/train-of3 --bundle=<bundle directory> --examples=work/6mrr/example.txt \
   truth, the featurised input and `example.txt` (a line per chain and per interface, weighted as AF3's paper weighs
   them). Its options: `--a3m-dir=<dir>` (precomputed alignments, `<chain>.a3m`, and `<chain>.uniprot.a3m` for pairing
   by species), `--search` (the ColabFold MMseqs2 server), `--rcsb-templates` (templates released at least 60 days before
-  the entry), `--distillation=monomer|rna|afdb` (a predicted model of one chain), `--set=`, `--n-clust=`, `--whole`,
+  the entry; not for mol1 or rosettafold3, which train without), `--distillation=monomer|rna|afdb` (a predicted model of one chain), `--set=`, `--n-clust=`, `--whole`,
   `--mirror` (rosettafold3), `--af3-filters`, `--ccd=<components.cif>`.
 - **Building a set**: `grad/make_of3_dataset.py --ids=<ids or file> --out=<dir> [--val=<ids>] [--search]
   [--max-resolution=9] [--released-before=YYYY-MM-DD] [--mmseqs=<binary>] [--reuse]` fetches entries from RCSB,
