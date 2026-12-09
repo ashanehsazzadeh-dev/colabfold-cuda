@@ -183,9 +183,8 @@ The code is [Beerware](LICENSE). It grew inside LocalFold, so its history and it
 
 The models are their authors'. The ports were checked against
 [af3-any-model](https://github.com/sokrypton/alphafold3), which runs these models on one JAX code base, and against
-each model's own released code. For the method, cite the original publications, starting with AlphaFold:
-
-> Jumper J, et al. Highly accurate protein structure prediction with AlphaFold. *Nature* 596, 583–589 (2021).
+each model's own released code. For the method, cite the publication of each model you use (AlphaFold 2,
+AlphaFold 3, Boltz-2, Chai-1, ESMFold2 and so on): each model's own repository names it.
 
 The `--search` alignments come from the ColabFold MMseqs2 server (`--msa-server=<url>` names another):
 
