@@ -220,8 +220,17 @@ def etkdg_conformers(block, k=8, seed=0):
     m = mol.GetMol()
     try: Chem.SanitizeMol(m)
     except Exception: return []
+    # (the component's stereochemistry, from its CCD coordinates: a bare graph embeds as a random stereoisomer a run)
+    for tag in ("pdbx_model_Cartn_{}_ideal", "model_Cartn_{}"):
+        xyz = [[gemmi.cif.as_number(v) for v in row] for row in block.find("_chem_comp_atom.", [tag.format(c) for c in "xyz"])]
+        if xyz and all(v == v for p in xyz for v in p): break
+    else: return []
+    conf = Chem.Conformer(m.GetNumAtoms())
+    for i, p in enumerate(xyz): conf.SetAtomPosition(i, p)
+    m.AddConformer(conf); Chem.AssignStereochemistryFrom3D(m)
     params = AllChem.ETKDGv3(); params.randomSeed = seed
-    ids = AllChem.EmbedMultipleConfs(m, numConfs=k, params=params)
+    if hasattr(params, "timeout"): params.timeout = 30   # (seconds, OpenFold3's: a chlorophyll can take minutes to fail)
+    ids = [cid for cid in AllChem.EmbedMultipleConfs(m, numConfs=k, params=params) if cid >= 0]
     out = []
     for cid in ids:
         conf = m.GetConformer(cid)
