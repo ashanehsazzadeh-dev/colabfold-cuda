@@ -1,6 +1,7 @@
 // The AF2 training block's cost at a training shape: forward with saves, backward, and what the arena holds -
 // against a stack's input saves. Random weights and inputs (no oracle: grad/test_af2_block.cu is the gate).
 //   grad/bench-af2-block [--L=256] [--S=128] [--extra] [--tf32] [--bf16] [--blocks=48] [--graph]
+//   ... [--frozen] (design: no weight gradients)
 //   ... --stack [--keep-mb=N] [--carry] [--no-graphs] [--no-graded] [--bf16-res]   (a whole stack trained, keep tiers off and on)
 #include <cstring>
 #include <curand.h>
@@ -8,7 +9,7 @@
 #include "af2.cuh"
 using namespace grad;
 int main(int argc, char** argv) {
-  bool stack = false, carry = false, noGraphs = false, noGraded = false, bfRes = false;
+  bool stack = false, carry = false, noGraphs = false, noGraded = false, bfRes = false, frozen = false;
   size_t keepMb = SIZE_MAX;
   int L = 256, S = 128, nblocks = 48; bool extra = false, graph = false;
   for (int i = 1; i < argc; ++i) {
@@ -24,6 +25,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--carry")) carry = true;          // (--stack: the bf16 carry between blocks)
     else if (!strcmp(argv[i], "--no-graphs")) noGraphs = true;
     else if (!strcmp(argv[i], "--no-graded")) noGraded = true;
+    else if (!strcmp(argv[i], "--frozen")) frozen = true;   // design: frozen weights, gradients into the inputs only
     else if (!strcmp(argv[i], "--bf16-res")) bfRes = true;   // (the blocks' residual states in bf16: Block::bf16Res)   // (--stack: keep whole blocks only, no graded keep)   // (--stack --graph: the stream, not the graphs)
   }
   if (graph) GK(cudaStreamCreateWithFlags(&STREAM, cudaStreamNonBlocking));   // (the legacy stream cannot be captured)
@@ -38,6 +40,7 @@ int main(int argc, char** argv) {
       af2::forEachParam(b, [&](const std::string& n, Param& p, size_t len) {
         p.name = n; p.n = len; p.w = randn(len, 0.05f); GK(cudaMalloc(&p.g, len * 4)); b.params.add(p); });
       for (auto* p : b.params.all) if (p->name.find("/scale") != std::string::npos) { std::vector<float> one(p->n, 1.f); GK(cudaMemcpy(p->w, one.data(), p->n * 4, cudaMemcpyHostToDevice)); }
+      if (frozen) freezeParams(b.params);
     }
     const int Cm = st.blocks[0].Cm;
     size_t mr = (size_t)S * L * Cm, pr = (size_t)L * L * 128;
@@ -75,6 +78,7 @@ int main(int argc, char** argv) {
   af2::forEachParam(b, [&](const std::string& n, Param& p, size_t len) {
     p.name = n; p.n = len; p.w = randn(len, 0.05f); GK(cudaMalloc(&p.g, len * 4)); b.params.add(p); });
   for (auto* p : b.params.all) if (p->name.find("/scale") != std::string::npos) { std::vector<float> one(p->n, 1.f); GK(cudaMemcpy(p->w, one.data(), p->n * 4, cudaMemcpyHostToDevice)); }
+  if (frozen) freezeParams(b.params);
   size_t mr = (size_t)S * L * b.Cm, pr = (size_t)L * L * 128;
   float *msa = randn(mr, 1.f), *pair = randn(pr, 1.f), *ctm = randn(mr, 1.f), *ctp = randn(pr, 1.f);
   std::vector<float> ones(std::max((size_t)S * L, (size_t)L * L), 1.f);
