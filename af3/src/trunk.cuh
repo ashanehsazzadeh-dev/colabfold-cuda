@@ -525,7 +525,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   const double fam = familyFitTimes();
   double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
                                           M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
-  const double perToken = fam * MSA_FIT_BYTES * (M.has("batch.numMsa") ? M.meta("batch.numMsa") : 1);
+  // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
+  const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
+  const double perToken = fam * MSA_FIT_BYTES * msaRows;
   const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
