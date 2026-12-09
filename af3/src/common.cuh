@@ -71,13 +71,18 @@ namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread
 // folds - still run and hold their locks, and it can hang there: a Mol-1 server on a GH200 printed "out of device memory"
 // for its second job and then neither exited nor answered for two hours, its client waiting on a .done nobody wrote.
 // lfExit flushes the job's log, writes the job's .done with the code (serveJobs sets lfdone::path for the job it runs),
-// and _exits - so a client sees a failed job at once, and served.py the process gone.
-namespace lfdone { inline LF_TLS std::string path; }
+// and _exits - so a client sees a failed job at once, and served.py the process gone. The job's log is also copied to the
+// process's own stderr (lfdone::console): cf-ef2 --batch's client is a thread of this process, and ends with it.
+namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int console = -1; }
 [[noreturn]] inline void lfExit(int code) {
   fflush(stdout); fflush(stderr);
   if (!lfdone::path.empty()) {
     std::string tmp = lfdone::path + ".tmp";
     if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "%d\n", code); fclose(f); rename(tmp.c_str(), lfdone::path.c_str()); }
+  }
+  if (lfdone::console >= 0) {
+    std::ifstream log(lfdone::log);
+    for (std::string line; std::getline(log, line);) dprintf(lfdone::console, "%s\n", line.c_str());
   }
   _exit(code);
 }
@@ -2149,7 +2154,9 @@ inline void serveJobs(const std::string& dir, const char* name,
     } else {
       int saved = dup(1), savedErr = dup(2), log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
       dup2(log, 1); dup2(log, 2); close(log);
+      lfdone::log = base + ".log"; lfdone::console = savedErr;
       code = fold(input, flags);
+      lfdone::console = -1;
       fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       CK(lfDeviceSynchronize());
     }
