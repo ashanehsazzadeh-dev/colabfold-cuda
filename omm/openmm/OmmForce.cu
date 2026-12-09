@@ -18,6 +18,7 @@
 #include "openmm/KernelFactory.h"
 #include "openmm/kernels.h"
 #include "openmm/common/CommonKernels.h"
+#include "openmm/common/ContextSelector.h"
 #include "openmm/internal/ForceImpl.h"
 #include "openmm/internal/ContextImpl.h"
 #include "openmm/internal/NonbondedForceImpl.h"
@@ -730,7 +731,7 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     if (!parts && !listOnly) return 0;   // (listOnly: the list brought up to the box and positions as they are, no forces - after a barostat's rejected move)
     if (shared) shared->evalsSinceStep++;
     if (multiDevice) cu.getWorkThread().flush();
-    cu.pushAsCurrent();
+    ContextSelector selector(cu);   // (popped on an exception too)
     if (!nb) { setup(context); CK(cudaStreamCreateWithFlags(&sCap, cudaStreamNonBlocking)); }
     else if (nb->needSetup || exceptionsChanged) setup(context);   // (its layout outgrew the engine inside a graph, or new exception pairs: built again)
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
@@ -842,7 +843,6 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         CK(cudaGraphLaunch(g, st));
     }
     nb->checkFlagsIfDue(st);
-    cu.popAsCurrent();
     return energy;
 }
 

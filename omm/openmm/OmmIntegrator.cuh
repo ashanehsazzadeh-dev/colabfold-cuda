@@ -2404,7 +2404,7 @@ extern "C" __global__ void __launch_bounds__(128) ommPairFusedE(OMM_FUSED_ARGS) 
 
 void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const OmmLangevinMiddleIntegrator& integ) {
     cu.getPlatformData().initializeContexts(system);   // (an integrator's kernel initialises the context's arrays: OpenMM's own do)
-    cu.pushAsCurrent();
+    ContextSelector selector(cu);
     if (cu.getUseDoublePrecision() == false && cu.getUseMixedPrecision() == false)
         throw OmmNotNative("single precision (omm's step keeps positions and velocities in double: mixed or double precision)");
     n = system.getNumParticles(); K = integ.getGraphSteps(); intGroups = integ.getIntegrationForceGroups();
@@ -2831,7 +2831,6 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         CK(cudaMalloc(&nhState, 17 * 8)); CK(cudaMemset(nhState, 0, 17 * 8)); { const double one = 1; CK(cudaMemcpy(nhState + 16, &one, 8, cudaMemcpyHostToDevice)); }
         CK(cudaMalloc(&keBins, OMM_PBINS * 8)); CK(cudaMemset(keBins, 0, OMM_PBINS * 8));
     }
-    cu.popAsCurrent();
 }
 
 void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, cudaStream_t st, int offset, bool captured, bool move, int next) {
@@ -2933,7 +2932,7 @@ void IntegrateOmmLangevinMiddleKernel::execute(ContextImpl& context, const OmmLa
     try { executeIn(context, integ, steps); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmLangevinMiddleIntegrator: ") + e.what()); }
 }
 void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps) {
-    cu.pushAsCurrent();
+    ContextSelector selector(cu);
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();
     if (dt != ic.dt || shared->constsOf != this) {   // (setStepSize since the last call, or another of a CompoundIntegrator's wrote its own)
@@ -3132,7 +3131,6 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         if (more) dropGraphs();
     }
     if (launches) { CK(cudaStreamSynchronize(gs)); for (OmmLink* l : shared->links) l->nb->checkFlags("OmmLangevinMiddleIntegrator"); }
-    cu.popAsCurrent();
 }
 
 double IntegrateOmmLangevinMiddleKernel::kineticEnergy() {
