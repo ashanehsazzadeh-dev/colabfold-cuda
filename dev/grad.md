@@ -215,9 +215,9 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   `rf3_chirals.py`, `chirals=`), mapped by atom name onto each draw's residues however they are tokenised, kept where a
   crop keeps their four atoms. The featuriser's centres (af3-any-model's: an unatomised standard residue's Calpha, Ile and
   Thr's Cbeta) are a subset - checked on every load - and lose a ligand's (6OIM's inhibitor) and every atomised
-  residue's, which atomisation and a mirror image make most of; atomworks has no molecule for a renamed mirror image
-  (`MIR0`), so it has none, as in RF3. Every resolved centre's sign agrees with its truth's dihedral: 6OIM 99 of 99, its
-  mirror 96 of 96 (D forms), 6MRR and its mirror 213 of 213. (The inference port's term - cuda/af3's `chiralGradK`, a
+  residue's, which atomisation and a mirror image make most of; a renamed mirror image
+  (`MIR0`) has its source's, negated, as in RF3. Every resolved centre's sign agrees with its truth's dihedral: 6OIM 99 of 99, its
+  mirror 99 of 99, 6MRR and its mirror 213 of 213. (The inference port's term - cuda/af3's `chiralGradK`, a
   forward difference - is 6.5e-3 from RF3's closed form on 6MRR's 213 centres; its denoiser output 9.5e-5 from the
   trainer's.) **The PAE** is RF3's formula in double: RF3's own run in float64 1e-15 from it; its float32 run (a frame's
   BLAS products) moves a pair's error across a bin edge now and then - 6.5e-6 of the loss on the all-atomised 6OIM, 1e-11

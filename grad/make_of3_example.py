@@ -317,7 +317,7 @@ def mirrored_block(doc, block, name):
     for tag in ("_chem_comp_atom.comp_id", "_chem_comp_bond.comp_id"):
         col = b.find_values(tag)
         for i in range(len(col)): col[i] = name
-    for tag in ("_chem_comp_atom.model_Cartesian_Ndb_z", "_chem_comp_atom.pdbx_model_Cartesian_Ndb_ideal_z"):
+    for tag in ("_chem_comp_atom.model_Cartn_z", "_chem_comp_atom.pdbx_model_Cartn_z_ideal"):
         col = b.find_values(tag)
         for i in range(len(col)):
             if col[i] not in ("?", "."): col[i] = f"{-float(col[i]):.3f}"
