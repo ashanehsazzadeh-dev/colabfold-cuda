@@ -91,7 +91,6 @@ struct Of3Recipe {
   // main MSA - its rows past the paired block, a residue of it aligned - cut to k ~ U{1..N} of its N rows, chosen at
   // random and kept in order, within max_rows 16384 less the paired block; the paired block, the query first, kept; the
   // profile the whole MSA's, as there (featurised before). A cycle's (MSAModuleEmbedder._subsample_all_msa): 1024 rows
-  static constexpr bool pairedFlags = false;   // (the paired feature on the query row alone)
   int valCycles = 4;                           // (validation: 1 + 3 recycles)
   int msaRows(const Example& e) const { return std::min(1024, e.P); }
   void msaStep(Example& e, std::mt19937_64& gen) const {

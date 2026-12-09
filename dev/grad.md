@@ -105,7 +105,7 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
 - **`train-boltz2` (Boltz-2)**: its dropout MASK SHAPE (`get_dropout_mask`: one draw a whole row i - or column j, or MSA
   row - every position and channel alike), where every stack had OpenFold's (j, channel) masks (`test-droplines`); its MSA
   (a step's depth randint(1, 8193), the query alone 5% of the time, the query first and a random subset, the same rows
-  every recycle, the profile recomputed over them, `msa_paired` on every row of the paired block - it had been the
+  every recycle, the profile recomputed over them, `msa_paired` the featuriser's, cell by cell - it had been the
   shuffled row 0); its optimiser rules (a tensor with no gradient not stepped or decayed, as torch's AdamW skips a
   grad-None parameter - its confidence head had decayed ~7% over 50k structure-stage steps; the step's mean gradient
   clipped once; the EMA's warm start); an unresolved atom centred on the resolved atoms, then on every real one, and
@@ -157,8 +157,8 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   device's smooth LDDT under RF3's rule 1e-14 against the host's, the batched float form 5e-9. On 6MRR: the trunk
   against cuda/af3's `runTrunk` 3.7e-7 (it needed an input's `chiral.` keys cleared between examples as `batch.` is),
   the whole step against central differences 23 tensors worst 7.4e-4, bf16 2.8x its TF32 control, the smoke 1.246 ->
-  0.880 in 60 steps (20 do not halve it on the int5 bundle). The paired flag is a whole row of the paired block's where
-  RF3's `residue_is_paired` is a chain's own in a paired row (the same on the query and on a fully paired row).
+  0.880 in 60 steps (20 do not halve it on the int5 bundle). The paired flag is the featuriser's, cell by cell
+  (RF3's `residue_is_paired`).
   **Its confidence stage** (`--stage=confidence`, RF3TrainerWithConfidence): every tensor but the confidence head frozen
   (237 of 4152 train); the trunk and a 20-step rollout of D samples (`--samples`, 48) without gradient, the head on each
   - the core's multi-sample confidence path (`rolloutSamples`), each sample its own rollout and draws, the truth reset
