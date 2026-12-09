@@ -2977,6 +2977,10 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     Vec3 bx[3]; context.getPeriodicBoxVectors(bx[0], bx[1], bx[2]);
     if (bx[0] != seenBox[0] || bx[1] != seenBox[1] || bx[2] != seenBox[2]) { warm = 0; if (!boxInGraphs || (periodicExt && !nativeOn())) dropGraphs(); }
     if (integ.positionsChanged) warm = 0;
+    if (integ.getIntegrationForceGroups() != intGroups) {   // (the graphs hold the old groups' forces, and omm-md's loop was built for them)
+        intGroups = integ.getIntegrationForceGroups(); dropGraphs(); warm = 0; nat.used = false;
+        if (nat.why.empty()) nat.why = "the integration's force groups changed since the Context was made or reinitialized";
+    }
     if (integ.parametersChanged) { dropGraphs(); warm = 0; }   // (direct steps first: a force takes new values on a step it is called on)
     // (a force's updateParametersInContext, or a parameter: omm-md's loop's bonded terms read again before its next graph)
     if (integ.systemChanged || integ.parametersChanged) nat.dirty = true;   // (the graphs dropped by the build, where its arrays changed)
