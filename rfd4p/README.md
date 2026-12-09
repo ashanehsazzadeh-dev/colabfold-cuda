@@ -244,6 +244,8 @@ on a short job. The A100 row was measured on 2026-11-30; the RTX PRO 6000 and L4
   dropped.
 - A comma between selection terms (`sel(a),sel(b)`): write `sel(a) | sel(b)` or `or`.
 - A centroid of other than three numbers.
+- New DNA and RNA segments (`D`, `R`) run here, but upstream refuses them and says that the model supports only
+  protein ones.
 - Refolding: a covalently attached modifier, a non-standard polymer residue, two instances of one chain id, a ligand
   chain id that sorts before a polymer's, Rosetta's developability criterion, and a two-chain design under
   `motif_scaffold_refolding` with `--refold=af2`.
