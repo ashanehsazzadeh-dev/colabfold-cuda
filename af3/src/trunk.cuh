@@ -1283,9 +1283,13 @@ void templateEmbedding(Trunk& t, float* out) {
     // in place: act is the pass's own and is written afresh by the next (one warp a row, each lane
     // reading an element before writing it)
     layerNorm2<float, float>(act, act, pairs, Ct, P + "outputLayerNormScale", P + "outputLayerNormOffset");
-    // chai masks each template's output by its own coverage (pseudo-beta both ends, same chain)
-    if (M.flag("trunk.dialect.chaiTemplates") && M.has(S + "pseudoBetaMask2d"))
-      scaleRowsK<float><<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, Fdev(S + "pseudoBetaMask2d") + hf, pairs, Ct);
+    // chai masks each template's output by template_mask_i & template_mask_j: a resolved, aligned residue both ends, the
+    // CB or not and across chains (its trunk ANDs template_input_masks with token_pair_mask only) - coverageMask2d from
+    // the featuriser; an export from before it carries only the pseudo-beta mask (CB both ends, same chain)
+    if (M.flag("trunk.dialect.chaiTemplates") && (M.has(S + "coverageMask2d") || M.has(S + "pseudoBetaMask2d"))) {
+      const std::string mask = S + (M.has(S + "coverageMask2d") ? "coverageMask2d" : "pseudoBetaMask2d");
+      scaleRowsK<float><<<blocks(pairs * Ct), 256, 0, STREAM>>>(act, Fdev(mask) + hf, pairs, Ct);
+    }
     const size_t pc4 = ((pairs * Ct) & 3) == 0 ? ((pairs * Ct) >> 2) : (pairs * Ct);
     if (live == 1) scaleK<<<blocks(pc4), 256, 0, STREAM>>>(act, repeat, pairs * Ct);
     else addScaledK<<<blocks(pc4), 256, 0, STREAM>>>(summed, act, repeat, pairs * Ct);
