@@ -562,7 +562,7 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
 template <class HN>
 inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int Cs, HN&& headNorm) {
   const std::string P = "confidence";
-  const int dense = (int)M.meta("batch.dense");
+  const int dense = std::min((int)M.meta("batch.dense"), 24);     // (the head's slots; a wider token: finishConfidencePlddt)
   const int PB = 50;
   float pc[50];
   for (int b = 0; b < PB; ++b) pc[b] = 0.5f / PB + (float)b / PB;
@@ -584,6 +584,11 @@ inline void confidencePlddt(ConfidenceOut& out, const float* single, int n, int 
   CK(cudaMemcpyAsync(out.plddt.data(), plddt, (size_t)n * dense * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
 }
 inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
+  if (dense > 24) {           // (boltz2's large modified residues; its pLDDT is the token's, the same in every slot)
+    std::vector<float> wide((size_t)n * dense);
+    for (size_t a = 0; a < wide.size(); ++a) wide[a] = out.plddt[a / dense * 24];
+    out.plddt.swap(wide);
+  }
   // (rf3, intellifold2, openbind0: each atom's by its rank among the token's real atoms - plddtByRank in
   // cpu/af3/confidence/confidence.js; a softmax a slot, so the expectation gathers as the logits would)
   if (M.flag("trunk.dialect.perAtomHeadsByRank")) {

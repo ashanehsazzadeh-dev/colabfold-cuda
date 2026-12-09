@@ -1359,6 +1359,7 @@ int main(int argc, char** argv) {
         }
     mg::launch(world);
   }
+  lf::standalone::WIDE_TOKENS = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
   return foldMain(argc, argv);
 }
