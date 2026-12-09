@@ -2852,8 +2852,9 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
         if (offset == 0) ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, ctxStep, offset, cmFreq);
     }
     // (after a barostat's move the buffer holds this state's forces already - OmmShared - and a rejected move leaves only
-    // the list to bring back to the old box; not with virtual sites, whose forces OpenMM moves at an evaluation's end)
-    if (!captured && shared->baroMoved && shared->baroForcesOk && graphable && !vsites) {
+    // the list to bring back to the old box; not with virtual sites, whose forces OpenMM moves at an evaluation's end,
+    // nor with a CustomNonbondedForce, whose forces it leaves out when asked for the energy alone)
+    if (!captured && shared->baroMoved && shared->baroForcesOk && graphable && !vsites && !pairForces) {
         if (shared->baroRejected) for (OmmLink* l : shared->links) l->listOnly(context);
     } else {
         if (own) shared->links[0]->noOut = true;
