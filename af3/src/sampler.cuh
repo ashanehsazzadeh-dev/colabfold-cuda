@@ -345,7 +345,7 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     return true;
   };
   if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
-  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.multistep = false; o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
+  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
   if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
@@ -500,7 +500,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double w = 0;
     if (opt.multistep && step > 1 && tHat < opt.multistepBelow) {
       const double h = std::log(tHat / level), hPrev = std::log(tHats[step - 2] / tHat);
-      if (h > 0 && hPrev > 0) w = h / (2 * hPrev);
+      // (so is any whose w would reach 1: churn makes it 5 at 200 steps, which diverges, and a last step to 0 infinite)
+      if (h > 0 && h < 2 * hPrev) w = h / (2 * hPrev);
     }
     if (opt.multistep)
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
