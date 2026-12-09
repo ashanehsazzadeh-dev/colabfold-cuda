@@ -879,7 +879,7 @@ public:
         std::map<std::string, double> m; for (size_t g = 0; g < owner.globalNames.size(); g++) m[owner.globalNames[g]] = owner.globalDefaults[g]; return m;
     }
     std::vector<std::string> getKernelNames() override { return {OmmNonbondedKernel::Name()}; }
-    void updateParametersInContext(ContextImpl& context, const OmmNonbondedForce& f) { kernel.getAs<OmmNonbondedKernel>().copyParametersToContext(context, f); }
+    void updateParametersInContext(ContextImpl& context, const OmmNonbondedForce& f) { kernel.getAs<OmmNonbondedKernel>().copyParametersToContext(context, f); context.systemChanged(); }
 private:
     const OmmNonbondedForce& owner; Kernel kernel;
 };
