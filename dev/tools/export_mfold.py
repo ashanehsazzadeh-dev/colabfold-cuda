@@ -60,12 +60,13 @@ def find_checkpoint(path):
     """<path> itself if it holds the checkpoint, else download the HF bucket folder into it."""
     if glob.glob(os.path.join(path, "*.safetensors")):
         return path
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import sync_bucket      # (a bucket is not a model repo: snapshot_download refuses its name)
     print("downloading %s/%s -> %s" % (REPO, PREFIX, path), flush=True)
-    os.makedirs(path, exist_ok=True)
-    got = snapshot_download(REPO, repo_type="model", allow_patterns=[PREFIX + "/*"], local_dir=path)
-    sub = os.path.join(got, PREFIX)
-    return sub if glob.glob(os.path.join(sub, "*.safetensors")) else got
+    sub = os.path.join(path, PREFIX)
+    os.makedirs(sub, exist_ok=True)
+    sync_bucket("hf://%s/%s" % (REPO, PREFIX), sub)
+    steps = glob.glob(os.path.join(sub, "step-*"))      # (MarinFold publishes a checkpoint as hf/step-<N>/)
+    return max(steps, key=lambda s: int(s.rsplit("-", 1)[1])) if steps else sub
 
 
 def read_tensors(path):
