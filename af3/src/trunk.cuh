@@ -2596,8 +2596,11 @@ __global__ void contactBinsK(const int* classes, const int* table, int* out, int
 }
 inline const int* contactBinsDevice(int n, int bins) {
   // AF3's distogram breaks (shared/af3/trunk/distogram-bins.js binEdges), as float32, for `bins` bins
+  // (OpenDDE's run from 2.25 to 25.75 A: opendde/config/model_base.py)
+  const bool dde = M.flag("trunk.dialect.structuralTokens");
+  const double first = dde ? 2.25 : 2.3125, last = dde ? 25.75 : 21.6875;
   std::vector<float> breaks(bins - 1);
-  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(2.3125 + (21.6875 - 2.3125) * i / (double)(bins - 2));
+  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(first + (last - first) * i / (double)(bins - 2));
   double spacing = (double)breaks[bins - 2] - (double)breaks[bins - 3];
   auto top = [&](int bin) { return bin < bins - 1 ? (double)breaks[bin] : (double)breaks[bins - 2] + spacing; };
   int table[CONTACT_CLASSES * CONTACT_CLASSES];
