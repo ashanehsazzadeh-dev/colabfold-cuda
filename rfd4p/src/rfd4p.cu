@@ -731,6 +731,20 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     return 0;
   };
 
+  // With two or more coordinate groups, `g/crdPerm` gives the groups new labels at every step.
+  const int crdOff = (int)M.meta("meta/crdOff", -1);
+  auto relabelGroups = [&](int step) {
+    const int count = (int)M.len("g/crdUniq");
+    const int *group = M.i("g/coordGroup"), *ids = M.i("g/crdUniq"), *perm = M.i("g/crdPerm") + step * count;
+    std::vector<float> labels((size_t)n * 37, -1.f);
+    for (size_t k = 0; k < labels.size(); ++k) {
+      if (group[k] != -1) labels[k] = (float)perm[std::find(ids, ids + count, group[k]) - ids];
+    }
+    CK(cudaMemcpy2DAsync(seqF + crdOff, d.seqF * sizeof(float), labels.data(), 37 * sizeof(float),
+                         37 * sizeof(float), n, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+  };
+
   for (int design = 0; design < std::max(1, o.designs); ++design) {
   at = noiseStart;
   passes = 0;
@@ -769,6 +783,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 
   for (int s = 0; s < steps; ++s) {
     rfd4p::writeStateK<<<(unsigned)n, 256, 0, STREAM>>>(seqF, xBb, xLl, n, d.seqF, d.latent);
+    if (crdOff >= 0) relabelGroups(s);
     // 🔴 THE CHIRALITY IS THE OTHER FEATURE THAT MOVES. Its packed vectors are written in the
     // CLEAN structure's frame; each step refits a rotation against the noisy CA and rotates them,
     // so freezing them at step zero tells the model a handedness measured against coordinates the
