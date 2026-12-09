@@ -216,7 +216,8 @@ public:
         return inner.getAs<CalcNonbondedForceKernel>().execute(context, includeForces, includeEnergy, includeDirect, includeReciprocal);
     }
     void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) override {
-        const NonbondedForce f = force.toNonbondedForce(); inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, f, 0, f.getNumParticles(), 0, f.getNumExceptions());
+        nbf = force.toNonbondedForce();   // (the member: OpenMM's GPU kernels keep a reference to it)
+        inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, nbf, 0, nbf.getNumParticles() - 1, 0, nbf.getNumExceptions() - 1);
     }
 private:
     NonbondedForce nbf; Kernel inner;
