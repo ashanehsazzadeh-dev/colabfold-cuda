@@ -31,6 +31,7 @@ ENV=$CONDA_PREFIX omm/openmm/build.sh      # writes omm/openmm/lib/libOmmPlugin.
 import openmm, sys
 sys.path.insert(0, 'omm/openmm'); import omm_openmm
 i, nb = next((i, f) for i, f in enumerate(system.getForces()) if isinstance(f, openmm.NonbondedForce))
+# to change nb later (updateParametersInContext), first: nb = openmm.XmlSerializer.clone(nb) - removeForce frees the System's
 system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 # ... make the Context on the CUDA platform as usual; MonteCarloBarostat, LangevinMiddleIntegrator etc. work unchanged
 integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # optional: omm's integrator, for the most speed

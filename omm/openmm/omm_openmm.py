@@ -3,6 +3,7 @@
     import omm_openmm
     omm_openmm.load()                                   # the plugin (omm/openmm/lib), once a process
     i, nb = next((i, f) for i, f in enumerate(system.getForces()) if isinstance(f, openmm.NonbondedForce))
+    # to change nb later, first: nb = openmm.XmlSerializer.clone(nb) - removeForce frees the System's
     system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 
 The NonbondedForce (PME or Ewald, a rectangular box; its switching function, global parameters and offsets, Ewald error
