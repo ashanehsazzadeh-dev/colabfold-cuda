@@ -889,8 +889,10 @@ static int foldMain(int argc, char** argv) {
       std::ifstream mf(dopt.motifFile);
       if (!mf) { fprintf(stderr, "--motif=%s: cannot read it\n", dopt.motifFile.c_str()); return 1; }
       const int tokens = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
-      const int* names = M.i("batch.refAtomNameChars"); const float* live = M.f("batch.predDenseAtomMask");
-      const int* asym = M.i("batch.asymId");
+      // (names and chains as they are written: rf3's features name an atom token by its element alone)
+      const int* names = M.i(M.has("batch.displayAtomNameChars") ? "batch.displayAtomNameChars" : "batch.refAtomNameChars");
+      const float* live = M.f("batch.predDenseAtomMask");
+      const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
       int token; std::string atom; float x, y, z;
       while (mf >> token >> atom >> x >> y >> z) {
         // (a negative token is a whole chain, asymId -token: a ligand's atoms are a token each, so they are found by
