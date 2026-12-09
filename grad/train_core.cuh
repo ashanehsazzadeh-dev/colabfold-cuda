@@ -2840,6 +2840,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   int inBatch = 0;
   std::vector<double> stepTotals;   // (each step's training loss: a recipe's smoke may judge these - smokeOnTraining)
   if (profileStep) prof::init();
+  steps *= batch;   // (--steps counts optimiser steps; the loop below, examples)
   for (int step = 0; step < steps; ++step) {
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::start(); }
     stepIndex = opt.step * batch + inBatch;

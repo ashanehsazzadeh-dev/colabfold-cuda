@@ -116,7 +116,7 @@ The five training programs share these flags. An unknown flag is refused, includ
 | `--bundle=<dir>` | `model-openbind0-f32` | the weights |
 | `--family=<name>` | the recipe's | the AF3-lineage family the bundle is |
 | `--examples=<file>` | (required) | the training lines |
-| `--steps=<n>` | 30 | optimiser steps |
+| `--steps=<n>` | 30 | optimiser steps, each of `--batch` examples (the log has a `step` line an example) |
 | `--batch=<n>` | the recipe's global batch over the ranks (OpenFold3 256, others 1) | examples per optimiser step |
 | `--samples=<n>` | the recipe's (OpenFold3 48, Boltz-2 32, Protenix 64, Mol-1 48, RF3 48) | diffusion samples a step |
 | `--sample-batch=<n>\|auto` | 8 | diffusion samples a denoiser pass; `auto` fits as many as free memory holds |
@@ -157,7 +157,7 @@ Recipe flags:
 
 `train-af2-smoke <dump> [--steps=60] [--lr=3e-4] [--tf32]` trains a three-block AF2 stack back from perturbed weights.
 
-Advanced options (checks and diagnostics; `k` is an example's index):
+Advanced options (checks and diagnostics; `k` is an example's index, and `--steps=0` stops after the check):
 
 | flag | what it does |
 |---|---|
