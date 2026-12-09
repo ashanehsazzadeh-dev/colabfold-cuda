@@ -130,8 +130,11 @@ struct Of3Recipe {
   bool chainCrop(const Example& full) const { return !(full.set == "monomer" || full.set == "rna"); }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
     CropWeights cw; if (base.set == "monomer" || base.set == "rna") cw = CropWeights{0.25, 0.75, 0.0};
-    return ::cropTokens(base, L, budget, cw, gen, strategy);
+    std::vector<int> keep = ::cropTokens(base, L, budget, cw, gen, strategy);
+    spatialCrop = !strategy.compare(0, 7, "spatial");
+    return keep;
   }
+  mutable bool spatialCrop = false;   // (the crop's kind reaches the truth's permutation)
   struct Ex { bool confOn = false; std::vector<double> lossAtom; };   // (lossAtom: the disordered set's protein atoms)
   // (a recipe's own z_init term, its device state and its gradient: none here - Boltz-2's contact conditioning)
   void upload(Ex&, Dev&) const {}
@@ -153,7 +156,7 @@ struct Of3Recipe {
   // (model.py: the permuted truth before every loss of the step - in place, so the distogram and diffusion read it too)
   void confidenceTruth(Ex&, const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp, Example& e,
                        std::mt19937_64&) const {
-    of3::permuteTruth(P, keep, xp, e.xt, e.gm, nullptr);
+    of3::permuteTruth(P, keep, xp, e.xt, e.gm, nullptr, spatialCrop);
   }
   double distogramLoss(const Ex&, const Example& e, const of3::Layout& Lay, const g::real* lg, int bins, double* gd) const {
     return of3::distogramLoss(Lay, e.xt, e.gm, lg, bins, distWeight, gd);
