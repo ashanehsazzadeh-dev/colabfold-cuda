@@ -15,7 +15,9 @@ discussions with [Milot Mirdita](https://github.com/milot-mirdita) and
 implementations then set the daily targets this one was pushed against.
 
 How it was built, and how it compares with the original implementations (AlphaFold2, OpenFold3 and the AlphaFold 3
-lineage, on an A100 and a GH200): **[the case studies](https://sokrypton.github.io/colabfold-cuda/)**.
+lineage, on an A100 and a GH200): **[the case studies](https://sokrypton.github.io/colabfold-cuda/)**. Every reference is run at its fastest
+(the authors' documented speed options, and Anthropic's kit where it covers the model); how to reproduce each number is
+in [bench/references](bench/references/REPRODUCE.md).
 
 ## What is here
 

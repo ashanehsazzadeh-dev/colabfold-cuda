@@ -1,0 +1,15 @@
+--- kernels.py
++++ kernels.py
+@@ -876,6 +876,12 @@
+     c = copy.deepcopy(cfg)
+     c["A"]["BN"] = min(c["A"]["BN"], 4 * C if c["A"].get("v", 2) == 14 else 2 * C); c["A"]["BK"] = min(c["A"].get("BK", 64), C)
+     c["C"]["BN"] = min(c["C"]["BN"], C); c["C"]["BK"] = min(c["C"].get("BK", 64), C)
++    # (local fix, Mol-1 at C=448 on sm80/sm90: the tables' 128/256-wide tiles do not divide 448 / 896 and trimul_forward
++    # asserts; halve each tile until it divides its extent - a tile shape, not an arithmetic change)
++    _ax = 4 * C if c["A"].get("v", 2) == 14 else 2 * C
++    for _part, _key, _ext in (("A", "BN", _ax), ("A", "BK", C), ("C", "BN", C), ("C", "BK", C)):
++        while c[_part][_key] > 16 and _ext % c[_part][_key]:
++            c[_part][_key] //= 2
+     if c.get("contract", "triton") == "triton":
+         c["pad"] = max(c.get("pad", 64), c["B"]["BM"], c["B"]["BN"], c["B"]["BK"])
+     else:

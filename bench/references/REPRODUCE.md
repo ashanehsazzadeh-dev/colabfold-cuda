@@ -83,6 +83,32 @@ re-run it. Scripts and inputs are in `scripts/`. Results, with every arm that wa
   `evoformer_attn` extension being built and loaded.
 - No kit. (IntelliFold's JAX engine is not used here; the JAX comparison is ColabFold (JAX).)
 
+### Mol-1: FlashPairformer at Mol-1's width
+- Mol-1's `--trimul_kernel flashpairformer` (its docs' "faster" setting) asserts on sm80 and sm90 (NVIDIA also saw it on the
+  H100): `opt_core`'s `fit_cfg` clamps the kernel's tiles to the channel width but never makes them divide it, and Mol-1's
+  pair width is 448 (7 x 64), so the tables' 128/256-wide tiles fail `C % BN == 0`. `patches/opt_core-fpf-trimul-tiles-divide-C.patch`
+  halves each tile until it divides its extent - a tile shape, not an arithmetic change. Mol-1's own GPU tests
+  (`TEST_FLASHPAIRFORMER_CUDA=1 pytest tests/test_flashpairformer.py`) fail without it and pass with it on both GPUs: 11 tests,
+  80 subtests, FlashPairformer bit-equal to cuEquivariance at widths 64-448. Mol-1's row is its fastest working arm:
+  `flashpairformer` + `triattention` + `--enable_tf32 true`.
+
+### OpenFold3 (OpenBind-0)
+- Own code: OpenFold3 0.5.0 with its own `settings.memory.eval` switches - `use_cueq_triangle_kernels` (Triton off; its
+  config calls them exclusive) and `use_deepspeed_evo_attention` - in the `openfold3_ob0` kit's environment
+  (`of3_fast.py --arm=stock|cueq|cueq_ds`); the faster of the two is the row (A100: cuEquivariance; GH200: both).
+- Kit: `OPENFOLD3_OB0_OPT=<mode>` on OpenFold3's own `run_openfold predict` (its README's form), through the same harness.
+- Across lengths (1,024 alignment rows, 5 samples x 200 steps): `bench_of3_infer_torch.py` with `--cueq` / `--cueq --ds`
+  (`run_len.sh`), the faster at each length.
+- Training (GH200): the comparison's own runs (`bench_of3_torch.py`) had measured OpenFold3 faster than the page showed -
+  `--cueq --tf32-diffusion` and `--cueq --compile` as well as plain - so the row is the fastest that fits at each crop.
+
+### ESMFold2.1
+- `esm` 3.5.1's `fast` backend uses the Anthropic `opt_core` kernels only on sm_90 and only when `opt_core` is installed
+  (its `set_kernel_backend` docstring), so on the GH200 the environment carries the `opt_core` wheel esm itself names and a
+  flash-attn built for aarch64. `ESMFOLD2_BF16_DIT_GEMM=1` (esm's documented bf16 diffusion GEMMs) is an arm
+  (`arms.py`). `apply_torch_compile()` does not stack with the fused kernels (esm refuses it) and on torch 2.11 fails in
+  Inductor on the reference backend too, so it is not an arm.
+
 ## The GH200 (ARM) fixes
 
 All of these exist only because the GH200 is an ARM machine. Without them it would run less optimised code than
@@ -104,6 +130,19 @@ an x86 machine.
    is installed alongside, with `CXX=g++-12 CC=gcc-12` in the kit venvs.
 5. **The OpenDDE kit pins an x86 torch wheel**. On ARM the same torch version, 2.7.1, is used from its CUDA 12.8
    build, the only aarch64 build published.
+6. **OpenDDE itself refuses cuEquivariance off x86**: `opendde/utils/environment.py` returns "supported only on Linux
+   x86_64" when `platform.machine() != "x86_64"`. That is a policy check, not a missing build. On the GH200,
+   `sitecustomize.py` makes that one module see `x86_64`. OpenDDE's files are unchanged, so the kit's byte check on
+   the package still passes, and the rest of the process sees `aarch64`. Without it, the kit refuses to run
+   (`KERNELS REFUSED … expected_cuequivariance`) and plain OpenDDE silently uses PyTorch triangle kernels. This is the
+   source of the original page's "no build for this Arm host" note.
+
+7. **OpenFold3's lock pins seven x86-only Intel packages** (`intel-cmplr-lib-ur`, `intel-openmp`, `mkl`, `onemkl-license`, `tbb`,
+   `tcmlib`, `umf`: CPU maths libraries with no aarch64 build); they are left out on ARM.
+8. **The IntelliFold-2 environment that was on the GH200 was an x86 copy** (`Exec format error`); rebuilt natively (torch 2.6.0
+   from its CUDA 12.6 build, the same 79 packages). Its fused LayerNorm and DeepSpeed builds need the environment's own
+   `ninja` on `PATH`, which the harnesses now add.
+9. **Our own binaries on the GH200** are built from `main` there (`build.sh`), so both sides run the same code on both GPUs.
 
 Two things remain refused on ARM, and neither is on the path a 512-token fold takes on Hopper:
 - the kit's generic `triattn_native` package, whose self-test vectors differ on ARM;
@@ -116,3 +155,13 @@ Two things remain refused on ARM, and neither is on the path a 512-token fold ta
 - Mol-1: it ran in another model's environment, without cuEquivariance, FlashPairformer or triattention.
 - IntelliFold-2: the fused LayerNorm and DeepSpeed attention were off. The environment also lacked `setuptools`
   for its build.
+
+## Environment traps seen on the GH200 (9 December 2026)
+- Unset `CUDA_HOME` before a run that builds DeepSpeed's kernels (IntelliFold-2, OpenFold3 --ds): a `CUDA_HOME` at CUDA 13
+  with PyTorch built for CUDA 12 makes DeepSpeed refuse to build. IntelliFold-2 catches the error and exits 0 without a
+  structure; `if2_fast.py` now reports no number unless a structure was written.
+- The OpenDDE kit's fused LayerNorm needs CUDA 13's `libcudart.so.13` on `LD_LIBRARY_PATH` (on the GH200:
+  `cuda13/targets/sbsa-linux/lib`) and nvcc/ninja on `PATH`; without them its `fast` mode exits 3.
+- ESMFold2.1's harness (`arms.py`) needs `gemmi` in the esm venv.
+- cf-af3's `--recycles` counts passes after the first, except for chai-1, which counts total passes as chai-lab does:
+  `ours_today.py` passes chai-1 `--recycles=4 --chai-second-order` to match `chai_fair.py`.
