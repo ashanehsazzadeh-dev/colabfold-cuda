@@ -423,6 +423,7 @@ static int foldMain(int argc, char** argv) {
   if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                   pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+  if (mg::WORLD == 1 && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   float* tfDev = buildTargetFeat();
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
