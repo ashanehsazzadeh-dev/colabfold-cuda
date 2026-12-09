@@ -1899,7 +1899,7 @@ static __global__ void fp8ProbeK() {}     // (its attributes name the architectu
 // in every port asks this (af2's emulated one asks proc().noFp8 too)
 inline bool fp8Tensor() {
   static const bool on = [] {
-    if (proc().noFp8) return false;
+    if (proc().noFp8 || __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ < 1204) return false;     // (no FP8 mma before CUDA 12.4)
     // (not an older architecture's code run on this card - an A100's build on an L4 - where the FP8 kernels are empty)
     cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK));
     if (a.ptxVersion < 89) return false;
