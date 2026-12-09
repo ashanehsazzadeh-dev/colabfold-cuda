@@ -111,11 +111,11 @@ def token_ids(path):
 
 def rope_meta(cfg):
     """theta and the llama3 scaling, from the checkpoint's own config - never defaulted"""
-    scaling = cfg.get("rope_scaling") or {}
+    scaling = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}      # (transformers 5 writes only the second)
     kind = scaling.get("rope_type", scaling.get("type", "default"))
     if kind not in ("default", "llama3"):
         raise SystemExit("rope_type %r is not one the port implements (default, llama3)" % kind)
-    return {"ropeTheta": float(cfg.get("rope_theta", 10000.0)),
+    return {"ropeTheta": float(scaling.get("rope_theta") or cfg["rope_theta"]),
             "ropeFactor": float(scaling.get("factor", 1.0)) if kind == "llama3" else 1.0,
             "ropeLowFreq": float(scaling.get("low_freq_factor", 1.0)) if kind == "llama3" else 0.0,
             "ropeHighFreq": float(scaling.get("high_freq_factor", 4.0)) if kind == "llama3" else 0.0,
