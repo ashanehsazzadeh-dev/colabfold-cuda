@@ -1185,6 +1185,7 @@ private:
     }
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false, nh = false;
     OmmBig big{}; size_t bigShared = 0; std::vector<void*> bigMem; std::function<void(const std::vector<Vec3>&)> bigBuild; OmmGrid grid{}; int gridTail[2] = {0, 0}, gridSteps = 0;   // (the constraint components past a water or a star: ommBigStep)
+    void gridPairs(double tol) { const int extra = tol < 1e-5 ? (int)std::ceil(std::log10(1e-5 / std::max(tol, 1e-30)) / 0.65) : 0; grid.P[0] = std::min(OMM_GRIDW - 2, 6 + extra); grid.P[1] = std::min(OMM_GRIDW - 2, 5 + extra); }
     void checkBig() { int f = 0, g = 0; if (big.ncomp) CK(cudaMemcpy(&f, big.flag, 4, cudaMemcpyDeviceToHost)); if (grid.NC) CK(cudaMemcpy(&g, grid.flag, 4, cudaMemcpyDeviceToHost)); if (f || g) { int z = 0; if (f) CK(cudaMemcpy(big.flag, &z, 4, cudaMemcpyHostToDevice)); if (g) CK(cudaMemcpy(grid.flag, &z, 4, cudaMemcpyHostToDevice)); throw OpenMMException("OmmLangevinMiddleIntegrator: the constraints did not converge (to the constraint tolerance, in its passes): the time step, or a structure far from its constraints"); } }
     OmmChainConsts nhK{}; double* nhState = nullptr /* the chain's beads (x, y each: 16 doubles), then the scale */; double* keBins = nullptr;
     long long* ctxStep = nullptr; double4* mom = nullptr; double4* momBins = nullptr;
@@ -2678,7 +2679,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                           for (int e = acStart[ap]; e < acStart[ap + 1]; e++, q++) { nJ[at + (size_t)q * 32 + (c - g0)] = gnew[(acIdx[e] >> 1) - gc0]; nC[at + (size_t)q * 32 + (c - g0)] = (float)((end ? -1.0 : 1.0) * ((acIdx[e] & 1) ? 1.0 : -1.0) * wv[atom[ap]]); } } }
               }
               grid.NA = GA; grid.NC = GC; grid.D = D; grid.tol = (float)tolC;
-              { const int extra = tolC < 1e-5 ? (int)std::ceil(std::log10(1e-5 / tolC) / 0.65) : 0; grid.P[0] = std::min(OMM_GRIDW - 2, 6 + extra); grid.P[1] = std::min(OMM_GRIDW - 2, 5 + extra); }
+              gridPairs(tolC);
               grid.atom = (int*)up(gAtom.data(), GA * 4); grid.aInc = (int*)up(gInc.data(), gInc.size() * 4); grid.cA = (int*)up(gA.data(), GC * 4); grid.cB = (int*)up(gB.data(), GC * 4);
               grid.nbOff = (int*)up(nOff.data(), NG * 4); grid.nbLen = (int*)up(nLen.data(), NG * 4); grid.nbJ = (int*)up(nJ.data(), nJ.size() * 4); grid.nbC = (float*)up(nC.data(), nC.size() * 4);
               grid.kOff = (int*)up(kOff.data(), NG * 4); grid.kLen = (int*)up(kLen.data(), NG * 4); grid.kJ = (int*)up(kJ.data(), kJ.size() * 4); grid.kV = (float*)up(kV.data(), kV.size() * 4);
@@ -2943,6 +2944,11 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     relabel(st);   // (positions set, or the atoms reordered, since the last call)
     gridSteps = steps;
     if (bigBuild) { std::vector<Vec3> p; context.getPositions(p); bigBuild(p); bigBuild = nullptr; }
+    if (const double tol = integ.getConstraintTolerance(); (float)tol != ic.tol) {   // (setConstraintTolerance since the last call)
+        ic.tol = big.tol = grid.tol = (float)tol; gridPairs(tol);
+        CK(cudaMemcpyToSymbolAsync(omm::IC, &ic.tol, sizeof ic.tol, offsetof(omm::IntegratorConsts, tol), cudaMemcpyHostToDevice, st));
+        if (big.ncomp || grid.NC) dropGraphs();   // (their kernels take it as a launch argument)
+    }
     if (barostat && !baro) for (ForceImpl* fi : context.getForceImpls()) if (&fi->getOwner() == baroForce) baro = fi;
     if (barostat && !baro) throw OpenMMException("OmmLangevinMiddleIntegrator: the System's barostat has no ForceImpl in the context");
     if (barostat && graphable) {   // (setFrequency since the last call - 0 turns a barostat off: OpenMM's own reads it every step)
