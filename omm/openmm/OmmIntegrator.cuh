@@ -133,6 +133,7 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
             if (u == 0) mom[which ^ 1] = make_double4(0, 0, 0, 0);
         }
     }
+    if (!nunits) return;   // (every atom in a larger constraint component - AllBonds without water: launched for the above alone)
     const bool live = u < nunits;   // (a lane past the units computes the first unit's and stores nothing: the warp sums below)
     const omm::Cluster C = units[live ? u : 0];
     double3 x0[4], v0[4], xp[4], xu[4]; double w[4]; int k4[4];
@@ -2878,9 +2879,9 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     for (int phase = nh ? 1 : 0; phase <= (nh ? 2 : 0); phase++) {
         const int cmf = captured && phase != 2 ? cmFreq : 0; double4* bins = captured && cmFreq && phase != 1 ? momBins : nullptr;
         if (cu.getUseDoublePrecision())
-            ommIntegrate<double4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
+            ommIntegrate<double4><<<std::max(1, (nunits + 31) / 32), 32, 0, st>>>(nunits, units, internal, (double4*)cu.getPosq().getDevicePointer(), nullptr, velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins);
         else
-            ommIntegrate<float4><<<(nunits + 31) / 32, 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins, N, F);
+            ommIntegrate<float4><<<std::max(1, (nunits + 31) / 32), 32, 0, st>>>(nunits, units, internal, (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm, force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase, nhState + 16, keBins, N, F);
     if (big.ncomp || grid.NC) {   // (the components past a water or a star: their step, beside the units')
         const int pad = cu.getPaddedNumAtoms(); const bool dbl = cu.getUseDoublePrecision();
         void* posq = (void*)cu.getPosq().getDevicePointer(); float4* corr = dbl ? nullptr : (float4*)cu.getPosqCorrection().getDevicePointer();
