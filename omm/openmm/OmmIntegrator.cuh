@@ -2413,9 +2413,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     // constraint clusters (connected components of the constraint graph): waters (SETTLE) and stars (SHAKE), as omm-md's
     std::vector<int> parent(n); for (int i = 0; i < n; i++) parent[i] = i;
     std::function<int(int)> root = [&](int a) { while (parent[a] != a) a = parent[a] = parent[parent[a]]; return a; };
-    const int nc = system.getNumConstraints();
-    std::vector<int> ci(nc), cj(nc); std::vector<double> cd(nc);
-    for (int k = 0; k < nc; k++) { system.getConstraintParameters(k, ci[k], cj[k], cd[k]); parent[root(ci[k])] = root(cj[k]); }
+    std::vector<int> ci, cj; std::vector<double> cd;
+    for (int k = 0; k < system.getNumConstraints(); k++) {
+        int p, q; double d; system.getConstraintParameters(k, p, q, d);
+        if (mass[p] == 0 && mass[q] == 0) continue;   // (two fixed atoms: left out, as OpenMM leaves it)
+        ci.push_back(p); cj.push_back(q); cd.push_back(d); parent[root(p)] = root(q);
+    }
+    const int nc = ci.size();
     // a component that is not a water or a star (AllBonds' chains, HAngles' triangles) is a 'big' one: ommBigStep's
     std::vector<char> bigRoot(n, 0);
     { std::vector<int> cna(n, 0), cnc(n, 0), deg(n, 0), maxDeg(n, 0);
@@ -2818,7 +2822,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         if (integ.nhMTS < 1) throw OpenMMException("OmmNoseHooverIntegrator: at least one multiple time step");
         // (OpenMM's count: three a particle with mass, less the constraints, less three with a CMMotionRemover)
         int massive = 0; for (int i = 0; i < n; i++) massive += system.getParticleMass(i) > 0;
-        nhK.len = integ.nhChain; nhK.mts = integ.nhMTS; nhK.nys = integ.nhYS; nhK.ndof = 3 * massive - system.getNumConstraints() - (cmFreq ? 3 : 0);
+        nhK.len = integ.nhChain; nhK.mts = integ.nhMTS; nhK.nys = integ.nhYS; nhK.ndof = 3 * massive - nc - (cmFreq ? 3 : 0);
         for (int k = 0; k < integ.nhYS; k++) nhK.w[k] = W[k];
         nhK.kT = kB * integ.getTemperature(); nhK.dt = (float)dt; nhK.freq = (float)integ.nhFrequency;
         CK(cudaMalloc(&nhState, 17 * 8)); CK(cudaMemset(nhState, 0, 17 * 8)); { const double one = 1; CK(cudaMemcpy(nhState + 16, &one, 8, cudaMemcpyHostToDevice)); }
