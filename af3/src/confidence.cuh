@@ -713,7 +713,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   ChainTm ct;
   {
     std::vector<float> seqBuf;
-    ct = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf");
+    ct = chainTmTables(M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"),
+                       hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf");
   }
   // on a card short of room the heads' LayerNorm (and the symmetrised pair it reads) run in row chunks
   bool chunked = shortPair(pairs, C) || p16;   // (a bf16 pair is read in widened row chunks)
