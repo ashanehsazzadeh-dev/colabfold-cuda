@@ -75,7 +75,7 @@ def ccd_blocks(path, codes):
     return out
 
 
-def symmetry_permutations(block, max_permutations=1000):
+def symmetry_permutations(block, max_permutations=1000, elements_only=False):
     """OpenFold3's conformer permutations (core/data/primitives/structure/conformer.py get_cropped_permutations): RDKit's
     GetSubstructMatches of the component against itself, uniquify off, chirality ignored, at most 1000 - over its heavy
     atoms as the CCD gives them (elements, charges, bond orders, aromaticity). Each permutation as atom names: perm[i]
@@ -99,6 +99,10 @@ def symmetry_permutations(block, max_permutations=1000):
         bt = Chem.BondType.AROMATIC if row[3] == "Y" else order.get(row[2].upper(), Chem.BondType.SINGLE)
         mol.AddBond(idx[a], idx[b], bt)
         if bt == Chem.BondType.AROMATIC: mol.GetBondBetweenAtoms(idx[a], idx[b]).SetIsAromatic(True)
+    if elements_only:   # (RF3's rule: no charges or bond orders, so a carboxylate's two oxygens swap)
+        for a in mol.GetAtoms(): a.SetFormalCharge(0); a.SetIsAromatic(False)
+        for b in mol.GetBonds(): b.SetBondType(Chem.BondType.SINGLE); b.SetIsAromatic(False)
+    for a in mol.GetAtoms(): a.SetIsotope(a.GetDegree())   # (only prunes the search, which a tungstate cluster would stall)
     m = mol.GetMol()
     try: m.UpdatePropertyCache(strict=False)
     except Exception: pass
@@ -610,7 +614,8 @@ def main():
     # the symmetric-atom permutations of every component that has any (AF3 SI 4.2: the truth's atoms renamed to the
     # prediction's best match), `chain residue identity-names | permuted-names | ...`
     blocks = ccd_blocks(a.ccd, sorted({c for _, _, c in components})) if os.path.exists(a.ccd) else {}
-    perm_of = {code: symmetry_permutations(b) for code, b in blocks.items()}
+    rf3 = a.family == "rosettafold3"
+    perm_of = {code: symmetry_permutations(b, elements_only=rf3) for code, b in blocks.items()}
     # the conformer pool (OpenFold3 embeds a fresh ETKDGv3 conformer per featurisation; train-of3 draws one of these)
     import random
     with open(os.path.join(a.out, "conformers.txt"), "w") as f:
@@ -622,7 +627,9 @@ def main():
     with open(os.path.join(a.out, "perms.txt"), "w") as f:
         for chain, res, code in components:
             p = perm_of.get(code)
-            if p: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
+            if p and rf3 and polymer(chain) and "OXT" in p[0]:   # (RF3's residues have no OXT for their O to swap with)
+                p = [x for x in p if x.index("OXT") == p[0].index("OXT")]
+            if p and len(p) > 1: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
     # the experimental method (Boltz-2's method feature, const.method_types_ids: lower case, spaces as underscores)
     methods = block.find_values("_exptl.method") if block else []
     method = str(methods[0]).strip("'\"").lower().replace(" ", "_") if methods and not a.distillation else ""
