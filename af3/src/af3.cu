@@ -251,6 +251,7 @@ static int foldMain(int argc, char** argv) {
   // more: a thread pays that with a few small GEMMs of the kinds a fold runs, while this one puts
   // the weights on the device
   std::thread cublasWarm([] {
+    if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));     // (a new thread starts on GPU 0: every rank left a context there)
     cublasHandle_t h; cudaStream_t s;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS || cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return;
     cublasSetStream(h, s);
@@ -453,7 +454,7 @@ static int foldMain(int argc, char** argv) {
                 pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   if (!openddeFits(tokens, fast)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one
-  // of them (asked before anything is allocated, so every rank answers alike) AND it is short or batches several
+  // of them (the one with least room, so that every rank answers alike) AND it is short or batches several
   // samples; else sharded - its tokens split over the ranks with one sample (diffusionTransformer), which on fences
   // that stay on the device costs a block one exchange of k and v: a simulated rank of 8 runs 2,964 tokens' 25 steps
   // in 207 ms against 525 whole, and 988 tokens' 200 steps in 555 against 1,116 (on a box the fences add a few us
@@ -464,11 +465,12 @@ static int foldMain(int argc, char** argv) {
   // 10,344-token fold fit an 80 GB A100 and its whole diffusion wanted ~85 GB; sharded, several samples batch as well
   const auto wholeDiffusionFits = [](int n, int C) {
     size_t f, t; deviceMemInfo(&f, &t);
-    return (double)n * n * C * 4 * 1.5 + (double)spareKept(t, 20) <= (double)f;
+    const double shared = (double)n * n * C * 2 / mg::WORLD + 2.0 * mg::SEGMENT;     // (the rank's own rows and shared segments stay)
+    return (double)n * n * C * 4 * 1.5 + shared + (double)spareKept(t, 20) <= (double)f;
   };
   const bool oneCardPast = mg::WORLD > 1 && sh::ON && (tokens < 512 || !oneSample) &&
-    foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
-    wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels"));
+    mg::minOverRanks(foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
+                     wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels")));
   // (a confidence head with no sharded form - boltz2's, rf3's - runs on rank 0 with the pair gathered: refused up front
   // where that pair would not fit one GPU)
   const bool confOnRank0 = mg::WORLD > 1 && sh::ON && !confidenceShardable();
