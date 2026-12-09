@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <set>
 #include <fstream>
 #include <functional>
@@ -622,16 +623,29 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir) {
   return files;
 }
 inline std::string weightCacheTemporary(const std::string& dir) {
+  // (called with the cache's lock held, so nothing else is writing beside it: a damaged published cache and any
+  // <dir>.part.* left by a process that died mid-write are deleted, not kept - each can be several GB)
+  auto removeTree = [](const std::string& path) {
+    std::error_code ec; std::filesystem::remove_all(path, ec);
+    if (ec) { fprintf(stderr, "cannot remove %s: %s\n", path.c_str(), ec.message().c_str()); lfExit(1); }
+  };
   struct stat st;
   if (lstat(dir.c_str(), &st) == 0) {
-    // Preserve a damaged published cache for diagnosis; never overwrite it.
-    std::string quarantine = dir + ".invalid." + std::to_string(getpid()) + "." +
-      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    if (rename(dir.c_str(), quarantine.c_str())) { fprintf(stderr, "cannot quarantine %s\n", dir.c_str()); lfExit(1); }
-    fprintf(stderr, "preserved invalid weight cache at %s\n", quarantine.c_str());
+    fprintf(stderr, "replacing an incomplete or damaged weight cache at %s\n", dir.c_str());
+    removeTree(dir);
+  }
+  {
+    std::filesystem::path base(dir);
+    std::error_code ec;
+    const std::string stem = base.filename().string();
+    for (auto& e : std::filesystem::directory_iterator(base.parent_path().empty() ? "." : base.parent_path(), ec)) {
+      const std::string n = e.path().filename().string();
+      if (n.rfind(stem + ".part.", 0) == 0 || n.rfind(stem + ".invalid.", 0) == 0) removeTree(e.path().string());
+    }
   }
   std::string tmp = dir + ".part.XXXXXX";
   if (!mkdtemp(tmp.data())) { fprintf(stderr, "cannot create cache beside %s\n", dir.c_str()); lfExit(1); }
+  chmod(tmp.c_str(), 0755);       // (mkdtemp makes it 0700: the published cache is shared, like the weights it holds)
   return tmp;
 }
 inline void weightCacheComplete(const std::string& tmp, const std::vector<std::string>& names) {

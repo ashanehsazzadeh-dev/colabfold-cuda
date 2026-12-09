@@ -474,7 +474,8 @@ static int foldInput(const Opts& o) {
     const std::string stem = stemOf(o.out);
     for (size_t k = 0; k < out.size(); ++k) {
       std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
-      writeStructure(o.dir, path, out[k]);
+      try { writeStructure(o.dir, path, out[k]); }   // (a structure it cannot write: named, and the job ends - #6)
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     }
     writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");

@@ -485,7 +485,8 @@ static int foldInput(const Opts& o, bool warm) {
     for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
     if (chains) say("  ipTM %.4f", conf.iptm); }
   say("\n");
-  if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contacts); }
+  try { if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contacts); } }   // (a structure it cannot write: named, and the job ends - #6)
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
   say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
