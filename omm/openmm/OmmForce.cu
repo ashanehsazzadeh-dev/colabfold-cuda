@@ -203,6 +203,7 @@ public:
     virtual void initialize(const System& system, const OmmNonbondedForce& force) = 0;
     virtual double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) = 0;
     virtual void copyParametersToContext(ContextImpl& context, const OmmNonbondedForce& force) = 0;
+    virtual void stepBegins() {}
 };
 class DelegateOmmNonbondedKernel : public OmmNonbondedKernel {
 public:
@@ -232,7 +233,16 @@ public:
     }
     double executeIn(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal, bool listOnly = false);
     void copyParametersIn(ContextImpl& context, const OmmNonbondedForce& force);
+    void stepBegins() override { const int rc = cu.getStepsSinceReorder(); seen->stepAt[rc & 1] = rc; }
 private:
+    // what tells a step from positions set from outside (executeIn): OpenMM's reorder counter as the last two steps began,
+    // and whether it has reordered the atoms or loaded a checkpoint since (it calls its listeners for both, and owns them)
+    struct Seen : ComputeContext::ReorderListener {
+        int stepAt[2] = {-1, -1}; bool replaced = false;
+        void execute() override { replaced = true; stepAt[0] = stepAt[1] = -1; }
+    };
+    Seen* seen = nullptr; int* jumpFlag = nullptr;   // (jumpFlag: mapped)
+    bool atomsJumped(cudaStream_t st);
     void setup(ContextImpl& context);
     // the parameters as the force holds them (copyParametersToContext replaces them), the exceptions in the engine's
     // order (excOrder: the force's index of each), and the global values last applied
@@ -284,6 +294,7 @@ CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
 
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
     force = &f; system = &sys; n = sys.getNumParticles();
+    cu.addReorderListener(seen = new Seen);
     if ((int)f.q.size() != n) throw OpenMMException("OmmNonbondedForce: its particle count is not the system's");
     if (f.dispersionCorrection && f.usesPeriodicBoundaryConditions() && f.method != NonbondedForce::LJPME) dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
     // (the parameters held here from the start: an update before the first evaluation, which sets the engine up, is kept)
@@ -671,6 +682,25 @@ double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
                               " relative; omm's reach ~1e-7 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-7 or looser");
     return tol;
 }
+// whether any atom is over 0.1 nm, further than a step takes it, from where the engine last had it, or by smaller moves
+// a quarter of the box from where it was sorted (half is a blown run's: ommIn). A synchronisation
+template <typename P>
+__global__ void ommJumped(int n, const P* pos, const int* atomIndex, const float4* last, const float4* sortRef, float quarter, int* jumped) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    auto from = [&](const float4* ref) { const float4 r = ref[atomIndex[k]]; return norm3df(pos[k].x - r.x, pos[k].y - r.y, pos[k].z - r.z); };
+    if (__syncthreads_or(k < n && (from(last) > 0.1f || from(sortRef) > quarter)) && threadIdx.x == 0) *jumped = 1;
+}
+bool CalcOmmNonbondedKernel::atomsJumped(cudaStream_t st) {
+    cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
+    if (nb->prm.allPairs || cs != cudaStreamCaptureStatusNone) return false;   // (no list; omm's integrator steps directly after new positions)
+    if (!jumpFlag) CK(cudaHostAlloc(&jumpFlag, sizeof(int), cudaHostAllocMapped));
+    const void* pos = (const void*)cu.getPosq().getDevicePointer(); const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
+    const float quarter = 0.25 * std::min({nb->width(0), nb->width(1), nb->width(2)}); *jumpFlag = 0;
+    if (cu.getUseDoublePrecision()) ommJumped<<<(n + 255) / 256, 256, 0, st>>>(n, (const double4*)pos, atomIndex, posq, nb->sortRef, quarter, jumpFlag);
+    else ommJumped<<<(n + 255) / 256, 256, 0, st>>>(n, (const float4*)pos, atomIndex, posq, nb->sortRef, quarter, jumpFlag);
+    CK(cudaStreamSynchronize(st));
+    return *jumpFlag;
+}
 void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t st) {
     for (int attempt = 0;; attempt++) {
         const void* pos = (const void*)cu.getPosq().getDevicePointer();
@@ -722,7 +752,11 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     // to a force except as OpenMM's reorder counter, which a step moves by one and setPositions by one more: past one
     // since the last evaluation, the list is rebuilt rather than relisted from atoms that may be anywhere (an
     // evaluation between steps - getState - sees it unmoved, and needs nothing)
-    { const int rc = cu.getStepsSinceReorder(); if (rc != lastReorderCount && rc != lastReorderCount + 1) rebuildNext = true; lastReorderCount = rc; }
+    // (moved by one with no step begun at the count before, or a checkpoint loaded: the positions themselves are asked)
+    { const int rc = cu.getStepsSinceReorder(), last = lastReorderCount;
+      if (rc != last && rc != last + 1) rebuildNext = true;
+      else if (!rebuildNext && (seen->replaced || (rc != last && seen->stepAt[last & 1] != last))) rebuildNext = atomsJumped(st);
+      lastReorderCount = rc; seen->replaced = false; }
     const void* pos = (const void*)cu.getPosq().getDevicePointer();   // (non-const: setup may move nothing, but reads it again)
     const float4* corr = cu.getUseMixedPrecision() ? (const float4*)cu.getPosqCorrection().getDevicePointer() : nullptr;
     const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
@@ -829,7 +863,7 @@ public:
         kernel.getAs<OmmNonbondedKernel>().initialize(context.getSystem(), owner);
     }
     const OmmNonbondedForce& getOwner() const override { return owner; }
-    void updateContextState(ContextImpl&, bool&) override {}
+    void updateContextState(ContextImpl&, bool&) override { kernel.getAs<OmmNonbondedKernel>().stepBegins(); }
     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) override {
         // (NonbondedForceImpl's rule: the direct space in the force's group, the reciprocal in its own if it has one)
         const bool direct = owner.includeDirectSpace && (groups & (1 << owner.getForceGroup()));
