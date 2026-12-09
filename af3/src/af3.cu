@@ -655,8 +655,14 @@ static int foldMain(int argc, char** argv) {
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
         CK(cudaStreamEndCapture(STREAM, &g));
-        CK(cudaGraphInstantiate(&trunkGraph, g, 0));
+        const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
         CK(cudaGraphDestroy(g));
+        if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
+          cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
+          t.pass = pass;     // (the capture advanced it, and ran nothing)
+          recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
+        }
+        CK(made);
       }
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
