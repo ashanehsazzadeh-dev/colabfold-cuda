@@ -143,7 +143,7 @@ static int foldInput(const Opts& o, bool warm) {
   bool towerLent = false;
   size_t towerBytes = 0;
   for (auto& sg : M.segs) towerBytes += sg.residentBytes;
-  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && ccOf() == 90) {
+  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && hopperKernels()) {
     // (a tower the last fold parked comes back before the language model: the room as it will be with it on the card,
     //  so a served job judges its paths as the same fold run alone does)
     size_t own = shortPairRoomHere();

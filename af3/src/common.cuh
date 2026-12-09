@@ -1912,6 +1912,18 @@ inline bool fp8Tensor() {
   }();
   return on;
 }
+// A Hopper card running code built for sm_90a. Any other build also starts on one, but its wgmma kernels are empty or trap.
+// (The probe's launch bound tells the host which build it is, without a launch)
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+static __global__ void __launch_bounds__(32) hopperProbeK() {}
+#else
+static __global__ void hopperProbeK() {}
+#endif
+inline bool hopperKernels() {
+  if (ccOf() != 90) return false;
+  cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
+  return a.maxThreadsPerBlock == 32;
+}
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)
 inline LF_TLS std::map<std::string, size_t> SCRATCH_ASKED;

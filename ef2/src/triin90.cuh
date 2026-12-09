@@ -484,7 +484,7 @@ inline CUtensorMap map3p(CUtensorMapDataType t, const void* p, std::array<uint64
 }
 // From 256 tokens on a compute capability 9.0 card (an H100, H200, GH200); the pair bf16 (PAIR16: the fused trunk's, ef2Pair16) or f32
 inline bool use(int L) {
-  static const bool hopper = ccOf() == 90;
+  static const bool hopper = hopperKernels();
   return hopper && L >= 256;
 }
 // ab: a's CZ planes then b's (each np * np, channel-major bf16); t2: [np * np][CZ] f16. Every plane row is written, the pad with zeros.
