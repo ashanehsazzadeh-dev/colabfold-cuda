@@ -411,8 +411,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     if (opt.multistep || opt.splitAt > 0) {
       fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); lfExit(1);
     }
+    auto inpainted = [&](const float* noisy, float tHat, const float* level) {
+      const float* d = denoiseFn(noisy, tHat, level);
+      return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;
+    };
     // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
-    return sampleChai(steps, seeds, mask, denoiseFn, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
+    return sampleChai(steps, seeds, mask, inpainted, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
                       opt.stepScale);
   }
   if (opt.stepScale > 0) stepScale = opt.stepScale;
