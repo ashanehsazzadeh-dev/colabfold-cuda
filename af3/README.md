@@ -190,11 +190,15 @@ For `--out=fold.pdb`:
 | `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass, tokens x single width and tokens x tokens x pair width (384 and 128 for AlphaFold 3) |
 | `fold_distogram.npy` | `--save-distogram`: tokens x tokens x bins, the head's probabilities |
 
+Chains are named A, B, C, ... in the job's order, polymers before ligands, whatever ids the job gave them.
+
 The mmCIF is written as AlphaFold 3 writes it (entities, polymer sequences and chains declared, pLDDT in
 `B_iso_or_equiv`), so AlphaFold 3's own reader and gemmi both load it.
 
 Samples are ranked by AlphaFold 3's ranking score, `0.8 ipTM + 0.2 pTM + 0.5 fraction_disordered - 100 has_clash`
 (pTM alone for one chain); `has_clash` and `fraction_disordered` are exact against AlphaFold 3's own functions.
+Protenix-2, Mol-1, OpenDDE and OpenDDE-v2 use Protenix's score and clash test instead: `0.8 ipTM + 0.2 pTM - 100 has_clash`,
+with ipTM 0 for one chain.
 Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it can be reproduced alone. Give that
 seed with `--seed` if the first run used it, and with `--seeds` otherwise: only `--seed` also draws the reference conformers.
 
