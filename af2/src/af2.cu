@@ -489,14 +489,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     memReport("extra stack");
     // the main stack's MSA in bf16 through its blocks (MSA16, evoformer.cuh)
     {
-      static const int major = ccMajor();
       std::string q = "evoformer/evoformer_iteration/msa_row_attention_with_pair_bias/attention/query_w";
       std::string qc = "evoformer/evoformer_iteration/msa_column_attention/attention/query_w";
       // (a part with no bf16 tensor core holds it in f16: MSA16_HALF, evoformer.cuh)
 #ifdef MSA16_HALF_TEST
       MSA16_HALF = true;
 #else
-      MSA16_HALF = major < 8;
+      MSA16_HALF = !bf16Kernels();
 #endif
       MSA16 = FAST && !check && (t.msaOnes || MSA16_HALF || (!AF2_TIGHT && fitsSmem(oln::SMEM))) &&
               (MSA16_HALF || !flashRegStaged()) &&

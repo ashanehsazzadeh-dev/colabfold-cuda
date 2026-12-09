@@ -647,7 +647,7 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
     int hw = std::min(halfWindow, (int)A);
     if ((ATOM_BF16 || FAST) && hw <= 64 && a.heads == 4 && C == 128) {
       uint16_t* qkv16 = scratch<uint16_t>("atom.qkv16", A * 3 * C);
-      if (ccMajor() >= 8) {
+      if (bf16Kernels()) {
         qkvPrepare128K<true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
         if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
         if (a.nValid)

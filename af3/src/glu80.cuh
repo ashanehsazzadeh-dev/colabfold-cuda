@@ -186,7 +186,7 @@ __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gam
 // 64-column hidden halves whole
 inline bool use(int C, int I) {
   static const int cc = ccMajor();
-  return cc >= 8 && cc != 9 && C % 64 == 0 && I % 64 == 0;
+  return bf16Kernels() && cc != 9 && C % 64 == 0 && I % 64 == 0;
 }
 
 struct Folded { __nv_bfloat16* w; float* cs; float* bs; };

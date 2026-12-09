@@ -1924,6 +1924,11 @@ inline bool hopperKernels() {
   cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, hopperProbeK));
   return a.maxThreadsPerBlock == 32;
 }
+// bf16 MMAs: Ampere on, but not a T4's build run on a newer card, where they are compiled out
+inline bool bf16Kernels() {
+  static const bool on = [] { cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, fp8ProbeK)); return a.ptxVersion >= 80; }();
+  return on;
+}
 // The most each scratch buffer (a shared slot by its slot) has been asked for since the fold's trunk began - what a
 // recycle pass captured after those passes must find already there (sizeScratchForCapture)
 inline LF_TLS std::map<std::string, size_t> SCRATCH_ASKED;
