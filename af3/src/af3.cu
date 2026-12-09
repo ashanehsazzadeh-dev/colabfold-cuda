@@ -727,13 +727,15 @@ static int foldMain(int argc, char** argv) {
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
+    std::vector<std::string> pending;      // (a later seed's go to <name>.part, and replace the files only if it ranks best)
+    auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
     if ((saveEmbeddings || saveDistogram) && out != "/dev/null") {
       std::string base = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
         ? out.substr(0, out.size() - 4) : out;
       size_t n = t.n;
       if (saveEmbeddings) {
-        writeNpy(base + "_single_embeddings.npy", download(t.single, n * t.Cs), { n, (size_t)t.Cs });
-        writeNpy(base + "_pair_embeddings.npy", download(t.pair, n * n * t.C), { n, n, (size_t)t.C });
+        writeNpy(npyPath(base + "_single_embeddings.npy"), download(t.single, n * t.Cs), { n, (size_t)t.Cs });
+        writeNpy(npyPath(base + "_pair_embeddings.npy"), download(t.pair, n * n * t.C), { n, n, (size_t)t.C });
       }
       if (saveDistogram) {
         int bins = (int)M.meta("trunk.distogram.bins");
@@ -746,7 +748,7 @@ static int foldMain(int argc, char** argv) {
           double sum = 0; for (int b = 0; b < bins; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
           for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
         }
-        writeNpy(base + "_distogram.npy", p, { n, n, (size_t)bins });
+        writeNpy(npyPath(base + "_distogram.npy"), p, { n, n, (size_t)bins });
       }
     }
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
@@ -1202,6 +1204,10 @@ static int foldMain(int argc, char** argv) {
         bestContact = contact;           // (its own trunk's: one a seed)
       }
     }
+    }
+    for (auto& name : pending) {
+      if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
+      else unlink((name + ".part").c_str());
     }
     trunkMs += ms(f0, f1);
     if (lastGroup && !framesDir.empty()) {

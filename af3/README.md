@@ -187,8 +187,8 @@ For `--out=fold.pdb`:
 | `fold_sample<k>.pdb` + its two JSONs | each sample (`fold_seed<s>_sample<k>.pdb` with several seeds) |
 | `fold_ranking_scores.csv` | seed, sample, ranking score |
 | `fold.a3m` | the searched alignment (`--search`) |
-| `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass, tokens x single width and tokens x tokens x pair width (384 and 128 for AlphaFold 3) |
-| `fold_distogram.npy` | `--save-distogram`: tokens x tokens x bins, the head's probabilities |
+| `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass (the best sample's seed), tokens x single width and tokens x tokens x pair width (384 and 128 for AlphaFold 3) |
+| `fold_distogram.npy` | `--save-distogram`: tokens x tokens x bins, the head's probabilities (the best sample's seed) |
 
 Chains are named A, B, C, ... in the job's order, polymers before ligands, whatever ids the job gave them.
 
