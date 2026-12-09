@@ -1156,6 +1156,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   te.F = (int)M.meta(TE + "targetFeatWidth"); te.fromSingle = M.flag("trunk.dialect.pairInitFromSingle");
   te.msaWidth = (int)(M.at(TE + "msaActivations").length / te.Cm);
   g::af3::forEachParam(te, has, load);
+  if (has(TE + "boltz2DnMsa")) {   // (a copy, as the bundle's is freed before training starts)
+    float* row; GK(cudaMalloc(&row, te.Cm * sizeof(float)));
+    GK(cudaMemcpy(row, W(TE + "boltz2DnMsa"), te.Cm * sizeof(float), cudaMemcpyDeviceToDevice));
+    te.dnMsa = row;
+  }
   g::af3::DistogramHead dh; dh.C = te.C; dh.bins = (int)M.meta("trunk.distogram.bins");
   dh.scale = M.flag("trunk.dialect.mlpDistogram") ? 0.5f : 1.f;
   if (M.has("trunk.distogram.hidden")) dh.Hd = (int)M.at("trunk.distogram.hiddenBias").length;
@@ -1402,6 +1407,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   auto embedBatch = [&](Dev& d) {
     auto eb = g::af3::EmbedBatch{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders, d.msaRows, d.deletion, d.n, d.S};
     eb.pairedRow = d.pairedRow;
+    eb.isDna = d.flags.isDna;
     te.pairedQuery = M.flag("trunk.dialect.msaPairedQueryRow") || (M.flag("trunk.dialect.msaPairedQueryRowAligned") && d.S > 1);
     return eb;
   };
