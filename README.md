@@ -190,3 +190,20 @@ each model's own released code. For the method, cite the original publications, 
 The `--search` alignments come from the ColabFold MMseqs2 server (`--msa-server=<url>` names another):
 
 > Mirdita M, et al. ColabFold: making protein folding accessible to all. *Nature Methods* 19, 679–682 (2022).
+
+Built on, besides the models themselves:
+
+- **The Anthropic uplifting kit's `opt_core` kernels**
+  ([anthropics/uplifting-biomolecular-modeling](https://github.com/anthropics/uplifting-biomolecular-modeling)), as
+  biohub's `esm` 3.5.1 ships them in its "fast" backend for ESMFold2.1. ESMFold2's Hopper pair-stack kernels
+  (`ef2/src/triin90.cuh`, `ef2/src/pair90.cuh`) follow their design, and were measured against them kernel by kernel.
+- **FlashAttention-2** (Tri Dao): the algorithm of the attention kernels (`af3/src/flash.cuh` and AlphaFold 2's).
+- **[colabfold-kernels](https://github.com/mirditalab/colabfold-kernels)** (Milot Mirdita's Pallas kernels): the
+  daily comparison target the CUDA ports were measured against.
+- **[RDKit](https://www.rdkit.org)**: the featuriser reimplements its canonical atom ranking (`CanonicalRankAtoms`), so
+  that SMILES atoms are named as the models' own featurisers name them.
+- **V8's math routines** (from fdlibm): ported so that the C++ featuriser's sine and cosine match the reference to the
+  last bit.
+- **NVIDIA's cuBLAS and cuBLASLt** for the dense matrix multiplications.
+- **[Ramith Hettiarachchi](https://github.com/ramithuh)**: RFD4-Proteina's fused triangle-multiplication output kernel
+  ([#1](https://github.com/sokrypton/colabfold-cuda/pull/1)).
