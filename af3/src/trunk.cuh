@@ -1416,10 +1416,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
   // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
-  // the next block (8S83, 5,000 rows). Unreachable while every trunk read 1024 rows; protenix's native draw reads up to
-  // all of them (msa-draw.js). So past 1024 rows the contraction is scaled down by the power of two that holds it at
-  // 1024 rows' magnitude, and its f32 projection back up - exact, and nothing at or under 1024 rows moves.
-  const int shift = (std::is_same_v<T, half> && S > 1024) ? (int)std::ceil(std::log2((double)S / 1024)) : 0;
+  // the next block (8S83, 5,000 rows). openbind0's last MSA block gets there at 1024 rows. So the contraction is
+  // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
+  const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
   const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
