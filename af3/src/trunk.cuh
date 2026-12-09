@@ -1912,7 +1912,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // under chai-1's parallel transition, which reads the normalised MSA whole
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
-  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes, {"msaatt.vg"});
+  // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
+  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"});
   const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
                          && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
   T* ln = lnGiven;
