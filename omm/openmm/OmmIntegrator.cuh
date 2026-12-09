@@ -2971,7 +2971,12 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     tuneOn = integ.tuneList; if (tune.state == 1) tune.phase = 1;   // (a timing does not span two calls: the host's time between them)
     // (the noise's counter is the context's step count too: a checkpoint restores that, so a run loaded from one replays
     // the same noise - a counter of the integrator's own, from 0, drew a different stream: 0.11 nm apart in 200 steps)
-    { const long long t = context.getStepCount(); CK(cudaMemcpyAsync(ctxStep, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyAsync(stepCount, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
+    // (but never behind what it has drawn: setState and setStepCount take the step count back too. Ahead of the count by
+    // whole periods of the CMMotionRemover, whose phase it is in omm-md's loop)
+    long long noise = context.getStepCount();
+    if (integ.noiseUsed > noise) { const int period = std::max(1, cmFreq); noise += (integ.noiseUsed - noise + period - 1) / period * period; }
+    integ.noiseUsed = noise + steps;
+    { const long long t = context.getStepCount(); CK(cudaMemcpyAsync(ctxStep, &t, 8, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyAsync(stepCount, &noise, 8, cudaMemcpyHostToDevice, st)); CK(cudaStreamSynchronize(st)); }
     while (steps > 0) {
         const void* pos = (const void*)cu.getPosq().getDevicePointer(); const void* frc = (const void*)cu.getLongForceBuffer().getDevicePointer();
         if (pos != gPos || frc != gForce) { dropGraphs(); gPos = pos; gForce = frc; }
@@ -3118,7 +3123,7 @@ OmmLangevinMiddleIntegrator::OmmLangevinMiddleIntegrator(double T, double gamma,
     setStepSize(dt); setConstraintTolerance(1e-5);
 }
 void OmmLangevinMiddleIntegrator::initialize(ContextImpl& c) {
-    context = &c; owner = &c.getOwner();
+    context = &c; owner = &c.getOwner(); noiseUsed = 0;
     std::string why;
     if (c.getPlatform().getName() != "CUDA") why = "the " + c.getPlatform().getName() + " platform (omm's step kernel is CUDA's)";
     else try {
