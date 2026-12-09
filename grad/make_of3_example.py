@@ -457,6 +457,11 @@ def main():
                 ent.full_sequence = [res.name for res in sub]
             seq_of[ent.name] = {i + 1: gemmi.Entity.first_mon(m) for i, m in enumerate(ent.full_sequence)}
     st.assign_label_seq_id(force=False)
+    # (a polymer's selenomethionine as methionine, its SE the SD - AF3 SI 2.1)
+    for mons in seq_of.values(): mons.update({num: "MET" for num, mon in mons.items() if mon == "MSE"})
+    for res in (res for ch in model for res in ch if res.name == "MSE" and res.entity_type == gemmi.EntityType.Polymer):
+        for atom in res:
+            if atom.name == "SE": atom.name = "SD"
     if a.distillation:
         polymers = [e for e in st.entities if e.entity_type == gemmi.EntityType.Polymer]
         want = gemmi.PolymerType.Rna if a.distillation == "rna" else gemmi.PolymerType.PeptideL
