@@ -679,7 +679,11 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       in.tokMol = ints("g/mTokMol", (size_t)n * 2);
       in.inAtom = ints("g/mInAtom", M.len("g/mInAtom"));
       if (M.len("g/mInBonds") > 0) in.inBonds = ints("g/mInBonds", M.len("g/mInBonds"));
-      in.condCoord = M.has("g/condCoord") ? M.f("g/condCoord") : nullptr;
+      // C_CRD in the records' frame: the featuriser centred it, and `alignToInputFrame` moved the design back out.
+      std::vector<float> condCoordIn;
+      if (M.has("g/condCoord")) condCoordIn.assign(M.f("g/condCoord"), M.f("g/condCoord") + (size_t)n * 111);
+      for (size_t k = 0; k < condCoordIn.size(); ++k) condCoordIn[k] = (float)(condCoordIn[k] + centerShift[k % 3]);
+      in.condCoord = condCoordIn.empty() ? nullptr : condCoordIn.data();
       in.condIntCrd = M.has("g/condIntCrd") ? M.f("g/condIntCrd") : nullptr;
       in.coordGroup = M.has("g/coordGroup") ? M.i("g/coordGroup") : nullptr;
       in.resName = naming.in.resName;
