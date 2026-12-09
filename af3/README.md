@@ -194,7 +194,8 @@ The mmCIF is written as AlphaFold 3 writes it (entities, polymer sequences and c
 
 Samples are ranked by AlphaFold 3's ranking score, `0.8 ipTM + 0.2 pTM + 0.5 fraction_disordered - 100 has_clash`
 (pTM alone for one chain); `has_clash` and `fraction_disordered` are exact against AlphaFold 3's own functions.
-Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it can be reproduced alone.
+Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it can be reproduced alone. Give that
+seed with `--seed` if the first run used it, and with `--seeds` otherwise: only `--seed` also draws the reference conformers.
 
 **Watching a fold.** `--frames=<dir>` writes each intermediate result while the fold runs: `contacts-PP-of-NN.u8`
 after every trunk pass (an n x n byte map of contact probability x 255) and `frame-SSSS.pdb` for every diffusion
