@@ -4,7 +4,7 @@
     pip install torch numpy safetensors huggingface_hub
     python3 dev/tools/export_mfold.py [<out dir>] [--weights=<checkpoint dir>] [--model=<nickname>]
 
-<out dir> defaults to weights/ at the top of the checkout, where cf-mfold looks. The checkpoint
+<out dir> defaults to weights/mfold/ at the top of the checkout, where cf-mfold looks. The checkpoint
 (buckets/open-athena/MarinFold on Hugging Face, ~5.9 GB of float32) is downloaded into <checkpoint dir>
 (default ~/.cache/localfold/mfold-checkpoint) if it is not there already. The export is ~5.9 GB of float32.
 
@@ -43,7 +43,7 @@ import numpy as np
 args = [x for x in sys.argv[1:] if not x.startswith("--")]
 opts = dict(x[2:].split("=", 1) for x in sys.argv[1:] if x.startswith("--") and "=" in x)
 HERE = os.path.dirname(os.path.abspath(__file__))
-out_dir = args[0] if args else os.path.join(HERE, "..", "..", "weights")
+out_dir = args[0] if args else os.path.join(HERE, "..", "..", "weights", "mfold")
 src = os.path.expanduser(opts.get("weights", "~/.cache/localfold/mfold-checkpoint"))
 nickname = opts.get("model", "contacts-v1-exp277-m2-p06-full-epoch-1.5B")
 REPO, PREFIX = "buckets/open-athena/MarinFold", "checkpoints/%s/hf" % nickname

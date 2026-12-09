@@ -45,7 +45,7 @@ static const char* USAGE =
     "  --ensemble=<K>    average over K document realisations (default 1)\n"
     "  --seed=<N>        the realisations' seed (default 0)\n"
     "  --top=<N>         keep only the N highest-scoring pairs in contacts.json (default all)\n"
-    "  --weights=<dir>   the exported weights (default weights/ beside the binary)\n"
+    "  --weights=<dir>   the exported weights (default weights/mfold/ beside the binary)\n"
     "\n"
     "PRECISION AND DIAGNOSTICS\n"
     "  --fast            tensor cores in the projections (the default)\n"
@@ -268,6 +268,16 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   return 0;
 }
 
+// weights/mfold beside the binary. weights/ itself is cf-msap's, and is read only if it holds an older export of this model
+static std::string defaultWeights() {
+  char self[4096];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+  std::string dir = n > 0 ? std::string(self, n) : ".", first;
+  dir = dir.substr(0, dir.rfind('/')) + "/weights";
+  std::getline(std::ifstream(dir + "/model.idx"), first);
+  return first.rfind("t f/mfold/", 0) == 0 && access((dir + "/mfold/model.idx").c_str(), R_OK) != 0 ? dir : dir + "/mfold";
+}
+
 int main(int argc, char** argv) {
   processSettings(argc, argv);
   FAST = true;
@@ -303,11 +313,7 @@ int main(int argc, char** argv) {
         if (into && sscanf(tag, "%d", &v) == 1) into->push_back(v);
       }
       fclose(f); }
-    if (weights.empty()) {
-      char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-      std::string dir = n > 0 ? std::string(self, n) : ".";
-      weights = dir.substr(0, dir.rfind('/')) + "/weights";
-    }
+    if (weights.empty()) weights = defaultWeights();
     M.load(weights);
     CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -346,11 +352,7 @@ int main(int argc, char** argv) {
       j = idsArg.find(',', i); if (j == std::string::npos) j = idsArg.size();
       want.push_back(atoi(idsArg.substr(i, j - i).c_str()));
     }
-    if (weights.empty()) {
-      char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-      std::string dir = n > 0 ? std::string(self, n) : ".";
-      weights = dir.substr(0, dir.rfind('/')) + "/weights";
-    }
+    if (weights.empty()) weights = defaultWeights();
     M.load(weights);
     CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -384,12 +386,7 @@ int main(int argc, char** argv) {
   if (L > RING) { fprintf(stderr, "Error: %d residues is past contacts-v1's %d-index ring\n", L, RING); return 1; }
   if (name.empty()) name = "sequence";
 
-  if (weights.empty()) {      // beside the binary, as the other ports
-    char self[4096];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    std::string dir = n > 0 ? std::string(self, n) : ".";
-    weights = dir.substr(0, dir.rfind('/')) + "/weights";
-  }
+  if (weights.empty()) weights = defaultWeights();
   if (access((weights + "/model.idx").c_str(), R_OK) != 0) {
     fprintf(stderr, "Error: no MarinFold weights in %s: export them first with\n"
                     "  python3 dev/tools/export_mfold.py\n", weights.c_str());
