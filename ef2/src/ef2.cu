@@ -622,7 +622,9 @@ static int foldMain(int argc, char** argv) {
   if (FAST) {
     SHARED_FAMILIES = { "ftr.", "ftri.", "cf.", "tri.", "trib.", "tr.", "dtr.", "msa.", "dc.", "dn.", "dg.", "zi.",
                         "embed.", "atom.", "tb." };
-    SHARED_NESTED = { { "dc.", "dtr." } };
+    // (and the denoiser's dn.q and dn.a around its atom and token blocks, the inputs embedder's embed.x around its atom
+    // blocks: only a very large input makes them big enough to be shared)
+    SHARED_NESTED = { { "dc.", "dtr." }, { "dn.", "atom." }, { "dn.", "tb." }, { "embed.", "atom." } };
   }
   // --fast: the f16 mirrors made now (the ESM-C tower's, the folding bundle's), and the tower's matrices'
   // f32 copy dropped from the device - 2.2 GB, read only through the mirror on this path
