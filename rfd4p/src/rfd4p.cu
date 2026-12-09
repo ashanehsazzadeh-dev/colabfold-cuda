@@ -278,6 +278,20 @@ static rfd4p::SamplerCfg samplerFromMeta() {
   return sampler;
 }
 
+// Design 2 of `dir/design.pdb` is `dir/design_2.pdb`. A dot in a directory's name is not an extension.
+std::string numbered(std::string path, int design) {
+  const size_t dot = path.rfind('.');
+  const size_t at = dot == std::string::npos || dot < path.rfind('/') + 1 ? path.size() : dot;
+  return design ? path.insert(at, "_" + std::to_string(design + 1)) : path;
+}
+
+// An ofstream fails without a word, as it does in a directory that does not exist.
+bool writeText(const std::string& path, const std::string& text) {
+  if (std::ofstream(path) << text << std::flush) return true;
+  fprintf(stderr, "cannot write %s\n", path.c_str());
+  return false;
+}
+
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const int n = d.n;
   const rfd4p::SamplerCfg sampler = samplerFromMeta();
@@ -533,13 +547,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     const bool wantCif = o.out.size() > 4 && o.out.compare(o.out.size() - 4, 4, ".cif") == 0;
     // One file a design: `design.pdb`, then `design_2.pdb`, `design_3.pdb`. The first keeps the
     // name it was asked for, so a single-design run is unchanged.
-    std::string path = o.out;
-    if (design > 0) {
-      const size_t dot = path.rfind('.');
-      const std::string stem = dot == std::string::npos ? path : path.substr(0, dot);
-      const std::string ext = dot == std::string::npos ? "" : path.substr(dot);
-      path = stem + "_" + std::to_string(design + 1) + ext;
-    }
+    const std::string path = numbered(o.out, design);
     // The input's own numbering and chain letters where a job named a structure; absent for a
     // contig, where the token index IS the residue number. And what the page's writer reads off
     // the input atoms (`outputTables` in the featuriser), which the grafting needs too.
@@ -638,7 +646,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         g, n, chainOf, naming, M.has("g/condCoord") ? M.f("g/condCoord") : nullptr,
         M.has("g/condIntCrd") ? M.f("g/condIntCrd") : nullptr, isInsertion, crdSource, srcAt,
         M.has("g/coordGroup") ? M.i("g/coordGroup") : nullptr);
-    std::ofstream(path) << (wantCif ? rfd4p::toCif(records) : rfd4p::toPdb(records));
+    if (!writeText(path, wantCif ? rfd4p::toCif(records) : rfd4p::toPdb(records))) return 1;
     // 🔴 AND WHAT UPSTREAM'S EVALUATION WOULD SAY ABOUT IT (src/metrics.h): its design metrics
     // under the job's `metrics_tags`, and the pre-oracle verdict - over the records just written.
     if (!o.metrics.empty()) {
@@ -678,13 +686,8 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         fprintf(stderr, "--metrics: %s\n", e.what());
         return 1;
       }
-      std::string mpath = o.metrics;
-      if (design > 0) {
-        const size_t dot = mpath.rfind('.');
-        mpath = (dot == std::string::npos ? mpath : mpath.substr(0, dot)) + "_" +
-                std::to_string(design + 1) + (dot == std::string::npos ? "" : mpath.substr(dot));
-      }
-      std::ofstream(mpath) << rfd4p::metrics::toJson(r) << "\n";
+      const std::string mpath = numbered(o.metrics, design);
+      if (!writeText(mpath, rfd4p::metrics::toJson(r) + "\n")) return 1;
       printf("  metrics -> %s (%s the pre-oracle filters)\n", mpath.c_str(), r.pass ? "passes" : "fails");
       // The oracle runs on what survives the pre-oracle filters, as upstream's does.
       if (!o.refold.empty() && r.pass) {
@@ -707,7 +710,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
           if (!rfd4p::metrics::coordsWithInsertion(full, in, proposed, cwi)) cwi.clear();
           const rfd4p::oracle::Scores v = rfd4p::oracle::refoldDesign(full, cwi, run, tags, r.metrics);
           if (!v.values.empty()) {
-            std::ofstream(base + ".refold.json") << rfd4p::oracle::toJson(v) << "\n";
+            if (!writeText(base + ".refold.json", rfd4p::oracle::toJson(v) + "\n")) return 1;
             printf("  refolded -> %s.refold.json\n", base.c_str());
           }
         } catch (const std::exception& e) {
