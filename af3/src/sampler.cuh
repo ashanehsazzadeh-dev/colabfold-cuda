@@ -768,12 +768,12 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
         fprintf(f, "],\n");
       }
     }
-    // the minimum PAE over ordered pairs, row in one chain and column in the other
+    // the minimum PAE over ordered pairs, row in one chain and column in the other; only a token with a frame has a row
     std::vector<double> mn((size_t)nc * nc, INFINITY);
     for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
       int a = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
       int b = (int)(std::find(chains.begin(), chains.end(), asym[j]) - chains.begin());
-      if (a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
+      if (frame[i] && a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
     }
     fprintf(f, "  \"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {
