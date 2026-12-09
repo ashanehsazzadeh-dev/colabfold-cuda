@@ -47,11 +47,12 @@ Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or c
 
 ### A job file
 
-`--job=<job.json>` reads an AlphaFold 3 job file in either dialect (AlphaFold Server's or the open one), with every
-field: glycans (a ligand chain of several components), covalent bonds (`bondedAtomPairs`), inline alignments
+`--job=<job.json>` reads an AlphaFold 3 job file in either dialect (AlphaFold Server's or the open one),
+including glycans (a ligand chain of several components), covalent bonds (`bondedAtomPairs`), inline alignments
 (`unpairedMsa`/`pairedMsa`) and templates, `userCCD`, and `modelSeeds` (every seed is folded). All fourteen of
 AlphaFold 3's own example jobs fold; they are in `fixtures/af3-jobs/`. A job that asks for a template search needs
-`--search-templates`.
+`--search-templates`. A job needs at least one polymer chain, and the fields that name another file (`unpairedMsaPath`,
+`pairedMsaPath`, `mmcifPath`, `userCCDPath`) are refused: give their contents inline, or an alignment with `--a3m`.
 
 **Pocket and contact constraints.** af3-any-model's `constraints` field, read by the two models trained on them,
 Boltz-2 and Chai-1. Examples are in `fixtures/constraints/`.
