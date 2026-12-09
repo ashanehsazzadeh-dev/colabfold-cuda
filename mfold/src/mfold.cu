@@ -50,8 +50,6 @@ static const char* USAGE =
     "PRECISION AND DIAGNOSTICS\n"
     "  --fast            tensor cores in the projections (the default)\n"
     "  --exact           float32 throughout, for the oracle arm\n"
-    "  --oracle=<dir>    a reference dump (model.idx/model.bin) to compare against\n"
-    "  --check           with --oracle, print the residual of every stage and exit non-zero past its bound\n"
     "  --mem             the device memory each stage holds\n"
     "\n"
     "The weights are not in the checkout. Export them once:\n"
@@ -273,10 +271,9 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
 int main(int argc, char** argv) {
   processSettings(argc, argv);
   FAST = true;
-  std::string seqArg, fasta, out = "mfold-out", name, weights, oracle, idsArg, probe, batch;
+  std::string seqArg, fasta, out = "mfold-out", name, weights, idsArg, probe, batch;
   int ensemble = 1, top = 0;
   uint64_t seed = 0;
-  bool check = false;
   for (int i = 1; i < argc; ++i)
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
   for (int i = 1; i < argc; ++i) {
@@ -288,11 +285,9 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--top=", 6)) top = atoi(argv[i] + 6);
     else if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
     else if (!strncmp(argv[i], "--batch=", 8)) batch = argv[i] + 8;
-    else if (!strcmp(argv[i], "--check")) check = true;
     else if (!strcmp(argv[i], "--exact")) FAST = false;
     else if (!strcmp(argv[i], "--fast")) {}
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
@@ -401,7 +396,6 @@ int main(int argc, char** argv) {
     return 1;
   }
   M.load(weights);
-  if (!oracle.empty()) M.load(oracle);
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -433,7 +427,6 @@ int main(int argc, char** argv) {
   double secs = 0;
   if (int rc = foldOne(c, aa, name, out, ensemble, seed, top, &secs)) return rc;
 
-  if (check && oracle.empty()) { fprintf(stderr, "Error: --check needs --oracle=<dir>\n"); return 1; }
   printf("mfold: %s, %d residues, %d realisation%s in %.2f s -> %s\n", name.c_str(), L, ensemble,
          ensemble == 1 ? "" : "s", secs, out.c_str());
   return 0;
