@@ -1194,9 +1194,10 @@ private:
     // calls since this kernel began (the context's barostat begins at zero with it)
     ForceImpl* baro = nullptr; const Force* baroForce = nullptr; int baroFreq = 0; long long baroCalls = 0; bool barostat = false;
     // ...or, a MonteCarloBarostat with one omm force that can take it (devBaroOk: the System; baroOn: the context now),
-    // the moves made on the device inside the graphs (OmmBarostat.cuh): OpenMM's barostat is then never called, and a
+    // the moves made on the device inside the graphs (OmmBarostat.cuh): OpenMM's barostat is then not called, and a
     // step moves when it is the baroFreq-th since the last that did (sinceMove; a move that falls on a step taken
-    // directly waits for the next graph's first step). The state, each atom's molecule and the molecules' centres on the
+    // directly waits for the next graph's first step, or is OpenMM's if the call ends before any graph).
+    // The state, each atom's molecule and the molecules' centres on the
     // device; the engine's forces and influence function saved across a trial (baroF, baroG: words)
     cudaEvent_t evPrev = nullptr;   // (a captured step's end: oneStep)
     bool devBaroOk = false, baroSaid = false, externalForce = false, periodicExt = false, hostBoxSaid = false, needLoop = false, symSites = false, pairForces = false; int spanMol = -1 /* a bonded term across two of OpenMM's molecules (1): its energy changes with a move - OpenMM's barostat's */; int sinceMove = 0; long long baroTight = 0;
@@ -2986,7 +2987,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         int len = K;
         const bool dev = baroOn();
         // (a call's last steps: a graph of their length, not one at a time - however few when the device's barostat's
-        // move is due, which only a graph makes: a run stepped a step a call would never move its box)
+        // move is due, which a step taken directly leaves to the next graph: a run stepped a step a call would never move its box)
         if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
         if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: one of OpenMM's four Monte Carlo barostats - the flexible one moving molecules rigidly - one omm force whole in the integration's groups, a CustomExternalForce only in omm-md's loop, every angle, torsion and compound bond inside one molecule, a box with room for the list's skins)\n"); }
         if (dev && !baroS) baroSetup(context);
@@ -3088,6 +3089,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             continue;
         } else {
             baroCatchUp(context, st); nativeOut(gs);
+            // (a move due in a call that ends before any graph - a parameter or positions set every step or two: OpenMM's barostat makes it)
+            if (dev && sinceMove == baroFreq - 1 && warm + steps <= 2) { bool invalid = false; for (int s = 0; s < baroFreq; s++) baro->updateContextState(context, invalid); sinceMove = -1; }
             oneStep(context, integ, st, 0, false); ommAdvance<<<1, 1, 0, st>>>(stepCount, ctxStep, 1);
             if (devBaroOk && sinceMove < baroFreq - 1) sinceMove++;   // (counted from the first step, before the force's engine is there to say it can take the moves)
             context.setTime(context.getTime() + dt); context.setStepCount(context.getStepCount() + 1); steps--; warm++;
