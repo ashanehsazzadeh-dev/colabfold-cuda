@@ -1,11 +1,23 @@
 """The public bridge retains conditioning and selects each port's own protocol."""
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from alphafold3.common.folding_input import Input, ProteinChain
 from colabfold_cuda import annotated_cif as bridge
+
+
+@pytest.mark.parametrize('cutoff', [None, date(2020, 1, 1)])
+def test_fold_template_cutoff(tmp_path, monkeypatch, cutoff):
+    runner = bridge.ModelRunner.__new__(bridge.ModelRunner)
+    runner.model = 'alphafold3'
+    calls = []
+    monkeypatch.setattr(bridge, 'annotated_cif_to_input', lambda *a, **kw: calls.append(kw))
+    monkeypatch.setattr(runner, 'predict', lambda *a, **kw: None)
+    runner.fold('input.cif', tmp_path, **({} if cutoff is None else {'max_template_date': cutoff}))
+    assert calls[0]['max_template_date'] == (cutoff or date(2021, 9, 30))
 
 
 @pytest.mark.parametrize('model,port,companion', [

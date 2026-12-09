@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -258,12 +259,13 @@ class ModelRunner:
             (output / f"{fold_input.name}_confidences.json").unlink()
 
     def fold(self, cif: str | Path, output_dir: str | Path, *, seed: int = 1,
-             save_full_outputs: bool = True) -> None:
+             save_full_outputs: bool = True, max_template_date: date = date(2021, 9, 30)) -> None:
         """Translate an annotated CIF once, then predict through the native backend."""
         output = Path(output_dir).resolve()
         output.mkdir(parents=True, exist_ok=True)
         self.predict(annotated_cif_to_input(cif, model=self.model, rng_seeds=(seed,),
-                     prepared_path=output / "prepared_input.cif"), output, save_full_outputs=save_full_outputs)
+                     prepared_path=output / "prepared_input.cif", max_template_date=max_template_date),
+                     output, save_full_outputs=save_full_outputs)
 
     def close(self) -> None:
         """Release the resident GPU process and its private request directory."""
