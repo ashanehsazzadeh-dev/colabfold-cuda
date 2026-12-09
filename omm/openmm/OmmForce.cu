@@ -884,12 +884,15 @@ private:
     const OmmNonbondedForce& owner; Kernel kernel;
 };
 ForceImpl* OmmNonbondedForce::createImpl() const { return new OmmNonbondedForceImpl(*this); }
-void OmmNonbondedForce::updateFromNonbondedForce(const NonbondedForce& changed, Context& context) { OmmNonbondedForce(changed).updateContextsForce(context); }
+void OmmNonbondedForce::updateFromNonbondedForce(const NonbondedForce& changed, Context& context, int source) { OmmNonbondedForce f(changed); f.source = source; f.updateContextsForce(context); }
 void OmmNonbondedForce::updateContextsForce(Context& context) const {
     ContextImpl& ci = const_cast<OmmNonbondedForce*>(this)->getContextImpl(context);
+    std::vector<OmmNonbondedForceImpl*> all, mine;   // (of several omm forces, the one made from the same NonbondedForce)
     for (ForceImpl* fi : ci.getForceImpls())
-        if (auto* impl = dynamic_cast<OmmNonbondedForceImpl*>(fi)) { impl->updateParametersInContext(ci, *this); return; }
-    throw OpenMMException("OmmNonbondedForce: the context has no OmmNonbondedForce to update");
+        if (auto* impl = dynamic_cast<OmmNonbondedForceImpl*>(fi)) { all.push_back(impl); if (source && static_cast<const OmmNonbondedForce&>(impl->getOwner()).source == source) mine.push_back(impl); }
+    if (all.empty()) throw OpenMMException("OmmNonbondedForce: the context has no OmmNonbondedForce to update");
+    if (all.size() > 1 && mine.size() != 1) throw OpenMMException("OmmNonbondedForce: cannot tell which of the context's omm forces to update: pass the object that one of them was made from, and don't copy the System after converting");
+    (all.size() == 1 ? all : mine)[0]->updateParametersInContext(ci, *this);
 }
 void OmmNonbondedForce::updateParametersInContext(Context& context) { static_cast<OmmNonbondedForceImpl&>(getImplInContext(context)).updateParametersInContext(getContextImpl(context), *this); }
 
@@ -953,6 +956,7 @@ public:
         OmmNonbondedForce* f;
         if (node.hasProperty("ommFrom")) f = new OmmNonbondedForce(*reinterpret_cast<const NonbondedForce*>((uintptr_t)std::stoull(node.getStringProperty("ommFrom"))));
         else { NonbondedForce* nbf = static_cast<NonbondedForce*>(SerializationProxy::getProxy("NonbondedForce").deserialize(node)); f = new OmmNonbondedForce(*nbf); delete nbf; }
+        f->source = node.getIntProperty("ommSource", 0);
         f->skin = node.getDoubleProperty("ommSkin", -1); f->skinH = node.getDoubleProperty("ommSkinH", -1); f->overflowCap = node.getIntProperty("ommOverflow", -1);
         f->meshP = node.getIntProperty("ommP", -1); f->splitC = node.getDoubleProperty("ommC", -1); f->windowC1 = node.getDoubleProperty("ommC1", -1);
         return f;
@@ -969,8 +973,8 @@ namespace OmmPlugin { KernelImpl* createBarostat(std::string name, const Platfor
 extern "C" OPENMM_EXPORT void registerPlatforms() {}
 // for Python (omm_openmm.updateParametersInContext), which has the NonbondedForce and Context as SWIG pointers: 0, or 1
 // with the exception's message in err
-extern "C" OPENMM_EXPORT int ommUpdateParametersInContext(void* nonbonded, void* context, char* err, int errLen) {
-    try { OmmPlugin::OmmNonbondedForce::updateFromNonbondedForce(*static_cast<const NonbondedForce*>(nonbonded), *static_cast<Context*>(context)); return 0; }
+extern "C" OPENMM_EXPORT int ommUpdateParametersInContext(void* nonbonded, void* context, char* err, int errLen, int source) {
+    try { OmmPlugin::OmmNonbondedForce::updateFromNonbondedForce(*static_cast<const NonbondedForce*>(nonbonded), *static_cast<Context*>(context), source); return 0; }
     catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
 }
 // the device barostat's state (omm_openmm.barostat_state): 0 and out[0..34], 2 when the context's integrator makes no
