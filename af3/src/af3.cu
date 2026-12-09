@@ -511,7 +511,7 @@ static int foldMain(int argc, char** argv) {
   MEM_PHASE = "trunk";
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");
-  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.P);
+  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.Smax);
   else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d afresh each pass\n", t.S, t.P);
   // (protenix's MC dropout on the recycled pair: decided once a seed - mcDropoutApplies - so its trunk is the seed's own)
   const double mcOdds = M.meta("trunk.dialect.recycleMcDropoutOdds", 0);

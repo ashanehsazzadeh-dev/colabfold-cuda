@@ -103,7 +103,7 @@ The default is none (single sequence).
 | `--msa-server=<url>` | another MMseqs2 server (your own) for `--search` and `--search-templates`, in place of https://api.colabfold.com |
 | `--a3m=<a.a3m>[,<b.a3m>]` | one alignment per protein chain |
 | `--paired-a3m=<...>` | a complex's paired rows |
-| `--max-msa=1024` | the rows a trunk pass reads, drawn afresh each pass; at most 1024 (AlphaFold 3's `num_msa`), a larger value is refused |
+| `--max-msa=1024` | the rows a trunk pass reads, drawn afresh each pass; the default and the limit are 1024 (AlphaFold 3's `num_msa`), 1280 for OpenDDE and 16384 for Boltz-2. Chai-1, Protenix-2 and Mol-1 can read their whole alignment unless this is below 1024 |
 
 ### Templates
 

@@ -614,9 +614,9 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // (chai-1 never: chai-lab reads its joined rows as they are, and batch.msaSource / msaPaired are per POOL cell)
   t.drawn = t.P > t.S && M.has("batch.numMsa") && !chaiRows && t.drawMode != "prefix";
   // ...and protenix's own: a random COUNT of the whole pool every pass, with no num_msa cap (shared/af3/msa-draw.js) -
-  // drawn however shallow the alignment, so its buffers are sized for every row
+  // drawn however shallow the alignment, so its buffers are sized for every row. A --max-msa below 1,024 caps the count
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
-  if (t.native) { t.S = t.P; t.drawn = t.P > 1; }
+  if (t.native) { if (M.meta("batch.numMsa") >= 1024) t.S = t.P; t.drawn = t.P > 1; }
   t.slot = t.slot && t.drawn && !t.native;
   t.Smax = t.S;
   if (t.slot) {
@@ -731,7 +731,7 @@ inline void drawMsa(Trunk& t) {
     fillMsaRows(t, chosen, &src);
     return;
   }
-  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P)
+  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P, t.Smax)
                           : lf::msaDrawRows(t.drawMode, t.drawSeed, t.pass, t.P, t.S));
 }
 
