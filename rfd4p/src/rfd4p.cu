@@ -298,7 +298,10 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   size_t at = 0;
   std::vector<float> bb, ll, targetBb;
 
-  if (partial) {
+  // The starting state, off the head of `noise`. Every design takes its own: a partial run's is its input, corrupted.
+  auto startState = [&](bool fromInput) -> int {
+  at = 0;
+  if (fromInput) {
     // 🔴 A PARTIAL RUN STARTS FROM A STRUCTURE, NOT FROM NOISE. The encoder turns the input's
     // all-atom coordinates into the latent half of a CLEAN sample; its CA is the other half.
     // `corrupt_batch` then puts both part-way back along the flow.
@@ -381,6 +384,9 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       if (!emitLl[i]) for (int k = 0; k < latent; ++k) ll[(size_t)i * latent + k] = 0.f;
     }
   }
+  return 0;
+  };
+  if (int rc = startState(partial)) return rc;
 
   float* xBb = upload(bb.data(), bb.size());
   float* xLl = upload(ll.data(), ll.size());
@@ -736,18 +742,9 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     noise.resize(noiseFloats);
     rfd4p::Rng g2((uint64_t)(o.seed + design));
     g2.randn(noise.data(), noise.size());
-    const std::vector<float> nbb = rfd4p::zeroComBbNoise(noise.data(), n, emitBb.data());
-    std::vector<float> nb = nbb;
-    size_t a2 = (size_t)n * 3;
-    rfd4p::applyPerGroupOffset(nb, n, emitBb.data(), coordCond, moleculeIid, groups, noise.data(),
-                               a2, scale);
-    std::vector<float> nl(noise.begin() + a2, noise.begin() + a2 + (size_t)n * latent);
-    for (int i = 0; i < n; ++i) {
-      if (!emitLl[i]) for (int k = 0; k < latent; ++k) nl[(size_t)i * latent + k] = 0.f;
-    }
-    at = a2 + (size_t)n * latent;
-    CK(cudaMemcpyAsync(xBb, nb.data(), nb.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
-    CK(cudaMemcpyAsync(xLl, nl.data(), nl.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+    if (int rc = startState(partial && !inverseFolding)) return rc;   // (inverse folding starts at t = 0)
+    CK(cudaMemcpyAsync(xBb, bb.data(), bb.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(xLl, ll.data(), ll.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(seqF, Fdev("in/seq"), (size_t)n * d.seqF * sizeof(float),
                        cudaMemcpyDeviceToDevice, STREAM));
   }
