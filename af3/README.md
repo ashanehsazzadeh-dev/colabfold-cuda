@@ -100,7 +100,7 @@ The default is none (single sequence).
 
 | flag | |
 |---|---|
-| `--search` | fetch the protein chains' alignments (paired for a complex) from the ColabFold MMseqs2 server. **It sends your sequences to api.colabfold.com.** The alignment is saved as `<out>.a3m` for reuse with `--a3m=` |
+| `--search` | fetch the protein chains' alignments (paired for a complex) from the ColabFold MMseqs2 server. **It sends your sequences to api.colabfold.com.** The alignment is saved as `<out>.a3m` for reuse with `--a3m=`. A job's chain whose `unpairedMsa` is `""` gets no alignment, unless every protein chain's is |
 | `--msa-server=<url>` | another MMseqs2 server (your own) for `--search` and `--search-templates`, in place of https://api.colabfold.com |
 | `--a3m=<a.a3m>[,<b.a3m>]` | one alignment per protein chain |
 | `--paired-a3m=<...>` | a complex's paired rows |
