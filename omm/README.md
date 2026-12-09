@@ -83,7 +83,7 @@ CUDA graph, with constraints solved inside its step kernel.
 
 They take OpenMM's constraints (HBonds, AllBonds, HAngles), virtual sites (TIP4P, OPC, TIP5P), a CMMotionRemover, the
 bonded and custom forces, and OpenMM's four Monte Carlo barostats (isotropic, anisotropic, membrane, flexible), whose
-moves they make on the GPU. Positions, velocities, the box and parameters set between `step()` calls are seen, as with
+moves they make on the GPU. Positions, velocities, the box, the step size and parameters set between `step()` calls are seen, as with
 OpenMM's integrators. What their step kernel does not take - single precision, a context over several GPUs, a platform
 other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel instead, with the reason printed once. A
 force that needs the host every step (for example another plugin's force) makes them step one step at a time.

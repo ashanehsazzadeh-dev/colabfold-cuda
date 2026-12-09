@@ -1307,6 +1307,7 @@ private:
     // a new box keeps the graphs (omm's force reads its box from the device; the box in the step kernel's constants is
     // written when it changes) unless another captured force takes the box as a launch argument (periodic custom forces)
     bool boxInGraphs = true; Vec3 icBox[3], seenBox[3];
+    omm::IntegratorConsts ic{};   // (the step kernel's constants as this integrator last wrote them, the box apart: executeIn)
     omm::Cluster* units = nullptr; double* invm = nullptr; int* internal = nullptr; unsigned long long* stepCount = nullptr; double* ke = nullptr;
     // (by length and by whether the graph's first step re-sorts: a force counts its evaluations to the next re-sort as
     // it is captured, so a graph replayed from another count re-sorted every graph or never - graphSteps 25 cost 5% of
@@ -2688,7 +2689,6 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     CK(cudaMalloc(&invm, n * 8)); CK(cudaMemcpy(invm, wv.data(), n * 8, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&internal, n * 4)); CK(cudaMalloc(&stepCount, 8)); CK(cudaMemset(stepCount, 0, 8)); CK(cudaMalloc(&ke, 8)); CK(cudaMalloc(&ctxStep, 8)); CK(cudaMalloc(&mom, 2 * sizeof(double4))); CK(cudaMalloc(&momBins, OMM_PBINS * sizeof(double4))); CK(cudaMemset(momBins, 0, OMM_PBINS * sizeof(double4))); CK(cudaMemset(mom, 0, 2 * sizeof(double4)));
     CK(cudaStreamCreate(&gs)); gq = std::make_shared<CudaQueue>((CUstream)gs);
-    omm::IntegratorConsts ic{};
     const double dt = integ.getStepSize(), kB = 0.00831446261815324;
     ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = std::exp(-integ.getFriction() * dt); ic.kT = kB * integ.getTemperature();
     ic.seed = integ.getRandomNumberSeed() ? (unsigned)integ.getRandomNumberSeed() : (unsigned)std::random_device{}();   // (0: a fresh seed, as OpenMM's)
@@ -2696,7 +2696,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     Vec3 a, b, c; system.getDefaultPeriodicBoxVectors(a, b, c);
     ic.L[0] = a[0]; ic.L[1] = b[1]; ic.L[2] = c[2]; for (int k = 0; k < 3; k++) ic.invL[k] = 1 / ic.L[k];   // (wrapv: a cluster split by the box)
     ic.off[0] = b[0]; ic.off[1] = c[0]; ic.off[2] = c[1];
-    CK(cudaMemcpyToSymbol(omm::IC, &ic, sizeof ic));
+    CK(cudaMemcpyToSymbol(omm::IC, &ic, sizeof ic)); shared->constsOf = this;
     // a run of steps can be one graph only if every force evaluates on the device alone and keeps no state between steps
     // a graph would freeze: the forces known to (the bonded, the custom bonded and external ones, omm's), the
     // CMMotionRemover, which the graph does itself, and a MonteCarloBarostat, whose moves are on steps taken directly.
@@ -2927,6 +2927,12 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     cu.pushAsCurrent();
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();
+    if (dt != ic.dt || shared->constsOf != this) {   // (setStepSize since the last call, or another of a CompoundIntegrator's wrote its own)
+        if (nh && dt != ic.dt) { nhK.dt = (float)dt; dropGraphs(); }   // (the chain takes its step as a launch argument)
+        ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = std::exp(-integ.getFriction() * dt);
+        CK(cudaMemcpyToSymbolAsync(omm::IC, &ic, sizeof ic, 0, cudaMemcpyHostToDevice, st)); shared->constsOf = this;
+        icBox[0] = Vec3();   // (the box written again below)
+    }
     relabel(st);   // (positions set, or the atoms reordered, since the last call)
     gridSteps = steps;
     if (bigBuild) { std::vector<Vec3> p; context.getPositions(p); bigBuild(p); bigBuild = nullptr; }

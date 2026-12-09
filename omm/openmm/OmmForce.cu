@@ -185,6 +185,7 @@ struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int g
                    // what OpenMM queues at a step's start (the momentum's removal, its buffers cleared: ~5 us of DHFR's 100),
                    // which only the forces' way out needs (evaluate's waitOut)
                    cudaEvent_t evPrev = nullptr; bool prevSet = false;
+                   const void* constsOf = nullptr;   // (the integrator kernel whose constants omm::IC holds: a context has one set)
                    std::set<const void*> deviceForces;   // (OpenMM forces whose kernels here are omm's, all on the device - a CustomGBForce: OmmGB.cuh - which omm's integrator may take into its graphs)
                    };
 static std::mutex ommSharedMu;
