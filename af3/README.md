@@ -91,7 +91,7 @@ For the common cases, instead of a job file:
 | `--kinds=protein,dna,rna` | each chain's kind, in order (protein when absent) |
 | `--ligands=GOL,ATP` | ligands by CCD code, one copy each |
 | `--smiles='CCO\|c1ccccc1'` | ligands by SMILES, `\|`-separated; the conformer is built natively |
-| `--modify=SEP@3[@<chain>]` | modified residues or bases, `CODE@position` (1-based), comma-separated |
+| `--modify=SEP@3[@<chain>]` | modified residues or bases, `CODE@position` (1-based), comma-separated; the chain is a number from 0 |
 
 ### Alignments
 

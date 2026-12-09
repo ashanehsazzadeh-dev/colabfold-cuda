@@ -81,7 +81,8 @@ and mean deletion as input. ESMFold2 also has 48 trunk blocks (against 24) and a
 - or `--sequence=<A>:<B>:...` with
   - `--kinds=protein,dna,rna` - each chain's kind, in order (protein when absent),
   - `--ligands=GOL,ATP` - ligands by CCD code; `--smiles='CCO|c1ccccc1'` - ligands by SMILES, `|`-separated,
-  - `--modify=SEP@3[@<chain>]` - modified residues and bases, `CODE@position` (1-based), comma-separated.
+  - `--modify=SEP@3[@<chain>]` - modified residues and bases, `CODE@position` (1-based), comma-separated; the chain
+    is a number from 0.
 
 **No templates**, and **no alignment for the two fast models**: `ef2-fast-600m` and `-300m` read none, so a
 `--template` or `--a3m` is refused by name rather than ignored.
