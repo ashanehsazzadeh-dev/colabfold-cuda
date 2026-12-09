@@ -1203,7 +1203,8 @@ private:
     bool devBaroOk = false, baroSaid = false, externalForce = false, periodicExt = false, hostBoxSaid = false, needLoop = false, symSites = false, pairForces = false; int spanMol = -1 /* a bonded term across two of OpenMM's molecules (1): its energy changes with a move - OpenMM's barostat's */; int sinceMove = 0; long long baroTight = 0;
     OmmBaroState* baroS = nullptr; int* baroMol = nullptr; int* baroOrder = nullptr; double *baroCentre = nullptr, *baroInv = nullptr; int baroNM = 0;
     unsigned *baroF = nullptr, *baroG = nullptr; size_t baroFW = 0, baroGW = 0; double baroUp[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; bool baroUpSet = false; int baroKind = 0;
-    bool baroOn() const { return devBaroOk && baro && graphable && shared->links.size() == 1 && shared->links[0]->baroOk && shared->links[0]->baroOk() && (!(externalForce || needLoop) || nativeCore()) && spanMol == 0; }   // (a CustomExternalForce's energy at a trial: omm-md's loop's alone)
+    bool baroResync = false;   // (the frequency changed: OpenMM's barostat makes the next move, and both counts begin again from it)
+    bool baroOn() const { return devBaroOk && baro && !baroResync && graphable && shared->links.size() == 1 && shared->links[0]->baroOk && shared->links[0]->baroOk() && (!(externalForce || needLoop) || nativeCore()) && spanMol == 0; }   // (a CustomExternalForce's energy at a trial: omm-md's loop's alone)
     void baroSetup(ContextImpl& context) {   // (each atom's molecule, OpenMM's; the state, its largest change 1% of the volume as OpenMM's begins)
         const auto& mols = context.getMolecules(); std::vector<int> mo(n); std::vector<double> ic;
         for (size_t m = 0; m < mols.size(); m++) { for (int a : mols[m]) mo[a] = (int)m; ic.push_back(1.0 / mols[m].size()); }
@@ -2944,6 +2945,11 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
     if (bigBuild) { std::vector<Vec3> p; context.getPositions(p); bigBuild(p); bigBuild = nullptr; }
     if (barostat && !baro) for (ForceImpl* fi : context.getForceImpls()) if (&fi->getOwner() == baroForce) baro = fi;
     if (barostat && !baro) throw OpenMMException("OmmLangevinMiddleIntegrator: the System's barostat has no ForceImpl in the context");
+    if (barostat && graphable) {   // (setFrequency since the last call - 0 turns a barostat off: OpenMM's own reads it every step)
+        const int fq = baroKind == 0 ? static_cast<const MonteCarloBarostat*>(baroForce)->getFrequency() : baroKind == 1 ? static_cast<const MonteCarloAnisotropicBarostat*>(baroForce)->getFrequency() :
+                       baroKind == 2 ? static_cast<const MonteCarloMembraneBarostat*>(baroForce)->getFrequency() : static_cast<const MonteCarloFlexibleBarostat*>(baroForce)->getFrequency();
+        if (fq != baroFreq) { dropGraphs(); baroFreq = fq; baroResync = true; }
+    }
     if (barostat && spanMol < 0) {
         // the device's moves keep each molecule rigid and evaluate no bonded term again: every angle, torsion and
         // compound bond must then be inside one molecule (bonds and centroid bonds make OpenMM's molecules)
@@ -2995,9 +3001,9 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         // (a call's last steps: a graph of their length, not one at a time - however few when the device's barostat's
         // move is due, which a step taken directly leaves to the next graph: a run stepped a step a call would never move its box)
         if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
-        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: one of OpenMM's four Monte Carlo barostats - moving molecules rigidly - one omm force whole in the integration's groups, a CustomExternalForce only in omm-md's loop, every angle, torsion and compound bond inside one molecule, a box with room for the list's skins)\n"); }
+        if (barostat && !dev && !baroResync && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: one of OpenMM's four Monte Carlo barostats - moving molecules rigidly - one omm force whole in the integration's groups, a CustomExternalForce only in omm-md's loop, every angle, torsion and compound bond inside one molecule, a box with room for the list's skins)\n"); }
         if (dev && !baroS) baroSetup(context);
-        if (baro && baroFreq > 0 && !dev) len = std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
+        if (baro && baroFreq > 0 && !dev) len = baroResync ? 0 : std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
         // (the device's moves: offset s of a graph moves when it is the baroFreq-th step since the last move)
         const int phase = dev ? sinceMove % baroFreq : 0; const bool moves = dev && phase + len >= baroFreq;
         for (OmmLink* l : shared->links) if (l->wantsDirect && l->wantsDirect()) warm = 0;   // (a force to be called: OmmForce.cu)
@@ -3006,7 +3012,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         if (shared->paramGeneration != seenParam) { seenParam = shared->paramGeneration; if (nat.why.empty()) { nat.dirty = true; if (nat.used) { dropGraphs(); warm = 0; } } }
         // (a periodic CustomExternalForce beside a barostat outside omm-md's loop: OpenMM's kernel takes the box as a launch argument, a graph's frozen)
         const bool hostBox = ((barostat && periodicExt) || needLoop) && warm >= 2 && !nativeOn();
-        if (hostBox && !hostBoxSaid) { hostBoxSaid = true; std::string why; nativeOn(&why); fprintf(stderr, "OmmLangevinMiddleIntegrator: %s, outside omm-md's loop (%s): stepping one at a time\n", needLoop ? "a CustomCentroidBondForce, RMSDForce, CustomCVForce or CustomNonbondedForce" : "a periodic CustomExternalForce beside the barostat", why.c_str()); }
+        if (hostBox && !hostBoxSaid && !(baroResync && baroFreq > 0)) { hostBoxSaid = true; std::string why; nativeOn(&why); fprintf(stderr, "OmmLangevinMiddleIntegrator: %s, outside omm-md's loop (%s): stepping one at a time\n", needLoop ? "a CustomCentroidBondForce, RMSDForce, CustomCVForce or CustomNonbondedForce" : "a periodic CustomExternalForce beside the barostat", why.c_str()); }
         if (graphable && !hostBox && warm >= 2 && len > 0 && steps >= len) {
             const bool native = nativeOn();   // (omm-md's loop: a graph of it re-sorts at its start)
             bool sortFirst = native; for (OmmLink* l : shared->links) sortFirst |= *l->sinceSort + len / 2 >= OMM_RESORT;
@@ -3099,6 +3105,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
             if (dev && sinceMove == baroFreq - 1 && warm + steps <= 2) { bool invalid = false; for (int s = 0; s < baroFreq; s++) baro->updateContextState(context, invalid); sinceMove = -1; }
             oneStep(context, integ, st, 0, false); ommAdvance<<<1, 1, 0, st>>>(stepCount, ctxStep, 1);
             if (devBaroOk && sinceMove < baroFreq - 1) sinceMove++;   // (counted from the first step, before the force's engine is there to say it can take the moves)
+            if (baroResync && shared->baroMoved) { baroResync = false; baroCalls = sinceMove = 0; }
             context.setTime(context.getTime() + dt); context.setStepCount(context.getStepCount() + 1); steps--; warm++;
             context.getPeriodicBoxVectors(seenBox[0], seenBox[1], seenBox[2]);   // (the box omm's force took on this step)
         }
