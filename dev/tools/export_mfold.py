@@ -37,7 +37,7 @@ Entries (f/ prefix, as ef2's F() reads them):
         nTerm, cTerm, unk), pos0 (the id of <p0>; <pN> is pos0 + N) and aa/<one letter> for the 20 amino acids.
         Read from the checkpoint's own tokenizer.json, never assumed: a later checkpoint may append to the vocab.
 """
-import glob, json, os, sys
+import glob, json, os, re, sys
 import numpy as np
 
 args = [x for x in sys.argv[1:] if not x.startswith("--")]
@@ -60,13 +60,16 @@ def find_checkpoint(path):
     """<path> itself if it holds the checkpoint, else download the HF bucket folder into it."""
     if glob.glob(os.path.join(path, "*.safetensors")):
         return path
-    from huggingface_hub import sync_bucket      # (a bucket is not a model repo: snapshot_download refuses its name)
-    print("downloading %s/%s -> %s" % (REPO, PREFIX, path), flush=True)
-    sub = os.path.join(path, PREFIX)
+    from huggingface_hub import list_bucket_tree, sync_bucket      # (a bucket is not a model repo: snapshot_download refuses its name)
+    # (MarinFold publishes a checkpoint as hf/step-<N>/: the newest alone is fetched)
+    files = list_bucket_tree(REPO.split("/", 1)[1], PREFIX, recursive=True)
+    steps = [n for f in files for n in re.findall(r"/hf/step-(\d+)/", f.path)]
+    folder = "%s/step-%s" % (PREFIX, max(steps, key=int)) if steps else PREFIX
+    print("downloading %s/%s -> %s" % (REPO, folder, path), flush=True)
+    sub = os.path.join(path, folder)
     os.makedirs(sub, exist_ok=True)
-    sync_bucket("hf://%s/%s" % (REPO, PREFIX), sub)
-    steps = glob.glob(os.path.join(sub, "step-*"))      # (MarinFold publishes a checkpoint as hf/step-<N>/)
-    return max(steps, key=lambda s: int(s.rsplit("-", 1)[1])) if steps else sub
+    sync_bucket("hf://%s/%s" % (REPO, folder), sub)
+    return sub
 
 
 def read_tensors(path):
