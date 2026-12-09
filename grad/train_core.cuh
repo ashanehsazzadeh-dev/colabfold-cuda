@@ -2669,18 +2669,19 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const Example& E = examples.at(checkPerm);
     const of3::PermInput& P = E.perm;
     std::mt19937_64 gen(5); std::normal_distribution<double> nd(0, 1);
-    std::map<int, std::vector<int>> copies; for (int t = 0; t < P.n; ++t) copies[P.ent[t]].push_back(P.sym[t]);
+    const std::vector<int> ent = of3::swappableEntities(P);
+    std::map<int, std::vector<int>> copies; for (int t = 0; t < P.n; ++t) copies[ent[t]].push_back(P.sym[t]);
     std::map<std::pair<int, int>, int> shift;   // (entity, sym) -> the sym whose coordinates it shows
     for (auto& [en, ss] : copies) {
       std::vector<int> u(ss); std::sort(u.begin(), u.end()); u.erase(std::unique(u.begin(), u.end()), u.end());
       for (size_t q = 0; q < u.size(); ++q) shift[{en, u[q]}] = u[(q + 1) % u.size()];
     }
-    std::map<std::tuple<int, int, int>, int> tokOf; for (int t = 0; t < P.n; ++t) tokOf[{P.ent[t], P.sym[t], P.molTok[t]}] = t;
+    std::map<std::tuple<int, int, int>, int> tokOf; for (int t = 0; t < P.n; ++t) tokOf[{ent[t], P.sym[t], P.molTok[t]}] = t;
     std::vector<double> xp(E.atoms() * 3, 0);
     double R[3][3]; rotation(nd, gen, R);
     int relabelled = 0, renamed = 0;
     for (int t = 0; t < P.n; ++t) {
-      const int src = tokOf.at({P.ent[t], shift.at({P.ent[t], P.sym[t]}), P.molTok[t]});
+      const int src = tokOf.at({ent[t], shift.at({ent[t], P.sym[t]}), P.molTok[t]});
       relabelled += src != t;
       auto pit = P.perms.find({P.asym[src], P.ri[src]});
       std::map<std::string, std::string> rename;
