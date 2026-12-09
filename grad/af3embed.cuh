@@ -316,7 +316,7 @@ __global__ void outerSumBondK(const real* l, const real* r, const real* bonds, c
   int c = t % C; size_t ij = t / C; int i = ij / n, j = ij % n;
   real v = l[(size_t)i * C + c] + r[(size_t)j * C + c];
   if (bw) v += bonds[ij] * bw[c];
-  if (table) { int o = orders ? (int)orders[ij] : 0; if (o < 0 || o >= 7) o = 0; v += table[o * C + c] + unspec[c]; }
+  if (table) { int o = orders ? bondTypeRow((int)orders[ij]) : 0; v += table[o * C + c] + unspec[c]; }
   pair[t] = v;
 }
 // d pair -> dleft, dright (written), the bond weights (added); a thread a (token, channel)
@@ -330,7 +330,7 @@ __global__ void outerSumBondBwdK(const real* d, const real* bonds, const real* o
     real a = d[((size_t)i * n + j) * C + c];
     sl += a; sr += d[((size_t)j * n + i) * C + c];
     if (dbw) sb += a * bonds[(size_t)i * n + j];
-    if (dtable) { int o = orders ? (int)orders[(size_t)i * n + j] : 0; if (o < 0 || o >= 7) o = 0; addFxT(&dtable[o * C + c], a); }
+    if (dtable) { int o = orders ? bondTypeRow((int)orders[(size_t)i * n + j]) : 0; addFxT(&dtable[o * C + c], a); }
   }
   dl[t] = sl; dr[t] = sr;
   if (dbw) addFxT(&dbw[c], sb);
