@@ -1096,14 +1096,14 @@ private:
     // values, not its text: A and B from two distances, a third to hold them. The classes are the atoms of equal omm
     // sigma and epsilon and equal custom parameters; the table the Lorentz-Berthelot term's A and B plus the custom
     // force's; class 0 the atoms with neither. cls: each atom's class; tab: A, B a pair of classes (nc a side)
-    static bool pairLJTable(const CustomNonbondedForce& cn, ContextImpl& context, const OmmNonbondedForce& of, std::vector<int>& cls, std::vector<float2>& tab, int& nc) {
+    static bool pairLJTable(const CustomNonbondedForce& cn, ContextImpl& context, const OmmNonbondedForce& of, const OmmLink& link, std::vector<int>& cls, std::vector<float2>& tab, int& nc) {
         const int np = cn.getNumParticles(), nper = cn.getNumPerParticleParameters();
         if (cn.getNumInteractionGroups() || std::fabs(cn.getCutoffDistance() - of.cutoff) > 1e-9 || cn.getUseSwitchingFunction() != of.useSwitching ||
             (of.useSwitching && std::fabs(cn.getSwitchingDistance() - of.switchingDistance) > 1e-9) || !of.particleOffsets.empty() || (int)of.sig.size() != np) return false;
         std::map<std::vector<double>, int> ids; std::vector<std::vector<double>> keys; std::vector<double> pv; cls.assign(np, 0);
         for (int a = 0; a < np; a++) {
             cn.getParticleParameters(a, pv); for (double& q : pv) q = (double)(float)q;
-            pv.push_back(of.sig[a]); pv.push_back(of.eps[a]);
+            pv.push_back((*link.sig)[a]); pv.push_back((*link.eps)[a]);
             auto it = ids.find(pv); if (it == ids.end()) { it = ids.emplace(pv, (int)keys.size()).first; keys.push_back(pv); if (keys.size() > 200) return false; }   // (a table a few hundred KB at most: past it the separate kernel)
             cls[a] = it->second;
         }
@@ -1716,7 +1716,7 @@ private:
                   bool fold = false; std::vector<int> hcls; std::vector<float2> htab; int nc = 0;
                   { const OmmNonbondedForce* of = nullptr; for (int q = 0; q < system.getNumForces(); q++) if (auto* o = dynamic_cast<const OmmNonbondedForce*>(&system.getForce(q))) of = o;
                     const omm::Nonbonded& enb = *shared->links[0]->nb;
-                    if (of && !nat.ljTab && !dc() && !enb.prm.dbl && !enb.prm.ljpme) fold = pairLJTable(*cn, context, *of, hcls, htab, nc); }
+                    if (of && !nat.ljTab && !dc() && !enb.prm.dbl && !enb.prm.ljpme) fold = pairLJTable(*cn, context, *of, *shared->links[0], hcls, htab, nc); }
                   if (fold) {   // (the engine's every pair path takes the table - its list, its overflow atoms, a group past its room: no kernel of this force's own)
                       nat.ljTab = (float2*)upR(htab.data(), htab.size() * sizeof(float2)); nat.ljClsAtom = (int*)upR(hcls.data(), hcls.size() * 4); nat.ljNc = nc;
                       if (!nat.ljSaid) { nat.ljSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the System's CustomNonbondedForce is a Lennard-Jones table of %d classes: in omm's own pair kernel\n", nc); }

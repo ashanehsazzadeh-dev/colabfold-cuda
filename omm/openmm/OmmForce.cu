@@ -162,6 +162,7 @@ struct OmmLink { omm::Nonbonded* nb = nullptr; int* seenReorder = nullptr; int* 
                  // nextIn: this force's engine can take its next evaluation's positions from the step kernel (move: that
                  // evaluation is a barostat's, with no overflow atoms); posIn: the step before did so - no ommIn
                  std::function<bool(OmmNextIn&, bool)> nextIn; bool posIn = false;
+                 const std::vector<double> *sig = nullptr, *eps = nullptr;   // (the particles', as this context has them: pairLJTable)
                  std::function<int()> excFree;   // (the exceptions the dynamics take, the engine's first: omm-md's loop in the integrator's graphs)
                  // noOut: this evaluation's forces stay in the engine's slots - the step kernel adds them itself
                  // (OmmSlotForces, where nextIn holds) - so no ommOut, and OpenMM's buffer holds the other forces alone
@@ -503,7 +504,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         N.far2 = (float)(0.25 * w * w); N.cap = move ? 0 : cap;
         return true;
     };
-    link.excFree = [this] { return nexcFree; };
+    link.excFree = [this] { return nexcFree; }; link.sig = &sig0; link.eps = &eps0;
     link.wantsDirect = [this] { return exceptionsChanged || (internalBox && wantsGrowth()); };
     hsMass = omm::HostSystem(); hsMass.n = n; hsMass.full = true; hsMass.mass = hs.mass;
     link.listOnly = [this](ContextImpl& c) { try { executeIn(c, true, false, false, false, true); } catch (std::runtime_error& e) { throw OpenMMException(std::string("OmmNonbondedForce: ") + e.what()); } };
@@ -892,7 +893,12 @@ void OmmNonbondedForce::updateContextsForce(Context& context) const {
         if (auto* impl = dynamic_cast<OmmNonbondedForceImpl*>(fi)) { all.push_back(impl); if (source && static_cast<const OmmNonbondedForce&>(impl->getOwner()).source == source) mine.push_back(impl); }
     if (all.empty()) throw OpenMMException("OmmNonbondedForce: the context has no OmmNonbondedForce to update");
     if (all.size() > 1 && mine.size() != 1) throw OpenMMException("OmmNonbondedForce: cannot tell which of the context's omm forces to update: pass the object that one of them was made from, and don't copy the System after converting");
-    (all.size() == 1 ? all : mine)[0]->updateParametersInContext(ci, *this);
+    OmmNonbondedForceImpl* impl = (all.size() == 1 ? all : mine)[0]; impl->updateParametersInContext(ci, *this);
+    // and into the System's force, where a NonbondedForce's own changes are: Context::reinitialize, a new context and
+    // the System's XML start from it (the System's other contexts keep their own values, as OpenMM's do)
+    OmmNonbondedForce& f = const_cast<OmmNonbondedForce&>(impl->getOwner()); std::lock_guard<std::mutex> l(ommSharedMu);
+    f.q = q; f.sig = sig; f.eps = eps; f.ei = ei; f.ej = ej; f.eqq = eqq; f.esig = esig; f.eeps = eeps;
+    if (f.globalNames == globalNames) { f.globalDefaults = globalDefaults; f.particleOffsets = particleOffsets; f.exceptionOffsets = exceptionOffsets; }
 }
 void OmmNonbondedForce::updateParametersInContext(Context& context) { static_cast<OmmNonbondedForceImpl&>(getImplInContext(context)).updateParametersInContext(getContextImpl(context), *this); }
 

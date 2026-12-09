@@ -106,7 +106,7 @@ Functions that take a `Context`:
 
 | Function | Does |
 |---|---|
-| `omm_openmm.updateParametersInContext(force, context)` | after changing the `NonbondedForce` the omm force was made from, puts the new values in the context. Exceptions may also be added, removed or moved. With several omm forces, `force` must be the very object that one was made from, and the System not a later copy |
+| `omm_openmm.updateParametersInContext(force, context)` | after changing the `NonbondedForce` the omm force was made from, puts the new values in the context and in its System's omm force, so `reinitialize` keeps them. Exceptions may also be added, removed or moved; for other changes, such as the cutoff, convert the force again. With several omm forces, `force` must be the very object that one was made from, and the System not a later copy |
 | `omm_openmm.tune_list(context)` | times the list's settings again, for example after an equilibration |
 | `omm_openmm.native_loop(context)` | whether omm-md's loop runs the graphs, or why not |
 | `omm_openmm.barostat_state(context)` | the device barostat's moves tried and accepted, and its last move |
