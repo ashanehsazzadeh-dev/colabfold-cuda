@@ -352,7 +352,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
                   Fdev("in/mask"), Fdev("in/attnMask"), Fdev("g/emitLl"), encEps, mean, logScale,
                   zLat, offsets);
     CK(cudaStreamSynchronize(STREAM));
-    const std::vector<float> z = download(zLat, (size_t)n * latent);
+    std::vector<float> z = download(zLat, (size_t)n * latent);
 
     // x1's backbone is the input's own CA, in nanometres. A slot that is not there is zero, as the
     // reference's `Number.isFinite(v) ? v : 0` makes it.
@@ -363,6 +363,17 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         const float v = coorsNm[((size_t)i * 37 + 1) * 3 + k];
         x1Bb[i * 3 + k] = std::isfinite(v) ? v : 0.f;
       }
+    }
+    // One unresolved atom makes every latent NaN. Inverse folding starts its latents at t = 0 and needs only the CAs.
+    if (!std::all_of(z.begin(), z.end(), [](float v) { return std::isfinite(v); })) {
+      bool usable = inverseFolding;
+      for (int i = 0; i < n; ++i) usable = usable && (!emitBb[i] || std::isfinite(coorsNm[((size_t)i * 37 + 1) * 3]));
+      if (!usable) {
+        fprintf(stderr, "the input has unresolved atoms, which this run cannot start from: complete them, "
+                        "or leave those residues out of the contig\n");
+        return 1;
+      }
+      std::fill(z.begin(), z.end(), 0.f);
     }
     rfd4p::PartialT pt;
     pt.set = true;
