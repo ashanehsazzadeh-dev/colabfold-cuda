@@ -468,10 +468,11 @@ struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPl
 // token and, a chain pair, the bins' weights at d0 of the pair's tokens - the chain's own on the diagonal, the two
 // chains' summed off it (confidence_head.py: num_interface_tokens). centres: the bins' centres
 struct ChainTm { int nc = 0; int* chainOf = nullptr; float* tables = nullptr; };
-inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, const float* centres, int bins, const std::string& tag) {
+inline ChainTm chainTmTables(const int* chainOfToken, const float* seq, int n, const float* centres, int bins, const std::string& tag,
+                             bool otherChains = false) {
   const ptm::Layout L = ptm::layout(chainOfToken, seq, n);   // (cpp/featurise/ptm.h: every port's definition)
   const std::vector<int>& of = L.of;
-  const std::vector<float> tab = ptm::tables(L, centres, bins);
+  const std::vector<float> tab = ptm::tables(L, centres, bins, otherChains);
   ChainTm c; c.nc = L.nc();
   c.chainOf = scratch<int>(tag + ".chainOf", n);
   c.tables = scratch<float>(tag + ".chainTables", tab.size());
@@ -754,6 +755,13 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   };
   float* tmTerm = scratch<float>("conf.tmTerm", pairs);
   float* tmChain = scratch<float>("conf.tmChain", pairs);
+  // chai-1's ipTM takes d0 from the tokens outside the anchor's chain (chai_lab/ranking/ptm.py): a term of its own
+  ChainTm co; float* tmOthers = nullptr;
+  if (M.flag("trunk.dialect.chaiConfidence") && ct.nc > 1) {
+    std::vector<float> seqBuf;
+    co = chainTmTables(M.i("batch.asymId"), hostSeqMask(seqMask, n, seqBuf), n, dCentresBuf, NB, "conf.others", true);
+    tmOthers = scratch<float>("conf.tmOthers", pairs);
+  }
   if (chunked) {
     // the PDE: AF3 symmetrises AFTER the projection (expectation of l_ij + l_ji), protenix2 and boltz2 before it
     // (LN(z + z^T) W). Chunked, AF3's form is taken through linearity, W LN(z_ij) + W LN(z_ji) = W (LN(z_ij) +
@@ -790,6 +798,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
       chunkLogits(headNorm(ownRows(r0, cnt), ln, cnt, C, "paeLogitsLn"), r0, cnt, "paeLogits", "paeInterLogits");
       expectationK<<<blocks(cnt), 256, 0, STREAM>>>(logits, pae + r0, pairMask + r0, cnt, NB, dCentres, 0, 1.f, tmTerm + r0, dPerBin);
       tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmChain + r0, cnt, r0, n, NB, ct.chainOf, ct.nc, ct.tables);
+      if (tmOthers) tmChainK<<<blocks(cnt), 256, 0, STREAM>>>(logits, tmOthers + r0, cnt, r0, n, NB, co.chainOf, co.nc, co.tables);
     }
   } else {
     const float* src = pair;
@@ -804,6 +813,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     project(headNorm(pair, ln, pairs, C, "paeLogitsLn"), "paeLogits", "paeInterLogits");
     expectationK<<<blocks(pairs), 256, 0, STREAM>>>(logits, pae, pairMask, pairs, NB, dCentres, 0, 1.f, tmTerm, dPerBin);
     tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmChain, pairs, 0, n, NB, ct.chainOf, ct.nc, ct.tables);
+    if (tmOthers) tmChainK<<<blocks(pairs), 256, 0, STREAM>>>(logits, tmOthers, pairs, 0, n, NB, co.chainOf, co.nc, co.tables);
   }
   // pTM and ipTM off the PAE logits: per pair the expected TM term, then the best anchor's
   // mean over the pairs it selects (ipTM: other chains only). shared/heads/tm-score.js.
@@ -818,6 +828,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   CK(cudaStreamSynchronize(STREAM));
   finishConfidencePlddt(out, n, dense);
   confidenceTm(out, tmHost, std::move(chainHost), seqMask, n);
+  if (tmOthers) { ConfidenceOut own; confidenceTm(own, download(tmOthers, pairs), {}, seqMask, n); out.iptm = own.iptm; }
   return out;
 }
 

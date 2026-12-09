@@ -32,7 +32,7 @@ search). See the [top README](../README.md#what-you-need).
 |---|---|---:|---|
 | `af3` (default) | AlphaFold 3 | 350 MB | its weights need DeepMind's terms accepted (see [Weights and licence](#weights-and-licence)) |
 | `boltz2` | Boltz-2 | 487 MB | reads pocket and contact constraints; a contact may name a ligand atom |
-| `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; no `--gpus` |
+| `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; chai-lab's ipTM, which reads lower than AlphaFold 3's, most of all with an ion or only short chains; no `--gpus` |
 | `protenix2` | Protenix-2 | 292 MB | |
 | `intellifold2` | IntelliFold-2 | 800 MB | wider pair: fewer tokens fit on a card |
 | `rosettafold3` | RoseTTAFold3 | 352 MB | diffusion sampler only |
