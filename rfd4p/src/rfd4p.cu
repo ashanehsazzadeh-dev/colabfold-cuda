@@ -27,6 +27,7 @@
 #include "../../cpp/featurise/fetch.h"
 #include "bundle.cuh"
 #include <fstream>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <chrono>
 
@@ -930,7 +931,17 @@ int jobMain(int argc, char** argv) {
     }
     keep.push_back("--int8=" + int8);
   }
-  if (outDir.empty()) outDir = job + ".featurised";
+  if (outDir.empty()) {
+    if (access(job.c_str(), R_OK)) { fprintf(stderr, "no %s\n", job.c_str()); return 1; }
+    // The fold reads this directory until it exits, so another run of the same job file takes the next free one.
+    for (int k = 1;; ++k) {
+      outDir = job + (k > 1 ? "." + std::to_string(k) : "") + ".featurised";
+      mkdir(outDir.c_str(), 0777);
+      const int fd = open((outDir + "/lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);   // (held until exit)
+      if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK) break;
+      close(fd);
+    }
+  }
   // 🔴 THE FEATURISER READS THE PUBLISHED BUNDLE TOO, so `--int8=` alone is a whole design with no
   // float checkpoint - which is the difference between a run anybody can make and one that needs
   // NVIDIA's whole float release downloaded. Every table it wants is float32 in that bundle by the

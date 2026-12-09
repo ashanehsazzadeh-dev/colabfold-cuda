@@ -22,7 +22,8 @@ generated 53 residues, 458 atoms over 60 steps (120 trunk passes) -> design.pdb
 ```
 
 Each run writes the featurised job beside the job file (`<job>.featurised/` and `<job>.featurised-gen/`);
-`--work-dir=<dir>` puts them elsewhere (`<dir>` and `<dir>-gen`).
+`--work-dir=<dir>` puts them elsewhere (`<dir>` and `<dir>-gen`). Without it, simultaneous runs of one job file take
+`<job>.2.featurised/` and so on.
 The first run downloads the published int8 bundle of the weights (331 MB of core shards, plus the 138 MB encoder
 that partial diffusion and inverse folding read) into `~/.cache/localfold`, or into `--weights-dir=<dir>`.
 
