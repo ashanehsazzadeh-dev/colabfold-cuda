@@ -111,7 +111,7 @@ Up to four slots.
 
 | flag | |
 |---|---|
-| `--template=<file>:<chain>[@<query chain>]` | a PDB or mmCIF chain aligned to a query chain (0-based, 0 when absent). `,` separates slots. `+` joins parts into one slot spanning several chains, interface included: `--template=fixtures/1brs-crystal.pdb:A@0+fixtures/1brs-crystal.pdb:D@1`. `&` packs each chain's own template into one slot as AlphaFold 3 does, the chains masked from each other: `--template=a.pdb:A@0&b.pdb:A@1` |
+| `--template=<file>:<chain>[@<query chain>]` | a PDB or mmCIF chain aligned to a query chain (0-based, 0 when absent). `,` separates slots. `+` joins parts into one slot spanning several chains, interface included: `--template=fixtures/1brs-crystal.pdb:A@0+fixtures/1brs-crystal.pdb:D@1`. `&` packs each chain's own template into one slot as AlphaFold 3 does, the chains masked from each other: `--template='a.pdb:A@0&b.pdb:A@1'` |
 | `--no-span-chains` | mask a `+`-joined slot's chains from each other, as `&` packs them |
 | `--search-templates` | each protein chain's best four hits from the same MMseqs2 search, fetched and aligned, every chain's k-th hit in slot k as AlphaFold 3 does. It sends the sequences to the server as `--search` does |
 | `--template-search-chains=0,1` | with `--search`: each listed chain's best hit, every chain's in one slot |
@@ -132,8 +132,8 @@ than fetched. Folds are byte-identical either way.
 | `--model=<model>` | `af3` | the checkpoint (see [Models](#models)) |
 | `--out=<path>` | `fold.pdb` | a `.cif` name writes mmCIF |
 | `--samples=N` | 1 | diffusion samples per seed, ranked by AlphaFold 3's ranking score |
-| `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded; one trunk serves them all |
-| `--recycles=N` | 3 | trunk recycles (N+1 passes) |
+| `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded, each with its own trunk where that depends on the seed (as with a deep alignment) |
+| `--recycles=N` | 3 | trunk recycles (N+1 passes; N for Chai-1) |
 | `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
 | `--steps=N` | 200 | diffusion steps |
 | `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
