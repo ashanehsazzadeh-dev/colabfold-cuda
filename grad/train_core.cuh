@@ -960,8 +960,16 @@ struct OptimizerSetup {
 static const char* PROG = "train";
 
 static of3::Layout layoutOf(const Example& e, bool bonds = true) {
-  return of3::makeLayout(e.n, e.dense, e.predMask.data(), e.names.data(), e.isDna.data(), e.isRna.data(), e.isLigand.data(),
-                         e.isMod.data(), e.asym.data(), !bonds || e.bonds.empty() ? nullptr : e.bonds.data());
+  of3::Layout L = of3::makeLayout(e.n, e.dense, e.predMask.data(), e.names.data(), e.isDna.data(), e.isRna.data(), e.isLigand.data(),
+                                  e.isMod.data(), e.asym.data(), !bonds || e.bonds.empty() ? nullptr : e.bonds.data());
+  // (an atom's logits by its rank among the token's atoms, as finishConfidencePlddt reads them: a nucleotide's slot 0 is empty)
+  if (M.flag("trunk.dialect.perAtomHeadsByRank"))
+    for (int t = 0; t < e.n; ++t)
+      for (int k = 0, rank = 0; k < e.dense; ++k) {
+        L.headRows.push_back(t * e.dense + rank);
+        rank += e.names[((size_t)t * e.dense + k) * 4] != 0;
+      }
+  return L;
 }
 
 template <class Recipe> int trainMain(int argc, char** argv) {
@@ -2765,8 +2773,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         double pl = 0, cnt = 0;
         for (size_t i = 0; i < A; ++i) {
           if (!(e.predMask[i] > 0)) continue;
-          double mx = -1e300; for (int k = 0; k < ch.PB; ++k) mx = std::max(mx, (double)lg[i * ch.PB + k]);
-          double z = 0, ex = 0; for (int k = 0; k < ch.PB; ++k) { const double p = exp(lg[i * ch.PB + k] - mx); z += p; ex += p * (k + 0.5) / ch.PB; }
+          const g::real* row = &lg[Lay.headRow(i) * ch.PB];
+          double mx = -1e300; for (int k = 0; k < ch.PB; ++k) mx = std::max(mx, (double)row[k]);
+          double z = 0, ex = 0; for (int k = 0; k < ch.PB; ++k) { const double p = exp(row[k] - mx); z += p; ex += p * (k + 0.5) / ch.PB; }
           pl += ex / z; cnt += 1;
         }
         plddts.push_back(100 * pl / std::max(1.0, cnt));
