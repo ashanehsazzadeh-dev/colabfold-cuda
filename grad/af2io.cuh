@@ -98,15 +98,20 @@ __global__ void embedPairBwdK(EmbedInputs in, const real* d, real* gLeft, real* 
       real g = d[((size_t)i * L + j) * Cz + c];
       if (g == 0) continue;
       int bin, r0, r1, r2; pairRows(in, i, j, multimer, bin, r0, r1, r2);
-      gLeft[clipAa(in.aatype[i]) * Cz + c] += g;
-      gRight[clipAa(in.aatype[j]) * Cz + c] += g;
-      if (bin >= 0) gDg[bin * Cz + c] += g;
-      gRel[r0 * Cz + c] += g;
-      if (r1 >= 0) gRel[r1 * Cz + c] += g;
-      if (r2 >= 0) gRel[r2 * Cz + c] += g;
+      if (gLeft) gLeft[clipAa(in.aatype[i]) * Cz + c] += g;   // (each null when frozen)
+      if (gRight) gRight[clipAa(in.aatype[j]) * Cz + c] += g;
+      if (gDg && bin >= 0) gDg[bin * Cz + c] += g;
+      if (gRel) {
+        gRel[r0 * Cz + c] += g;
+        if (r1 >= 0) gRel[r1 * Cz + c] += g;
+        if (r2 >= 0) gRel[r2 * Cz + c] += g;
+      }
       sAll += g;
     }
-  gLeftB[c] += sAll; gRightB[c] += sAll; gDgB[c] += sAll; gRelB[c] += sAll;
+  if (gLeftB) gLeftB[c] += sAll;
+  if (gRightB) gRightB[c] += sAll;
+  if (gDgB) gDgB[c] += sAll;
+  if (gRelB) gRelB[c] += sAll;
 }
 // msa += oneD[aa_i] + b1d (+ LN(prev row) on row 0)
 __global__ void msaAddK(real* msa, const int* aatype, const real* w1d, const real* b1d, const real* prevLn, size_t rows, int L, int C) {
@@ -164,7 +169,9 @@ inline void embedBackward(Embedder& e, const EmbedInputs& in, const EmbedSave& s
     msaAddBwdK<<<blocks(e.C, 64), 64, 0, STREAM>>>(in.aatype, dmsa, e.oneD.w.g, e.oneD.b.g, rows, L, e.C);
     real* t = ARENA.get((size_t)L * e.C); lnBackward(e.prevRow, s.lr, dmsa, t, L, false);   // row 0's
   }
-  if (dpair) {
+  // (the pair embedding has only parameter gradients - its inputs are data - so with every one of them frozen, a
+  // design step, there is nothing to launch)
+  if (dpair && (e.left.g || e.leftB.g || e.right.g || e.rightB.g || e.dg.g || e.dgB.g || e.relW.g || e.relB.g)) {
     embedPairBwdK<<<blocks(e.Cz, 32), 32, 0, STREAM>>>(in, dpair, e.left.g, e.leftB.g, e.right.g, e.rightB.g, e.dg.g, e.dgB.g,
                                                         e.relW.g, e.relB.g, e.Cz, e.multimer, e.rel);
     real* t = ARENA.get(pairs * e.Cz); lnBackward(e.prevPair, s.lp, dpair, t, pairs, false);
