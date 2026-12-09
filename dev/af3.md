@@ -2314,3 +2314,57 @@ A1J91 (the CASP17 ligands): their RCSB definitions appended to a copy of compone
 Protenix's gen_ccd_cache routine into a copy of the RDKit pickle, given as OPENDDE_ROOT_DIR. And installing
 opendde-kernel downgrades rdkit to 2025.9.6, which cannot read that pickle ("attempt to add self-bond", on every job):
 rdkit 2026.9.3 restored.
+
+## Helico: Protenix v1 conditioned on contacts (2026-12-09)
+
+Helico (timodonnell/helico, Apache-2.0) is Protenix v1.0.0 trained MSA-free with one added input: a three-state
+residue contact map (0 unknown, 1 no contact, 2 contact) through a bias-free 3 -> 128 linear into `z_init`. Its weights
+are not published as an af3-any-model blob; colabfold-jax's `converters/helico.py` (not yet merged there) writes a
+float32 one (416 records), read from `<weights-dir>/af3am-helico/` and never fetched (fetch.h refuses).
+
+It is a VARIANT of protenix2 (cpp variants.h) - every width read off the blob - with five differences:
+
+- **The template stack's triangle is 128 wide on a 64-channel pair** (v2's is 64), and its attention four heads (v2's
+  two). The heads were already read off the shapes; the triangle assumed its hidden width was the pair's. `triangle()`
+  now reads it off `.projection` (2H columns): where H != C it takes the unfused form - the one a 64-channel template
+  stack already took - with every buffer, the contraction's batch and the centre norm at H. Every fused and blocked form
+  is gated on H == C, so no other model moves (the af3 gate, 46 cases, all ok). Sharded or TIGHT_STACK with H != C is
+  refused rather than run.
+- **No MSA module** (dialect `msaFree`): the blob carries the module's untrained initialisation, which no pass runs;
+  and `s_inputs`' profile and deletion mean zeroed by the featuriser, as Helico's `build_s_inputs(use_msa=False)` does -
+  gating the module alone would leave the alignment's conservation in `s_inputs`.
+- **The contact table** (`contact_conditioning/weights`, walked as `trunk.embedder.helicoContact`): added after the
+  bond terms through constraints.cuh's `addConstraintTable`, the batch's `contactState` (af3-featurise `--contacts=`)
+  as the index. Not cached across jobs: the batch's device copy IS the index, forgotten with the input. With no map
+  nothing is added, as `fold(contacts=None)` adds nothing - not the UNKNOWN row everywhere.
+- **The AdaLN shift bias** (`single_cond_bias/bias` at 75 sites: the token transformer's 48, the three atom
+  transformers' 27): Helico's `norm_s` has a bias Protenix's lacks. Its scale half the converter folds into
+  `single_cond_scale/bias`; its shift half (`W_sh b`) has no slot, so it is a new tensor, applied in the token
+  transformer's folded conditioning (the bias row's shift half, zero for every other model) and after the atom
+  transformers' shift projection. Zeroing them moves 8HXS 0.06-0.08 A (CA, same seed) with pLDDT unchanged to two
+  decimals - read, and small, as ~4% of each shift should be.
+- **Run defaults** (`--defaults`): 10 passes, 5 samples, 200 steps (train.py's inference(), inference.py's fold()).
+  Ranking is AlphaFold 3's score, where Helico ranks a monomer by pTM - 100 x clash; on these targets the two agree.
+
+Two refusals: `--contacts` for any other model, and Helico's blob folded under another dialect (its contact table
+present without `msaFree`).
+
+**Held to Helico's own PyTorch package, not stage by stage.** 8HXS (natural) and 7BQD (de novo), four seeds of five
+samples, CA RMSD of the best-ranked sample, the reference's arms rebuilt exactly (`~/data/helico-port/gate/`):
+
+| | none | cf-mfold top L | true, rest absent |
+|---|---:|---:|---:|
+| 8HXS Helico | 11.37 ± 0.28 (pLDDT 34.8) | 2.57 ± 0.34 (84.7) | 1.90 ± 0.05 (90.8) |
+| 8HXS cf-af3 | 11.76 ± 1.40 (34.5) | 2.33 ± 0.18 (84.7) | 1.93 ± 0.18 (88.9) |
+| 7BQD Helico | 1.95 ± 0.13 | 1.80 ± 0.11 | 1.77 ± 0.10 |
+| 7BQD cf-af3 | 1.88 ± 0.04 | 1.89 ± 0.08 | 1.76 ± 0.07 |
+
+🔴 **A FOLD GATE IS BLIND TO THE SHIFT BIAS** - it moves the structure 0.07 A against a seed spread of 0.2 - which is
+why it was checked by falsification (the zeroed copy) and not by these numbers. A stage-by-stage oracle (Helico's
+seams on this port's own batch) is the open item; the full arm's pLDDT, 88.9 against 90.8, is the one number here that
+it could explain.
+
+On one resident server (served.py, five jobs whose contact maps differ - top, none, full - and the first again) every
+warm fold is its cold fold to 0.000 A. 🔴 The first run of that read 1-13 A on EVERY case, the first included, and was
+the test's fault: `--seed` went to the fold and not to the featuriser, which draws the reference conformers' rotations
+from it. A warm fold that differs from its cold one on job #1 is a configuration difference, not carried state.

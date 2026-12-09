@@ -1,7 +1,7 @@
 # AlphaFold 3 in CUDA
 
-`cf-af3` runs AlphaFold 3 natively on an NVIDIA GPU, and also eight models built on it: Boltz-2, Chai-1, Protenix-2,
-IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0 and Mol-1. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
+`cf-af3` runs AlphaFold 3 natively on an NVIDIA GPU, and also the models built on it: Boltz-2, Chai-1, Protenix-2,
+IntelliFold-2, RoseTTAFold3, OpenDDE, OpenDDE-v2, OpenBind-0, Mol-1 and Helico. It takes what AlphaFold 3 takes: an AlphaFold 3 job file,
 or sequences with alignments. That covers proteins, DNA, RNA, ligands (by CCD code or SMILES), ions, glycans,
 modified residues and bases, covalent bonds, templates, crosslinks, and several seeds and samples. It writes what
 AlphaFold 3 writes: the structure and its confidence scores.
@@ -25,7 +25,7 @@ search). See the [top README](../README.md#what-you-need).
 
 ## Models
 
-`--model=` picks the checkpoint. All nine run through this one binary on af3-any-model's published int8 weights
+`--model=` picks the checkpoint. All run through this one binary on af3-any-model's published int8 weights (Helico on a converted float32 blob)
 (huggingface.co/sokrypton/af3-any-model), each with its own conventions.
 
 | `--model=` | model | download (about twice that on disk) | differences |
@@ -40,6 +40,7 @@ search). See the [top README](../README.md#what-you-need).
 | `opendde_v2` | OpenDDE-v2 (OpenDDE 2.0.0; Aureka's OpenDDE-v2 Community License: a service for others needs notice to Aureka) | 749 MB | OpenDDE's network at 512 channels, 2.0.0's featurisation (every empty template slot GAP; an unknown residue a masked position); widest pair: fewest tokens fit; no `--gpus` |
 | `openbind0` | OpenBind-0 | 351 MB | |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
+| `helico` | Helico (Apache-2.0) | not published | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); its weights are converted by hand and read from `af3am-helico/` |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
@@ -115,6 +116,25 @@ Up to four slots.
 | `--no-span-chains` | mask a `+`-joined slot's chains from each other, as `&` packs them |
 | `--search-templates` | each protein chain's best four hits from the same MMseqs2 search, fetched and aligned, every chain's k-th hit in slot k as AlphaFold 3 does. It sends the sequences to the server as `--search` does |
 | `--template-search-chains=0,1` | with `--search`: each listed chain's best hit, every chain's in one slot |
+
+### Contacts (Helico)
+
+`--model=helico` folds from a contact map where the other models read an alignment: it was trained with none, so its
+alignment input and MSA module are switched off, and `--search` buys it nothing. Without `--contacts` it folds from the
+sequence alone, which a designed protein survives and most natural ones do not (8HXS, 100 residues: 11.8 Å without,
+2.3 Å with cf-mfold's predicted contacts, 1.9 Å with the true ones).
+
+| flag | |
+|---|---|
+| `--contacts=<file>` | the map: [`cf-mfold`](../mfold/README.md)'s `contacts.json` as it writes it, or text with a pair a line, `i j` (the first chain) or `A:i B:j` (A the first polymer chain, B the second, ...), each optionally followed by `present` or `absent`. Residues are 1-based within their chain |
+| `--contacts-top=N` | take the first N pairs of the file - for a `contacts.json`, whose pairs are ranked, L (the residue count) by default; for a text file all of them |
+
+A pair the file does not list is UNKNOWN, not absent: a top-N list cannot tell "not a contact" from "did not make the
+cut", and Helico was trained on exactly that. A pair fewer than 6 residues apart in one chain is dropped, because the
+model never saw one asserted. Listing the ABSENT pairs too is worth having when they are known: on 8HXS the same
+true contacts with every other pair marked absent fold to 1.9 Å.
+
+    ./cf-mfold --sequence=$SEQ --out=mf && ./cf-af3 --model=helico --sequence=$SEQ --contacts=mf/contacts.json --defaults
 
 ### Ligand and residue definitions (the CCD)
 
@@ -228,9 +248,23 @@ structures. The table gives the relative error of the trunk's pair output agains
 | OpenDDE-v2 | 1.05e-6 | 1.869 Å |
 | Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
 | Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
+| Helico | not measured stage by stage (below) | |
 
 With their crystals as templates, 5CAJ folds to 0.49 Å and barnase-barstar to 0.55 Å (AlphaFold 3, single
 sequence); 5CAJ with its alignment folds to 2.02 Å, pLDDT 95.3.
+
+Helico has no stage-by-stage reference here yet. It is held instead to Helico's own PyTorch package on the same
+inputs: CA RMSD to the crystal over four seeds of five samples each (`--defaults`), the best-ranked sample of each:
+
+| | no contacts | cf-mfold's top L | true contacts, the rest absent |
+|---|---:|---:|---:|
+| 8HXS (natural, 100 residues), Helico | 11.37 ± 0.28 Å | 2.57 ± 0.34 Å | 1.90 ± 0.05 Å |
+| 8HXS, `cf-af3 --model=helico` | 11.76 ± 1.40 Å | 2.33 ± 0.18 Å | 1.93 ± 0.18 Å |
+| 7BQD (de novo, 78 residues), Helico | 1.95 ± 0.13 Å | 1.80 ± 0.11 Å | 1.77 ± 0.10 Å |
+| 7BQD, `cf-af3 --model=helico` | 1.88 ± 0.04 Å | 1.89 ± 0.08 Å | 1.76 ± 0.07 Å |
+
+Every arm agrees within its seed spread, and the 9.5 Å the contacts are worth on 8HXS is what makes this a test of
+the contact term at all - on the designed protein they are worth almost nothing.
 
 ## Speed
 
