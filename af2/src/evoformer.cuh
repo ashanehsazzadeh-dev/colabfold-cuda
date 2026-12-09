@@ -797,13 +797,13 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   layerNorm(tr, xn, rows, C, A + "/query_norm", blk);
   float* avg = scratch<float>("gcol.avg", (size_t)L * Wd);
   size_t smem = (size_t)(C + Wd + H * rowsN + 2 * rowsN * D) * 4;
-  if (fitsSmem(smem) || H != 8 || D != 8) {
+  if ((fitsSmem(smem) && smem <= 160 * 1024) || H != 8 || D != 8) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((globalAttentionK), std::min<size_t>(160 * 1024, smemLimit())); attr = true; }
     if (!fitsSmem(smem) || smem > 160 * 1024) { fprintf(stderr, "global attention: %d sequences do not fit one block\n", rowsN); lfExit(1); }
     globalAttentionK<<<L, 256, smem, STREAM>>>(xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk),
                                                P(A + "/attention/value_w", blk), avg, rowsN, C, H, D);
-  } else {     // a device with less shared memory (a T4): the streamed form
+  } else {     // more rows than one block holds: the streamed form
     globalAttentionStreamK<8, 8><<<L, 256, (size_t)(C + Wd + 8 * H * (D + 2)) * 4, STREAM>>>(
       xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk), P(A + "/attention/value_w", blk), avg, rowsN, C);
   }
