@@ -2349,22 +2349,60 @@ It is a VARIANT of protenix2 (cpp variants.h) - every width read off the blob - 
 Two refusals: `--contacts` for any other model, and Helico's blob folded under another dialect (its contact table
 present without `msaFree`).
 
-**Held to Helico's own PyTorch package, not stage by stage.** 8HXS (natural) and 7BQD (de novo), four seeds of five
-samples, CA RMSD of the best-ranked sample, the reference's arms rebuilt exactly (`~/data/helico-port/gate/`):
+**Held to Helico's own PyTorch package, stage by stage** (2026-12-09; `~/data/helico-port/oracle/parity.sh` on the
+GH200: Helico's modules run in float32 on THIS port's featurised batch, their seams appended as the oracles this binary
+already checks - `oracle.trunk.stages.*`, `oracle.denoise.*` at sigma 16, `oracle.realdenoise.*` at 0.5 on a real
+re-noised structure, `oracle.confidence.stages.*`). On 8HXS with its full map, and 7BQD with cf-mfold's list and with
+none, `--exact`:
+
+| | relRMS |
+|---|---|
+| target_feat, z_init, z_after_template, trunk_in_single, single | 5e-8 - 2e-7 |
+| trunk_out_pair | 8.4e-7 - 9.6e-7 |
+| denoiser (sigma 16 / 0.5), every inner seam | 8.8e-7 / 3.1e-7, each seam <= 1.7e-6 |
+| confidence pLDDT (real atoms) / PAE / PDE | 1.1e-7 / 2.9e-7 / 3.6e-7 |
+
+Getting there found five things, none visible to the end-to-end gate the first version of this section relied on:
+
+- 🔴 **THE FIRST "1e-3 EVERYWHERE" WAS THE ORACLE.** Helico's `load_model()` casts the model to bfloat16 on Ampere and
+  newer unless told otherwise, and `.float()` after it only restores bf16-rounded weights - 1.1e-3 at the very first
+  seam, carried through all of them, with the port right throughout. `load_model(ck, dtype=torch.float32)`. Found by
+  recomputing the atom conditioning in float64 from each side's own inputs and weights: both exact, and different.
+- **Eight LayerNorm biases dropped by the converter** - Helico's diffusion uses biased `nn.LayerNorm`s where Protenix's
+  are weight-only (the conditioning's pair, single and noise norms, the atom encoder's two trunk norms, the decoder's
+  output norm, `s_to_token_norm`, `out_norm`), so the vendor map had nowhere to put them: the denoiser 1.2e-2 at its
+  first seam. This graph already reads an optional offset at all eight, so the converter emits them, and now REFUSES
+  any Helico tensor it neither maps, emits nor lists as provably inert (the attention pair norms' `z_norm` biases: one
+  constant per head on every logit of a row, which softmax cancels).
+- **The confidence head's two `s_inputs` projections exchanged**: Helico applies `linear_s1` along rows and Protenix
+  along columns, and Helico's own Protenix loader maps them by name. PAE 4.8e-3 -> 2.9e-7 swapped back in the converter.
+  Found by testing variants of Helico's head against the port's output, after a float32-noise perturbation showed the
+  head well-conditioned (2e-7) - so the 4.8e-3 could not be rounding.
+- **Protenix's inference-time MC dropout on the recycled pair** (0.4, on 40% of seeds) came with the protenix2 column;
+  Helico has none. It is why two seeds of four read 87.7 pLDDT where Helico in float32 reads 91.2 on every seed - the
+  gap the first version blamed on precision. Overridden off: all four seeds 91.16 now.
+- **Reference conformers**: Helico places the CCD's ideal coordinates, centred per residue and never rotated - not
+  Protenix's CCD-cache conformers or its random transform. A new row, `ccdIdealConformers`, and two overrides.
+
+And two refusals for what Helico never saw: an alignment (`--search`, `--a3m`, a job's MSAs) and a template (its
+embedder only ever builds Protenix's four empty slots).
+
+End to end, four seeds of five samples (`~/data/helico-port/gate/run.sh`), against Helico as it ships (bfloat16):
 
 | | none | cf-mfold top L | true, rest absent |
 |---|---:|---:|---:|
 | 8HXS Helico | 11.37 ± 0.28 (pLDDT 34.8) | 2.57 ± 0.34 (84.7) | 1.90 ± 0.05 (90.8) |
-| 8HXS cf-af3 | 11.76 ± 1.40 (34.5) | 2.33 ± 0.18 (84.7) | 1.93 ± 0.18 (88.9) |
+| 8HXS cf-af3 | 10.42 ± 0.97 (36.0) | 2.34 ± 0.07 (84.7) | 1.94 ± 0.03 (91.2) |
 | 7BQD Helico | 1.95 ± 0.13 | 1.80 ± 0.11 | 1.77 ± 0.10 |
-| 7BQD cf-af3 | 1.88 ± 0.04 | 1.89 ± 0.08 | 1.76 ± 0.07 |
+| 7BQD cf-af3 | 1.89 ± 0.03 | 1.75 ± 0.04 | 1.74 ± 0.02 |
 
-🔴 **A FOLD GATE IS BLIND TO THE SHIFT BIAS** - it moves the structure 0.07 A against a seed spread of 0.2 - which is
-why it was checked by falsification (the zeroed copy) and not by these numbers. A stage-by-stage oracle (Helico's
-seams on this port's own batch) is the open item; the full arm's pLDDT, 88.9 against 90.8, is the one number here that
-it could explain.
+(The sampler is this port's default, geometric with exponential updates; with `--update=euler --schedule=karras`,
+Helico's own, pLDDT is the same to 0.01.) Published as af3-any-model `033ef45` (`helico/helico{,.fp16,.int8}.bin.zst`);
+the int8 blob, which the binary fetches, folds within the seed spread of the float32 one on every arm. The gate's
+cases: `helico-6mrr`, and `helico-5caj-contacts` - a natural protein, pLDDT 27 without its contact list and 91 with,
+where a build that ignored the table cannot pass.
 
-On one resident server (served.py, five jobs whose contact maps differ - top, none, full - and the first again) every
-warm fold is its cold fold to 0.000 A. 🔴 The first run of that read 1-13 A on EVERY case, the first included, and was
-the test's fault: `--seed` went to the fold and not to the featuriser, which draws the reference conformers' rotations
-from it. A warm fold that differs from its cold one on job #1 is a configuration difference, not carried state.
+On one resident server (`served_helico.py`: five jobs whose contact maps differ, then the first again) every warm fold
+is its cold fold to 0.000 A. 🔴 Its first run read 1-13 A on EVERY case, the first included, and was the test's fault:
+`--seed` went to the fold and not to the featuriser. A warm fold that differs from its cold one on job #1 is a
+configuration difference, not carried state.

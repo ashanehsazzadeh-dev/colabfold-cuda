@@ -25,7 +25,7 @@ search). See the [top README](../README.md#what-you-need).
 
 ## Models
 
-`--model=` picks the checkpoint. All run through this one binary on af3-any-model's published int8 weights (Helico on a converted float32 blob)
+`--model=` picks the checkpoint. All run through this one binary on af3-any-model's published int8 weights
 (huggingface.co/sokrypton/af3-any-model), each with its own conventions.
 
 | `--model=` | model | download (about twice that on disk) | differences |
@@ -40,7 +40,7 @@ search). See the [top README](../README.md#what-you-need).
 | `opendde_v2` | OpenDDE-v2 (OpenDDE 2.0.0; Aureka's OpenDDE-v2 Community License: a service for others needs notice to Aureka) | 749 MB | OpenDDE's network at 512 channels, 2.0.0's featurisation (every empty template slot GAP; an unknown residue a masked position); widest pair: fewest tokens fit; no `--gpus` |
 | `openbind0` | OpenBind-0 | 351 MB | |
 | `mol1` | Mol-1 (Molence Bio) | 503 MB | built on Protenix-2, with a wider pair representation (448 channels) and a different trunk |
-| `helico` | Helico (Apache-2.0) | not published | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); its weights are converted by hand and read from `af3am-helico/` |
+| `helico` | Helico (Open-Athena) | 232 MB | Protenix v1 trained without alignments and conditioned on a residue contact map instead (`--contacts=`, [below](#contacts-helico)); takes no alignment and no template (both refused) |
 
 Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or contact constraints.
 
@@ -119,8 +119,9 @@ Up to four slots.
 
 ### Contacts (Helico)
 
-`--model=helico` folds from a contact map where the other models read an alignment: it was trained with none, so its
-alignment input and MSA module are switched off, and `--search` buys it nothing. Without `--contacts` it folds from the
+`--model=helico` folds from a contact map where the other models read an alignment: it was trained with none, so it
+has no MSA module, and an alignment or `--search` is refused rather than dropped - as is a template, since its template
+embedder only ever saw empty slots. Without `--contacts` it folds from the
 sequence alone, which a designed protein survives and most natural ones do not (8HXS, 100 residues: 11.8 Å without,
 2.3 Å with cf-mfold's predicted contacts, 1.9 Å with the true ones).
 
@@ -248,23 +249,27 @@ structures. The table gives the relative error of the trunk's pair output agains
 | OpenDDE-v2 | 1.05e-6 | 1.869 Å |
 | Chai-1 | 2e-7 to 6e-7 | 0.92-1.93 Å over five samples |
 | Mol-1 | 5.7e-8 to 1.3e-6 | 1.45-1.53 Å over five seeds |
-| Helico | not measured stage by stage (below) | |
+| Helico (against its own PyTorch modules) | 9.6e-7 | 1.109 Å |
 
 With their crystals as templates, 5CAJ folds to 0.49 Å and barnase-barstar to 0.55 Å (AlphaFold 3, single
 sequence); 5CAJ with its alignment folds to 2.02 Å, pLDDT 95.3.
 
-Helico has no stage-by-stage reference here yet. It is held instead to Helico's own PyTorch package on the same
-inputs: CA RMSD to the crystal over four seeds of five samples each (`--defaults`), the best-ranked sample of each:
+Helico is held to its own PyTorch package (Open-Athena/helico) rather than to af3-any-model's, run in float32 on this
+port's own featurised input: every trunk seam, one denoiser call at sigma 16 and 0.5, and the confidence head's pLDDT,
+PAE and PDE agree to 1e-7 - 9.6e-7, on 8HXS and 7BQD, with and without a contact map. End to end, four seeds of five
+samples, CA RMSD of the best-ranked sample to the crystal, against Helico as it ships (bfloat16):
 
 | | no contacts | cf-mfold's top L | true contacts, the rest absent |
 |---|---:|---:|---:|
 | 8HXS (natural, 100 residues), Helico | 11.37 ± 0.28 Å | 2.57 ± 0.34 Å | 1.90 ± 0.05 Å |
-| 8HXS, `cf-af3 --model=helico` | 11.76 ± 1.40 Å | 2.33 ± 0.18 Å | 1.93 ± 0.18 Å |
+| 8HXS, `cf-af3 --model=helico` | 10.42 ± 0.97 Å | 2.34 ± 0.07 Å | 1.94 ± 0.03 Å |
 | 7BQD (de novo, 78 residues), Helico | 1.95 ± 0.13 Å | 1.80 ± 0.11 Å | 1.77 ± 0.10 Å |
-| 7BQD, `cf-af3 --model=helico` | 1.88 ± 0.04 Å | 1.89 ± 0.08 Å | 1.76 ± 0.07 Å |
+| 7BQD, `cf-af3 --model=helico` | 1.89 ± 0.03 Å | 1.75 ± 0.04 Å | 1.74 ± 0.02 Å |
 
-Every arm agrees within its seed spread, and the 9.5 Å the contacts are worth on 8HXS is what makes this a test of
-the contact term at all - on the designed protein they are worth almost nothing.
+On 8HXS with the full map, mean pLDDT is 91.16 here against Helico's 91.15 in float32 (90.19 in its default
+bfloat16). The contacts are worth 9 Å on the natural protein and almost nothing on the designed one, which Helico
+folds from its sequence alone - which is why the gate's contact case is a natural protein (5CAJ: pLDDT 27 without
+its contact list, 91 with).
 
 ## Speed
 
