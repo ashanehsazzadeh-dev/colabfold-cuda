@@ -225,11 +225,11 @@ The exclusions retain the dependency on pip's `nvidia-cublas-cu12`; they do not
 make the wheel self-contained. Although repair writes a manylinux tag,
 `auditwheel show` still classifies this payload as `linux_x86_64` because cuBLAS
 is external. This is a diagnostic repair, not a release-qualified PyPI wheel.
-The inspected host symbols require the manylinux 2.35 baseline; older Linux
-support needs a rebuild against older system libraries. Reviewed H200 wheel
-payloads contain `sm_90a` cubins and PTX 8.7 targeting `sm_90`, with no code
-compatible with A100 (`sm_80`). A100 requires a separate compatible build and
-execution qualification; PTX presence does not qualify newer GPUs or drivers.
+Linux library requirements and embedded GPU code depend on the build. Check each
+wheel's ELF dependencies, architecture stamps in `_native/runtime.json`, and CUDA
+code inventory against the intended targets. `--archs="80 89 90"` requests Ampere,
+Ada and Hopper code; each target still needs execution testing. A100 execution
+remains unqualified, and PTX presence alone does not qualify newer GPUs or drivers.
 
 H200 execution and Apptainer checks apply to their recorded artifact hashes,
 not to subsequent rebuilds or all-model accuracy. Docker execution has not been
