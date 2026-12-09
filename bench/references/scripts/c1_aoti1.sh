@@ -1,0 +1,6 @@
+CFG=${CFG:-a100}; cd ~/uplift/repo/chai1 && . ~/uplift/chai1-venv/bin/activate && export CHAI_DOWNLOADS_DIR=$HOME/chai1_weights CUDA_HOME=$HOME/uplift/cuda-13.0 PYTHONHASHSEED=0
+set -a; . configs/$CFG.env; set +a; export MODEL_OPT_JIT_ROOT=${MODEL_OPT_JIT_ROOT:-/tmp/model_opt_jit-uid$(id -u)}
+python -m chai1_opt.warm_aoti --mode fast --crops 512 --num-diffn-samples 1 > ~/uplift/c1_aoti1.log 2>&1; echo "warm_aoti s1 rc=$?: $(grep 'WARM AOTI' ~/uplift/c1_aoti1.log | tail -1 | cut -c1-200)"
+A="--num-trunk-recycles 4 --num-diffn-timesteps 200 --num-diffn-samples 1"
+rm -rf ~/uplift/c1out/fs1; bash run.sh pred --config $CFG --mode fast --input ~/uplift/in512/chai_items.json --out_dir ~/uplift/c1out --tag fs1 $A > ~/uplift/c1_fs1.log 2>&1; echo "fast rc=$? $(grep -oE 'forward_s=[0-9.]+|compiled=[a-z_:A-Za-z0-9]+|compile=[a-z:]+' ~/uplift/c1_fs1.log | tr '\n' ' ')"
+for r in 1 2; do rm -rf ~/uplift/c1out/e2es1; s=$(date +%s%N); bash run.sh pred --config $CFG --mode fast --seed 1 --input ~/uplift/in512/chai_b512.fasta --out_dir ~/uplift/c1out --tag e2es1 $A > ~/uplift/c1_e2es1.log 2>&1; e=$(date +%s%N); echo "e2e $r: $(( (e-s)/1000000 )) ms $(grep -oE 'forward_s=[0-9.]+|compiled=[a-z_:A-Za-z0-9]+' ~/uplift/c1_e2es1.log | tr '\n' ' ')"; done
