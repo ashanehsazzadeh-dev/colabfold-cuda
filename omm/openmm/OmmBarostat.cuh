@@ -200,7 +200,7 @@ public:
     }
     // (the forces saved and put back beside the coordinates: OmmShared, OmmForce.cu)
     void saveCoordinates(ContextImpl& context) override {
-        CommonApplyMonteCarloBarostatKernel::saveCoordinates(context);
+        CommonApplyMonteCarloBarostatKernel::saveCoordinates(context); savedOrder = cu.getAtomIndex();
         cu.setAsCurrent();
         const size_t bytes = 3 * (size_t)cu.getPaddedNumAtoms() * sizeof(long long);
         if (bytes != savedBytes) { if (savedForce) CK(cudaFree(savedForce)); CK(cudaMalloc(&savedForce, bytes)); savedBytes = bytes; }
@@ -210,6 +210,7 @@ public:
     void restoreCoordinates(ContextImpl& context) override {
         CommonApplyMonteCarloBarostatKernel::restoreCoordinates(context);
         cu.setAsCurrent();
+        if (cu.getAtomIndex() != savedOrder) cu.setAtomIndex(savedOrder);   // (setting the trial's box may have reordered the atoms)
         if (savedForce) CK(cudaMemcpyAsync((void*)cu.getLongForceBuffer().getDevicePointer(), savedForce, savedBytes, cudaMemcpyDeviceToDevice, (cudaStream_t)cu.getCurrentStream()));
         ommSharedOf(cu).baroRejected = true;
     }
@@ -250,7 +251,7 @@ private:
         CK(cudaMemcpy(molOf, mo.data(), n * sizeof(int), cudaMemcpyHostToDevice)); CK(cudaMemcpy(invCount, ic.data(), nm * sizeof(double), cudaMemcpyHostToDevice));
     }
     CudaContext& cu; bool rigid = true; int comps = 1, n = 0, nm = 0;
-    int* molOf = nullptr; double *centre = nullptr, *invCount = nullptr; void* savedForce = nullptr; size_t savedBytes = 0;
+    int* molOf = nullptr; double *centre = nullptr, *invCount = nullptr; void* savedForce = nullptr; size_t savedBytes = 0; std::vector<int> savedOrder;
 };
 
 }  // namespace OmmPlugin
