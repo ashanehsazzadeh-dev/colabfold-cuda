@@ -2950,6 +2950,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         const System& sys_ = context.getSystem(); const auto& mols = context.getMolecules(); std::vector<int> mo(n);
         for (size_t m = 0; m < mols.size(); m++) for (int a_ : mols[m]) mo[a_] = (int)m;
         spanMol = symSites ? 1 : 0;   // (a SymmetrySite is not its molecule's rigid part: a move's are OpenMM's)
+        if (!shared->baroRigid) spanMol = 1;
         for (int i = 0; i < sys_.getNumForces(); i++) if (dynamic_cast<const RMSDForce*>(&sys_.getForce(i))) spanMol = 1;   // (an RMSDForce of the System's own: its energy changes with a move - as a CustomCVForce's variable it is taken at the trial)
         auto chk = [&](std::initializer_list<int> at) { for (int a_ : at) if (mo[a_] != mo[*at.begin()]) spanMol = 1; };
         for (int i = 0; i < sys_.getNumForces() && !spanMol; i++) {
@@ -2994,7 +2995,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
         // (a call's last steps: a graph of their length, not one at a time - however few when the device's barostat's
         // move is due, which a step taken directly leaves to the next graph: a run stepped a step a call would never move its box)
         if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
-        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: one of OpenMM's four Monte Carlo barostats - the flexible one moving molecules rigidly - one omm force whole in the integration's groups, a CustomExternalForce only in omm-md's loop, every angle, torsion and compound bond inside one molecule, a box with room for the list's skins)\n"); }
+        if (barostat && !dev && integ.deviceBarostat && !baroSaid && warm >= 2) { baroSaid = true; fprintf(stderr, "OmmLangevinMiddleIntegrator: the barostat's moves are OpenMM's own, on steps taken directly (on the device: one of OpenMM's four Monte Carlo barostats - moving molecules rigidly - one omm force whole in the integration's groups, a CustomExternalForce only in omm-md's loop, every angle, torsion and compound bond inside one molecule, a box with room for the list's skins)\n"); }
         if (dev && !baroS) baroSetup(context);
         if (baro && baroFreq > 0 && !dev) len = std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
         // (the device's moves: offset s of a graph moves when it is the baroFreq-th step since the last move)

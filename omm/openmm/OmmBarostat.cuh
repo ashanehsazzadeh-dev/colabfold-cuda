@@ -196,7 +196,7 @@ public:
     ~OmmApplyMonteCarloBarostatKernel() { for (void* p : {(void*)molOf, (void*)centre, (void*)invCount, savedForce}) if (p) cudaFree(p); }
     void initialize(const System& system, const Force& barostat, int components, bool rigidMolecules) override {
         CommonApplyMonteCarloBarostatKernel::initialize(system, barostat, components, rigidMolecules);
-        rigid = rigidMolecules; comps = components;
+        rigid = ommSharedOf(cu).baroRigid = rigidMolecules; comps = components;
     }
     // (the forces saved and put back beside the coordinates: OmmShared, OmmForce.cu)
     void saveCoordinates(ContextImpl& context) override {
@@ -213,7 +213,14 @@ public:
         if (savedForce) CK(cudaMemcpyAsync((void*)cu.getLongForceBuffer().getDevicePointer(), savedForce, savedBytes, cudaMemcpyDeviceToDevice, (cudaStream_t)cu.getCurrentStream()));
         ommSharedOf(cu).baroRejected = true;
     }
-    void scaleCoordinates(ContextImpl& context, double sx, double sy, double sz) override {
+#ifdef OMM_BAROSTAT_SHEARS   // (OpenMM 8.6 on: build.sh)
+    void scaleCoordinates(ContextImpl& context, double sx, double sy, double sz, double xy, double xz, double yz) override {
+        if (xy == 0 && xz == 0 && yz == 0) return scaleCoordinates(context, sx, sy, sz);
+        { OmmShared& sh = ommSharedOf(cu); sh.baroMoved = true; sh.baroRejected = false; }
+        CommonApplyMonteCarloBarostatKernel::scaleCoordinates(context, sx, sy, sz, xy, xz, yz);
+    }
+#endif
+    void scaleCoordinates(ContextImpl& context, double sx, double sy, double sz) {
         { OmmShared& sh = ommSharedOf(cu); sh.baroMoved = true; sh.baroRejected = false; }
         // (the first call through OpenMM's own at scale 1 - a no-op move that sets up what its other methods share - and
         // a barostat that also shears the box, OpenMM's throughout)

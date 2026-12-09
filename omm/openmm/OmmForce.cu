@@ -180,6 +180,7 @@ struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int g
                    // step taken directly after it needs no third evaluation. evalsSinceStep: omm's force called since the
                    // last integration (the save is only good if the first energy came before it)
                    int evalsSinceStep = 0; bool baroMoved = false, baroRejected = false, baroForcesOk = false;
+                   bool baroRigid = true;   // (the barostat scales molecules, not atoms: from OpenMM 8.6 any of the four may scale atoms)
                    // inside omm's integrator's capture, from a graph's second step on: the end of the step before (evPrev,
                    // recorded on OpenMM's stream after its step kernels). An omm force's kernels wait for that alone - not for
                    // what OpenMM queues at a step's start (the momentum's removal, its buffers cleared: ~5 us of DHFR's 100),
